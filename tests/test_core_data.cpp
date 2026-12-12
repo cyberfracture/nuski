@@ -1,0 +1,564 @@
+#include "nuski/core/file_lock.h"
+#include "nuski/core/file_watcher.h"
+#include "nuski/core/fs.h"
+#include "nuski/core/ipc.h"
+#include "nuski/core/json.h"
+#include "nuski/core/process.h"
+#include "nuski/core/regex.h"
+#include "nuski/core/url.h"
+
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <set>
+#include <source_location>
+#include <thread>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <cstring>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
+using namespace nuski::core;
+using namespace std::chrono_literals;
+using Path = std::filesystem::path;
+
+namespace {
+
+void check(bool success, const char* expression,
+           std::source_location where = std::source_location::current()) {
+    if (success) return;
+    std::cerr << where.file_name() << ':' << where.line() << ": " << expression << '\n';
+    std::abort();
+}
+
+#define CHECK(expression) check(static_cast<bool>(expression), #expression)
+
+struct TempDirectory {
+    Path path = std::filesystem::temp_directory_path() / ("nuski-" + uuidV4().substr(0, 16));
+
+    TempDirectory() { CHECK(std::filesystem::create_directory(path)); }
+    ~TempDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+};
+
+JsonValue json(std::string_view text) {
+    ParseError error;
+    auto value = JsonValue::parse(text, &error);
+    if (!value) std::cerr << error.line << ':' << error.column << ": " << error.message << '\n';
+    CHECK(value);
+    return std::move(*value);
+}
+
+void testJsonValues() {
+    auto value = json(R"({"z":null,"a":[true,false,1,1.0,-9223372036854775808,"\uD83D\uDE03"],"m":{}})");
+    const auto compact = value.serialize();
+    CHECK(compact == R"({"a":[true,false,1,1.0,-9223372036854775808,"😃"],"m":{},"z":null})");
+    CHECK(json(compact) == value);
+    CHECK(json(value.serialize(2)) == value);
+    CHECK(json(R"({"b":2,"a":1,"b":3})").serialize(2) == "{\n  \"a\": 1,\n  \"b\": 3\n}");
+    CHECK(json(R"("\u00A9\u20AC\u0000\/\n\r\t\b\f\\\"")").serialize()
+          == "\"©€\\u0000/\\n\\r\\t\\b\\f\\\\\\\"\"");
+    CHECK(json("9223372036854775807").getIf<std::int64_t>());
+    CHECK(json("9223372036854775808").getIf<double>());
+    CHECK(json("-0.0").serialize() == "-0.0");
+    CHECK(json("1.25e+3") == JsonValue(1250.0));
+}
+
+void testJsonErrors() {
+    constexpr std::array malformed{
+        "", "True", "nan", "01", "-01", "+1", "1.", "1e-", "1e400", "[] []",
+        "[1,]", "{\"a\":1,}", "{a:1}", "{\"a\" 1}", "\"\\x\"", "\"\\u00X0\"",
+        "\"\\uD800\"", "\"\\uDC00\"", "\"\\uD800\\u0041\"", "\"\xC0\xAF\"",
+        "\"\xED\xA0\x80\"", "\"\xF4\x90\x80\x80\"", "\"\t\"", "\"unfinished"
+    };
+    ParseError error;
+    for (auto text : malformed) {
+        CHECK(!JsonValue::parse(text, &error));
+        CHECK(!error.message.empty());
+    }
+    CHECK(!JsonValue::parse("{\n  \"a\": }", &error));
+    CHECK(error.line == 2);
+    CHECK(error.column == 8);
+    CHECK(!JsonValue::parse("[\r\n1,\r]", &error));
+    CHECK(error.line == 3);
+    CHECK(error.column == 1);
+    CHECK(JsonValue::parse(" null \r\n ", &error));
+    CHECK(error.message.empty());
+
+    std::string nested(128, '[');
+    nested.append(128, ']');
+    CHECK(json(nested).serialize() == nested);
+    CHECK(!JsonValue::parse('[' + nested + ']', &error));
+    CHECK(error.message.find("depth") != std::string::npos);
+}
+
+void testJsonWriterErrors() {
+    const auto rejects = [](const JsonValue& value) {
+        try {
+            value.serialize();
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    CHECK(rejects(JsonValue(std::numeric_limits<double>::infinity())));
+    CHECK(rejects(JsonValue(std::string("\xFF"))));
+    JsonValue nested;
+    for (unsigned i = 0; i <= JsonValue::maxDepth; ++i) {
+        JsonValue::Array parent;
+        parent.push_back(std::move(nested));
+        nested = std::move(parent);
+    }
+    CHECK(rejects(nested));
+}
+
+Url url(std::string_view text) {
+    auto parsed = Url::parse(text);
+    CHECK(parsed);
+    return std::move(*parsed);
+}
+
+void testUrlComponents() {
+    constexpr std::string_view text = "https://u:p@[2001:db8::1]:443/a%20b?x=y#end";
+    const auto parsed = url(text);
+    CHECK(parsed.scheme == "https");
+    CHECK(parsed.hasAuthority);
+    CHECK(parsed.userinfo == "u:p");
+    CHECK(parsed.host == "[2001:db8::1]");
+    CHECK(parsed.port == "443");
+    CHECK(parsed.path == "/a%20b");
+    CHECK(parsed.query == "x=y");
+    CHECK(parsed.fragment == "end");
+    CHECK(parsed.toString() == text);
+    CHECK(url("//[v1.test:foo]:?#").toString() == "//[v1.test:foo]:?#");
+    CHECK(url("urn:isbn:1234").path == "isbn:1234");
+    CHECK(Url::percentEncode("a +/#é") == "a%20%2B%2F%23%C3%A9");
+    CHECK(Url::percentDecode("a%20+%2f") == "a +/");
+    CHECK(!Url::percentDecode("q%2"));
+    for (auto bad : {"x y", "x%ZZ", "1a:b", "http://a:b", "//[not-ip]", "//[::1]x",
+                     "//a@b@c", "//[v.foo]", "//[::1", "#x#y", "/a\\b"})
+        CHECK(!Url::parse(bad));
+}
+
+void testUrlResolution() {
+    const auto base = url("http://a/b/c/d;p?q");
+    constexpr std::array cases{
+        std::pair{"g:h", "g:h"}, std::pair{"g", "http://a/b/c/g"},
+        std::pair{"./g", "http://a/b/c/g"}, std::pair{"g/", "http://a/b/c/g/"},
+        std::pair{"/g", "http://a/g"}, std::pair{"//g", "http://g"},
+        std::pair{"?y", "http://a/b/c/d;p?y"}, std::pair{"#s", "http://a/b/c/d;p?q#s"},
+        std::pair{"", "http://a/b/c/d;p?q"}, std::pair{".", "http://a/b/c/"},
+        std::pair{"..", "http://a/b/"}, std::pair{"../..", "http://a/"},
+        std::pair{"../../../g", "http://a/g"}, std::pair{"g/./h", "http://a/b/c/g/h"},
+        std::pair{"g/../h", "http://a/b/c/h"}, std::pair{"g?y/../x", "http://a/b/c/g?y/../x"},
+        std::pair{"g#s/./x", "http://a/b/c/g#s/./x"}, std::pair{"%2e%2e", "http://a/b/c/%2e%2e"}
+    };
+    for (const auto& [reference, expected] : cases)
+        CHECK(base.resolve(url(reference)).toString() == expected);
+    CHECK(url("https://example.org").resolve(url("a")).toString() == "https://example.org/a");
+    CHECK(url("https://example.org/#old").resolve(url("?#")).toString() == "https://example.org/?#");
+}
+
+void testQueryAndFileUrl(const Path& root) {
+    auto parsed = url("https://example.org/?x=1&track=%26&flag&x=2&empty=&plus=a+b#keep");
+    const std::vector<Url::QueryParam> expected{
+        {"x", "1"}, {"track", "&"}, {"flag", std::nullopt}, {"x", "2"}, {"empty", ""}, {"plus", "a+b"}
+    };
+    CHECK(parsed.queryParams() == expected);
+    parsed.removeQueryParam("track");
+    parsed.removeQueryParam("x");
+    CHECK(parsed.toString() == "https://example.org/?flag&empty=&plus=a%2Bb#keep");
+    parsed.setQueryParams({});
+    CHECK(parsed.toString() == "https://example.org/#keep");
+
+    const auto path = root / "A file #100%.txt";
+    auto file = Url::fromLocalPath(path);
+    CHECK(file);
+    CHECK(file->toString().starts_with("file:///"));
+    CHECK(file->toString().find("A%20file%20%23100%25.txt") != std::string::npos);
+    CHECK(url(file->toString()).toLocalPath() == path);
+    CHECK(!Url::fromLocalPath("relative.txt"));
+    CHECK(!url("file:///path%00file").toLocalPath());
+}
+
+Regex regex(std::string_view pattern, bool insensitive = false) {
+    std::string error;
+    auto compiled = Regex::compile(pattern, insensitive, &error);
+    if (!compiled) std::cerr << error << '\n';
+    CHECK(compiled);
+    return std::move(*compiled);
+}
+
+void testRegexAndGlob() {
+    const auto token = regex(R"(^(foo|bar)+\d?[^x-z]\.[\w\s]+$)", true);
+    CHECK(token.match("BARfoo2_.word \t"));
+    CHECK(!token.match("fooX.word"));
+    CHECK(!token.search("leading foo_.word"));
+    CHECK(regex("a.*b").search("  a...b  "));
+    CHECK(!regex("a.*b").match("  a...b  "));
+    CHECK(!regex("a.b").match("a\nb"));
+    CHECK(regex("([a-c]*|x?)*").match("abxxc"));
+    CHECK(regex("^$").match(""));
+    CHECK(regex("$").search("text"));
+    CHECK(!regex("^x").search("ax"));
+    CHECK(regex(R"(\[[-a-z]\])").match("[-]"));
+    CHECK(regex(R"([a-z-])").match("-"));
+    CHECK(regex(R"([]])").match("]"));
+    CHECK(!regex(R"([^]])").match("]"));
+    CHECK(!regex(R"([^A-Z])", true).match("a"));
+    CHECK(regex("").search("text"));
+    CHECK(regex("(a|)").match(""));
+    for (auto bad : {"(", ")", "[", "[]", "[z-a]", "[a-\\d]", "\\", "*", "a++"}) {
+        std::string error;
+        CHECK(!Regex::compile(bad, false, &error));
+        CHECK(!error.empty());
+    }
+    CHECK(Glob::match("**a?*.TXT", "Alpha.txt", true));
+    CHECK(!Glob::match("a?.txt", "alpha.txt", true));
+    CHECK(!Glob::match("*.TXT", "alpha.txt"));
+    CHECK(Glob::match("*", ""));
+    CHECK(!Glob::match("?", ""));
+}
+
+void testRegexComplexity() {
+    std::string pattern;
+    for (int i = 0; i != 25; ++i) pattern += "a?";
+    pattern.append(25, 'a');
+    const auto compiled = regex(pattern);
+    const std::string input(25, 'a');
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(compiled.match(input));
+    CHECK(std::chrono::steady_clock::now() - start < 5ms);
+    CHECK(!compiled.match(input.substr(1)));
+    CHECK(compiled.search("x" + input + "y"));
+}
+
+std::string contents(const Path& path) {
+    std::ifstream file(path, std::ios::binary);
+    CHECK(file);
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+void testAtomicFile(const Path& root) {
+    const auto file = root / "settings";
+    std::string error;
+    CHECK(AtomicFile::write(file, std::string_view("a\0b", 3), &error));
+    CHECK(error.empty());
+    CHECK(contents(file) == std::string("a\0b", 3));
+
+    FileWatcher watcher;
+#ifdef __linux__
+    CHECK(watcher.watch(file, &error));
+    CHECK(watcher.fd() >= 0);
+    CHECK(!watcher.poll());
+    CHECK(AtomicFile::write(root / "elsewhere", "ignore"));
+    CHECK(!watcher.poll());
+#else
+    CHECK(!watcher.watch(file, &error));
+    CHECK(watcher.fd() == -1);
+#endif
+    for (int i = 0; i != 5; ++i) {
+        const auto payload = std::to_string(i);
+        CHECK(AtomicFile::write(file, payload, &error));
+        CHECK(contents(file) == payload);
+#ifdef __linux__
+        CHECK(watcher.poll());
+        CHECK(!watcher.poll());
+#endif
+    }
+    CHECK(!AtomicFile::write(root / "missing" / "file", "x", &error));
+    CHECK(!error.empty());
+    CHECK(!AtomicFile::write(root, "directory", &error));
+    CHECK(contents(file) == "4");
+    for (const auto& entry : std::filesystem::directory_iterator(root))
+        CHECK(!entry.path().filename().string().starts_with(".nuski-"));
+    std::filesystem::remove(file);
+#ifdef __linux__
+    CHECK(watcher.poll());
+    CHECK(AtomicFile::write(file, ""));
+    CHECK(watcher.poll());
+#endif
+    watcher.close();
+    CHECK(watcher.fd() == -1);
+}
+
+void testPathsAndHashes(const Path& self) {
+    CHECK(sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+          == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    const auto format = regex("^[0-9a-f]+-[0-9a-f]+-4[0-9a-f]+-[89ab][0-9a-f]+-[0-9a-f]+$");
+    std::set<std::string> ids;
+    for (int i = 0; i < 32; ++i) {
+        const auto id = uuidV4();
+        CHECK(id.size() == 36);
+        CHECK(id[8] == '-' && id[13] == '-' && id[18] == '-' && id[23] == '-');
+        CHECK(format.match(id));
+        CHECK(ids.insert(id).second);
+    }
+    CHECK(StandardPaths::homeDir().is_absolute());
+    CHECK(StandardPaths::configDir().is_absolute());
+    CHECK(StandardPaths::cacheDir().is_absolute());
+    CHECK(StandardPaths::runtimeDir().is_absolute());
+    CHECK(StandardPaths::findExecutable(self) == self);
+    CHECK(!StandardPaths::findExecutable("nuski-nonexistent-" + uuidV4()));
+}
+
+void testFileLock(const Path& root) {
+    const auto path = root / "advisory.lock";
+    FileLock contender(path);
+    {
+        FileLock owner(path);
+        CHECK(owner.tryLock());
+        CHECK(owner.tryLock());
+        CHECK(owner.isLocked());
+        CHECK(!contender.tryLock());
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(!contender.lock(15));
+        CHECK(std::chrono::steady_clock::now() - start >= 10ms);
+        CHECK(!contender.isLocked());
+    }
+    CHECK(contender.lock(100));
+    contender.unlock();
+    contender.unlock();
+    CHECK(!contender.isLocked());
+    CHECK(contender.tryLock());
+
+    FileLock waiter(path);
+    std::jthread release([&contender] {
+        std::this_thread::sleep_for(15ms);
+        contender.unlock();
+    });
+    CHECK(waiter.lock(1000));
+}
+
+void testIpcJson(const Path& path) {
+    LocalServer server;
+    std::string error;
+    CHECK(server.listen(path, Framing::Newline, &error));
+    CHECK(!server.accept(0, &error));
+    CHECK(!error.empty());
+    LocalServer duplicate;
+    CHECK(!duplicate.listen(path));
+    LocalSocket peer;
+    CHECK(peer.connect(path, Framing::Newline, 5000));
+    auto client = server.accept(5000);
+    CHECK(client);
+    CHECK(!client->receive(0, &error));
+    CHECK(peer.sendJson(json(R"({"args":["%20","a\nb"],"v":1})"), 5000));
+    CHECK(peer.sendJson(true, 5000));
+    CHECK(client->receive(5000) == R"({"args":["%20","a\nb"],"v":1})");
+    CHECK(client->receiveJson(5000) == JsonValue(true));
+    CHECK(client->sendJson(nullptr, 5000));
+    CHECK(peer.receiveJson(5000) == JsonValue(nullptr));
+    CHECK(!peer.send("embedded\nnewline", 5000, &error));
+    CHECK(peer.send("invalid JSON", 5000));
+    CHECK(!client->receiveJson(5000, &error));
+    CHECK(!error.empty());
+    CHECK(peer.sendJson(42, 5000));
+    CHECK(client->receiveJson(5000) == JsonValue(42));
+#ifndef _WIN32
+    struct stat info{};
+    CHECK(::stat(path.parent_path().c_str(), &info) == 0);
+    CHECK((info.st_mode & 0777) == 0700);
+    CHECK(::stat(path.c_str(), &info) == 0);
+    CHECK((info.st_mode & 0777) == 0600);
+#endif
+    client->close();
+    peer.close();
+    server.close();
+    CHECK(!server.isListening());
+#ifndef _WIN32
+    CHECK(!std::filesystem::exists(path));
+#endif
+    CHECK(server.listen(path));
+}
+
+void testIpcConcurrent(const Path& path, Framing framing) {
+    LocalServer server;
+    CHECK(server.listen(path, framing));
+    LocalSocket first;
+    CHECK(first.connect(path, framing, 5000));
+    auto reader = server.accept(5000);
+    CHECK(reader);
+    LocalSocket second;
+    CHECK(second.connect(path, framing, 5000));
+    auto other = server.accept(5000);
+    CHECK(other);
+    const std::string big(LocalSocket::maxMessageBytes, 'x');
+    std::jthread sendBig([&] { CHECK(first.send(big, 5000)); });
+    std::jthread sendSmall([&] {
+        CHECK(first.send("small", 5000));
+        CHECK(second.send("independent", 5000));
+    });
+    const auto before = reader->receive(5000);
+    const auto after = reader->receive(5000);
+    CHECK(before && after);
+    CHECK((*before == big && *after == "small") || (*before == "small" && *after == big));
+    CHECK(other->receive(5000) == "independent");
+    sendBig.join();
+    sendSmall.join();
+    CHECK(!first.send(big + 'x', 5000));
+    CHECK(first.send("", 5000));
+    CHECK(reader->receive(5000) == "");
+    if (framing == Framing::LengthPrefixed) {
+        const std::string data("a\0\nz", 4);
+        CHECK(first.send(data, 5000));
+        CHECK(reader->receive(5000) == data);
+    }
+}
+
+#ifndef _WIN32
+class RawSocket {
+public:
+    explicit RawSocket(const Path& path) {
+        fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        CHECK(fd_ >= 0);
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        CHECK(path.native().size() < sizeof(address.sun_path));
+        std::memcpy(address.sun_path, path.c_str(), path.native().size() + 1);
+#ifdef __APPLE__
+        address.sun_len = sizeof(address);
+#endif
+        CHECK(::connect(fd_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0);
+    }
+
+    ~RawSocket() { ::close(fd_); }
+
+    void send(std::string_view bytes) const {
+        while (!bytes.empty()) {
+            const auto size = ::send(fd_, bytes.data(), bytes.size(), 0);
+            if (size < 0 && errno == EINTR) continue;
+            CHECK(size > 0);
+            bytes.remove_prefix(static_cast<std::size_t>(size));
+        }
+    }
+
+private:
+    int fd_ = -1;
+};
+
+void testFragmentedLines(const Path& path) {
+    LocalServer server;
+    CHECK(server.listen(path));
+    RawSocket raw(path);
+    auto client = server.accept(5000);
+    CHECK(client);
+    raw.send("{\"v\":");
+    CHECK(!client->receive(0));
+    raw.send("1}\n{\"v\":2}\npar");
+    CHECK(client->receiveJson(5000) == json(R"({"v":1})"));
+    CHECK(client->receiveJson(5000) == json(R"({"v":2})"));
+    CHECK(!client->receive(0));
+    raw.send("tial\n");
+    CHECK(client->receive(5000) == "partial");
+}
+
+void testFragmentedLength(const Path& path) {
+    LocalServer server;
+    CHECK(server.listen(path, Framing::LengthPrefixed));
+    RawSocket raw(path);
+    auto client = server.accept(5000);
+    CHECK(client);
+    raw.send(std::string_view("\x03\x00", 2));
+    CHECK(!client->receive(0));
+    raw.send(std::string_view("\x00\x00" "a", 3));
+    CHECK(!client->receive(0));
+    raw.send("bc");
+    CHECK(client->receive(5000) == "abc");
+    raw.send(std::string_view("\x01\x00\x40\x00", 4));
+    std::string error;
+    CHECK(!client->receive(5000, &error));
+    CHECK(error.find("4 MiB") != std::string::npos);
+}
+#endif
+
+constexpr const char* addedVariable = "NUSKI_CORE_DATA_ADDED";
+constexpr const char* removedVariable = "NUSKI_CORE_DATA_REMOVED";
+const Process::Arguments literalArguments{"", "two words", "\"quoted\"", "a\\\"b",
+                                           "trailing \\", "$(ignored); & | * > <"};
+
+int childProcess(int argc, char** argv) {
+    if (argc != static_cast<int>(literalArguments.size()) + 2) return 1;
+    for (std::size_t i = 0; i < literalArguments.size(); ++i) {
+        if (argv[i + 2] != literalArguments[i]) return 2;
+    }
+    const auto* value = std::getenv(addedVariable);
+    if (!value || std::string_view(value) != "literal value; $HOME") return 3;
+    if (std::getenv(removedVariable)) return 4;
+    return 37;
+}
+
+void testProcess(const Path& self, const Path& root) {
+#ifdef _WIN32
+    CHECK(_putenv_s(removedVariable, "present") == 0);
+#else
+    CHECK(::setenv(removedVariable, "present", 1) == 0);
+#endif
+    Process::Arguments args{"--process-child"};
+    args.insert(args.end(), literalArguments.begin(), literalArguments.end());
+    Process::Environment env{{addedVariable, "literal value; $HOME"}, {removedVariable, std::nullopt}};
+    std::string error;
+    CHECK(Process::run(self, args, env, &error) == 37);
+    CHECK(error.empty());
+    CHECK(std::string_view(std::getenv(removedVariable)) == "present");
+    env["PATH"] = self.parent_path().string();
+    CHECK(Process::run(self.filename(), args, env, &error) == 37);
+    CHECK(!Process::run(root / "missing-program", {}, {}, &error));
+    CHECK(!error.empty());
+    CHECK(!Process::run(self, {std::string("a\0b", 3)}, {}, &error));
+    CHECK(!Process::run(self, {}, {{"invalid=key", "value"}}, &error));
+}
+
+void testDetachedProcess(const Path& self, const Path& root) {
+    const auto marker = root / "child-exited";
+    CHECK(Process::spawnDetached(self, {"--detached-child", marker.string()}));
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!std::filesystem::exists(marker) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(5ms);
+    CHECK(contents(marker) == "ready");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--process-child") return childProcess(argc, argv);
+    if (argc == 3 && std::string_view(argv[1]) == "--detached-child")
+        return AtomicFile::write(argv[2], "ready") ? 0 : 1;
+
+    const auto self = std::filesystem::absolute(argv[0]);
+    const TempDirectory temp;
+    testJsonValues();
+    testJsonErrors();
+    testJsonWriterErrors();
+    testUrlComponents();
+    testUrlResolution();
+    testQueryAndFileUrl(temp.path);
+    testRegexAndGlob();
+    testRegexComplexity();
+    testAtomicFile(temp.path);
+    testPathsAndHashes(self);
+    testFileLock(temp.path);
+    const auto endpoint = temp.path / "private" / "instance";
+    testIpcJson(endpoint);
+    testIpcConcurrent(endpoint, Framing::Newline);
+    testIpcConcurrent(endpoint, Framing::LengthPrefixed);
+#ifndef _WIN32
+    testFragmentedLines(endpoint);
+    testFragmentedLength(endpoint);
+#endif
+    testProcess(self, temp.path);
+    testDetachedProcess(self, temp.path);
+}

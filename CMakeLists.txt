@@ -42,7 +42,7 @@ endif()
 include(CTest)
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
-if(Python3_FOUND)
+if(Python3_FOUND AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(nuski_lint_py_default "${Python3_EXECUTABLE}")
   if(EXISTS "${CMAKE_SOURCE_DIR}/build/lint-venv/bin/python")
     set(nuski_lint_py_default "${CMAKE_SOURCE_DIR}/build/lint-venv/bin/python")

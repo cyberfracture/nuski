@@ -1,0 +1,37 @@
+list(APPEND NUSKI_GPU_SOURCES src/gpu/hybrid_presenter.cpp)
+set(nuski_sdf_common "${CMAKE_CURRENT_SOURCE_DIR}/include/nuski/gfx/sdf_common.h")
+
+if(APPLE)
+  set(nuski_msl "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/ui_sdf.metal")
+  set(nuski_metal_header "${CMAKE_CURRENT_BINARY_DIR}/ui_sdf_metallib.h")
+  add_custom_command(OUTPUT "${nuski_metal_header}"
+    COMMAND xcrun -sdk macosx metal -c "${nuski_msl}" -o ui_sdf.air
+    COMMAND xcrun -sdk macosx metallib ui_sdf.air -o ui_sdf.metallib
+    COMMAND xxd -i ui_sdf.metallib ui_sdf_metallib.h
+    BYPRODUCTS ui_sdf.air ui_sdf.metallib
+    DEPENDS "${nuski_msl}" "${nuski_sdf_common}" VERBATIM)
+  list(APPEND NUSKI_GPU_SOURCES src/gpu/metal_presenter.mm "${nuski_metal_header}")
+  set_source_files_properties(src/gpu/metal_presenter.mm PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}" COMPILE_OPTIONS "-fobjc-arc")
+  cmake_language(DEFER CALL target_link_libraries nuski_gpu PRIVATE
+    "-framework Metal" "-framework QuartzCore" "-framework AppKit")
+elseif(WIN32)
+  find_program(NUSKI_FXC fxc HINTS
+    "$ENV{WindowsSdkDir}/bin/$ENV{WindowsSDKVersion}/x64"
+    "$ENV{WindowsSdkDir}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64" REQUIRED)
+  list(APPEND NUSKI_GPU_SOURCES src/gpu/d3d12_presenter.cpp)
+  set(nuski_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/ui_sdf.hlsl")
+  foreach(stage IN ITEMS vs ps)
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/ui_sdf_${stage}.dxbc.h")
+    add_custom_command(OUTPUT "${header}"
+      COMMAND "${NUSKI_FXC}" /nologo /T ${stage}_5_1 /E ${stage}Main /Vn nuski_${stage}
+        /Fh "${header}" "${nuski_hlsl}"
+      DEPENDS "${nuski_hlsl}" "${nuski_sdf_common}" VERBATIM)
+    list(APPEND NUSKI_GPU_SOURCES "${header}")
+  endforeach()
+  set_source_files_properties(src/gpu/d3d12_presenter.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
+  cmake_language(DEFER CALL target_link_libraries nuski_gpu PRIVATE d3d12 dxgi)
+else()
+  list(APPEND NUSKI_GPU_SOURCES src/gpu/vulkan_presenter.cpp)
+endif()

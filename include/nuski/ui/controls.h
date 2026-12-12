@@ -32,11 +32,14 @@ class ToolButton : public Button {
 public:
     ToolButton(std::string glyph, std::string tooltip);
     void setMask(std::string key, gfx::MaskImage image);
+    void setMaskProvider(std::string baseKey, std::function<gfx::MaskImage(unsigned)> provider);
     void paint(Painter&, UiContext&) override;
 
 private:
     std::string glyph_, key_;
     std::optional<gfx::MaskImage> mask_;
+    std::function<gfx::MaskImage(unsigned)> provider_;
+    unsigned cachedPx_{};
 };
 
 class ToggleSwitch : public Button {

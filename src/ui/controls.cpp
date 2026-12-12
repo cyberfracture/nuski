@@ -70,12 +70,30 @@ ToolButton::ToolButton(std::string glyph, std::string tip)
 void ToolButton::setMask(std::string key, gfx::MaskImage image) {
     key_ = std::move(key);
     mask_ = std::move(image);
+    provider_ = {};
+    cachedPx_ = mask_->width;
+}
+void ToolButton::setMaskProvider(std::string baseKey, std::function<gfx::MaskImage(unsigned)> provider) {
+    key_ = std::move(baseKey);
+    provider_ = std::move(provider);
+    mask_.reset();
+    cachedPx_ = 0;
 }
 void ToolButton::paint(Painter& p, UiContext& c) {
     c.fill(p, bounds, background(c), 6);
+    const RectF phys = c.physical(inset(bounds, 7, 7));
+    const unsigned targetPx = std::max(8u, static_cast<unsigned>(std::lround(std::min(phys.width, phys.height))));
+    if (provider_ && cachedPx_ != targetPx) {
+        mask_ = provider_(targetPx);
+        cachedPx_ = targetPx;
+    }
     if (mask_) {
-        if (auto region = c.glyphs.mask(key_, *mask_)) {
-            p.drawGlyph(c.physical(inset(bounds, 7, 7)), *region, c.rgba(foreground(c)));
+        const std::string cacheKey = provider_ ? (key_ + "@" + std::to_string(cachedPx_)) : key_;
+        if (auto region = c.glyphs.mask(cacheKey, *mask_)) {
+            const float x = std::floor(phys.x + (phys.width - float(mask_->width)) * 0.5f + 0.5f);
+            const float y = std::floor(phys.y + (phys.height - float(mask_->height)) * 0.5f + 0.5f);
+            const RectF dst{x, y, float(mask_->width), float(mask_->height)};
+            p.drawGlyph(dst, *region, c.rgba(foreground(c)), 0u);
             return;
         }
     }

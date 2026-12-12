@@ -1,0 +1,3 @@
+add_executable(test_core_runtime tests/test_core_runtime.cpp)
+target_link_libraries(test_core_runtime PRIVATE nuski_core nuski_warnings)
+add_test(NAME test_core_runtime COMMAND test_core_runtime)

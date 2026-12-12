@@ -293,6 +293,64 @@ const SystemFont* selectFamily(std::span<const SystemFont> fonts, std::string_vi
     return best;
 }
 
+std::optional<SystemFont> fastDefaultFont(std::string_view preferred) {
+#if defined(_WIN32)
+    const Path winFonts = under(environment("WINDIR"), "Fonts");
+    const std::array<Path, 2> candidates{under(winFonts, "segoeui.ttf"), under(winFonts, "arial.ttf")};
+#elif defined(__APPLE__)
+    const std::array<Path, 2> candidates{"/System/Library/Fonts/HelveticaNeue.ttc",
+                                         "/System/Library/Fonts/Supplemental/Arial.ttf"};
+#else
+    const std::array<Path, 6> candidates{
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/TTF/NotoSans-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    };
+#endif
+    const auto want = folded(fromBytes(preferred));
+    std::optional<SystemFont> fallback;
+    for (const auto& path : candidates) {
+        std::error_code ec;
+        if (!fs::is_regular_file(path, ec)) continue;
+        auto face = FontFace::loadFile(path, 0);
+        if (!face) continue;
+        SystemFont candidate{path, 0, face->names()};
+        if (want.empty() || folded(fromBytes(candidate.names.family)) == want) return candidate;
+        if (!fallback) fallback = std::move(candidate);
+    }
+    return fallback;
+}
+
+std::string preferredUiFamily() {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    return kdeFamily();
+#else
+    return {};
+#endif
+}
+
+std::optional<SystemFont> selectDefaultFrom(std::span<const SystemFont> fonts, std::string_view preferred) {
+    if (!preferred.empty()) {
+        if (auto font = selectFamily(fonts, preferred)) return *font;
+    }
+#if defined(_WIN32)
+    constexpr std::array priorities{"Segoe UI", "Arial"};
+#elif defined(__APPLE__)
+    constexpr std::array priorities{"Helvetica Neue", "Helvetica", "Arial"};
+#else
+    constexpr std::array priorities{"Noto Sans", "Liberation Sans", "DejaVu Sans"};
+#endif
+    for (auto family : priorities) {
+        if (auto font = selectFamily(fonts, family)) return *font;
+    }
+    return *std::min_element(fonts.begin(), fonts.end(), [](const auto& a, const auto& b) {
+        return styleScore(a) < styleScore(b);
+    });
+}
+
 } // namespace
 
 std::vector<SystemFont> discoverSystemFonts() {
@@ -306,25 +364,11 @@ std::vector<SystemFont> discoverSystemFonts() {
 }
 
 std::optional<SystemFont> defaultSystemFont() {
+    const auto preferred = preferredUiFamily();
+    if (auto fast = fastDefaultFont(preferred)) return fast;
     auto fonts = discoverSystemFonts();
     if (fonts.empty()) return std::nullopt;
-#if defined(_WIN32)
-    constexpr std::array priorities{"Segoe UI", "Arial"};
-#elif defined(__APPLE__)
-    constexpr std::array priorities{"Helvetica Neue", "Helvetica", "Arial"};
-#else
-    auto preferred = kdeFamily();
-    if (!preferred.empty()) {
-        if (auto font = selectFamily(fonts, preferred)) return *font;
-    }
-    constexpr std::array priorities{"Noto Sans", "Liberation Sans", "DejaVu Sans"};
-#endif
-    for (auto family : priorities) {
-        if (auto font = selectFamily(fonts, family)) return *font;
-    }
-    return *std::min_element(fonts.begin(), fonts.end(), [](const auto& a, const auto& b) {
-        return styleScore(a) < styleScore(b);
-    });
+    return selectDefaultFrom(fonts, preferred);
 }
 
 } // namespace nuski::gfx

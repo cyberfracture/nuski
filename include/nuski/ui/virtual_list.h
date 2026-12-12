@@ -1,0 +1,58 @@
+#pragma once
+#include <nuski/ui/scroll_area.h>
+
+namespace nuski::ui {
+class VirtualList : public ScrollArea {
+public:
+    enum class Mode { List, Compact, Cards };
+    struct Item {
+        std::string key, title, subtitle;
+    };
+    using Delegate = std::function<void(Painter&, UiContext&, RectF, const Item&, bool)>;
+    explicit VirtualList(std::vector<Item> items = {});
+    void setItems(std::vector<Item>);
+    const auto& items() const { return items_; }
+    void setMode(Mode);
+    Mode mode() const { return mode_; }
+    static constexpr size_t none = std::string::npos;
+    size_t currentIndex() const { return current_; }
+    void select(size_t);
+    RectF itemBounds(size_t) const;
+    std::string itemId(size_t) const;
+    bool dragging() const { return dragging_; }
+    size_t insertionIndex() const { return before_; }
+    bool reorderable{true};
+    Delegate paintItem;
+    Signal<std::string> selectionChanged;
+    Signal<std::string, bool> activated;
+    Signal<> escaped;
+    Signal<std::string, float, float> contextMenuRequested;
+    // An empty beforeKey means append. The model owner applies the requested move.
+    Signal<std::string, std::string> reorderRequested;
+    void paint(Painter&, UiContext&) override;
+    bool onPointer(const PointerButtonEvent&, UiContext&) override;
+    bool onMove(const PointerMoveEvent&, UiContext&) override;
+    bool onKey(const KeyEvent&, UiContext&) override;
+    void onCancel() override;
+
+protected:
+    float contentHeight(float, float) override;
+
+private:
+    std::vector<Item> items_;
+    Mode mode_{Mode::List};
+    size_t current_{none}, columns_{1}, drag_{none}, before_{none};
+    float startX_{}, startY_{}, pointerX_{}, pointerY_{};
+    bool dragging_{};
+    float stride() const;
+    float cellWidth() const;
+    size_t indexAt(float x, float y) const;
+    void reveal();
+    void drop();
+    void updateInsertion();
+    void drawItem(Painter&, UiContext&, size_t);
+    void drawDrag(Painter&, UiContext&);
+    bool navigate(Key);
+    bool initialSelection(Key);
+};
+} // namespace nuski::ui

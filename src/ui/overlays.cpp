@@ -1,0 +1,221 @@
+#include <nuski/ui/overlays.h>
+
+namespace nuski::ui {
+namespace {
+class MenuEntry final : public Button {
+public:
+    MenuEntry(std::string caption, std::function<void(UiContext&)> fire)
+        : Button(std::move(caption), ButtonVariant::Ghost), fire_(std::move(fire)) {
+        role = SemanticRole::MenuItem;
+        states.focusable = false;
+    }
+    void activate(UiContext& c) override { fire_(c); }
+    void paint(Painter& p, UiContext& c) override {
+        c.fill(p, bounds, background(c), 4);
+        auto box = inset(bounds, 6, 0);
+        if (states.checked) c.text(p, {box.x, box.y, 18, box.height}, "✓", foreground(c));
+        box.x += 20;
+        box.width -= 20;
+        textTruncated = c.text(p, box, accessibleName, foreground(c));
+    }
+
+private:
+    std::function<void(UiContext&)> fire_;
+};
+
+float itemHeight(const Widget& w) {
+    return w.role == SemanticRole::MenuItem ? 32.f : 9.f;
+}
+} // namespace
+
+PopupMenu::PopupMenu() : Widget(SemanticRole::Menu) {
+    states.focusable = true;
+}
+
+Button& PopupMenu::addItem(std::string key, std::string title, bool checkable, bool checked) {
+    size_t index = keys_.size();
+    auto& item =
+        emplace<MenuEntry>(std::move(title), [owner = WeakRef<PopupMenu>(*this), index](UiContext& c) {
+            owner.invoke([&](PopupMenu& menu) { menu.choose(index, c); });
+        });
+    item.semanticId = semanticId + "/" + key;
+    item.states.checked = checked;
+    keys_.push_back(std::move(key));
+    checkable_.push_back(checkable);
+    if (children()[current_]->role != SemanticRole::MenuItem) current_ = index;
+    return item;
+}
+
+void PopupMenu::addSeparator() {
+    emplace<Divider>();
+    keys_.emplace_back();
+    checkable_.push_back(false);
+}
+
+SizeF PopupMenu::measure(float, float) {
+    float width = minimumWidth;
+    contentHeight_ = 8;
+    for (auto& item : children()) {
+        width = std::max(width, textWidth(item->accessibleName) + 46);
+        contentHeight_ += itemHeight(*item);
+    }
+    return sized({width, contentHeight_});
+}
+
+void PopupMenu::layoutItems() {
+    float y = bounds.y + 4 - offset_;
+    for (size_t i = 0; i < children().size(); ++i) {
+        auto& item = *children()[i];
+        item.states.selected = i == current_;
+        float h = itemHeight(item);
+        auto b = inset({bounds.x, y, bounds.width, h}, 4, 0);
+        if (item.role != SemanticRole::MenuItem) b = inset(b, 4, 4);
+        item.arrange(b);
+        y += h;
+    }
+}
+
+void PopupMenu::arrange(RectF b) {
+    bool resized = b.height != bounds.height;
+    setBounds(b);
+    offset_ = std::clamp(offset_, 0.f, std::max(0.f, contentHeight_ - bounds.height));
+    layoutItems();
+    if (resized) highlight(current_);
+}
+
+void PopupMenu::highlight(size_t i) {
+    if (i >= children().size() || children()[i]->role != SemanticRole::MenuItem) return;
+    current_ = i;
+    if (bounds.empty()) return;
+    auto b = children()[i]->bounds;
+    if (b.y < bounds.y + 4)
+        offset_ += b.y - bounds.y - 4;
+    else if (b.bottom() > bounds.bottom() - 4)
+        offset_ += b.bottom() - bounds.bottom() + 4;
+    offset_ = std::clamp(offset_, 0.f, std::max(0.f, contentHeight_ - bounds.height));
+    layoutItems();
+}
+
+void PopupMenu::step(int dir) {
+    size_t n = children().size(), i = current_;
+    for (size_t remaining = n; remaining; --remaining) {
+        i = (i + (dir > 0 ? 1 : n - 1)) % n;
+        if (children()[i]->role == SemanticRole::MenuItem && children()[i]->states.enabled) {
+            highlight(i);
+            return;
+        }
+    }
+}
+
+void PopupMenu::choose(size_t i, UiContext& c) {
+    if (i >= keys_.size() || i >= children().size()) return;
+    auto& item = *children()[i];
+    if (!item.states.enabled || item.role != SemanticRole::MenuItem) return;
+    if (checkable_[i]) item.states.checked = !item.states.checked;
+    auto key = keys_[i];
+    auto stack = OverlayStack::ancestor(*this);
+    if (stack && stack->top() == this) stack->close(c);
+    triggered.emit(key);
+}
+
+void PopupMenu::paint(Painter& p, UiContext& c) {
+    c.fill(p, bounds, c.theme.surfaceRaised, 6);
+    c.outline(p, bounds, c.theme.border, 6);
+}
+
+bool PopupMenu::onKey(const KeyEvent& e, UiContext& c) {
+    switch (e.key) {
+    case Key::Down:
+        step(1);
+        break;
+    case Key::Up:
+        step(-1);
+        break;
+    case Key::Home:
+        current_ = children().empty() ? 0 : children().size() - 1;
+        step(1);
+        break;
+    case Key::End:
+        current_ = 0;
+        step(-1);
+        break;
+    case Key::Return:
+    case Key::Space:
+        choose(current_, c);
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+
+bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext&) {
+    for (size_t i = 0; i < children().size(); ++i)
+        if (contains(children()[i]->bounds, e.x, e.y)) {
+            highlight(i);
+            return true;
+        }
+    return false;
+}
+
+bool PopupMenu::onScroll(const ScrollEvent& e, UiContext&) {
+    offset_ = std::clamp(offset_ + e.deltaY, 0.f, std::max(0.f, contentHeight_ - bounds.height));
+    layoutItems();
+    return true;
+}
+
+ModalDialog::ModalDialog(std::string title)
+    : FlexBox(Direction::Column, 12, 18), heading(emplace<Label>(title, 19)),
+      body(emplace<FlexBox>(Direction::Column, 8)), buttonBar(emplace<FlexBox>(Direction::Row, 8)) {
+    role = SemanticRole::Dialog;
+    accessibleName = std::move(title);
+    states.focusable = true;
+    preferred.width = 400;
+    body.flexGrow = 1;
+    buttonBar.justify = Justify::End;
+}
+
+void ModalDialog::paint(Painter& p, UiContext& c) {
+    c.fill(p, bounds, c.theme.surfaceRaised, 12);
+    c.outline(p, bounds, c.theme.border, 12);
+}
+
+void ModalDialog::finish(bool result) {
+    if (done_) return;
+    accepted_ = result;
+    auto* stack = OverlayStack::ancestor(*this);
+    if (stack && stack->top() == this && context().invoke([&](UiContext& c) { stack->close(c); })) return;
+    visible = false;
+    done_ = true;
+    finished.emit(result);
+}
+
+void ModalDialog::onDismiss(UiContext&) {
+    if (std::exchange(done_, true)) return;
+    finished.emit(accepted_);
+}
+void ModalDialog::accept() {
+    finish(true);
+}
+void ModalDialog::reject() {
+    finish(false);
+}
+bool ModalDialog::onKey(const KeyEvent& e, UiContext&) {
+    if (e.key == Key::Return)
+        accept();
+    else if (e.key == Key::Escape)
+        reject();
+    else
+        return false;
+    return true;
+}
+
+ConfirmDialog::ConfirmDialog(std::string title, std::string message, std::string confirm)
+    : ModalDialog(std::move(title)) {
+    body.emplace<Label>(std::move(message));
+    auto& cancel = buttonBar.emplace<Button>("Cancel", ButtonVariant::Ghost);
+    auto& ok = buttonBar.emplace<Button>(std::move(confirm), ButtonVariant::Primary);
+    keep(cancel.clicked.connect(WeakRef<ConfirmDialog>(*this), &ConfirmDialog::reject));
+    keep(ok.clicked.connect(WeakRef<ConfirmDialog>(*this), &ConfirmDialog::accept));
+}
+} // namespace nuski::ui

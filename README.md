@@ -20,3 +20,7 @@ cmake --build --preset sanitize --parallel 6
 cmake --build --preset sanitize --target complexity-lint
 ctest --preset sanitize --output-on-failure
 ```
+
+## License
+
+**Proprietary — All Rights Reserved.** No permission is granted to any person or entity to use, copy, modify, or distribute this software without prior express written permission from the copyright holder. See [LICENSE](LICENSE).

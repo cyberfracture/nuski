@@ -174,6 +174,10 @@ if(NUSKI_BUILD_TESTS)
   endforeach()
 endif()
 
+if(NUSKI_BUILD_GALLERY AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gallery/gallery.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/src/gallery/gallery.cmake")
+endif()
+
 if(NUSKI_BUILD_SPIKES AND UNIX AND NOT APPLE)
   add_executable(bench_wayland_spike tests/bench_wayland_spike.cpp)
   target_link_libraries(bench_wayland_spike PRIVATE nuski_warnings dl m pthread)

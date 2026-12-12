@@ -99,6 +99,31 @@ SizeF ToggleSwitch::measure(float, float) {
     return sized({textWidth(accessibleName) + (role == SemanticRole::Toggle ? 50.f : 30.f), 32});
 }
 
+namespace {
+void drawCheckmark(Painter& p, UiContext& c, RectF box, Color color) {
+    const auto r = c.physical(box);
+    const auto col = UiContext::rgba(color);
+    const float stroke = std::max(1.0f, 1.15f * c.scale);
+    const gfx::Vec2 a{r.x + r.width * 0.24f, r.y + r.height * 0.54f};
+    const gfx::Vec2 mid{r.x + r.width * 0.43f, r.y + r.height * 0.72f};
+    const gfx::Vec2 b{r.x + r.width * 0.76f, r.y + r.height * 0.30f};
+    p.drawCapsule(a, mid, stroke, col);
+    p.drawCapsule(mid, b, stroke, col);
+}
+
+void drawChevronDown(Painter& p, UiContext& c, RectF box, Color color) {
+    const auto r = c.physical(box);
+    const auto col = UiContext::rgba(color);
+    const float stroke = std::max(0.9f, 0.95f * c.scale);
+    const float cx = r.x + r.width * 0.5f;
+    const float cy = r.y + r.height * 0.52f;
+    const float dx = 3.8f * c.scale;
+    const float dy = 2.4f * c.scale;
+    p.drawCapsule({cx - dx, cy - dy}, {cx, cy + dy}, stroke, col);
+    p.drawCapsule({cx, cy + dy}, {cx + dx, cy - dy}, stroke, col);
+}
+} // namespace
+
 void ToggleSwitch::paint(Painter& p, UiContext& c) {
     auto& t = c.theme;
     bool toggle = role == SemanticRole::Toggle;
@@ -113,7 +138,7 @@ void ToggleSwitch::paint(Painter& p, UiContext& c) {
         if (role == SemanticRole::Radio)
             c.fill(p, inset(box, 5, 5), t.onAccent, 4);
         else
-            c.text(p, box, "✓", t.onAccent, 13, true);
+            drawCheckmark(p, c, box, t.onAccent);
     }
     float left = width + 12;
     textTruncated = c.text(p, {bounds.x + left, bounds.y, bounds.width - left, bounds.height}, accessibleName,
@@ -212,7 +237,7 @@ void ComboBox::paint(Painter& p, UiContext& c) {
     auto label = inset(bounds, 10, 0);
     label.width -= 20;
     textTruncated = c.text(p, label, value, c.theme.text);
-    c.text(p, {bounds.right() - 26, bounds.y, 20, bounds.height}, "▾", c.theme.text, 14, true);
+    drawChevronDown(p, c, {bounds.right() - 26, bounds.y, 20, bounds.height}, c.theme.text);
 }
 
 bool ComboBox::open(UiContext& c) {

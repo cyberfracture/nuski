@@ -9,7 +9,8 @@ using namespace nuski::window;
 
 namespace {
 NSString* cocoaString(std::string_view value) {
-    return [[NSString alloc] initWithBytes:value.data() length:value.size() encoding:NSUTF8StringEncoding] ?: @"";
+    NSString* s = [[NSString alloc] initWithBytes:value.data() length:value.size() encoding:NSUTF8StringEncoding];
+    return s ? s : @"";
 }
 std::string stringBytes(NSString* value) {
     NSData* data = [value dataUsingEncoding:NSUTF8StringEncoding];

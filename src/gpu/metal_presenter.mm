@@ -10,10 +10,31 @@
 
 namespace nuski::gpu {
 namespace {
+bool isIntegratedDevice(id<MTLDevice> candidate) {
+#if defined(__aarch64__) || defined(__arm64__)
+    return candidate != nil;
+#else
+    return bool(candidate.lowPower);
+#endif
+}
+
 id<MTLDevice> selectDevice() {
+#if !defined(__aarch64__) && !defined(__arm64__)
     for (id<MTLDevice> candidate in MTLCopyAllDevices())
-        if (candidate.lowPower) return candidate;
+        if (isIntegratedDevice(candidate)) return candidate;
+#endif
     return MTLCreateSystemDefaultDevice();
+}
+
+id<MTLLibrary> loadShaderLibrary(id<MTLDevice> device) {
+#ifdef NUSKI_METAL_USE_SOURCE
+    auto* src = [NSString stringWithUTF8String:ui_sdf_msl_source];
+    return [device newLibraryWithSource:src options:nil error:nullptr];
+#else
+    auto data = dispatch_data_create(ui_sdf_metallib, ui_sdf_metallib_len,
+                                     nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    return [device newLibraryWithData:data error:nullptr];
+#endif
 }
 
 struct Texture {
@@ -84,9 +105,7 @@ struct MetalPresenter final : Presenter {
     bool initialize(const NativeSurfaceHandle& h, bool offscreen) {
         queue = [device newCommandQueue];
         if (!queue || (!offscreen && !attach(h))) return false;
-        auto data = dispatch_data_create(ui_sdf_metallib, ui_sdf_metallib_len,
-                                         nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        id<MTLLibrary> library = [device newLibraryWithData:data error:nullptr];
+        id<MTLLibrary> library = loadShaderLibrary(device);
         if (!library) return false;
         auto* desc = [MTLRenderPipelineDescriptor new];
         desc.vertexFunction = [library newFunctionWithName:@"vsMain"];
@@ -213,7 +232,7 @@ GpuInfo queryGpuInfo() {
     @autoreleasepool {
         auto device = selectDevice();
         if (!device) return {};
-        return {true, device.name.UTF8String, bool(device.lowPower)};
+        return {true, device.name.UTF8String, isIntegratedDevice(device)};
     }
 }
 

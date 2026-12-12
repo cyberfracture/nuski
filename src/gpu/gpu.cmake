@@ -4,12 +4,25 @@ set(nuski_sdf_common "${CMAKE_CURRENT_SOURCE_DIR}/include/nuski/gfx/sdf_common.h
 if(APPLE)
   set(nuski_msl "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/ui_sdf.metal")
   set(nuski_metal_header "${CMAKE_CURRENT_BINARY_DIR}/ui_sdf_metallib.h")
-  add_custom_command(OUTPUT "${nuski_metal_header}"
-    COMMAND xcrun -sdk macosx metal -c "${nuski_msl}" -o ui_sdf.air
-    COMMAND xcrun -sdk macosx metallib ui_sdf.air -o ui_sdf.metallib
-    COMMAND xxd -i ui_sdf.metallib ui_sdf_metallib.h
-    BYPRODUCTS ui_sdf.air ui_sdf.metallib
-    DEPENDS "${nuski_msl}" "${nuski_sdf_common}" VERBATIM)
+  execute_process(COMMAND xcrun -sdk macosx --find metal
+    RESULT_VARIABLE nuski_metal_rc OUTPUT_QUIET ERROR_QUIET)
+  if(nuski_metal_rc EQUAL 0)
+    add_custom_command(OUTPUT "${nuski_metal_header}"
+      COMMAND xcrun -sdk macosx metal -c "${nuski_msl}" -o ui_sdf.air
+      COMMAND xcrun -sdk macosx metallib ui_sdf.air -o ui_sdf.metallib
+      COMMAND xxd -i ui_sdf.metallib ui_sdf_metallib.h
+      BYPRODUCTS ui_sdf.air ui_sdf.metallib
+      DEPENDS "${nuski_msl}" "${nuski_sdf_common}" VERBATIM)
+  else()
+    add_custom_command(OUTPUT "${nuski_metal_header}"
+      COMMAND "${CMAKE_COMMAND}"
+        "-DSDF_COMMON=${nuski_sdf_common}"
+        "-DMSL_SOURCE=${nuski_msl}"
+        "-DOUT_HEADER=${nuski_metal_header}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_metal_source.cmake"
+      DEPENDS "${nuski_msl}" "${nuski_sdf_common}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_metal_source.cmake" VERBATIM)
+  endif()
   list(APPEND NUSKI_GPU_SOURCES src/gpu/metal_presenter.mm "${nuski_metal_header}")
   set_source_files_properties(src/gpu/metal_presenter.mm PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}" COMPILE_OPTIONS "-fobjc-arc")

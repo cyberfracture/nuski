@@ -248,16 +248,33 @@ struct EventLoop::Impl {
         pendingWake = false;
     }
 #else
+    struct PollEntry {
+        FdWatchId id;
+        std::size_t pollIndex;
+        short events;
+    };
+
     struct PollSet {
         std::vector<pollfd> fds;
-        std::vector<FdWatchId> ids;
+        std::vector<PollEntry> entries;
     };
+
+    static std::size_t registerPollFd(std::vector<pollfd>& fds, int fd, short events) {
+        for (std::size_t i = 1; i < fds.size(); ++i) {
+            if (fds[i].fd == fd) {
+                fds[i].events |= events;
+                return i;
+            }
+        }
+        fds.push_back({fd, events, 0});
+        return fds.size() - 1;
+    }
 
     PollSet pollWatches(int timeoutMs) {
         PollSet ready{{{wakePipe.readFd(), POLLIN, 0}}, {}};
         for (const auto& [id, watch] : watches) {
-            ready.fds.push_back({watch.fd, watch.events, 0});
-            ready.ids.push_back(id);
+            const auto idx = registerPollFd(ready.fds, watch.fd, watch.events);
+            ready.entries.push_back({id, idx, watch.events});
         }
         const int result = ::poll(ready.fds.data(), ready.fds.size(), timeoutMs);
         if (result == -1 && errno != EINTR) {
@@ -288,8 +305,13 @@ struct EventLoop::Impl {
 
     bool dispatchWatches(const PollSet& ready) {
         bool ran = false;
-        for (std::size_t i = 0; i < ready.ids.size() && !stopped; ++i) {
-            ran |= dispatchWatch(ready.ids[i], ready.fds[i + 1].revents);
+        for (const auto& entry : ready.entries) {
+            if (stopped) {
+                break;
+            }
+            const short revents = static_cast<short>(
+                ready.fds[entry.pollIndex].revents & (entry.events | POLLERR | POLLHUP | POLLNVAL));
+            ran |= dispatchWatch(entry.id, revents);
         }
         return ran;
     }

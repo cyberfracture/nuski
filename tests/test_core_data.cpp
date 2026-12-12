@@ -67,8 +67,9 @@ void testJsonValues() {
     CHECK(json(compact) == value);
     CHECK(json(value.serialize(2)) == value);
     CHECK(json(R"({"b":2,"a":1,"b":3})").serialize(2) == "{\n  \"a\": 1,\n  \"b\": 3\n}");
-    CHECK(json(R"("\u00A9\u20AC\u0000\/\n\r\t\b\f\\\"")").serialize()
-          == "\"©€\\u0000/\\n\\r\\t\\b\\f\\\\\\\"\"");
+    const std::string_view escapedJson = R"("\u00A9\u20AC\u0000\/\n\r\t\b\f\\\"")";
+    const std::string_view expectedJson = "\"\xC2\xA9\xE2\x82\xAC\\u0000/\\n\\r\\t\\b\\f\\\\\\\"\"";
+    CHECK(json(escapedJson).serialize() == expectedJson);
     CHECK(json("9223372036854775807").getIf<std::int64_t>());
     CHECK(json("9223372036854775808").getIf<double>());
     CHECK(json("-0.0").serialize() == "-0.0");

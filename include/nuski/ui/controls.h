@@ -1,0 +1,110 @@
+#pragma once
+#include <nuski/ui/layout.h>
+
+namespace nuski::ui {
+class Label : public Widget {
+public:
+    explicit Label(std::string text = {}, float size = 14, bool secondary = false);
+    float fontSize;
+    bool secondary;
+    SizeF measure(float, float) override;
+    void paint(Painter&, UiContext&) override;
+};
+
+enum class ButtonVariant { Primary, Tonal, Ghost, Danger };
+class Button : public Widget {
+public:
+    explicit Button(std::string caption = {}, ButtonVariant variant = ButtonVariant::Tonal);
+    ButtonVariant variant;
+    Signal<> clicked;
+    SizeF measure(float, float) override;
+    void paint(Painter&, UiContext&) override;
+    bool onPointer(const PointerButtonEvent&, UiContext&) override;
+    bool onKey(const KeyEvent&, UiContext&) override;
+    virtual void activate(UiContext&);
+
+protected:
+    Color background(UiContext&) const;
+    Color foreground(UiContext&) const;
+};
+
+class ToolButton : public Button {
+public:
+    ToolButton(std::string glyph, std::string tooltip);
+    void setMask(std::string key, gfx::MaskImage image);
+    void paint(Painter&, UiContext&) override;
+
+private:
+    std::string glyph_, key_;
+    std::optional<gfx::MaskImage> mask_;
+};
+
+class ToggleSwitch : public Button {
+public:
+    explicit ToggleSwitch(std::string caption = {}, bool checked = false);
+    Signal<bool> toggled;
+    void setChecked(bool);
+    SizeF measure(float, float) override;
+    void paint(Painter&, UiContext&) override;
+    void activate(UiContext&) override;
+};
+
+class CheckBox : public ToggleSwitch {
+public:
+    explicit CheckBox(std::string caption = {}, bool checked = false);
+};
+
+class RadioButton : public ToggleSwitch {
+public:
+    explicit RadioButton(std::string caption, std::string group = {}, bool checked = false);
+    std::string group;
+    void activate(UiContext&) override;
+};
+
+class SegmentedControl : public Widget {
+public:
+    explicit SegmentedControl(std::vector<std::string> options, size_t selected = 0);
+    size_t currentIndex() const { return current_; }
+    void select(size_t);
+    Signal<size_t> changed;
+    SizeF measure(float, float) override;
+    void paint(Painter&, UiContext&) override;
+    bool onPointer(const PointerButtonEvent&, UiContext&) override;
+    bool onKey(const KeyEvent&, UiContext&) override;
+
+protected:
+    float optionWidth() const;
+    std::vector<std::string> options_;
+
+private:
+    size_t current_{};
+};
+
+class ComboBox : public SegmentedControl {
+public:
+    explicit ComboBox(std::vector<std::string> options, size_t selected = 0);
+    SizeF measure(float, float) override;
+    void paint(Painter&, UiContext&) override;
+    bool open(UiContext&);
+    bool onPointer(const PointerButtonEvent&, UiContext&) override;
+    bool onKey(const KeyEvent&, UiContext&) override;
+};
+
+class Divider : public Widget {
+public:
+    Divider() {
+        preferred = {1, 1};
+        flexShrink = 0;
+    }
+    void paint(Painter&, UiContext&) override;
+};
+
+class StatusPill : public Label {
+public:
+    enum class Tone { Info, Success, Warning, Danger };
+    explicit StatusPill(std::string title, Tone tone = Tone::Info);
+    Tone tone;
+    SizeF measure(float, float) override;
+    void paint(Painter&, UiContext&) override;
+};
+} // namespace nuski::ui

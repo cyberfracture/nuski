@@ -119,6 +119,13 @@ if(NUSKI_WINDOW_SOURCES)
     $<INSTALL_INTERFACE:include>)
   target_link_libraries(nuski_window PRIVATE nuski_warnings)
   target_link_libraries(nuski_window PUBLIC nuski_core nuski_gfx)
+else()
+  add_library(nuski_window INTERFACE)
+  add_library(Nuski::window ALIAS nuski_window)
+  target_include_directories(nuski_window INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)
+  target_link_libraries(nuski_window INTERFACE nuski_core nuski_gfx)
 endif()
 
 if(NUSKI_GPU_SOURCES)

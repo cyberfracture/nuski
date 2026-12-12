@@ -12,6 +12,11 @@ option(NUSKI_SANITIZERS "Enable ASan + UBSan + LSan" OFF)
 option(NUSKI_BUILD_TESTS "Build Nuski test suites" ON)
 option(NUSKI_BUILD_GALLERY "Build Nuski widget gallery" ON)
 option(NUSKI_BUILD_SPIKES "Build Phase 0 platform spikes" OFF)
+set(NUSKI_IS_TOP_LEVEL OFF)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(NUSKI_IS_TOP_LEVEL ON)
+endif()
+option(NUSKI_INSTALL "Install Nuski headers, libraries, and CMake config" ${NUSKI_IS_TOP_LEVEL})
 
 if(APPLE)
   enable_language(OBJCXX)
@@ -42,12 +47,12 @@ endif()
 include(CTest)
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
-if(Python3_FOUND AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+if(Python3_FOUND AND NUSKI_IS_TOP_LEVEL)
   set(nuski_lint_py_default "${Python3_EXECUTABLE}")
   if(EXISTS "${CMAKE_SOURCE_DIR}/build/lint-venv/bin/python")
     set(nuski_lint_py_default "${CMAKE_SOURCE_DIR}/build/lint-venv/bin/python")
-  elseif(EXISTS "/home/user/Documents/CODE/linkula/build/lint-venv/bin/python")
-    set(nuski_lint_py_default "/home/user/Documents/CODE/linkula/build/lint-venv/bin/python")
+  elseif(EXISTS "${CMAKE_SOURCE_DIR}/../linkula/build/lint-venv/bin/python")
+    set(nuski_lint_py_default "${CMAKE_SOURCE_DIR}/../linkula/build/lint-venv/bin/python")
   endif()
   set(NUSKI_LINT_PYTHON "${nuski_lint_py_default}" CACHE FILEPATH "Python interpreter with lizard==1.24.1")
   add_custom_target(complexity-lint
@@ -80,13 +85,18 @@ foreach(frag
   endif()
 endforeach()
 
+set(NUSKI_EXPORT_TARGETS "")
+
 if(NUSKI_CORE_SOURCES)
   add_library(nuski_core STATIC ${NUSKI_CORE_SOURCES})
   add_library(Nuski::core ALIAS nuski_core)
+  set_target_properties(nuski_core PROPERTIES EXPORT_NAME core)
+  list(APPEND NUSKI_EXPORT_TARGETS nuski_core)
   target_include_directories(nuski_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
-  target_link_libraries(nuski_core PRIVATE nuski_warnings)
+  target_compile_features(nuski_core PUBLIC cxx_std_20)
+  target_link_libraries(nuski_core PRIVATE $<BUILD_INTERFACE:nuski_warnings>)
   if(WIN32)
     target_link_libraries(nuski_core PUBLIC ws2_32 advapi32 shell32)
   elseif(APPLE)
@@ -99,10 +109,12 @@ endif()
 if(NUSKI_GFX_SOURCES)
   add_library(nuski_gfx STATIC ${NUSKI_GFX_SOURCES})
   add_library(Nuski::gfx ALIAS nuski_gfx)
+  set_target_properties(nuski_gfx PROPERTIES EXPORT_NAME gfx)
+  list(APPEND NUSKI_EXPORT_TARGETS nuski_gfx)
   target_include_directories(nuski_gfx PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
-  target_link_libraries(nuski_gfx PRIVATE nuski_warnings)
+  target_link_libraries(nuski_gfx PRIVATE $<BUILD_INTERFACE:nuski_warnings>)
   if(TARGET nuski_core)
     target_link_libraries(nuski_gfx PUBLIC nuski_core)
   endif()
@@ -114,14 +126,18 @@ endif()
 if(NUSKI_WINDOW_SOURCES)
   add_library(nuski_window STATIC ${NUSKI_WINDOW_SOURCES})
   add_library(Nuski::window ALIAS nuski_window)
+  set_target_properties(nuski_window PROPERTIES EXPORT_NAME window)
+  list(APPEND NUSKI_EXPORT_TARGETS nuski_window)
   target_include_directories(nuski_window PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
-  target_link_libraries(nuski_window PRIVATE nuski_warnings)
+  target_link_libraries(nuski_window PRIVATE $<BUILD_INTERFACE:nuski_warnings>)
   target_link_libraries(nuski_window PUBLIC nuski_core nuski_gfx)
 else()
   add_library(nuski_window INTERFACE)
   add_library(Nuski::window ALIAS nuski_window)
+  set_target_properties(nuski_window PROPERTIES EXPORT_NAME window)
+  list(APPEND NUSKI_EXPORT_TARGETS nuski_window)
   target_include_directories(nuski_window INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
@@ -131,31 +147,65 @@ endif()
 if(NUSKI_GPU_SOURCES)
   add_library(nuski_gpu STATIC ${NUSKI_GPU_SOURCES})
   add_library(Nuski::gpu ALIAS nuski_gpu)
+  set_target_properties(nuski_gpu PROPERTIES EXPORT_NAME gpu)
+  list(APPEND NUSKI_EXPORT_TARGETS nuski_gpu)
   target_include_directories(nuski_gpu PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
-  target_link_libraries(nuski_gpu PRIVATE nuski_warnings)
+  target_link_libraries(nuski_gpu PRIVATE $<BUILD_INTERFACE:nuski_warnings>)
   target_link_libraries(nuski_gpu PUBLIC nuski_gfx nuski_window)
 endif()
 
 if(NUSKI_UI_SOURCES)
   add_library(nuski_ui STATIC ${NUSKI_UI_SOURCES})
   add_library(Nuski::ui ALIAS nuski_ui)
+  set_target_properties(nuski_ui PROPERTIES EXPORT_NAME ui)
+  list(APPEND NUSKI_EXPORT_TARGETS nuski_ui)
   target_include_directories(nuski_ui PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
-  target_link_libraries(nuski_ui PRIVATE nuski_warnings)
+  target_link_libraries(nuski_ui PRIVATE $<BUILD_INTERFACE:nuski_warnings>)
   target_link_libraries(nuski_ui PUBLIC nuski_gfx nuski_window)
 endif()
 
 if(NUSKI_AGENT_SOURCES)
   add_library(nuski_agent STATIC ${NUSKI_AGENT_SOURCES})
   add_library(Nuski::agent ALIAS nuski_agent)
+  set_target_properties(nuski_agent PROPERTIES EXPORT_NAME agent)
+  list(APPEND NUSKI_EXPORT_TARGETS nuski_agent)
   target_include_directories(nuski_agent PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
-  target_link_libraries(nuski_agent PRIVATE nuski_warnings)
+  target_link_libraries(nuski_agent PRIVATE $<BUILD_INTERFACE:nuski_warnings>)
   target_link_libraries(nuski_agent PUBLIC nuski_ui nuski_gfx)
+endif()
+
+if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
+  include(GNUInstallDirs)
+  include(CMakePackageConfigHelpers)
+  install(TARGETS ${NUSKI_EXPORT_TARGETS}
+    EXPORT NuskiTargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  install(EXPORT NuskiTargets
+    FILE NuskiTargets.cmake
+    NAMESPACE Nuski::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Nuski")
+  configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/NuskiConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Nuski")
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion)
+  install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Nuski")
 endif()
 
 if(NUSKI_BUILD_TESTS)

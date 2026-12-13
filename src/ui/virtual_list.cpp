@@ -24,13 +24,14 @@ void VirtualList::setMode(Mode mode) {
 }
 
 float VirtualList::stride() const {
-    if (mode_ == Mode::Cards) return 104;
-    return mode_ == Mode::Compact ? 28 : 48;
+    float height = mode_ == Mode::Cards ? cardStride : mode_ == Mode::Compact ? compactStride : listStride;
+    return std::max(1.f, height);
 }
 
 float VirtualList::contentHeight(float width, float) {
     columns_ = 1;
-    if (mode_ == Mode::Cards && width >= 180) columns_ = size_t(std::min(width / 180, 65535.f));
+    float minimum = std::max(1.f, cardMinWidth);
+    if (mode_ == Mode::Cards && width >= minimum) columns_ = size_t(std::min(width / minimum, 65535.f));
     return stride() * ((items_.size() + columns_ - 1) / columns_);
 }
 
@@ -127,12 +128,18 @@ bool VirtualList::onKey(const KeyEvent& e, UiContext& c) {
     return navigate(e.key);
 }
 
+window::CursorShape VirtualList::cursorShape() const {
+    if (!interactive()) return window::CursorShape::Default;
+    if (dragging_) return window::CursorShape::Grabbing;
+    return hoveredIndex() == none ? window::CursorShape::Default : window::CursorShape::Pointer;
+}
+
 bool VirtualList::onPointer(const PointerButtonEvent& e, UiContext& c) {
+    hoveredIndex_ = indexAt(e.x, e.y);
     if (ScrollArea::onPointer(e, c)) return true;
     if (e.button == MouseButton::Right && e.pressed) {
-        auto i = indexAt(e.x, e.y);
-        if (i == none) return false;
-        contextMenuRequested.emit(items_[i].key, e.x, e.y);
+        if (hoveredIndex_ == none) return false;
+        contextMenuRequested.emit(items_[hoveredIndex_].key, e.x, e.y);
         return true;
     }
     if (e.button != MouseButton::Left) return false;
@@ -140,19 +147,20 @@ bool VirtualList::onPointer(const PointerButtonEvent& e, UiContext& c) {
         drop();
         return true;
     }
-    auto i = indexAt(e.x, e.y);
-    if (i == none) return false;
+    if (hoveredIndex_ == none) return false;
     startX_ = e.x;
     startY_ = e.y;
-    drag_ = i;
-    select(i);
+    drag_ = hoveredIndex_;
+    select(drag_);
+    hoveredIndex_ = indexAt(e.x, e.y);
     if (e.clickCount == 2) activated.emit(value, false);
     return true;
 }
 
 void VirtualList::drop() {
     auto source = drag_, dest = before_;
-    onCancel();
+    drag_ = before_ = none;
+    dragging_ = false;
     if (source == none || dest == none || source == dest || dest == source + 1) return;
     std::string before = dest == items_.size() ? "" : items_[dest].key;
     reorderRequested.emit(items_[source].key, before);
@@ -160,23 +168,29 @@ void VirtualList::drop() {
 
 void VirtualList::onCancel() {
     ScrollArea::onCancel();
-    drag_ = before_ = none;
+    hoveredIndex_ = drag_ = before_ = none;
     dragging_ = false;
 }
 
 bool VirtualList::onMove(const PointerMoveEvent& e, UiContext& c) {
+    auto previous = std::exchange(hoveredIndex_, indexAt(e.x, e.y));
     if (tracking_) return ScrollArea::onMove(e, c);
-    if (drag_ == none || !reorderable || cellWidth() <= 0) return false;
-    if (!dragging_ && std::hypot(e.x - startX_, e.y - startY_) < 4) return true;
+    if (drag_ == none || !reorderable || cellWidth() <= 0) return previous != hoveredIndex_;
+    if (!dragging_ && std::hypot(e.x - startX_, e.y - startY_) < 8) return true;
     dragging_ = true;
-    pointerX_ = e.x;
-    pointerY_ = e.y;
-    updateInsertion();
+    updateInsertion(e.x, e.y);
+    hoveredIndex_ = indexAt(e.x, e.y);
     return true;
 }
 
-void VirtualList::updateInsertion() {
-    float y = pointerY_ - bounds.y;
+bool VirtualList::onScroll(const ScrollEvent& e, UiContext& c) {
+    if (!ScrollArea::onScroll(e, c)) return false;
+    hoveredIndex_ = indexAt(e.x, e.y);
+    return true;
+}
+
+void VirtualList::updateInsertion(float x, float y) {
+    y -= bounds.y;
     if (y < 16)
         scrollTo(offset() - std::min(24.f, 16 - y));
     else if (y > bounds.height - 16)
@@ -184,11 +198,24 @@ void VirtualList::updateInsertion() {
     float row = (y + offset()) / stride();
     float column = 0;
     if (mode_ == Mode::Cards)
-        column = std::clamp((pointerX_ - bounds.x) / cellWidth() + 0.5f, 0.f, float(columns_));
+        column = std::clamp((x - bounds.x) / cellWidth() + 0.5f, 0.f, float(columns_));
     else
         row += 0.5f;
     row = std::clamp(row, 0.f, float(items_.size()));
     before_ = std::min(items_.size(), size_t(row) * columns_ + size_t(column));
+}
+
+void VirtualList::drawBackground(Painter& p, UiContext& c, RectF box, size_t i) const {
+    auto& t = c.theme;
+    auto b = inset(box, 3, 2);
+    if (i == pressedIndex() && !dragging_)
+        c.fill(p, b, t.surfacePressed, 7);
+    else if (i == current_)
+        c.fill(p, b, t.selection, 7);
+    else if (i == hoveredIndex())
+        c.fill(p, b, t.surfaceHover, 7);
+    else if (mode_ == Mode::Cards)
+        c.fill(p, b, t.surfaceRaised, 7);
 }
 
 void VirtualList::drawItem(Painter& p, UiContext& c, size_t i) {
@@ -198,11 +225,7 @@ void VirtualList::drawItem(Painter& p, UiContext& c, size_t i) {
     p.setSemanticId(semanticHash(itemId(i)));
     if (paintItem) return paintItem(p, c, box, item, selected);
     auto& t = c.theme;
-    bool card = mode_ == Mode::Cards;
-    if (selected)
-        c.fill(p, inset(box, 3, 2), t.selection, 7);
-    else if (card)
-        c.fill(p, inset(box, 3, 2), t.surfaceRaised, 7);
+    drawBackground(p, c, box, i);
     auto label = inset(box, 10, 0);
     bool detail = !item.subtitle.empty() && mode_ != Mode::Compact;
     if (detail) {
@@ -222,9 +245,6 @@ void VirtualList::drawDrag(Painter& p, UiContext& c) {
         c.fill(p, {b.x, b.y, 3, b.height}, c.theme.accent);
     else
         c.fill(p, {b.x, std::min(b.y, bounds.bottom() - 3), b.width, 3}, c.theme.accent);
-    RectF ghost{pointerX_ + 8, pointerY_ - 15, std::min(cellWidth(), 180.f), 30};
-    c.fill(p, ghost, c.theme.accent, 5);
-    c.text(p, inset(ghost, 8, 0), items_[drag_].title, c.theme.onAccent);
 }
 
 void VirtualList::paint(Painter& p, UiContext& c) {

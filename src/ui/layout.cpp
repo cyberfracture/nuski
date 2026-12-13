@@ -35,7 +35,7 @@ std::vector<Line> lines(const FlexBox& box, Axes axes, SizeF space) {
     std::vector<Line> result;
     for (auto& child : box.children()) {
         if (!child->visible) continue;
-        auto s = child->measure(space.width, space.height);
+        auto s = child->measureCached(space.width, space.height);
         float length = axes.main(s);
         if (result.empty() || (box.wrap && result.back().length + box.gap + length > axes.main(space)))
             result.emplace_back();
@@ -148,7 +148,7 @@ void GridBox::measureColumns(float w, float h) {
         size_t col = cells_.size() % n;
         cells_.push_back(child.get());
         if (columns_[col].kind == Kind::Auto)
-            widths_[col] = std::max(widths_[col], child->measure(w, h).width);
+            widths_[col] = std::max(widths_[col], child->measureCached(w, h).width);
     }
     float unit = weight > 0 ? std::max(0.f, w - total(widths_, gap)) / weight : 0;
     for (size_t i = 0; i < n; ++i)
@@ -161,7 +161,7 @@ SizeF GridBox::measure(float w, float h) {
     heights_.assign((cells_.size() + n - 1) / n, 0);
     for (size_t i = 0; i < cells_.size(); ++i) {
         auto& row = heights_[i / n];
-        row = std::max(row, cells_[i]->measure(widths_[i % n], h).height);
+        row = std::max(row, cells_[i]->measureCached(widths_[i % n], h).height);
     }
     return sized({total(widths_, gap), total(heights_, gap)});
 }

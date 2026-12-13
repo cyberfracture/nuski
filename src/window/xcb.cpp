@@ -118,7 +118,7 @@ class XcbWindow final : public detail::HeadlessWindow {
         gc = api.generate(conn);
         depth = screen.depth;
         if (depth != 24 && depth != 32) return false;
-        constexpr Id events = 0xf | (1 << 6) | (1 << 15) | (1 << 17) | (1 << 21);
+        constexpr Id events = 0xf | (1 << 5) | (1 << 6) | (1 << 15) | (1 << 17) | (1 << 21);
         if (!checked(api.create(conn, depth, id, screen.root, 0, 0, physicalWidth(), physicalHeight(),
                                 0, 1, screen.visual, 1 << 11, &events))) return false;
         return checked(api.gc(conn, gc, id, 0, nullptr));
@@ -134,7 +134,7 @@ class XcbWindow final : public detail::HeadlessWindow {
                                         MouseButton::Middle, MouseButton::Right};
         if (e.detail < 4) return injectEvent(PointerButtonEvent{x,y,buttons[e.detail],type == 4,mods});
         if (type != 4 || e.detail > 7) return;
-        float delta = e.detail % 2 ? -40.f : 40.f;
+        float delta = e.detail % 2 ? 48.f : -48.f;
         injectEvent(ScrollEvent{x,y,e.detail >= 6 ? delta : 0,e.detail < 6 ? delta : 0,mods});
     }
     void configure(const Configure& e) {
@@ -149,6 +149,7 @@ class XcbWindow final : public detail::HeadlessWindow {
     void input(const Event& e, int type) {
         if (type == 2 || type == 3) injectEvent(evdevKey(e.detail - 8, type == 2, modifiers(e.state)));
         else if (type >= 4 && type <= 6) pointer(e, type);
+        else if (type == 8) injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers(e.state)});
         else if (type == 9 || type == 10) injectEvent(FocusEvent{type == 9});
     }
     void process(void* data) {

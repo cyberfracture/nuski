@@ -755,11 +755,12 @@ std::string TextLayout::ellipsize(std::string_view utf8, const FontFace& font, d
     auto text = firstLine(utf8);
     auto factor = pixelsPerUnit(font, pxSize, scale);
     auto prefix = draft(text, font, factor);
-    if (width(prefix.glyphs) / 64.0 <= max_width) return std::string(text);
+    if (width(prefix.glyphs) / 64.0 <= max_width + 0.5) return std::string(text);
     std::string_view symbol = font.glyphId(0x2026) ? "\xe2\x80\xa6" : "...";
     auto suffix = draft(symbol, font, factor);
     if (width(suffix.glyphs) / 64.0 > max_width) return {};
     auto cut = ellipsisBoundary(prefix, suffix, font, factor, max_width);
+    if (cut >= text.size()) return std::string(text);
     return std::string(text.substr(0, cut)).append(symbol);
 }
 

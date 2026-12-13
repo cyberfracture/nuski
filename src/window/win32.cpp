@@ -105,9 +105,9 @@ class WinWindow final : public detail::HeadlessWindow {
         POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
             ScreenToClient(hwnd, &point);
-            float d = GET_WHEEL_DELTA_WPARAM(w) / 3.f;
+            float d = GET_WHEEL_DELTA_WPARAM(w) * (48.f / 120.f);
             injectEvent(ScrollEvent{point.x / scale(), point.y / scale(),
-                msg == WM_MOUSEHWHEEL ? d : 0, msg == WM_MOUSEWHEEL ? d : 0, modifiers()});
+                msg == WM_MOUSEHWHEEL ? d : 0, msg == WM_MOUSEWHEEL ? -d : 0, modifiers()});
             return;
         }
         float x = point.x / scale(), y = point.y / scale();

@@ -375,8 +375,8 @@ void kit(gfx::FontFace face) {
     s.click(first);
     check(rail.value == "home" && first.states.selected);
     s.click(header.back);
-    s.click(*bar.children()[1]);
     s.click(*bar.children()[2]);
+    s.click(*bar.children()[3]);
     check(requests == 3);
     ResponsiveController controller;
     int transitions = 0;
@@ -437,6 +437,245 @@ void render(gfx::FontFace face) {
     s.frame();
     check(s.c.hovered() == &tool);
 }
+
+bool hasColorRect(const gfx::DrawList& list, Color color) {
+    auto expected = UiContext::rgba(color).premultiply().pack();
+    for (const auto& p : list.prims())
+        if (p.kind == uint8_t(gfx::PrimKind::RoundedRect) && p.fill_rgba == expected) return true;
+    return false;
+}
+
+void buttonFeedback(gfx::FontFace face) {
+    Scene s(face);
+    auto& button = s.root.emplace<Button>("Remove", ButtonVariant::Danger);
+    s.frame();
+    check(hasColorRect(s.list, s.c.theme.danger));
+    s.send(PointerMoveEvent{8, 8});
+    check(button.cursorShape() == window::CursorShape::Pointer);
+    s.frame();
+    check(!hasColorRect(s.list, s.c.theme.danger));
+    s.send(PointerButtonEvent{8, 8, MouseButton::Left, true});
+    check(button.states.pressed);
+    s.send(PointerMoveEvent{-2, 8});
+    check(!button.states.pressed);
+    s.send(PointerMoveEvent{8, 8});
+    check(button.states.pressed);
+    s.send(PointerMoveEvent{-1e9f, -1e9f});
+    check(!s.c.hovered() && !button.states.pressed);
+    button.states.enabled = false;
+    check(button.cursorShape() == window::CursorShape::Default);
+}
+
+void selectionContrast(gfx::FontFace face) {
+    Scene s(face);
+    auto& column = s.root.emplace<FlexBox>(Direction::Column);
+    auto& rail = column.emplace<NavRail>();
+    rail.addItem("light", "Daylight", "D");
+    rail.select("light");
+    column.emplace<SegmentedControl>(std::vector<std::string>{"List"});
+    column.emplace<ToolButton>("+", "Add").states.checked = true;
+    for (auto theme : {Theme::Daylight, Theme::Midnight, Theme::SolarizedDark}) {
+        s.c.theme = themeTokens(theme);
+        s.frame();
+        check(hasColorRect(s.list, s.c.theme.selection));
+        size_t glyphs = 0;
+        for (const auto& p : s.list.prims()) {
+            if (p.kind != uint8_t(gfx::PrimKind::GlyphMask)) continue;
+            ++glyphs;
+            auto ink = Color::fromPremultipliedRgba8(p.fill_rgba);
+            check(contrast(ink, s.c.theme.selection) >= 4.5);
+        }
+        check(glyphs > 0);
+    }
+}
+
+void segmentFeedback(gfx::FontFace face) {
+    Scene s(face);
+    auto& seg = s.root.emplace<SegmentedControl>(std::vector<std::string>{"One", "Two", "Three"});
+    s.frame(300, 34);
+    check(seg.cursorShape() == window::CursorShape::Pointer);
+    check(hasColorRect(s.list, s.c.theme.selection));
+    s.send(PointerMoveEvent{50, 16});
+    check(s.send(PointerMoveEvent{150, 16}));
+    s.frame(300, 34);
+    check(hasColorRect(s.list, s.c.theme.surfaceHover));
+    s.send(PointerButtonEvent{150, 16, MouseButton::Left, true});
+    s.frame(300, 34);
+    check(seg.states.pressed && hasColorRect(s.list, s.c.theme.surfacePressed));
+    s.c.cancelCapture();
+    s.frame(300, 34);
+    check(!seg.states.pressed && !hasColorRect(s.list, s.c.theme.surfacePressed));
+    s.click(250, 16);
+    check(seg.currentIndex() == 2 && !seg.states.pressed);
+}
+
+gfx::MaskImage solidMask(unsigned px) {
+    return {px, px, std::vector<uint8_t>(px * px, 255)};
+}
+
+void clearableEdit(gfx::FontFace face) {
+    Scene s(face);
+    auto& line = s.root.emplace<LineEdit>("query");
+    line.clearable = true;
+    unsigned size = 0;
+    line.setLeadingMask("search", [&](unsigned px) { return solidMask(size = px); });
+    int changes = 0;
+    auto connection = line.changed.connect([&](std::string) { ++changes; });
+    s.frame(240, 34, 1.5f);
+    check(size == 27);
+    s.click(34, 17);
+    check(line.cursor() == 0 && line.cursorShape() == window::CursorShape::Text);
+    check(s.send(PointerMoveEvent{223, 17}));
+    check(line.cursorShape() == window::CursorShape::Pointer);
+    s.frame(240, 34, 1.5f);
+    check(hasColorRect(s.list, s.c.theme.surfaceHover));
+    s.send(PointerButtonEvent{223, 17, MouseButton::Left, true});
+    s.send(PointerButtonEvent{40, 17, MouseButton::Left, false});
+    check(changes == 0);
+    s.click(223, 17);
+    check(line.text().empty() && changes == 1);
+    check(s.c.focused() == &line && line.cursorShape() == window::CursorShape::Text);
+    s.key(Key::Z, window::ModCtrl);
+    check(line.text() == "query");
+    auto& area = s.root.emplace<TextEdit>("keep");
+    area.clearable = true;
+    s.frame(240, 34);
+    s.click(223, 17);
+    check(area.text() == "keep" && area.cursorShape() == window::CursorShape::Text);
+}
+
+bool hasDirtyDot(const Scene& s) {
+    auto accent = UiContext::rgba(s.c.theme.accent).premultiply().pack();
+    for (const auto& p : s.list.prims())
+        if (p.kind == uint8_t(gfx::PrimKind::RoundedRect) && p.fill_rgba == accent &&
+            p.x1 - p.x0 == 7 && p.y1 - p.y0 == 7)
+            return true;
+    return false;
+}
+
+void railFeedback(gfx::FontFace face) {
+    Scene s(face);
+    auto& rail = s.root.emplace<NavRail>();
+    auto& home = rail.addItem("home", "Home", "H", "1", "Overview");
+    auto& other = rail.addItem("other", "Other", "O");
+    std::vector<unsigned> sizes;
+    rail.setItemMask("home", "house", [&](unsigned px) {
+        sizes.push_back(px);
+        return solidMask(px);
+    });
+    rail.select("home");
+    rail.setDirty("home", true);
+    s.frame(210, 200);
+    check(home.bounds.height == 54 && other.bounds.height == 42);
+    check(home.cursorShape() == window::CursorShape::Pointer);
+    check(hasDirtyDot(s) && hasColorRect(s.list, s.c.theme.selection));
+    rail.setDirty("home", false);
+    s.frame(210, 200);
+    check(!hasDirtyDot(s));
+    rail.setCompact(true);
+    s.frame(64, 200, 1.5f);
+    check(home.bounds.height == 44);
+    check(sizes == std::vector<unsigned>{20, 30});
+}
+
+void listFeedback(gfx::FontFace face) {
+    Scene s(face);
+    auto& list = s.root.emplace<VirtualList>(rows());
+    s.frame();
+    check(list.cursorShape() == window::CursorShape::Default);
+    s.send(PointerMoveEvent{10, 10});
+    check(s.send(PointerMoveEvent{10, 60}));
+    check(list.hoveredIndex() == 1 && list.cursorShape() == window::CursorShape::Pointer);
+    s.send(PointerButtonEvent{10, 60, MouseButton::Left, true});
+    s.send(PointerMoveEvent{17, 60});
+    check(list.pressedIndex() == 1 && !list.dragging());
+    s.send(PointerMoveEvent{18, 60});
+    check(list.dragging() && list.cursorShape() == window::CursorShape::Grabbing);
+    s.send(PointerButtonEvent{18, 60, MouseButton::Left, false});
+    check(list.pressedIndex() == VirtualList::none && list.cursorShape() == window::CursorShape::Pointer);
+    s.send(ScrollEvent{18, 60, 0, 48});
+    check(list.hoveredIndex() == 2);
+    s.send(PointerButtonEvent{18, 60, MouseButton::Left, true});
+    s.c.cancelCapture();
+    check(list.pressedIndex() == VirtualList::none && list.hoveredIndex() == VirtualList::none);
+    s.send(PointerMoveEvent{10, 10});
+    s.send(PointerMoveEvent{-1e9f, -1e9f});
+    check(list.hoveredIndex() == VirtualList::none);
+    check(list.cursorShape() == window::CursorShape::Default);
+}
+
+void listMetrics(gfx::FontFace face) {
+    Scene s(face);
+    auto& list = s.root.emplace<VirtualList>(rows());
+    list.listStride = 56;
+    list.compactStride = 32;
+    list.cardStride = 120;
+    list.cardMinWidth = 140;
+    s.frame(440, 220);
+    check(list.itemBounds(1).y == 56);
+    list.setMode(VirtualList::Mode::Compact);
+    check(list.itemBounds(1).y == 32);
+    list.setMode(VirtualList::Mode::Cards);
+    check(list.itemBounds(2).y == 0 && list.itemBounds(3).y == 120);
+}
+
+void tooltipRegressions(gfx::FontFace face) {
+    HeadlessEventLoop loop;
+    UiContext c(face, themeTokens(), &loop);
+    OverlayStack root;
+    gfx::DrawList list;
+    auto& rail = root.emplace<NavRail>();
+    auto& gen = rail.addItem("general", "General", "G");
+    c.RenderFrame(root, list, 480, 320, 1.5f);
+    check(c.dispatch(root, PointerMoveEvent{gen.bounds.x + 12, gen.bounds.y + 12}));
+    loop.advance(std::chrono::milliseconds(500));
+    loop.run();
+    c.RenderFrame(root, list, 480, 320, 1.5f);
+    check(!hasColorRect(list, c.theme.tooltip));
+    rail.setCompact(true);
+    c.RenderFrame(root, list, 480, 320, 1.5f);
+    c.dispatch(root, PointerMoveEvent{400, 300});
+    c.dispatch(root, PointerMoveEvent{gen.bounds.x + 12, gen.bounds.y + 12});
+    loop.advance(std::chrono::milliseconds(200));
+    loop.run();
+    c.RenderFrame(root, list, 480, 320, 1.5f);
+    check(!hasColorRect(list, c.theme.tooltip));
+    loop.advance(std::chrono::milliseconds(300));
+    loop.run();
+    c.RenderFrame(root, list, 480, 320, 1.5f);
+    check(hasColorRect(list, c.theme.tooltip));
+    auto expected = UiContext::rgba(c.theme.onTooltip).premultiply().pack();
+    size_t tipGlyphs = 0;
+    for (const auto& p : list.prims())
+        if (p.kind == uint8_t(gfx::PrimKind::GlyphMask) && p.fill_rgba == expected) ++tipGlyphs;
+    check(tipGlyphs == 7);
+    auto exact = gfx::TextLayout::measure("General", face, 14, 1.5);
+    check(gfx::TextLayout::ellipsize("General", face, 14, exact.width, 1.5) == "General");
+}
+
+void overlayAndSaveBar(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 0, 0);
+    auto& sc = col.emplace<ScrollArea>();
+    sc.flexGrow = 1;
+    sc.overlayScrollbar = true;
+    auto& box = sc.emplace<FlexBox>(Direction::Column, 4, 4);
+    for (int i = 0; i < 12; ++i) box.emplace<Button>("Row " + std::to_string(i));
+    auto& bar = col.emplace<SaveBar>("Ready");
+    bar.alwaysVisible = true;
+    bar.setDirty(false);
+    s.frame(260, 200);
+    check(bar.visible && bar.bounds.height > 0);
+    float steadyHeight = bar.bounds.height;
+    check(box.bounds.width == sc.bounds.width);
+    check(!hasColorRect(s.list, s.c.theme.borderStrong));
+    s.send(PointerMoveEvent{sc.bounds.x + 20, sc.bounds.y + 20});
+    s.frame(260, 200);
+    check(hasColorRect(s.list, s.c.theme.borderStrong));
+    bar.setDirty(true);
+    s.frame(260, 200);
+    check(bar.visible && bar.bounds.height == steadyHeight);
+}
 } // namespace
 
 int main() {
@@ -444,7 +683,9 @@ int main() {
         auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
         check(face.has_value());
         for (auto test : {flex, gridAndStack, focusAndLifetime, choices, edit, multiline, scroll, listModes,
-                          drag, overlays, kit, render})
+                          drag, overlays, kit, render, tooltipRegressions, overlayAndSaveBar, buttonFeedback,
+                          selectionContrast, segmentFeedback, clearableEdit, railFeedback, listFeedback,
+                          listMetrics})
             test(*face);
     } catch (const std::exception& e) {
         std::cerr << "test_ui failed at " << e.what() << '\n';

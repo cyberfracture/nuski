@@ -6,6 +6,7 @@ namespace nuski::ui {
 class ScrollArea : public Widget {
 public:
     ScrollArea();
+    bool overlayScrollbar{};
     float offset() const { return offset_; }
     float maximum() const { return std::max(0.f, extent_ - bounds.height); }
     bool scrollTo(float);

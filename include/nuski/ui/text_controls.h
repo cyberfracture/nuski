@@ -28,6 +28,9 @@ public:
     std::string selectedText() const;
     const std::string& preedit() const { return preedit_; }
     std::string placeholder;
+    bool clearable{};
+    void setLeadingMask(std::string baseKey, IconMask::Provider provider);
+    window::CursorShape cursorShape() const override;
     Signal<> enterPressed, escapePressed;
     Signal<std::string> changed;
     void undo();
@@ -36,6 +39,7 @@ public:
     bool onKey(const KeyEvent&, UiContext&) override;
     bool onPointer(const PointerButtonEvent&, UiContext&) override;
     bool onMove(const PointerMoveEvent&, UiContext&) override;
+    void onCancel() override;
     bool onScroll(const ScrollEvent&, UiContext&) override;
     bool onText(const window::TextInputEvent&, UiContext&) override;
     bool onPreedit(const window::ImePreeditEvent&, UiContext&) override;
@@ -54,6 +58,12 @@ private:
     size_t anchor_{}, cursor_{}, preeditCursor_{};
     std::string preedit_;
     bool multiline_, reveal_{true};
+    IconMask leading_;
+    bool overClear_{}, clearPressed_{};
+    bool hasClear() const;
+    RectF clearBounds() const;
+    RectF textBounds() const;
+    void paintChrome(Painter&, UiContext&);
     float scrollX_{}, scrollY_{};
     void apply(size_t, size_t, std::string_view, size_t, size_t);
     void erase(bool previous);

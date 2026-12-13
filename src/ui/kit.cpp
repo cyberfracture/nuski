@@ -12,29 +12,59 @@ FlexBox& heading(Widget& parent, std::string title, std::string description, flo
 
 class RailItem final : public Button {
 public:
-    RailItem(std::string title, std::string icon, std::string badge)
-        : Button(std::move(title), ButtonVariant::Ghost), icon(std::move(icon)), badge(std::move(badge)) {
+    RailItem(std::string title, std::string icon, std::string badge, std::string caption)
+        : Button(std::move(title), ButtonVariant::Ghost), icon(std::move(icon)), badge(std::move(badge)),
+          caption(std::move(caption)) {
         role = SemanticRole::NavItem;
-        preferred.height = 40;
-        tooltip = accessibleName;
+        allowElide = true;
     }
-    std::string icon, badge;
-    bool compact{};
+    std::string icon, badge, caption;
+    IconMask mask;
+    bool compact{}, dirty{};
+    void setCompactMode(bool isCompact) {
+        compact = isCompact;
+        preferred.height = compact ? 44 : caption.empty() ? 42 : 54;
+        tooltip = isCompact ? accessibleName : "";
+    }
     void paint(Painter& p, UiContext& c) override {
-        c.fill(p, bounds, background(c), 7);
+        paintBackground(p, c, 7);
         auto color = foreground(c);
-        c.text(p, {bounds.x, bounds.y, 40, bounds.height}, icon, color, 16, true);
-        float reserve = badge.empty() ? 0 : 32;
-        if (!compact)
-            textTruncated = c.text(p, {bounds.x + 40, bounds.y, bounds.width - 46 - reserve, bounds.height},
-                                   accessibleName, color);
+        float cx = bounds.x + (compact ? bounds.width / 2 : 22);
+        float cy = bounds.y + bounds.height / 2;
+        if (!mask.draw(p, c, {cx - 10, cy - 10, 20, 20}, color))
+            c.text(p, {cx - 18, bounds.y, 36, bounds.height}, icon, color, 16, true);
+        if (!compact) paintLabels(p, c, color);
+        if (dirty) c.fill(p, {bounds.right() - 13, cy - 3.5f, 7, 7}, c.theme.accent, 3.5f);
         if (badge.empty()) return;
-        RectF pill{bounds.right() - 30, bounds.y + (bounds.height - 20) / 2, 26, 20};
+        RectF pill{bounds.right() - (dirty ? 44 : 30), cy - 10, 26, 20};
         if (compact) pill = {bounds.right() - 18, bounds.y, 18, 16};
         c.fill(p, pill, c.theme.info, 10);
         c.text(p, pill, badge, c.theme.onInfo, 11, true);
     }
+
+private:
+    void paintLabels(Painter& p, UiContext& c, Color color) {
+        float reserve = (badge.empty() ? 0 : 32) + (dirty ? 14 : 0);
+        RectF label{bounds.x + 44, bounds.y, bounds.width - 50 - reserve, bounds.height};
+        if (!caption.empty()) {
+            label.y += (label.height - 38) / 2;
+            label.height = 20;
+        }
+        textTruncated = c.text(p, label, accessibleName, color);
+        if (caption.empty()) return;
+        label.y += 20;
+        label.height = 18;
+        textTruncated |= c.text(p, label, caption, c.theme.textSecondary, 12);
+    }
 };
+
+RailItem* railItem(NavRail& rail, std::string_view key) {
+    for (auto& child : rail.children()) {
+        auto* item = dynamic_cast<RailItem*>(child.get());
+        if (item && item->value == key) return item;
+    }
+    return nullptr;
+}
 } // namespace
 
 SectionCard::SectionCard(std::string title, std::string subtitle, std::unique_ptr<Widget> action)
@@ -90,9 +120,10 @@ FlexBox& PageHeader::addActions(std::string title, std::string subtitle) {
 NavRail::NavRail(bool compact) : FlexBox(Direction::Column, 6, 8), compact_(compact) {
     setCompact(compact);
 }
-Button& NavRail::addItem(std::string key, std::string title, std::string icon, std::string badge) {
-    auto& item = emplace<RailItem>(std::move(title), std::move(icon), std::move(badge));
-    item.compact = compact_;
+Button& NavRail::addItem(std::string key, std::string title, std::string icon, std::string badge,
+                         std::string caption) {
+    auto& item = emplace<RailItem>(std::move(title), std::move(icon), std::move(badge), std::move(caption));
+    item.setCompactMode(compact_);
     item.value = key;
     item.semanticId = semanticId + "/" + key;
     item.keep(item.clicked.connect(WeakRef<NavRail>(*this), [key](NavRail& rail) { rail.select(key); }));
@@ -103,17 +134,19 @@ void NavRail::setCompact(bool compact) {
     compact_ = compact;
     preferred.width = compact ? 64 : 210;
     for (auto& child : children())
-        if (auto item = dynamic_cast<RailItem*>(child.get())) item->compact = compact;
+        if (auto item = dynamic_cast<RailItem*>(child.get())) item->setCompactMode(compact);
 }
 
 void NavRail::setBadge(std::string_view key, std::string badge) {
-    for (auto& child : children()) {
-        auto* item = dynamic_cast<RailItem*>(child.get());
-        if (item && item->value == key) {
-            item->badge = std::move(badge);
-            return;
-        }
-    }
+    if (auto* item = railItem(*this, key)) item->badge = std::move(badge);
+}
+
+void NavRail::setItemMask(std::string_view key, std::string baseKey, IconMask::Provider provider) {
+    if (auto* item = railItem(*this, key)) item->mask.setProvider(std::move(baseKey), std::move(provider));
+}
+
+void NavRail::setDirty(std::string_view key, bool dirty) {
+    if (auto* item = railItem(*this, key)) item->dirty = dirty;
 }
 
 void NavRail::select(std::string key) {
@@ -127,21 +160,39 @@ void NavRail::paint(Painter& p, UiContext& c) {
     c.fill(p, bounds, c.theme.surfaceSunken);
 }
 
-SaveBar::SaveBar(std::string message) : FlexBox(Direction::Row, 8, 10) {
+SaveBar::SaveBar(std::string message)
+    : FlexBox(Direction::Row, 8, 10),
+      message_(&emplace<Label>(std::move(message), 13, true)),
+      actions(emplace<FlexBox>(Direction::Row, 6)),
+      discard_(&emplace<Button>("Discard", ButtonVariant::Ghost)),
+      save_(&emplace<Button>("Save", ButtonVariant::Primary)) {
     align = Align::Center;
-    emplace<Label>(std::move(message)).flexGrow = 1;
-    auto& discard = emplace<Button>("Discard", ButtonVariant::Ghost);
-    auto& save = emplace<Button>("Save", ButtonVariant::Primary);
-    keep(discard.clicked.connect([this] { discardRequested.emit(); }));
-    keep(save.clicked.connect([this] { saveRequested.emit(); }));
+    message_->flexGrow = 1;
+    message_->allowElide = true;
+    actions.flexShrink = 0;
+    discard_->flexShrink = 0;
+    save_->flexShrink = 0;
+    keep(discard_->clicked.connect([this] { discardRequested.emit(); }));
+    keep(save_->clicked.connect([this] { saveRequested.emit(); }));
     setDirty(false);
 }
 
+void SaveBar::setMessage(std::string message) {
+    if (message_) message_->accessibleName = std::move(message);
+}
+
 void SaveBar::setDirty(bool dirty) {
-    visible = dirty;
+    visible = alwaysVisible || dirty;
+    if (discard_) discard_->states.enabled = dirty;
+    if (save_) save_->states.enabled = dirty;
     value = dirty ? "dirty" : "clean";
 }
 void SaveBar::paint(Painter& p, UiContext& c) {
+    if (alwaysVisible) {
+        c.fill(p, bounds, c.theme.surfaceRaised);
+        c.fill(p, {bounds.x, bounds.y, bounds.width, 1}, c.theme.divider);
+        return;
+    }
     c.fill(p, bounds, c.theme.surfaceRaised, 8);
     c.outline(p, bounds, c.theme.border, 8);
 }

@@ -111,7 +111,15 @@ struct Context {
         api.GetDeviceQueue(device, family, 0, &queue);
     }
 
-    H allocate(Requirements req, U flags) const {
+    H allocate(Requirements req, U flags, U preferred = 0) const {
+        if (preferred) {
+            if (auto h = tryAllocate(req, flags | preferred)) return h;
+        }
+        if (auto h = tryAllocate(req, flags)) return h;
+        throw std::runtime_error("no suitable memory type");
+    }
+
+    H tryAllocate(Requirements req, U flags) const {
         for (U i = 0; i < memory.count; ++i) {
             if (!(req.typeBits & (1u << i))) continue;
             if ((memory.types[i].flags & flags) != flags) continue;
@@ -122,7 +130,7 @@ struct Context {
             check(api.AllocateMemory(device, &desc, nullptr, &result));
             return result;
         }
-        throw std::runtime_error("no suitable memory type");
+        return 0;
     }
 };
 
@@ -146,7 +154,8 @@ struct Buffer {
         check(c.api.CreateBuffer(c.device, &desc, nullptr, &buffer));
         Requirements req{};
         c.api.GetBufferMemoryRequirements(c.device, buffer, &req);
-        allocation = c.allocate(req, 2 | 4); // HOST_VISIBLE | HOST_COHERENT
+        const U prefer = (usage == 2) ? 8u : 0u; // HOST_CACHED for readback buffers
+        allocation = c.allocate(req, 2 | 4, prefer); // HOST_VISIBLE | HOST_COHERENT
         check(c.api.BindBufferMemory(c.device, buffer, allocation, 0));
         D data{};
         check(c.api.MapMemory(c.device, allocation, 0, desc.size, 0, &data));

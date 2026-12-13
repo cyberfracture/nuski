@@ -16,14 +16,19 @@ class Button : public Widget {
 public:
     explicit Button(std::string caption = {}, ButtonVariant variant = ButtonVariant::Tonal);
     ButtonVariant variant;
+    bool centered{true};
     Signal<> clicked;
+    window::CursorShape cursorShape() const override;
     SizeF measure(float, float) override;
     void paint(Painter&, UiContext&) override;
     bool onPointer(const PointerButtonEvent&, UiContext&) override;
+    bool onMove(const PointerMoveEvent&, UiContext&) override;
     bool onKey(const KeyEvent&, UiContext&) override;
     virtual void activate(UiContext&);
 
 protected:
+    void paintBackground(Painter&, UiContext&, float radius) const;
+    Color focusRingColor(const UiContext&) const override;
     Color background(UiContext&) const;
     Color foreground(UiContext&) const;
 };
@@ -36,10 +41,8 @@ public:
     void paint(Painter&, UiContext&) override;
 
 private:
-    std::string glyph_, key_;
-    std::optional<gfx::MaskImage> mask_;
-    std::function<gfx::MaskImage(unsigned)> provider_;
-    unsigned cachedPx_{};
+    std::string glyph_;
+    IconMask mask_;
 };
 
 class ToggleSwitch : public Button {
@@ -70,9 +73,12 @@ public:
     size_t currentIndex() const { return current_; }
     void select(size_t);
     Signal<size_t> changed;
+    window::CursorShape cursorShape() const override;
     SizeF measure(float, float) override;
     void paint(Painter&, UiContext&) override;
     bool onPointer(const PointerButtonEvent&, UiContext&) override;
+    bool onMove(const PointerMoveEvent&, UiContext&) override;
+    void onCancel() override;
     bool onKey(const KeyEvent&, UiContext&) override;
 
 protected:
@@ -81,6 +87,8 @@ protected:
 
 private:
     size_t current_{};
+    size_t hoveredSegment_{std::string::npos}, pressedSegment_{std::string::npos};
+    size_t segmentAt(float x, float y) const;
 };
 
 class ComboBox : public SegmentedControl {
@@ -104,7 +112,7 @@ public:
 
 class StatusPill : public Label {
 public:
-    enum class Tone { Info, Success, Warning, Danger };
+    enum class Tone { Info, Success, Warning, Danger, Neutral };
     explicit StatusPill(std::string title, Tone tone = Tone::Info);
     Tone tone;
     SizeF measure(float, float) override;

@@ -34,7 +34,10 @@ private:
 class NavRail : public FlexBox {
 public:
     explicit NavRail(bool compact = false);
-    Button& addItem(std::string key, std::string title, std::string icon, std::string badge = {});
+    Button& addItem(std::string key, std::string title, std::string icon, std::string badge = {},
+                    std::string caption = {});
+    void setItemMask(std::string_view key, std::string baseKey, IconMask::Provider provider);
+    void setDirty(std::string_view key, bool dirty);
     void setCompact(bool compact);
     bool compact() const { return compact_; }
     void setBadge(std::string_view key, std::string badge);
@@ -47,11 +50,21 @@ private:
 };
 
 class SaveBar : public FlexBox {
+private:
+    Label* message_{};
+
 public:
     explicit SaveBar(std::string message = "Unsaved changes");
+    bool alwaysVisible{};
+    FlexBox& actions;
+    void setMessage(std::string message);
     void setDirty(bool dirty);
     Signal<> discardRequested, saveRequested;
     void paint(Painter&, UiContext&) override;
+
+private:
+    Button* discard_{};
+    Button* save_{};
 };
 
 class ResponsiveController {

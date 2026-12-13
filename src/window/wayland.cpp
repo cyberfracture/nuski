@@ -366,8 +366,8 @@ class WaylandWindow final : public detail::HeadlessWindow {
     EventLoop::FdWatchId watch{}, writable{};
     Buffer buffers[2];
     std::vector<std::uint8_t> pending;
-    U serial{}, enterSerial{}, nextWidth{}, nextHeight{};
-    float x{}, y{};
+    U serial{}, enterSerial{}, nextWidth{}, nextHeight{}, scrollSource_{};
+    float x{}, y{}, scrollX_{}, scrollY_{};
     bool configured{}, editing{}, mapped{};
     std::optional<ImePreeditEvent> preedit;
     std::string committed;
@@ -390,7 +390,7 @@ class WaylandWindow final : public detail::HeadlessWindow {
         const Binding bindings[] = {
             {api.compositor,&compositor,4}, {api.shm,&shm}, {&shell,&wm},
             {&fractionalManager,&fractionMgr}, {&viewporter,&views}, {&activation,&activationMgr},
-            {&decoManager,&decorMgr}, {api.seat,&seat,4}, {&inputManager,&inputMgr},
+            {&decoManager,&decorMgr}, {api.seat,&seat,5}, {&inputManager,&inputMgr},
             {api.dataManager,&dataMgr}, {&cursorManager,&cursorMgr}};
         for (auto [type, slot, maxVersion] : bindings) {
             if (*slot || std::strcmp(type->name, args[1].s) != 0) continue;
@@ -436,7 +436,8 @@ class WaylandWindow final : public detail::HeadlessWindow {
         } else if (!pointer) {
             pointer = api.make(seat, 0, api.pointer);
             listen<&WaylandWindow::enter, &WaylandWindow::leave, &WaylandWindow::motion,
-                   &WaylandWindow::button, &WaylandWindow::axis>(pointer);
+                   &WaylandWindow::button, &WaylandWindow::axis, &WaylandWindow::pointerFrame,
+                   &WaylandWindow::axisSource, nullptr, nullptr>(pointer);
             if (pointer) cursor = api.make(cursorMgr, 1, &cursorType, pointer);
         }
         if (!(args[0].u & 2)) releaseInput(keyboard, 0);
@@ -460,7 +461,10 @@ class WaylandWindow final : public detail::HeadlessWindow {
         setCursor(cursor_);
         position(args + 2);
     }
-    void leave(Proxy*, Arg*) { enterSerial = 0; }
+    void leave(Proxy*, Arg*) {
+        enterSerial = 0;
+        injectEvent(PointerMoveEvent{-1e9f, -1e9f, keys.mods});
+    }
     void motion(Proxy*, Arg* args) { position(args + 1); }
     void button(Proxy*, Arg* args) {
         serial = args[0].u;
@@ -470,8 +474,22 @@ class WaylandWindow final : public detail::HeadlessWindow {
             injectEvent(PointerButtonEvent{x, y, buttons[index], args[3].u != 0, keys.mods});
     }
     void axis(Proxy*, Arg* args) {
-        const float delta = -args[2].i / 256.f;
-        injectEvent(ScrollEvent{x, y, args[1].u ? delta : 0, args[1].u ? 0 : delta, keys.mods});
+        const float delta = args[2].i / 256.f;
+        if (api.version(pointer) < 5) {
+            const float scaled = delta * 3.f;
+            injectEvent(ScrollEvent{x, y, args[1].u ? scaled : 0, args[1].u ? 0 : scaled, keys.mods});
+            return;
+        }
+        if (args[1].u) scrollX_ += delta;
+        else scrollY_ += delta;
+    }
+    void axisSource(Proxy*, Arg* args) { scrollSource_ = args[0].u; }
+    void pointerFrame(Proxy*, Arg*) {
+        if (scrollX_ == 0.f && scrollY_ == 0.f) return;
+        const float mult = scrollSource_ == 0 ? 3.f : 1.f;
+        injectEvent(ScrollEvent{x, y, scrollX_ * mult, scrollY_ * mult, keys.mods});
+        scrollX_ = scrollY_ = 0.f;
+        scrollSource_ = 0;
     }
     void keymap(Proxy*, Arg* args) {
         keys.keymap(args[1].fd, args[0].u == 1 ? args[2].u : 0);

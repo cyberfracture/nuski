@@ -77,11 +77,22 @@ SizeF Widget::sized(SizeF s) const {
     return s;
 }
 
+SizeF Widget::measureCached(float w, float h) {
+    std::uint64_t epoch = 0;
+    context_.invoke([&](UiContext& c) { epoch = c.layoutEpoch(); });
+    if (epoch && epoch == measureEpoch_ && measureW_ == w && measureH_ == h) return measureResult_;
+    measureResult_ = measure(w, h);
+    measureEpoch_ = epoch;
+    measureW_ = w;
+    measureH_ = h;
+    return measureResult_;
+}
+
 SizeF Widget::measure(float w, float h) {
     SizeF s{};
     for (auto& child : children_) {
         if (!child->visible) continue;
-        auto size = child->measure(w, h);
+        auto size = child->measureCached(w, h);
         s.width = std::max(s.width, size.width);
         s.height = std::max(s.height, size.height);
     }
@@ -111,6 +122,10 @@ void Widget::paintChildren(Painter& p, UiContext& c) {
         child->paintTree(p, c);
 }
 
+Color Widget::focusRingColor(const UiContext& c) const {
+    return c.theme.focusRing;
+}
+
 void Widget::paintTree(Painter& p, UiContext& c) {
     if (!visible || clippedBounds.empty()) return;
     p.pushClip(c.physical(clippedBounds));
@@ -120,7 +135,7 @@ void Widget::paintTree(Painter& p, UiContext& c) {
     paintChildren(p, c);
     p.setSemanticId(semanticHash(semanticId));
     paintForeground(p, c);
-    if (states.focused) c.outline(p, inset(bounds, 1, 1), c.theme.focusRing, 5, 2);
+    if (states.focused) c.outline(p, inset(bounds, 1, 1), focusRingColor(c), 5, 2);
     p.popClip();
 }
 } // namespace nuski::ui

@@ -20,8 +20,12 @@ public:
     RectF itemBounds(size_t) const;
     std::string itemId(size_t) const;
     bool dragging() const { return dragging_; }
+    size_t hoveredIndex() const { return hovered ? hoveredIndex_ : none; }
+    size_t pressedIndex() const { return hovered ? drag_ : none; }
+    window::CursorShape cursorShape() const override;
     size_t insertionIndex() const { return before_; }
     bool reorderable{true};
+    float listStride{48}, compactStride{28}, cardStride{104}, cardMinWidth{180};
     Delegate paintItem;
     Signal<std::string> selectionChanged;
     Signal<std::string, bool> activated;
@@ -32,6 +36,7 @@ public:
     void paint(Painter&, UiContext&) override;
     bool onPointer(const PointerButtonEvent&, UiContext&) override;
     bool onMove(const PointerMoveEvent&, UiContext&) override;
+    bool onScroll(const ScrollEvent&, UiContext&) override;
     bool onKey(const KeyEvent&, UiContext&) override;
     void onCancel() override;
 
@@ -41,15 +46,16 @@ protected:
 private:
     std::vector<Item> items_;
     Mode mode_{Mode::List};
-    size_t current_{none}, columns_{1}, drag_{none}, before_{none};
-    float startX_{}, startY_{}, pointerX_{}, pointerY_{};
+    size_t current_{none}, columns_{1}, drag_{none}, before_{none}, hoveredIndex_{none};
+    float startX_{}, startY_{};
     bool dragging_{};
     float stride() const;
     float cellWidth() const;
     size_t indexAt(float x, float y) const;
     void reveal();
     void drop();
-    void updateInsertion();
+    void updateInsertion(float x, float y);
+    void drawBackground(Painter&, UiContext&, RectF, size_t) const;
     void drawItem(Painter&, UiContext&, size_t);
     void drawDrag(Painter&, UiContext&);
     bool navigate(Key);

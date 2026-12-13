@@ -86,6 +86,10 @@ void LineEdit::setText(std::string text) {
     redo_.clear();
     auto input = normalize(text, multiline_);
     apply(0, buffer_.size(), input, input.size(), input.size());
+    if (!states.focused) {
+        scrollX_ = scrollY_ = 0;
+        reveal_ = false;
+    }
 }
 
 void LineEdit::select(size_t anchor, size_t cursor) {
@@ -258,31 +262,77 @@ void LineEdit::onFocus(bool focused) {
     reveal_ = focused;
 }
 
+void LineEdit::setLeadingMask(std::string baseKey, IconMask::Provider provider) {
+    leading_.setProvider(std::move(baseKey), std::move(provider));
+    reveal_ = true;
+}
+
+bool LineEdit::hasClear() const {
+    return clearable && !multiline_ && !value.empty();
+}
+
+RectF LineEdit::clearBounds() const {
+    return {bounds.right() - 30, bounds.y + (bounds.height - 26) / 2, 26, 26};
+}
+
+RectF LineEdit::textBounds() const {
+    auto b = inset(bounds, 8, 6);
+    if (!multiline_ && leading_) {
+        b.x += 26;
+        b.width -= 26;
+    }
+    if (hasClear()) b.width -= 26;
+    b.width = std::max(0.f, b.width);
+    return b;
+}
+
+window::CursorShape LineEdit::cursorShape() const {
+    if (!interactive()) return window::CursorShape::Default;
+    return hovered && overClear_ && hasClear() ? window::CursorShape::Pointer : window::CursorShape::Text;
+}
+
 size_t LineEdit::hit(float x, float y, UiContext& c) const {
+    auto b = textBounds();
     size_t start = 0;
-    float dy = y - bounds.y - 6 + scrollY_;
+    float dy = y - b.y + scrollY_;
     while (dy >= lineHeight && start < value.size()) {
         auto end = lineEnd(value, start);
         if (end == value.size()) break;
         start = end + 1;
         dy -= lineHeight;
     }
-    return hitLine(value, start, x - bounds.x - 8 + scrollX_, c);
+    return hitLine(value, start, x - b.x + scrollX_, c);
 }
 
 bool LineEdit::onPointer(const PointerButtonEvent& e, UiContext& c) {
     if (e.button != MouseButton::Left) return false;
     states.pressed = e.pressed;
-    if (!e.pressed) return true;
+    overClear_ = hovered && contains(clearBounds(), e.x, e.y);
+    if (!e.pressed) {
+        if (std::exchange(clearPressed_, false) && overClear_ && hasClear()) {
+            select(0, value.size());
+            insert({});
+        }
+        return true;
+    }
+    clearPressed_ = overClear_ && hasClear();
+    if (clearPressed_) return true;
     size_t at = hit(e.x, e.y, c);
     select((e.mods & window::ModShift) ? anchor_ : at, at);
     return true;
 }
 
 bool LineEdit::onMove(const PointerMoveEvent& e, UiContext& c) {
-    if (!states.pressed) return false;
+    bool over = hovered && contains(clearBounds(), e.x, e.y);
+    bool changedHover = std::exchange(overClear_, over) != over;
+    if (!states.pressed || clearPressed_) return changedHover && hasClear();
     select(anchor_, hit(e.x, e.y, c));
     return true;
+}
+
+void LineEdit::onCancel() {
+    Widget::onCancel();
+    clearPressed_ = overClear_ = false;
 }
 
 float LineEdit::maxScroll() const {
@@ -321,13 +371,29 @@ void LineEdit::paintLine(Painter& p, UiContext& c, RectF box, size_t start, std:
     if (c.window) c.window->setImeCursorRect(caret);
 }
 
+void LineEdit::paintChrome(Painter& p, UiContext& c) {
+    auto& t = c.theme;
+    c.fill(p, bounds, t.surfaceSunken, 5);
+    c.outline(p, bounds, hovered ? t.borderStrong : t.border, 5);
+    if (multiline_) return;
+    if (leading_)
+        leading_.draw(p, c, {bounds.x + 8, bounds.y + (bounds.height - 18) / 2, 18, 18}, t.textSecondary);
+    if (!hasClear()) return;
+    auto button = clearBounds();
+    bool hot = hovered && overClear_;
+    if (hot) c.fill(p, inset(button, 2, 2), clearPressed_ ? t.surfacePressed : t.surfaceHover, 11);
+    auto r = c.physical(inset(button, 9, 9));
+    auto color = c.rgba(hot ? t.text : t.textSecondary);
+    p.drawCapsule({r.x, r.y}, {r.right(), r.bottom()}, c.scale, color);
+    p.drawCapsule({r.right(), r.y}, {r.x, r.bottom()}, c.scale, color);
+}
+
 void LineEdit::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceSunken, 5);
-    c.outline(p, bounds, c.theme.border, 5);
-    auto b = inset(bounds, 8, 6);
+    paintChrome(p, c);
+    auto b = textBounds();
     if (value.empty() && preedit_.empty())
         c.text(p, {b.x, b.y, b.width, lineHeight}, placeholder, c.theme.textMuted);
-    if (reveal_) revealCursor(c, b);
+    if (reveal_ && states.focused) revealCursor(c, b);
     p.pushClip(c.physical(b));
     float y = b.y - scrollY_;
     for (size_t start = 0; start <= value.size() && y < b.bottom();) {

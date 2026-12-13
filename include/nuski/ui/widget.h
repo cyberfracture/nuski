@@ -1,6 +1,7 @@
 #pragma once
 
 #include <nuski/core/signal.h>
+#include <nuski/core/theme.h>
 #include <nuski/gfx/painter.h>
 #include <nuski/window/input.h>
 
@@ -73,8 +74,10 @@ public:
     RectF bounds{}, clippedBounds{};
 
     virtual SizeF measure(float availW, float availH);
+    SizeF measureCached(float availW, float availH);
     virtual void arrange(RectF box);
     virtual Widget* hitTest(float x, float y);
+    virtual window::CursorShape cursorShape() const { return window::CursorShape::Default; }
     virtual void paint(Painter&, UiContext&) {}
     void paintTree(Painter&, UiContext&);
     virtual bool onPointer(const PointerButtonEvent&, UiContext&) { return false; }
@@ -95,6 +98,7 @@ protected:
     float textWidth(std::string_view text, float size = 14) const;
     virtual void paintChildren(Painter&, UiContext&);
     virtual void paintForeground(Painter&, UiContext&) {}
+    virtual Color focusRingColor(const UiContext&) const;
 
 private:
     friend class UiContext;
@@ -103,5 +107,8 @@ private:
     Widget* parent_{};
     std::vector<std::unique_ptr<Widget>> children_;
     std::vector<ScopedConnection> connections_;
+    std::uint64_t measureEpoch_{};
+    float measureW_{-1}, measureH_{-1};
+    SizeF measureResult_{};
 };
 } // namespace nuski::ui

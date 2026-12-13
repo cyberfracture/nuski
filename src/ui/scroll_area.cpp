@@ -6,7 +6,7 @@ ScrollArea::ScrollArea() : Widget(SemanticRole::ScrollArea) {
 
 float ScrollArea::contentHeight(float width, float height) {
     if (children().empty() || !children().front()->visible) return 0;
-    return children().front()->measure(width, height).height;
+    return children().front()->measureCached(width, height).height;
 }
 
 SizeF ScrollArea::measure(float w, float h) {
@@ -16,15 +16,16 @@ SizeF ScrollArea::measure(float w, float h) {
 void ScrollArea::arrange(RectF b) {
     setBounds(b);
     extent_ = contentHeight(b.width, b.height);
-    if (extent_ > b.height) extent_ = contentHeight(std::max(0.f, b.width - gutter), b.height);
+    if (!overlayScrollbar && extent_ > b.height)
+        extent_ = contentHeight(std::max(0.f, b.width - gutter), b.height);
     offset_ = std::clamp(offset_, 0.f, maximum());
     placeContent();
 }
 
 void ScrollArea::placeContent() {
     if (children().empty()) return;
-    float width = bounds.width - (maximum() > 0 ? gutter : 0);
-    children().front()->arrange({bounds.x, bounds.y - offset_, std::max(0.f, width), extent_});
+    float reserve = (!overlayScrollbar && maximum() > 0) ? gutter : 0.f;
+    children().front()->arrange({bounds.x, bounds.y - offset_, std::max(0.f, bounds.width - reserve), extent_});
 }
 
 bool ScrollArea::scrollTo(float target) {
@@ -76,6 +77,8 @@ void ScrollArea::onCancel() {
 }
 
 void ScrollArea::paintForeground(Painter& p, UiContext& c) {
-    if (maximum() > 0) c.fill(p, handle(), tracking_ ? c.theme.accent : c.theme.scrollbar, 3);
+    if (maximum() <= 0) return;
+    if (overlayScrollbar && !tracking_ && (!c.hovered() || !c.hovered()->within(*this))) return;
+    c.fill(p, handle(), tracking_ ? c.theme.accent : c.theme.scrollbar, 3);
 }
 } // namespace nuski::ui

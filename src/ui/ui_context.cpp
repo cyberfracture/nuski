@@ -49,6 +49,35 @@ template <class Image> bool validPixels(const Image& image, unsigned channels) {
 }
 } // namespace
 
+void IconMask::set(std::string key, gfx::MaskImage image) {
+    key_ = std::move(key);
+    image_ = std::move(image);
+    provider_ = {};
+}
+
+void IconMask::setProvider(std::string baseKey, Provider provider) {
+    key_ = std::move(baseKey);
+    provider_ = std::move(provider);
+    image_.reset();
+    cachedPx_ = 0;
+}
+
+bool IconMask::draw(Painter& p, UiContext& c, RectF box, Color color) {
+    const auto phys = c.physical(box);
+    const unsigned px = std::max(8L, std::lround(std::min(phys.width, phys.height)));
+    if (provider_ && cachedPx_ != px) {
+        image_ = provider_(px);
+        cachedPx_ = px;
+    }
+    if (!image_) return false;
+    auto region = c.glyphs.mask(provider_ ? key_ + "@" + std::to_string(px) : key_, *image_);
+    if (!region) return false;
+    float x = std::round(phys.x + (phys.width - image_->width) * 0.5f);
+    float y = std::round(phys.y + (phys.height - image_->height) * 0.5f);
+    p.drawGlyph({x, y, float(image_->width), float(image_->height)}, *region, c.rgba(color), 0u);
+    return true;
+}
+
 std::optional<GlyphAtlasCache::Glyph> GlyphAtlasCache::lookup(std::uint16_t id, float px, unsigned phase) {
     auto key = std::tuple{id, px, phase};
     auto it = entries_.find(key);
@@ -103,6 +132,8 @@ UiContext::UiContext(gfx::FontFace face, ThemeTokens tokens, EventLoop* loop)
 }
 
 UiContext::~UiContext() {
+    window = nullptr;
+    cancelTooltip();
     detachLifetime();
     focus_.invoke([](Widget& w) { w.states.focused = false; });
     hover(nullptr);
@@ -122,25 +153,35 @@ void UiContext::outline(Painter& p, RectF b, Color color, float radius, float wi
     p.strokeRoundedRect(physical(b), gfx::CornerRadii::uniform(radius * scale), width * scale, rgba(color));
 }
 
+const gfx::ShapedRun& UiContext::shapeCached(std::string_view s, float size) const {
+    if (shapeCacheScale_ != scale || shapeCache_.size() > 2048) {
+        shapeCache_.clear();
+        shapeCacheScale_ = scale;
+    }
+    if (auto it = shapeCache_.find(std::pair{s, size}); it != shapeCache_.end()) return it->second;
+    auto run = gfx::TextLayout::shape(s, font(), size, scale);
+    return shapeCache_.emplace(ShapeKey{std::string(s), size}, std::move(run)).first->second;
+}
+
 float UiContext::width(std::string_view s, float size) const {
-    return float(gfx::TextLayout::measure(s, font(), size, scale).width / scale);
+    return float(shapeCached(s, size).width() / scale);
 }
 
 bool UiContext::text(Painter& p, RectF box, std::string_view s, Color color, float size, bool centered,
                      bool ellipsis) {
     auto b = physical(box);
     if (b.empty()) return !s.empty();
-    auto run = gfx::TextLayout::shape(s, font(), size, scale);
-    bool clipped = run.width() > b.width;
+    const auto* run = &shapeCached(s, size);
+    bool clipped = run->width() > double(b.width) + 0.5;
     if (clipped && ellipsis) {
         auto shortText = gfx::TextLayout::ellipsize(s, font(), size, b.width, scale);
-        run = gfx::TextLayout::shape(shortText, font(), size, scale);
+        run = &shapeCached(shortText, size);
     }
     auto m = font().metrics();
     float baseline = b.y + (b.height + (m.ascent + m.descent) * size * scale / m.units_per_em) * 0.5f;
-    float x = centered ? b.x + (b.width - float(run.width())) * 0.5f : b.x;
+    float x = centered ? b.x + (b.width - float(run->width())) * 0.5f : b.x;
     p.pushClip(b);
-    glyphs.draw(p, run, x, baseline, size * scale, color);
+    glyphs.draw(p, *run, x, baseline, size * scale, color);
     p.popClip();
     return clipped;
 }
@@ -148,14 +189,16 @@ bool UiContext::text(Painter& p, RectF box, std::string_view s, Color color, flo
 void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h, float factor) {
     flushDeferred();
     scale = std::isfinite(factor) && factor > 0 ? factor : 1;
+    ++layoutEpoch_;
     root.bind(WeakRef<UiContext>(*this));
-    root.measure(w, h);
+    root.measureCached(w, h);
     root.arrange({0, 0, w, h});
     auto hash = layoutHash(root, std::bit_cast<std::uint32_t>(scale));
     if (hash != previousLayout_) ++layoutRevision;
     previousLayout_ = hash;
     auto* active = focused();
     if (active && (!active->interactive() || !active->within(*root.focusScope()))) focus(nullptr);
+    syncCursor();
     list.clear();
     Painter p(list);
     fill(p, root.bounds, theme.window);
@@ -163,15 +206,48 @@ void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h,
     paintTooltip(p, w, h);
 }
 
+std::string_view UiContext::tooltipText(const Widget& w) const {
+    return w.tooltip;
+}
+
+void UiContext::cancelTooltip() {
+    if (tooltipTimer_ && loop) loop->cancelTimer(tooltipTimer_);
+    tooltipTimer_ = 0;
+    tooltipReady_ = false;
+}
+
+void UiContext::scheduleTooltip(Widget* target) {
+    cancelTooltip();
+    if (!target || tooltipText(*target).empty()) return;
+    if (!loop) {
+        tooltipReady_ = true;
+        return;
+    }
+    WeakRef<UiContext> self(*this);
+    tooltipTimer_ = loop->addTimer(450, false, [self] {
+        self.invoke([](UiContext& c) {
+            c.tooltipTimer_ = 0;
+            c.tooltipReady_ = true;
+            if (c.window) c.window->requestFrame();
+        });
+    });
+}
+
 void UiContext::paintTooltip(Painter& p, float w, float h) {
+    if (!tooltipReady_) return;
     auto* tip = hovered();
-    if (!tip || tip->tooltip.empty() || !tip->interactive()) return;
-    float tw = std::min(w, width(tip->tooltip) + 16);
-    RectF b{std::clamp(tip->bounds.x, 0.f, w - tw), std::max(0.f, std::min(h - 28, tip->bounds.bottom() + 4)),
+    if (!tip || !tip->interactive()) return;
+    auto label = tooltipText(*tip);
+    if (label.empty()) return;
+    float tw = std::min(w, std::ceil(width(label)) + 20.f);
+    float ty = tip->bounds.bottom() + 4;
+    if (ty + 28 > h && tip->bounds.y >= 32) ty = tip->bounds.y - 32;
+    RectF b{std::clamp(tip->bounds.x, 0.f, std::max(0.f, w - tw)), std::clamp(ty, 0.f, std::max(0.f, h - 28)),
             tw, 28};
     p.setSemanticId(semanticHash(tip->semanticId));
     fill(p, b, theme.tooltip, 5);
-    text(p, inset(b, 8, 0), tip->tooltip, theme.onTooltip);
+    outline(p, b, theme.border, 5);
+    text(p, inset(b, 10, 0), label, theme.onTooltip, 14, false, tw >= w - 1.f);
 }
 
 void UiContext::destroyLater(Widget& w) {
@@ -181,6 +257,7 @@ void UiContext::destroyLater(Widget& w) {
     if (focused() && focused()->within(w)) focus(nullptr);
     if (captured() && captured()->within(w)) cancelCapture();
     if (hovered() && hovered()->within(w)) hover(nullptr);
+    syncCursor();
 }
 
 void UiContext::flushDeferred() {
@@ -216,14 +293,28 @@ void UiContext::focus(Widget* target) {
 }
 
 void UiContext::hover(Widget* target) {
+    if (target == hovered()) return;
     hover_.invoke([](Widget& w) { w.hovered = false; });
     hover_ = weak(target);
     if (target) target->hovered = true;
+    scheduleTooltip(target);
 }
 
 void UiContext::cancelCapture() {
     auto old = std::exchange(capture_, {});
     old.invoke([](Widget& w) { w.onCancel(); });
+    if (old.alive()) syncCursor();
+}
+
+void UiContext::syncCursor() {
+    if (!window) return;
+    auto* target = hovered();
+    auto* grab = captured();
+    if (grab && grab->cursorShape() == window::CursorShape::Grabbing) target = grab;
+    auto shape = target && target->interactive() ? target->cursorShape() : window::CursorShape::Default;
+    if (shape == lastCursor_) return;
+    lastCursor_ = shape;
+    window->setCursor(shape);
 }
 
 bool UiContext::traverse(Widget& scope, bool backwards) {
@@ -255,11 +346,13 @@ std::string UiContext::paste() const {
 
 bool UiContext::dispatch(Widget& root, const window::InputEvent& event) {
     bool used = std::visit([&](const auto& e) { return handle(root, e); }, event);
+    syncCursor();
     if (used && window) window->requestFrame();
     return used;
 }
 
 bool UiContext::handle(Widget& root, const PointerButtonEvent& e) {
+    cancelTooltip();
     auto* hit = root.hitTest(e.x, e.y);
     hover(hit);
     if (e.pressed) {
@@ -281,15 +374,22 @@ bool UiContext::handle(Widget& root, const PointerMoveEvent& e) {
     auto* hit = root.hitTest(e.x, e.y);
     bool changed = hit != hovered();
     hover(hit);
+    // A native leave is not a drag motion or a text selection endpoint.
+    if (e.x == -1e9f && e.y == -1e9f) {
+        cancelCapture();
+        return true;
+    }
     auto* target = captured() ? captured() : hit;
     return bubble(target, [&](Widget& w) { return w.onMove(e, *this); }) || changed;
 }
 
 bool UiContext::handle(Widget& root, const ScrollEvent& e) {
+    cancelTooltip();
     return bubble(root.hitTest(e.x, e.y), [&](Widget& w) { return w.onScroll(e, *this); });
 }
 
 bool UiContext::handle(Widget& root, const KeyEvent& e) {
+    cancelTooltip();
     if (!e.pressed) return false;
     auto* scope = root.focusScope();
     if (e.key == Key::Tab) return traverse(*scope, e.mods & window::ModShift);

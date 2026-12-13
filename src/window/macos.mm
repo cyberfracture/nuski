@@ -115,8 +115,10 @@ void pumpEvents() {
 - (void)otherMouseUp:(NSEvent*)event { [self button:event down:NO]; }
 - (void)scrollWheel:(NSEvent*)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    if (_owner) _owner->injectEvent(ScrollEvent{float(p.x),float(p.y),float(event.scrollingDeltaX),
-                                                float(event.scrollingDeltaY),modifiers(event)});
+    const float mult = event.hasPreciseScrollingDeltas ? 1.f : 10.f;
+    if (_owner) _owner->injectEvent(ScrollEvent{float(p.x),float(p.y),
+                                                -float(event.scrollingDeltaX) * mult,
+                                                -float(event.scrollingDeltaY) * mult,modifiers(event)});
 }
 - (void)keyDown:(NSEvent*)event {
     if (_owner) _owner->injectEvent(KeyEvent{keyName(event),event.keyCode,true,

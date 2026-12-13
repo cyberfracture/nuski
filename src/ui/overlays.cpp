@@ -11,7 +11,7 @@ public:
     }
     void activate(UiContext& c) override { fire_(c); }
     void paint(Painter& p, UiContext& c) override {
-        c.fill(p, bounds, background(c), 4);
+        paintBackground(p, c, 4);
         auto box = inset(bounds, 6, 0);
         if (states.checked) c.text(p, {box.x, box.y, 18, box.height}, "✓", foreground(c));
         box.x += 20;

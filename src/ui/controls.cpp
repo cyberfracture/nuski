@@ -21,28 +21,57 @@ SizeF Button::measure(float, float) {
     return sized({textWidth(accessibleName) + 28, 34});
 }
 
+window::CursorShape Button::cursorShape() const {
+    return interactive() ? window::CursorShape::Pointer : window::CursorShape::Default;
+}
+
+Color Button::focusRingColor(const UiContext& c) const {
+    return variant == ButtonVariant::Primary ? c.theme.onAccent : c.theme.focusRing;
+}
+
+namespace {
+Color surfaceBackground(const ThemeTokens& t, ButtonVariant variant, bool pressed, bool hovered) {
+    if (pressed) return t.surfacePressed;
+    if (hovered) return t.surfaceHover;
+    return variant == ButtonVariant::Ghost ? Color{0, 0, 0, 0} : t.surfaceRaised;
+}
+
+Color dangerBackground(const ThemeTokens& t, bool pressed, bool hovered) {
+    if (!pressed && !hovered) return t.danger;
+    auto tint = readableText(t.onDanger);
+    tint.a = pressed ? 46 : 22;
+    return blend(tint, t.danger);
+}
+} // namespace
+
 Color Button::background(UiContext& c) const {
     auto& t = c.theme;
     if (!states.enabled) return t.surfaceSunken;
-    if (variant == ButtonVariant::Danger) return t.danger;
+    if (variant == ButtonVariant::Danger) return dangerBackground(t, states.pressed, hovered);
+    if (variant == ButtonVariant::Ghost && states.selected) return states.pressed ? t.surfacePressed : t.selection;
     if (variant == ButtonVariant::Primary || states.selected)
         return states.pressed ? t.accentPressed : hovered ? t.accentHover : t.accent;
-    if (states.pressed) return t.surfacePressed;
-    if (hovered) return t.surfaceHover;
-    return variant == ButtonVariant::Ghost ? Color{0, 0, 0, 0} : t.surfaceRaised;
+    return surfaceBackground(t, variant, states.pressed, hovered);
 }
 
 Color Button::foreground(UiContext& c) const {
     if (!states.enabled) return c.theme.textDisabled;
     if (variant == ButtonVariant::Danger) return c.theme.onDanger;
+    if (variant == ButtonVariant::Ghost && states.selected) return ensureContrast(c.theme.link, background(c));
     if (variant == ButtonVariant::Primary || states.selected) return c.theme.onAccent;
     return c.theme.text;
 }
 
+void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
+    c.fill(p, bounds, background(c), radius);
+    if (variant == ButtonVariant::Ghost && states.selected)
+        c.fill(p, {bounds.x + 2, bounds.y + 7, 3, bounds.height - 14}, c.theme.accent, 1.5f);
+}
+
 void Button::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, background(c), 6);
+    paintBackground(p, c, 6);
     if (variant == ButtonVariant::Tonal) c.outline(p, bounds, c.theme.border, 6);
-    textTruncated = c.text(p, inset(bounds, 9, 0), accessibleName, foreground(c), 14, true);
+    textTruncated = c.text(p, inset(bounds, 9, 0), accessibleName, foreground(c), 14, centered);
 }
 
 bool Button::onPointer(const PointerButtonEvent& e, UiContext& c) {
@@ -50,6 +79,12 @@ bool Button::onPointer(const PointerButtonEvent& e, UiContext& c) {
     bool fire = states.pressed && !e.pressed && contains(clippedBounds, e.x, e.y);
     states.pressed = e.pressed;
     if (fire) activate(c);
+    return true;
+}
+
+bool Button::onMove(const PointerMoveEvent& e, UiContext& c) {
+    if (c.captured() != this) return false;
+    states.pressed = contains(clippedBounds, e.x, e.y);
     return true;
 }
 
@@ -68,36 +103,23 @@ ToolButton::ToolButton(std::string glyph, std::string tip)
     preferred = {34, 34};
 }
 void ToolButton::setMask(std::string key, gfx::MaskImage image) {
-    key_ = std::move(key);
-    mask_ = std::move(image);
-    provider_ = {};
-    cachedPx_ = mask_->width;
+    mask_.set(std::move(key), std::move(image));
 }
 void ToolButton::setMaskProvider(std::string baseKey, std::function<gfx::MaskImage(unsigned)> provider) {
-    key_ = std::move(baseKey);
-    provider_ = std::move(provider);
-    mask_.reset();
-    cachedPx_ = 0;
+    mask_.setProvider(std::move(baseKey), std::move(provider));
 }
 void ToolButton::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, background(c), 6);
-    const RectF phys = c.physical(inset(bounds, 7, 7));
-    const unsigned targetPx = std::max(8u, static_cast<unsigned>(std::lround(std::min(phys.width, phys.height))));
-    if (provider_ && cachedPx_ != targetPx) {
-        mask_ = provider_(targetPx);
-        cachedPx_ = targetPx;
+    auto color = foreground(c);
+    if (states.checked && states.enabled) {
+        auto& t = c.theme;
+        auto fill = states.pressed ? t.surfacePressed : hovered ? t.surfaceHover : t.selection;
+        c.fill(p, bounds, fill, 6);
+        c.outline(p, bounds, t.accent, 6);
+        color = ensureContrast(t.link, fill);
+    } else {
+        paintBackground(p, c, 6);
     }
-    if (mask_) {
-        const std::string cacheKey = provider_ ? (key_ + "@" + std::to_string(cachedPx_)) : key_;
-        if (auto region = c.glyphs.mask(cacheKey, *mask_)) {
-            const float x = std::floor(phys.x + (phys.width - float(mask_->width)) * 0.5f + 0.5f);
-            const float y = std::floor(phys.y + (phys.height - float(mask_->height)) * 0.5f + 0.5f);
-            const RectF dst{x, y, float(mask_->width), float(mask_->height)};
-            p.drawGlyph(dst, *region, c.rgba(foreground(c)), 0u);
-            return;
-        }
-    }
-    c.text(p, bounds, glyph_, foreground(c), 17, true);
+    if (!mask_.draw(p, c, inset(bounds, 7, 7), color)) c.text(p, bounds, glyph_, color, 17, true);
 }
 
 ToggleSwitch::ToggleSwitch(std::string caption, bool checked)
@@ -140,24 +162,30 @@ void drawChevronDown(Painter& p, UiContext& c, RectF box, Color color) {
     p.drawCapsule({cx - dx, cy - dy}, {cx, cy + dy}, stroke, col);
     p.drawCapsule({cx, cy + dy}, {cx + dx, cy - dy}, stroke, col);
 }
-} // namespace
 
-void ToggleSwitch::paint(Painter& p, UiContext& c) {
+void drawToggleIndicator(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked) {
     auto& t = c.theme;
-    bool toggle = role == SemanticRole::Toggle;
-    float width = toggle ? 36 : 18, radius = role == SemanticRole::CheckBox ? 4 : 10;
-    RectF box{bounds.x + 4, bounds.y + bounds.height / 2 - 9, width, 18};
-    c.fill(p, box, states.checked ? t.accent : t.surfaceSunken, radius);
-    c.outline(p, box, t.borderStrong, radius);
-    if (toggle) {
-        c.fill(p, {box.x + (states.checked ? 20 : 2), box.y + 2, 14, 14},
-               states.checked ? t.onAccent : t.text, 7);
-    } else if (states.checked) {
+    if (role == SemanticRole::Toggle) {
+        c.fill(p, {box.x + (checked ? 20 : 2), box.y + 2, 14, 14}, checked ? t.onAccent : t.text, 7);
+    } else if (checked) {
         if (role == SemanticRole::Radio)
             c.fill(p, inset(box, 5, 5), t.onAccent, 4);
         else
             drawCheckmark(p, c, box, t.onAccent);
     }
+}
+} // namespace
+
+void ToggleSwitch::paint(Painter& p, UiContext& c) {
+    auto& t = c.theme;
+    bool hot = hovered && states.enabled;
+    if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, 6);
+    bool toggle = role == SemanticRole::Toggle;
+    float width = toggle ? 36 : 18, radius = role == SemanticRole::CheckBox ? 4 : 10;
+    RectF box{bounds.x + 4, bounds.y + bounds.height / 2 - 9, width, 18};
+    c.fill(p, box, states.checked ? t.accent : t.surfaceSunken, radius);
+    c.outline(p, box, hot && !states.checked ? t.accent : t.borderStrong, radius);
+    drawToggleIndicator(p, c, box, role, states.checked);
     float left = width + 12;
     textTruncated = c.text(p, {bounds.x + left, bounds.y, bounds.width - left, bounds.height}, accessibleName,
                            foreground(c));
@@ -210,23 +238,56 @@ float SegmentedControl::optionWidth() const {
     return w;
 }
 
+window::CursorShape SegmentedControl::cursorShape() const {
+    return interactive() ? window::CursorShape::Pointer : window::CursorShape::Default;
+}
+
+size_t SegmentedControl::segmentAt(float x, float y) const {
+    if (!contains(clippedBounds, x, y) || options_.empty()) return std::string::npos;
+    return std::min(options_.size() - 1, size_t((x - bounds.x) / bounds.width * options_.size()));
+}
+
 void SegmentedControl::paint(Painter& p, UiContext& c) {
     c.fill(p, bounds, c.theme.surfaceSunken, 7);
     if (options_.empty()) return;
     float w = bounds.width / options_.size();
     for (size_t i = 0; i < options_.size(); ++i) {
         RectF box{bounds.x + i * w, bounds.y, w, bounds.height};
-        if (i == current_) c.fill(p, inset(box, 2, 2), c.theme.accent, 5);
-        Color color = i == current_ ? c.theme.onAccent : c.theme.text;
+        auto pill = inset(box, 2, 2);
+        bool hot = hovered && i == hoveredSegment_;
+        bool pressed = hot && i == pressedSegment_;
+        Color color = c.theme.text;
+        if (i == current_) {
+            auto fill = pressed ? c.theme.surfacePressed : c.theme.selection;
+            c.fill(p, pill, fill, 5);
+            color = ensureContrast(c.theme.link, fill);
+        } else if (pressed) {
+            c.fill(p, pill, c.theme.surfacePressed, 5);
+        } else if (hot) {
+            c.fill(p, pill, c.theme.surfaceHover, 5);
+        }
         textTruncated |= c.text(p, inset(box, 6, 0), options_[i], color, 14, true);
     }
 }
 
 bool SegmentedControl::onPointer(const PointerButtonEvent& e, UiContext&) {
     if (e.button != MouseButton::Left || options_.empty()) return false;
-    if (e.pressed && contains(bounds, e.x, e.y))
-        select(size_t((e.x - bounds.x) / bounds.width * options_.size()));
+    hoveredSegment_ = segmentAt(e.x, e.y);
+    pressedSegment_ = e.pressed ? hoveredSegment_ : std::string::npos;
+    states.pressed = e.pressed;
+    if (e.pressed) select(pressedSegment_);
     return true;
+}
+
+bool SegmentedControl::onMove(const PointerMoveEvent& e, UiContext&) {
+    if (role == SemanticRole::ComboBox) return false;
+    auto next = segmentAt(e.x, e.y);
+    return std::exchange(hoveredSegment_, next) != next;
+}
+
+void SegmentedControl::onCancel() {
+    Widget::onCancel();
+    hoveredSegment_ = pressedSegment_ = std::string::npos;
 }
 
 bool SegmentedControl::onKey(const KeyEvent& e, UiContext&) {
@@ -250,8 +311,8 @@ SizeF ComboBox::measure(float, float) {
 }
 
 void ComboBox::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, hovered ? c.theme.surfaceHover : c.theme.surfaceRaised, 6);
-    c.outline(p, bounds, c.theme.border, 6);
+    c.fill(p, bounds, surfaceBackground(c.theme, ButtonVariant::Tonal, states.pressed, hovered), 6);
+    c.outline(p, bounds, hovered ? c.theme.borderStrong : c.theme.border, 6);
     auto label = inset(bounds, 10, 0);
     label.width -= 20;
     textTruncated = c.text(p, label, value, c.theme.text);
@@ -295,10 +356,11 @@ SizeF StatusPill::measure(float, float) {
 }
 void StatusPill::paint(Painter& p, UiContext& c) {
     auto& t = c.theme;
-    Color bg[]{t.info, t.success, t.warning, t.danger};
-    Color fg[]{t.onInfo, t.onSuccess, t.onWarning, t.onDanger};
+    Color bg[]{t.info, t.success, t.warning, t.danger, t.surfaceSunken};
+    Color fg[]{t.onInfo, t.onSuccess, t.onWarning, t.onDanger, t.textSecondary};
     auto i = static_cast<size_t>(tone);
     c.fill(p, bounds, bg[i], bounds.height / 2);
+    if (tone == Tone::Neutral) c.outline(p, bounds, t.border, bounds.height / 2);
     textTruncated = c.text(p, inset(bounds, 6, 0), accessibleName, fg[i], 12, true);
 }
 } // namespace nuski::ui

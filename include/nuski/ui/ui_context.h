@@ -47,6 +47,7 @@ class SpriteAtlasCache {
 public:
     gfx::SkylineAtlas atlas{gfx::AtlasFormat::RGBA8};
     // Keys identify immutable image content.
+    std::optional<gfx::AtlasRegion> find(const std::string& key) const;
     std::optional<gfx::AtlasRegion> get(std::string key, const gfx::Image&);
 
 private:

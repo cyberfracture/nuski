@@ -148,6 +148,12 @@ std::optional<gfx::AtlasRegion> GlyphAtlasCache::mask(std::string key, const gfx
     return masks_[std::move(key)] = *region;
 }
 
+std::optional<gfx::AtlasRegion> SpriteAtlasCache::find(const std::string& key) const {
+    auto it = entries_.find(key);
+    if (it != entries_.end() && atlas.valid(it->second)) return it->second;
+    return {};
+}
+
 std::optional<gfx::AtlasRegion> SpriteAtlasCache::get(std::string key, const gfx::Image& image) {
     auto it = entries_.find(key);
     if (it != entries_.end() && atlas.valid(it->second)) return it->second;

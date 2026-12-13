@@ -105,11 +105,15 @@ RailItem* railItem(NavRail& rail, std::string_view key) {
 } // namespace
 
 SectionCard::SectionCard(std::string title, std::string subtitle, std::unique_ptr<Widget> action)
-    : FlexBox(Direction::Column, 12, 14), header(emplace<FlexBox>(Direction::Row, 10)),
-      body(emplace<FlexBox>(Direction::Column, 8)) {
+    : FlexBox(Direction::Column, 8, 10), header(emplace<FlexBox>(Direction::Row, 8)),
+      body(emplace<FlexBox>(Direction::Column, 6)) {
     accessibleName = title;
     header.align = Align::Center;
-    heading(header, std::move(title), std::move(subtitle), 17);
+    if (title.empty() && subtitle.empty() && !action) {
+        header.visible = false;
+        return;
+    }
+    heading(header, std::move(title), std::move(subtitle), 15);
     if (action) header.add(std::move(action)).flexShrink = 0;
 }
 
@@ -148,8 +152,8 @@ PageHeader::PageHeader(std::string title, std::string subtitle, bool showBack)
 
 FlexBox& PageHeader::addActions(std::string title, std::string subtitle) {
     accessibleName = title;
-    heading(*this, std::move(title), std::move(subtitle), 22);
-    auto& bar = emplace<FlexBox>(Direction::Row, 8);
+    heading(*this, std::move(title), std::move(subtitle), 20);
+    auto& bar = emplace<FlexBox>(Direction::Row, 6);
     bar.flexShrink = 0;
     return bar;
 }
@@ -198,7 +202,7 @@ void NavRail::paint(Painter& p, UiContext& c) {
 }
 
 SaveBar::SaveBar(std::string message)
-    : FlexBox(Direction::Row, 8, 10),
+    : FlexBox(Direction::Row, 8, 7),
       message_(&emplace<SaveStatusLabel>(std::move(message))),
       actions(emplace<FlexBox>(Direction::Row, 6)),
       discard_(&emplace<Button>("Discard", ButtonVariant::Ghost)),

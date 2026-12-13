@@ -48,6 +48,7 @@ private:
 class ToggleSwitch : public Button {
 public:
     explicit ToggleSwitch(std::string caption = {}, bool checked = false);
+    bool showLabel{true};
     Signal<bool> toggled;
     void setChecked(bool);
     SizeF measure(float, float) override;

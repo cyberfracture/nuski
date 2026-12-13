@@ -42,15 +42,17 @@ Color dangerBackground(const ThemeTokens& t, bool pressed, bool hovered) {
     tint.a = pressed ? 46 : 22;
     return blend(tint, t.danger);
 }
+Color accentBackground(const ThemeTokens& t, bool pressed, bool hovered) {
+    return pressed ? t.accentPressed : hovered ? t.accentHover : t.accent;
+}
 } // namespace
 
 Color Button::background(UiContext& c) const {
     auto& t = c.theme;
-    if (!states.enabled) return t.surfaceSunken;
+    if (!states.enabled) return variant == ButtonVariant::Ghost ? Color{0, 0, 0, 0} : t.surfaceSunken;
     if (variant == ButtonVariant::Danger) return dangerBackground(t, states.pressed, hovered);
     if (variant == ButtonVariant::Ghost && states.selected) return states.pressed ? t.surfacePressed : t.selection;
-    if (variant == ButtonVariant::Primary || states.selected)
-        return states.pressed ? t.accentPressed : hovered ? t.accentHover : t.accent;
+    if (variant == ButtonVariant::Primary || states.selected) return accentBackground(t, states.pressed, hovered);
     return surfaceBackground(t, variant, states.pressed, hovered);
 }
 
@@ -136,6 +138,7 @@ RadioButton::RadioButton(std::string caption, std::string group, bool checked)
 }
 
 SizeF ToggleSwitch::measure(float, float) {
+    if (!showLabel) return sized({role == SemanticRole::Toggle ? 44.f : 26.f, 28});
     return sized({textWidth(accessibleName) + (role == SemanticRole::Toggle ? 50.f : 30.f), 32});
 }
 
@@ -174,18 +177,26 @@ void drawToggleIndicator(Painter& p, UiContext& c, RectF box, SemanticRole role,
             drawCheckmark(p, c, box, t.onAccent);
     }
 }
+void drawToggleTrack(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked, bool hot) {
+    auto& t = c.theme;
+    float radius = role == SemanticRole::CheckBox ? 4 : 10;
+    c.fill(p, box, checked ? t.accent : t.surfaceSunken, radius);
+    c.outline(p, box, hot && !checked ? t.accent : t.borderStrong, radius);
+    drawToggleIndicator(p, c, box, role, checked);
+}
 } // namespace
 
 void ToggleSwitch::paint(Painter& p, UiContext& c) {
     auto& t = c.theme;
     bool hot = hovered && states.enabled;
     if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, 6);
-    bool toggle = role == SemanticRole::Toggle;
-    float width = toggle ? 36 : 18, radius = role == SemanticRole::CheckBox ? 4 : 10;
+    float width = role == SemanticRole::Toggle ? 36.f : 18.f;
     RectF box{bounds.x + 4, bounds.y + bounds.height / 2 - 9, width, 18};
-    c.fill(p, box, states.checked ? t.accent : t.surfaceSunken, radius);
-    c.outline(p, box, hot && !states.checked ? t.accent : t.borderStrong, radius);
-    drawToggleIndicator(p, c, box, role, states.checked);
+    drawToggleTrack(p, c, box, role, states.checked, hot);
+    if (!showLabel) {
+        textTruncated = false;
+        return;
+    }
     float left = width + 12;
     textTruncated = c.text(p, {bounds.x + left, bounds.y, bounds.width - left, bounds.height}, accessibleName,
                            foreground(c));

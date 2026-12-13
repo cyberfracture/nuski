@@ -676,6 +676,36 @@ void overlayAndSaveBar(gfx::FontFace face) {
     s.frame(260, 200);
     check(bar.visible && bar.bounds.height == steadyHeight);
 }
+size_t countKind(const gfx::DrawList& list, gfx::PrimKind kind) {
+    size_t count = 0;
+    for (const auto& p : list.prims())
+        if (p.kind == uint8_t(kind)) ++count;
+    return count;
+}
+
+void noMissingGlyphTofu(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 6, 6);
+    col.emplace<PageHeader>("Title", "Sub", true);
+    auto& bar = col.emplace<SaveBar>("Unsaved changes");
+    bar.setDirty(true);
+    col.emplace<Label>("Symbols: \xe2\x9c\x93 \xe2\x86\x90 \xe2\x86\x92 \xe2\x86\x91 \xe2\x86\x93 "
+                       "\xe2\x97\x8f \xe2\x80\xa6 \xe2\x80\x93 \xe2\x80\x94 \xe2\x80\xa2 \xc2\xb7");
+    auto popup = std::make_unique<PopupMenu>();
+    popup->addItem("a", "System", true, true);
+    popup->addItem("b", "Dark", true, false);
+    s.root.push(std::move(popup), s.c, RectF{20, 20, 0, 0});
+    s.frame(480, 320);
+    check(countKind(s.list, gfx::PrimKind::Capsule) == 5);
+    check(hasDirtyDot(s));
+    check(s.c.glyphs.missingGlyphs == 0);
+
+    Scene pua(face);
+    pua.root.emplace<Label>("\xee\x80\x80");
+    pua.frame(200, 60);
+    check(countKind(pua.list, gfx::PrimKind::GlyphMask) == 0);
+    check(pua.c.glyphs.missingGlyphs == 1);
+}
 } // namespace
 
 int main() {
@@ -685,7 +715,7 @@ int main() {
         for (auto test : {flex, gridAndStack, focusAndLifetime, choices, edit, multiline, scroll, listModes,
                           drag, overlays, kit, render, tooltipRegressions, overlayAndSaveBar, buttonFeedback,
                           selectionContrast, segmentFeedback, clearableEdit, railFeedback, listFeedback,
-                          listMetrics})
+                          listMetrics, noMissingGlyphTofu})
             test(*face);
     } catch (const std::exception& e) {
         std::cerr << "test_ui failed at " << e.what() << '\n';

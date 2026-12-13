@@ -2,6 +2,20 @@
 
 namespace nuski::ui {
 namespace {
+void drawMenuCheck(Painter& p, UiContext& c, RectF box, Color color) {
+    const auto r = c.physical(box);
+    const auto col = UiContext::rgba(color);
+    const float stroke = std::max(1.0f, 1.15f * c.scale);
+    const float s = std::min(r.width, r.height);
+    const float ox = r.x + (r.width - s) * 0.5f;
+    const float oy = r.y + (r.height - s) * 0.5f;
+    const gfx::Vec2 a{ox + s * 0.22f, oy + s * 0.54f};
+    const gfx::Vec2 mid{ox + s * 0.42f, oy + s * 0.74f};
+    const gfx::Vec2 b{ox + s * 0.80f, oy + s * 0.28f};
+    p.drawCapsule(a, mid, stroke, col);
+    p.drawCapsule(mid, b, stroke, col);
+}
+
 class MenuEntry final : public Button {
 public:
     MenuEntry(std::string caption, std::function<void(UiContext&)> fire)
@@ -13,7 +27,8 @@ public:
     void paint(Painter& p, UiContext& c) override {
         paintBackground(p, c, 4);
         auto box = inset(bounds, 6, 0);
-        if (states.checked) c.text(p, {box.x, box.y, 18, box.height}, "✓", foreground(c));
+        if (states.checked)
+            drawMenuCheck(p, c, {box.x, box.y + (box.height - 16) * 0.5f, 16, 16}, foreground(c));
         box.x += 20;
         box.width -= 20;
         textTruncated = c.text(p, box, accessibleName, foreground(c));

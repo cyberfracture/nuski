@@ -29,6 +29,7 @@ public:
     explicit GlyphAtlasCache(gfx::FontFace face) : font(std::move(face)) {}
     const gfx::FontFace font;
     gfx::SkylineAtlas atlas{gfx::AtlasFormat::R8};
+    std::uint64_t missingGlyphs{};
     void draw(Painter&, const gfx::ShapedRun&, float x, float baseline, float px, Color);
     std::optional<gfx::AtlasRegion> mask(std::string key, const gfx::MaskImage&);
 

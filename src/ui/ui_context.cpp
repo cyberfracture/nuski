@@ -47,6 +47,36 @@ template <class Image> bool validPixels(const Image& image, unsigned channels) {
     return image.width <= gfx::SkylineAtlas::maxSize && image.height <= gfx::SkylineAtlas::maxSize &&
            image.pixels.size() == image.width * image.height * channels;
 }
+std::string_view fallbackGlyphText(char32_t cp, const gfx::FontFace& font) {
+    if (cp == 0x25CF) return font.glyphId(0x2022) ? "\xe2\x80\xa2" : "*";
+    constexpr std::pair<char32_t, std::string_view> table[]{
+        {0x2026, "..."}, {0x2013, "-"},  {0x2014, "-"},  {0x2190, "<-"}, {0x2192, "->"},
+        {0x2191, "^"},   {0x2193, "v"},  {0x2022, "-"},  {0x00B7, "-"},  {0x2713, "*"},
+        {0x2714, "*"},
+    };
+    for (auto [code, repl] : table)
+        if (code == cp) return repl;
+    return {};
+}
+
+std::optional<std::string> sanitizeForFont(std::string_view s, const gfx::FontFace& font) {
+    std::optional<std::string> out;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        auto sc = gfx::decodeUtf8(s, pos);
+        if (sc.codepoint > 127 && font.glyphId(sc.codepoint) == 0) {
+            if (auto repl = fallbackGlyphText(sc.codepoint, font); !repl.empty()) {
+                if (!out) out.emplace(s.substr(0, pos));
+                out->append(repl);
+                pos = sc.next_byte;
+                continue;
+            }
+        }
+        if (out) out->append(s.substr(pos, sc.next_byte - pos));
+        pos = sc.next_byte;
+    }
+    return out;
+}
 } // namespace
 
 void IconMask::set(std::string key, gfx::MaskImage image) {
@@ -94,6 +124,10 @@ void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float
     for (auto& g : run.glyphs) {
         double pos = std::round((pen + g.offset_x / 64.0) * 4) / 4;
         pen += g.advance_26_6 / 64.0;
+        if (g.glyph_id == 0) {
+            ++missingGlyphs;
+            continue;
+        }
         if (!std::isfinite(pos)) continue;
         auto phase = static_cast<unsigned>((pos - std::floor(pos)) * 4);
         auto glyph = lookup(g.glyph_id, px, phase);
@@ -159,7 +193,8 @@ const gfx::ShapedRun& UiContext::shapeCached(std::string_view s, float size) con
         shapeCacheScale_ = scale;
     }
     if (auto it = shapeCache_.find(std::pair{s, size}); it != shapeCache_.end()) return it->second;
-    auto run = gfx::TextLayout::shape(s, font(), size, scale);
+    auto clean = sanitizeForFont(s, font());
+    auto run = gfx::TextLayout::shape(clean ? std::string_view(*clean) : s, font(), size, scale);
     return shapeCache_.emplace(ShapeKey{std::string(s), size}, std::move(run)).first->second;
 }
 

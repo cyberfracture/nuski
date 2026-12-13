@@ -58,6 +58,43 @@ private:
     }
 };
 
+class BackButton final : public ToolButton {
+public:
+    explicit BackButton(std::string tip) : ToolButton("", std::move(tip)) {}
+    void paint(Painter& p, UiContext& c) override {
+        paintBackground(p, c, 6);
+        const auto r = c.physical(inset(bounds, 9, 9));
+        const auto col = UiContext::rgba(foreground(c));
+        const float sw = std::max(1.0f, 1.1f * c.scale);
+        const float midY = r.y + r.height * 0.5f;
+        const float tipX = r.x + r.width * 0.22f;
+        const float arm = r.height * 0.28f;
+        p.drawCapsule({tipX, midY}, {r.right() - r.width * 0.16f, midY}, sw, col);
+        p.drawCapsule({tipX + arm, midY - arm}, {tipX, midY}, sw, col);
+        p.drawCapsule({tipX + arm, midY + arm}, {tipX, midY}, sw, col);
+    }
+};
+
+class SaveStatusLabel final : public Label {
+public:
+    SaveStatusLabel(std::string text) : Label(std::move(text), 13, true) {}
+    bool showDot{};
+    SizeF measure(float w, float h) override {
+        auto size = Label::measure(w, h);
+        if (showDot && !accessibleName.empty()) size.width += 13;
+        return size;
+    }
+    void paint(Painter& p, UiContext& c) override {
+        auto box = bounds;
+        if (showDot && !accessibleName.empty()) {
+            c.fill(p, {box.x, box.y + (box.height - 7) * 0.5f, 7, 7}, c.theme.accent, 3.5f);
+            box.x += 13;
+            box.width = std::max(0.f, box.width - 13);
+        }
+        textTruncated = c.text(p, box, accessibleName, c.theme.textSecondary, fontSize);
+    }
+};
+
 RailItem* railItem(NavRail& rail, std::string_view key) {
     for (auto& child : rail.children()) {
         auto* item = dynamic_cast<RailItem*>(child.get());
@@ -101,7 +138,7 @@ Widget& SettingRow::addControl(std::string title, std::string description, std::
 }
 
 PageHeader::PageHeader(std::string title, std::string subtitle, bool showBack)
-    : FlexBox(Direction::Row, 12), back(emplace<ToolButton>("←", "Back")),
+    : FlexBox(Direction::Row, 12), back(emplace<BackButton>("Back")),
       actions(addActions(title, subtitle)) {
     align = Align::Center;
     back.visible = showBack;
@@ -162,7 +199,7 @@ void NavRail::paint(Painter& p, UiContext& c) {
 
 SaveBar::SaveBar(std::string message)
     : FlexBox(Direction::Row, 8, 10),
-      message_(&emplace<Label>(std::move(message), 13, true)),
+      message_(&emplace<SaveStatusLabel>(std::move(message))),
       actions(emplace<FlexBox>(Direction::Row, 6)),
       discard_(&emplace<Button>("Discard", ButtonVariant::Ghost)),
       save_(&emplace<Button>("Save", ButtonVariant::Primary)) {
@@ -183,6 +220,7 @@ void SaveBar::setMessage(std::string message) {
 
 void SaveBar::setDirty(bool dirty) {
     visible = alwaysVisible || dirty;
+    if (auto* status = dynamic_cast<SaveStatusLabel*>(message_)) status->showDot = dirty;
     if (discard_) discard_->states.enabled = dirty;
     if (save_) save_->states.enabled = dirty;
     value = dirty ? "dirty" : "clean";

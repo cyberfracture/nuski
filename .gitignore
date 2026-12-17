@@ -1,5 +1,4 @@
 build/
-.agy-router/
 __pycache__/
 *.pyc
 *.swp

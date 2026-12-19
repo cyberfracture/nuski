@@ -1,3 +1,7 @@
 add_executable(test_gfx_core tests/test_gfx_core.cpp)
 target_link_libraries(test_gfx_core PRIVATE nuski_gfx nuski_warnings)
 add_test(NAME gfx_core COMMAND test_gfx_core)
+
+add_executable(test_gfx_simd_damage tests/test_gfx_simd_damage.cpp)
+target_link_libraries(test_gfx_simd_damage PRIVATE nuski_gfx nuski_window nuski_warnings)
+add_test(NAME test_gfx_simd_damage COMMAND test_gfx_simd_damage)

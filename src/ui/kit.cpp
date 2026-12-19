@@ -218,6 +218,14 @@ SaveBar::SaveBar(std::string message)
     setDirty(false);
 }
 
+Button& SaveBar::discardButton() {
+    return *discard_;
+}
+
+Button& SaveBar::saveButton() {
+    return *save_;
+}
+
 void SaveBar::setMessage(std::string message) {
     if (message_) message_->accessibleName = std::move(message);
 }

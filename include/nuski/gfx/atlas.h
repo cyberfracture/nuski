@@ -30,18 +30,27 @@ public:
 
     // RGBA8 texels are premultiplied sRGB. Upload rows are tightly packed by default.
     explicit SkylineAtlas(AtlasFormat format, unsigned maxPages = 4);
+    SkylineAtlas(const SkylineAtlas& other);
+    SkylineAtlas& operator=(const SkylineAtlas& other);
+    SkylineAtlas(SkylineAtlas&& other) noexcept;
+    SkylineAtlas& operator=(SkylineAtlas&& other) noexcept;
+    ~SkylineAtlas() = default;
     std::optional<AtlasRegion> allocate(unsigned width, unsigned height);
     bool write(AtlasRegion region, std::span<const std::uint8_t> pixels, std::size_t stride = 0);
     bool valid(AtlasRegion region) const;
 
     // A fence token pins a page until that exact token is released.
     bool pinPage(unsigned page, std::uint64_t frameFence);
+    bool pinPageForRead(unsigned page, std::uint64_t frameFence);
     void releaseFrameFence(std::uint64_t frameFence);
+    void touchPage(unsigned page);
 
+    std::uint64_t identity() const noexcept { return identity_; }
     AtlasFormat format() const { return format_; }
     unsigned pageCount() const { return static_cast<unsigned>(pages_.size()); }
     unsigned pageSize(unsigned page) const;
     std::uint64_t pageEpoch(unsigned page) const;
+    std::uint64_t pageMutationSerial(unsigned page) const;
     std::span<const std::uint8_t> pagePixels(unsigned page) const;
     AtlasRect dirtyRect(unsigned page) const;
     void clearDirty(unsigned page);
@@ -51,16 +60,23 @@ private:
     struct Page {
         unsigned size{}, nextY{};
         std::uint64_t epoch{};
+        std::uint64_t mutationSerial{};
+        std::uint64_t lastUsedTick{};
         std::vector<Shelf> shelves;
         std::vector<std::uint64_t> fences;
+        std::vector<std::uint64_t> readFences;
+        std::vector<AtlasRect> freshSlots;
         std::vector<std::uint8_t> pixels;
         AtlasRect dirty;
 
         std::optional<AtlasRect> place(unsigned width, unsigned height);
         void markDirty(AtlasRect rect);
+        bool unlocked() const { return fences.empty() && readFences.empty(); }
     };
 
     void grow(Page& page);
+    bool consumeFreshSlot(Page& page, AtlasRect rect);
+    std::optional<unsigned> findEvictablePage() const;
     std::optional<AtlasRegion> placeExisting(unsigned width, unsigned height, bool growPages);
     std::optional<AtlasRegion> replacePage(unsigned width, unsigned height);
     unsigned channels() const { return static_cast<unsigned>(format_); }
@@ -68,7 +84,8 @@ private:
 
     AtlasFormat format_;
     unsigned maxPages_;
-    std::uint64_t epoch_{};
+    std::uint64_t identity_{};
+    std::uint64_t useTick_{};
     std::vector<Page> pages_;
 };
 

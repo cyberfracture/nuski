@@ -1,20 +1,74 @@
 #include "nuski/gfx/atlas.h"
 
 #include <algorithm>
+#include <atomic>
+#include <utility>
 
 namespace nuski::gfx {
 
 namespace {
 
+std::uint64_t nextAtlasIdentity() noexcept {
+    static std::atomic<std::uint64_t> nextIdentity{1};
+    return nextIdentity.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::uint64_t nextPageEpoch() noexcept {
+    static std::atomic<std::uint64_t> nextEpoch{1};
+    return nextEpoch.fetch_add(1, std::memory_order_relaxed);
+}
+
 AtlasRect rectAt(unsigned x, unsigned y, unsigned width, unsigned height) {
     return {std::uint16_t(x), std::uint16_t(y), std::uint16_t(width), std::uint16_t(height)};
+}
+
+bool validWriteBuffer(AtlasRect r, unsigned channels, std::size_t dataSize, std::size_t& stride) {
+    const unsigned bytes = r.width * channels;
+    if (stride == 0) stride = bytes;
+    return stride >= bytes && dataSize >= bytes && (dataSize - bytes) / stride >= r.height - 1u;
 }
 
 } // namespace
 
 SkylineAtlas::SkylineAtlas(AtlasFormat format, unsigned maxPages)
     : format_(format == AtlasFormat::RGBA8 ? AtlasFormat::RGBA8 : AtlasFormat::R8),
-      maxPages_(std::min(maxPages, 256u)) {}
+      maxPages_(std::min(maxPages, 256u)),
+      identity_(nextAtlasIdentity()) {}
+
+SkylineAtlas::SkylineAtlas(const SkylineAtlas& other)
+    : format_(other.format_),
+      maxPages_(other.maxPages_),
+      identity_(nextAtlasIdentity()),
+      useTick_(other.useTick_),
+      pages_(other.pages_) {}
+
+SkylineAtlas& SkylineAtlas::operator=(const SkylineAtlas& other) {
+    if (this == &other) return *this;
+    format_ = other.format_;
+    maxPages_ = other.maxPages_;
+    identity_ = nextAtlasIdentity();
+    useTick_ = std::max(useTick_, other.useTick_);
+    pages_ = other.pages_;
+    return *this;
+}
+
+SkylineAtlas::SkylineAtlas(SkylineAtlas&& other) noexcept
+    : format_(other.format_),
+      maxPages_(other.maxPages_),
+      identity_(std::exchange(other.identity_, nextAtlasIdentity())),
+      useTick_(other.useTick_),
+      pages_(std::move(other.pages_)) {}
+
+SkylineAtlas& SkylineAtlas::operator=(SkylineAtlas&& other) noexcept {
+    if (this == &other) return *this;
+    format_ = other.format_;
+    maxPages_ = other.maxPages_;
+    identity_ = std::exchange(other.identity_, nextAtlasIdentity());
+    useTick_ = std::max(useTick_, other.useTick_);
+    pages_ = std::move(other.pages_);
+    other.pages_.clear();
+    return *this;
+}
 
 std::optional<AtlasRect> SkylineAtlas::Page::place(unsigned width, unsigned height) {
     const auto bucket = (height + 5u) & ~3u;
@@ -47,7 +101,9 @@ SkylineAtlas::Page SkylineAtlas::makePage(unsigned size) {
     Page page;
     page.pixels.resize(size * size * channels());
     page.size = size;
-    page.epoch = ++epoch_;
+    page.epoch = nextPageEpoch();
+    page.mutationSerial = 1;
+    page.lastUsedTick = ++useTick_;
     page.dirty = rectAt(0, 0, size, size);
     return page;
 }
@@ -62,6 +118,23 @@ void SkylineAtlas::grow(Page& page) {
     page.size = maxSize;
     page.pixels.swap(pixels);
     page.dirty = rectAt(0, 0, maxSize, maxSize);
+    ++page.mutationSerial;
+}
+
+bool SkylineAtlas::consumeFreshSlot(Page& page, AtlasRect rect) {
+    const auto it = std::find(page.freshSlots.begin(), page.freshSlots.end(), rect);
+    if (it == page.freshSlots.end()) return false;
+    page.freshSlots.erase(it);
+    return true;
+}
+
+std::optional<unsigned> SkylineAtlas::findEvictablePage() const {
+    std::optional<unsigned> victim;
+    for (unsigned i = 0; i < pageCount(); ++i) {
+        if (!pages_[i].unlocked()) continue;
+        if (!victim || pages_[i].lastUsedTick < pages_[*victim].lastUsedTick) victim = i;
+    }
+    return victim;
 }
 
 std::optional<AtlasRegion> SkylineAtlas::placeExisting(unsigned width, unsigned height, bool growPages) {
@@ -69,10 +142,14 @@ std::optional<AtlasRegion> SkylineAtlas::placeExisting(unsigned width, unsigned 
         auto& page = pages_[i];
         if (!page.fences.empty()) continue;
         if (growPages) {
-            if (page.size == maxSize) continue;
+            if (!page.readFences.empty() || page.size == maxSize) continue;
             grow(page);
         }
-        if (auto rect = page.place(width, height)) return AtlasRegion{*rect, std::uint8_t(i), page.epoch};
+        if (auto rect = page.place(width, height)) {
+            if (!page.readFences.empty()) page.freshSlots.push_back(*rect);
+            page.lastUsedTick = ++useTick_;
+            return AtlasRegion{*rect, std::uint8_t(i), page.epoch};
+        }
     }
     return {};
 }
@@ -85,13 +162,13 @@ std::optional<AtlasRegion> SkylineAtlas::replacePage(unsigned width, unsigned he
         auto& page = pages_.back();
         return AtlasRegion{*page.place(width, height), i, page.epoch};
     }
-    for (unsigned i = 0; i < pageCount(); ++i) {
-        auto& page = pages_[i];
-        if (!page.fences.empty()) continue;
-        page = makePage(page.size);
-        return AtlasRegion{*page.place(width, height), std::uint8_t(i), page.epoch};
-    }
-    return {};
+    const auto victim = findEvictablePage();
+    if (!victim) return {};
+    auto& page = pages_[*victim];
+    const auto prevSerial = page.mutationSerial;
+    page = makePage(std::max(page.size, size));
+    page.mutationSerial = prevSerial + 1;
+    return AtlasRegion{*page.place(width, height), std::uint8_t(*victim), page.epoch};
 }
 
 std::optional<AtlasRegion> SkylineAtlas::allocate(unsigned width, unsigned height) {
@@ -112,12 +189,11 @@ bool SkylineAtlas::write(AtlasRegion region, std::span<const std::uint8_t> pixel
     if (!valid(region)) return false;
     auto& page = pages_[region.page];
     if (!page.fences.empty()) return false;
+    if (!validWriteBuffer(region.rect, channels(), pixels.size(), stride)) return false;
+    if (!page.readFences.empty() && !consumeFreshSlot(page, region.rect)) return false;
+
     const auto r = region.rect;
     const unsigned bytes = r.width * channels();
-    if (stride == 0) stride = bytes;
-    if (stride < bytes || pixels.size() < bytes || (pixels.size() - bytes) / stride < r.height - 1u)
-        return false;
-
     for (unsigned y = 0; y < r.height + 2u; ++y) {
         const unsigned srcY = std::clamp(y, 1u, unsigned(r.height)) - 1;
         const auto* source = pixels.data() + srcY * stride;
@@ -127,6 +203,7 @@ bool SkylineAtlas::write(AtlasRegion region, std::span<const std::uint8_t> pixel
         std::copy_n(source + bytes - channels(), channels(), target + channels() + bytes);
     }
     page.markDirty(rectAt(r.x - 1, r.y - 1, r.width + 2, r.height + 2));
+    ++page.mutationSerial;
     return true;
 }
 
@@ -134,11 +211,28 @@ bool SkylineAtlas::pinPage(unsigned page, std::uint64_t frameFence) {
     if (page >= pageCount()) return false;
     auto& fences = pages_[page].fences;
     if (std::find(fences.begin(), fences.end(), frameFence) == fences.end()) fences.push_back(frameFence);
+    pages_[page].lastUsedTick = ++useTick_;
+    return true;
+}
+
+bool SkylineAtlas::pinPageForRead(unsigned page, std::uint64_t frameFence) {
+    if (page >= pageCount()) return false;
+    auto& fences = pages_[page].readFences;
+    if (std::find(fences.begin(), fences.end(), frameFence) == fences.end()) fences.push_back(frameFence);
+    pages_[page].lastUsedTick = ++useTick_;
     return true;
 }
 
 void SkylineAtlas::releaseFrameFence(std::uint64_t frameFence) {
-    for (auto& page : pages_) std::erase(page.fences, frameFence);
+    for (auto& page : pages_) {
+        std::erase(page.fences, frameFence);
+        std::erase(page.readFences, frameFence);
+        if (page.readFences.empty()) page.freshSlots.clear();
+    }
+}
+
+void SkylineAtlas::touchPage(unsigned page) {
+    if (page < pageCount()) pages_[page].lastUsedTick = ++useTick_;
 }
 
 unsigned SkylineAtlas::pageSize(unsigned page) const {
@@ -147,6 +241,10 @@ unsigned SkylineAtlas::pageSize(unsigned page) const {
 
 std::uint64_t SkylineAtlas::pageEpoch(unsigned page) const {
     return page < pageCount() ? pages_[page].epoch : 0;
+}
+
+std::uint64_t SkylineAtlas::pageMutationSerial(unsigned page) const {
+    return page < pageCount() ? pages_[page].mutationSerial : 0;
 }
 
 std::span<const std::uint8_t> SkylineAtlas::pagePixels(unsigned page) const {

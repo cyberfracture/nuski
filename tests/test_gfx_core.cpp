@@ -1,10 +1,14 @@
+#include "nuski/core/thread_pool.h"
 #include "nuski/gfx/image.h"
 #include "nuski/gfx/painter.h"
 #include "nuski/gfx/sdf_common.h"
 #include "nuski/gfx/software_backend.h"
 
 #include <array>
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <future>
 #include <iostream>
 
 using namespace nuski::gfx;
@@ -394,6 +398,1059 @@ void testSoftwareBackend() {
     require(pixel(backend, 10, 12) == Rgba8{70, 70, 70, 255}, "BGRA premultiplied sRGB source-over");
 }
 
+void testClipInterningAndAncestry() {
+    DrawList list;
+    list.reserve(0, 2050);
+    std::vector<std::uint16_t> ids;
+    ids.reserve(2048);
+    for (int i = 0; i < 2048; ++i) {
+        list.pushClip({float(i % 64), float(i / 64), 10.0f, 10.0f});
+        DrawPrim p{};
+        p.x0 = float(i % 64);
+        p.y0 = float(i / 64);
+        p.x1 = p.x0 + 5.0f;
+        p.y1 = p.y0 + 5.0f;
+        list.append(p);
+        ids.push_back(list.prims().back().clip_id);
+        list.popClip();
+    }
+    require(list.clips().size() == 2049, "2048 distinct clips plus root");
+    require(!list.clipHasRoundedAncestor(0), "root clip has no rounded ancestor");
+    require(!list.clipHasRoundedAncestor(ids.front()), "rect clip has no rounded ancestor");
+
+    for (int i = 2047; i >= 0; --i) {
+        list.pushClip({float(i % 64), float(i / 64), 10.0f, 10.0f});
+        DrawPrim p{};
+        p.x0 = float(i % 64);
+        p.y0 = float(i / 64);
+        p.x1 = p.x0 + 5.0f;
+        p.y1 = p.y0 + 5.0f;
+        list.append(p);
+        require(list.prims().back().clip_id == ids[std::size_t(i)], "re-interning preserves exact ID");
+        list.popClip();
+    }
+    require(list.clips().size() == 2049, "no duplicate clips added");
+
+    list.pushClip({0, 0, 50, 50}, CornerRadii::uniform(6));
+    list.pushClip({5, 5, 20, 20});
+    DrawPrim roundedChild{};
+    roundedChild.x0 = 6;
+    roundedChild.y0 = 6;
+    roundedChild.x1 = 12;
+    roundedChild.y1 = 12;
+    list.append(roundedChild);
+    const auto childId = list.prims().back().clip_id;
+    require(list.clipHasRoundedAncestor(list.clipParents()[childId]), "rounded clip flagged");
+    require(list.clipHasRoundedAncestor(childId), "rect child under rounded clip inherits flag");
+    list.popClip();
+    list.popClip();
+
+    list.clear();
+    require(list.clips().size() == 1, "clear resets clips while retaining table capacity");
+    list.pushClip({1, 2, 10, 10});
+    require(list.clips().size() == 2, "clip interning works after clear");
+}
+
+void testPainterRoundedAndGradient() {
+    DrawList list;
+    Painter painter(list);
+    painter.setSemanticId(321);
+    require(painter.semanticId() == 321, "semanticId getter returns current id");
+
+    const Rgba8 fill{200, 40, 20, 255};
+    const Rgba8 border{10, 220, 80, 255};
+    painter.drawRoundedRect({2, 2, 12, 12}, CornerRadii::uniform(2), fill, 2.0f, border);
+    require(list.prims().size() == 1, "drawRoundedRect emits one primitive");
+    const auto combined = list.prims().back();
+    require(combined.kind == std::uint8_t(PrimKind::RoundedRect), "combined prim is RoundedRect");
+    require(combined.fill_rgba == fill.premultiply().pack(), "combined fill color");
+    require(combined.aux_rgba == border.premultiply().pack(), "combined border color");
+    require(combined.param_8_8 == 512, "border width encoded as 8.8 fixed point");
+
+    painter.fillVerticalGradient({18, 2, 10, 12}, CornerRadii::uniform(1),
+                                 {255, 0, 0, 255}, {0, 0, 255, 255});
+    require(list.prims().size() == 2, "fillVerticalGradient emits one primitive");
+    require((list.prims().back().flags & VerticalGradient) != 0, "VerticalGradient flag set");
+
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    SoftwareBackend backend;
+    require(backend.resize(32, 16, FramebufferFormat::RGBA8), "painter test framebuffer");
+    backend.render(list, masks, sprites);
+    require(pixel(backend, 8, 8) == fill, "drawRoundedRect fills interior");
+    require(pixel(backend, 8, 2) == border, "drawRoundedRect draws inset border");
+    require(pixel(backend, 23, 3).r > 200, "vertical gradient top favors topColor");
+    require(pixel(backend, 23, 12).b > 200, "vertical gradient bottom favors bottomColor");
+}
+
+void testAtlasReadPinAndSerial() {
+    SkylineAtlas atlas(AtlasFormat::R8, 1);
+    const auto a = atlas.allocate(4, 4);
+    require(a.has_value(), "allocate initial region");
+    const auto s0 = atlas.pageMutationSerial(a->page);
+    require(s0 >= 1, "new page starts with positive mutation serial");
+    require(atlas.pageMutationSerial(99) == 0, "out-of-range page serial is zero");
+
+    const std::array<std::uint8_t, 16> data1{1, 2, 3, 4};
+    require(atlas.write(*a, data1), "initial unlocked write succeeds");
+    const auto s1 = atlas.pageMutationSerial(a->page);
+    require(s1 > s0, "write increments mutation serial");
+
+    require(atlas.pinPageForRead(a->page, 77), "read-pin page");
+    require(!atlas.write(*a, data1), "read-pin blocks overwriting existing region");
+
+    const auto fresh = atlas.allocate(4, 4);
+    require(fresh.has_value(), "read-pin allows allocating unused shelf space");
+    require(fresh->page == a->page, "fresh slot stays on read-pinned page");
+    require(atlas.write(*fresh, data1), "read-pin allows first write to fresh slot");
+    require(!atlas.write(*fresh, data1), "read-pin rejects second write to fresh slot");
+    require(!atlas.allocate(1500, 1500), "read-pin blocks grow");
+    require(!atlas.allocate(2046, 2046), "read-pin blocks replacePage");
+
+    atlas.releaseFrameFence(77);
+    require(atlas.write(*a, data1), "releaseFrameFence unlocks read-pinned page");
+    const auto s2 = atlas.pageMutationSerial(a->page);
+    require(s2 > s1, "post-unlock write increments mutation serial");
+
+    const auto grown = atlas.allocate(1500, 1500);
+    require(grown.has_value(), "unlocked page grows");
+    const auto s3 = atlas.pageMutationSerial(a->page);
+    require(s3 > s2, "grow increments mutation serial");
+
+    const auto replaced = atlas.allocate(2046, 2046);
+    require(replaced.has_value(), "unlocked page replaces on overflow");
+    require(atlas.pageMutationSerial(a->page) > s3, "replacePage increments mutation serial");
+}
+
+void testAtlasLruEviction() {
+    SkylineAtlas atlas(AtlasFormat::R8, 2);
+    const auto p0 = atlas.allocate(1500, 1500);
+    const auto p1 = atlas.allocate(1500, 1500);
+    require(p0.has_value(), "allocate full-ish page 0");
+    require(p1.has_value(), "allocate full-ish page 1");
+    require(p0->page == 0, "first large alloc on page 0");
+    require(p1->page == 1, "second large alloc on page 1");
+
+    atlas.touchPage(0);
+    const auto evicted = atlas.allocate(2046, 2046);
+    require(evicted.has_value(), "overflow evicts cold page");
+    require(evicted->page == 1, "LRU evicts cold page 1 instead of hot page 0");
+    require(atlas.valid(*p0), "hot page 0 survives eviction");
+
+    atlas.touchPage(1);
+    const auto evicted2 = atlas.allocate(2046, 2046);
+    require(evicted2.has_value(), "second overflow evicts now-cold page 0");
+    require(evicted2->page == 0, "LRU evicts page 0 after page 1 touched");
+    require(atlas.valid(*evicted), "page 1 survives second eviction");
+}
+
+void populateClipParityScene(Painter& painter, AtlasRegion glyph, AtlasRegion sprite) {
+    painter.pushClip({4.25f, 3.75f, 22.5f, 18.5f});
+    painter.fillRoundedRect({0, 0, 32, 24}, {}, {210, 40, 30, 255});
+    painter.fillRoundedRect({2, 2, 20, 16}, CornerRadii::uniform(4), {30, 180, 90, 255});
+    painter.drawRoundedRect({6, 5, 18, 14}, CornerRadii::uniform(2),
+                            {40, 80, 200, 180}, 1.5f, {255, 220, 0, 255});
+    painter.fillVerticalGradient({8, 8, 22, 12}, {}, {255, 0, 128, 128}, {0, 255, 255, 128});
+    painter.drawShadow({10, 10, 12, 8}, CornerRadii::uniform(2), {1, 1}, 1.5f, {0, 0, 0, 140});
+    painter.drawCapsule({5, 18}, {25, 12}, 2.0f, {255, 255, 255, 200});
+    painter.drawGlyph({12, 6, 10, 10}, glyph, {255, 240, 200, 255}, Bilinear | StemDarkening);
+    painter.drawSprite({16, 12, 12, 10}, sprite);
+    painter.popClip();
+}
+
+void testRectClipFastPathParity() {
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    const auto glyph = masks.allocate(2, 2);
+    const auto sprite = sprites.allocate(2, 2);
+    require(glyph.has_value(), "allocate parity glyph");
+    require(sprite.has_value(), "allocate parity sprite");
+    const std::uint8_t maskBytes[]{64, 192, 128, 255};
+    const std::uint8_t spriteBytes[]{
+        200, 50, 20, 255, 40, 180, 60, 200,
+        30, 90, 210, 160, 255, 255, 255, 255,
+    };
+    require(masks.write(*glyph, maskBytes), "write parity glyph");
+    require(sprites.write(*sprite, spriteBytes), "write parity sprite");
+
+    DrawList fastList;
+    Painter fastPainter(fastList);
+    populateClipParityScene(fastPainter, *glyph, *sprite);
+    require(!fastList.clipHasRoundedAncestor(fastList.prims().front().clip_id),
+            "rect clip takes fast path");
+
+    DrawList slowList;
+    Painter slowPainter(slowList);
+    slowPainter.pushClip({-100, -100, 300, 300}, CornerRadii::uniform(1));
+    populateClipParityScene(slowPainter, *glyph, *sprite);
+    slowPainter.popClip();
+    require(slowList.clipHasRoundedAncestor(slowList.prims().front().clip_id),
+            "outer rounded clip forces per-pixel clipCoverage reference path");
+
+    SoftwareBackend fastBackend, slowBackend;
+    require(fastBackend.resize(32, 24, FramebufferFormat::RGBA8), "fast backend resize");
+    require(slowBackend.resize(32, 24, FramebufferFormat::RGBA8), "slow backend resize");
+    const Rgba8 clear{12, 24, 36, 255};
+    fastBackend.render(fastList, masks, sprites, clear);
+    slowBackend.render(slowList, masks, sprites, clear);
+    require(fastBackend.frameDigest() == slowBackend.frameDigest(),
+            "rect clip fast path digest matches reference bit-for-bit");
+    require(std::ranges::equal(fastBackend.pixels(), slowBackend.pixels()),
+            "rect clip fast path pixels match reference bit-for-bit");
+}
+
+void requireMatchesFreshRender(const SoftwareBackend& inc, const DrawList& list,
+                               const SkylineAtlas& masks, const SkylineAtlas& sprites,
+                               Rgba8 clearColor, const char* msg) {
+    SoftwareBackend fresh;
+    require(fresh.resize(inc.width(), inc.height(), inc.format()), "fresh reference resize");
+    fresh.render(list, masks, sprites, clearColor);
+    require(inc.frameDigest() == fresh.frameDigest(), msg);
+    require(std::ranges::equal(inc.pixels(), fresh.pixels()), msg);
+}
+
+DrawList buildIncrementalScene(AtlasRegion sprite, int hoverTile, bool showOverlay, bool roundedAlt) {
+    DrawList list;
+    Painter painter(list);
+    painter.fillRoundedRect({8, 8, 40, 40}, CornerRadii::uniform(4), {60, 80, 120, 255});
+    painter.drawSprite({136, 12, 32, 32}, sprite);
+    if (hoverTile == 0) painter.fillRoundedRect({12, 12, 24, 24}, {}, {255, 200, 40, 255});
+    if (hoverTile == 1) painter.fillRoundedRect({204, 140, 36, 36}, {}, {255, 200, 40, 255});
+    if (showOverlay) {
+        painter.fillRoundedRect({72, 72, 112, 40}, CornerRadii::uniform(6), {220, 30, 80, 128});
+    }
+    painter.pushClip({10, 136, 44, 44}, CornerRadii::uniform(8));
+    const Rgba8 clipColor = roundedAlt ? Rgba8{20, 220, 160, 255} : Rgba8{120, 60, 220, 255};
+    painter.fillRoundedRect({0, 128, 64, 64}, {}, clipColor);
+    painter.popClip();
+    return list;
+}
+
+void testIncrementalCoreMutations() {
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    const auto sprite = sprites.allocate(1, 1);
+    require(sprite.has_value(), "allocate incremental sprite");
+    const std::uint8_t texelA[]{20, 180, 90, 255};
+    const std::uint8_t texelB[]{240, 40, 180, 255};
+    require(sprites.write(*sprite, texelA), "write initial sprite");
+
+    SoftwareBackend inc;
+    require(inc.resize(256, 192, FramebufferFormat::BGRA8), "incremental framebuffer");
+    const Rgba8 clearA{15, 20, 25, 255};
+
+    auto list = buildIncrementalScene(*sprite, 0, false, false);
+    inc.renderIncremental(list, masks, sprites, clearA);
+    require(inc.damagedRects().size() == 1, "first incremental frame damages full viewport");
+    require(inc.damagedRects()[0].width == 256 && inc.damagedRects()[0].height == 192,
+            "first frame damaged rect covers viewport");
+    requireMatchesFreshRender(inc, list, masks, sprites, clearA, "first frame matches fresh render");
+
+    inc.renderIncremental(list, masks, sprites, clearA);
+    require(inc.damagedRects().empty(), "unchanged frame reports zero damaged rects");
+    requireMatchesFreshRender(inc, list, masks, sprites, clearA, "unchanged frame matches fresh render");
+
+    list = buildIncrementalScene(*sprite, 1, false, false);
+    inc.renderIncremental(list, masks, sprites, clearA);
+    require(inc.damagedRects().size() == 2, "hover move damages old and new tiles");
+    requireMatchesFreshRender(inc, list, masks, sprites, clearA, "hover move matches fresh render");
+
+    list = buildIncrementalScene(*sprite, -1, false, false);
+    inc.renderIncremental(list, masks, sprites, clearA);
+    require(inc.damagedRects().size() == 1, "deletion damages one tile");
+    requireMatchesFreshRender(inc, list, masks, sprites, clearA, "deletion matches fresh render");
+
+    list = buildIncrementalScene(*sprite, -1, true, false);
+    inc.renderIncremental(list, masks, sprites, clearA);
+    require(inc.damagedRects().size() == 1, "adjacent dirty tiles coalesce");
+    require(inc.damagedRects()[0].x == 64 && inc.damagedRects()[0].width == 128,
+            "coalesced translucent damage spans two horizontal tiles");
+    requireMatchesFreshRender(inc, list, masks, sprites, clearA, "translucency matches fresh render");
+
+    list = buildIncrementalScene(*sprite, -1, true, true);
+    inc.renderIncremental(list, masks, sprites, clearA);
+    require(inc.damagedRects().size() == 1, "rounded clip mutation localizes to one tile");
+    requireMatchesFreshRender(inc, list, masks, sprites, clearA, "rounded clip matches fresh render");
+
+    require(sprites.write(*sprite, texelB), "in-place atlas write");
+    inc.renderIncremental(list, masks, sprites, clearA);
+    require(inc.damagedRects().size() == 1, "atlas write localizes damage to sprite tile");
+    require(inc.damagedRects()[0].x == 128 && inc.damagedRects()[0].y == 0,
+            "atlas write damage rect matches sprite tile");
+    requireMatchesFreshRender(inc, list, masks, sprites, clearA, "atlas write matches fresh render");
+
+    const Rgba8 clearB{40, 10, 30, 255};
+    inc.renderIncremental(list, masks, sprites, clearB);
+    require(inc.damagedRects().size() == 1, "clearColor change triggers full redraw");
+    require(inc.damagedRects()[0].width == 256 && inc.damagedRects()[0].height == 192,
+            "clearColor change damages full viewport");
+    requireMatchesFreshRender(inc, list, masks, sprites, clearB, "clearColor change matches fresh render");
+}
+
+void testIncrementalCollapseAndFallback() {
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    SoftwareBackend inc;
+    require(inc.resize(512, 512, FramebufferFormat::RGBA8), "collapse framebuffer");
+    const Rgba8 clear{10, 10, 10, 255};
+
+    DrawList emptyList;
+    inc.renderIncremental(emptyList, masks, sprites, clear);
+
+    DrawList sparse;
+    Painter sp(sparse);
+    int added = 0;
+    for (int ty = 0; ty < 6 && added < 17; ++ty) {
+        for (int tx = ty % 2; tx < 6 && added < 17; tx += 2) {
+            sp.fillRoundedRect({float(tx * 64 + 8), float(ty * 64 + 8), 16, 16}, {}, {200, 100, 50, 255});
+            ++added;
+        }
+    }
+    sp.fillRoundedRect({float(6 * 64 + 8), float(6 * 64 + 8), 16, 16}, {}, {200, 100, 50, 255});
+    inc.renderIncremental(sparse, masks, sprites, clear);
+    require(inc.damagedRects().size() == 1, "more than 16 disjoint dirty rects collapse to bounding rect");
+    require(inc.damagedRects()[0].x == 0.0f, "collapsed bounding rect left");
+    require(inc.damagedRects()[0].y == 0.0f, "collapsed bounding rect top");
+    require(inc.damagedRects()[0].width == 448.0f, "collapsed bounding rect expands right for 18th tile");
+    require(inc.damagedRects()[0].height == 448.0f, "collapsed bounding rect expands bottom for 18th tile");
+    requireMatchesFreshRender(inc, sparse, masks, sprites, clear, "collapsed damage matches fresh render");
+
+    DrawList big;
+    Painter bp(big);
+    bp.fillRoundedRect({0, 0, 512, 320}, {}, {30, 60, 90, 255});
+    inc.renderIncremental(big, masks, sprites, clear);
+    require(inc.damagedRects().size() == 1, ">40% dirty tiles falls back to full redraw");
+    require(inc.damagedRects()[0].width == 512 && inc.damagedRects()[0].height == 512,
+            "full fallback reports full viewport damage");
+    requireMatchesFreshRender(inc, big, masks, sprites, clear, "full fallback matches fresh render");
+}
+
+bool inInnerBorderBox(unsigned x, unsigned y) {
+    return x >= 4 && x < 12 && y >= 4 && y < 12;
+}
+
+void testTransparentInsetBorder() {
+    DrawList list;
+    Painter painter(list);
+    painter.drawRoundedRect({2, 2, 12, 12}, {}, {0, 0, 0, 0}, 2.0f, {0, 0, 0, 0});
+    require(list.prims().empty(), "fully transparent fill and border emits no primitive");
+
+    const Rgba8 red{255, 0, 0, 255};
+    const Rgba8 transparent{};
+    painter.drawRoundedRect({2, 2, 12, 12}, {}, red, 2.0f, {0, 255, 0, 0});
+    require(list.prims().size() == 1, "opaque fill with transparent border emits one primitive");
+    require(list.prims()[0].param_8_8 == 512, "transparent border preserves 2px fixed width");
+    require(list.prims()[0].aux_rgba == 0, "transparent border premultiplies to zero");
+
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    SoftwareBackend backend;
+    require(backend.resize(16, 16, FramebufferFormat::RGBA8), "transparent border framebuffer");
+    backend.render(list, masks, sprites, transparent);
+    for (unsigned y = 2; y < 14; ++y) {
+        for (unsigned x = 2; x < 14; ++x) {
+            const Rgba8 expected = inInnerBorderBox(x, y) ? red : transparent;
+            require(pixel(backend, x, y) == expected, "transparent border carves outer 2px ring");
+        }
+    }
+}
+
+void requireFastMatchesRoundedRef(unsigned width, unsigned height, RectF outerRounded,
+                                  RectF innerClip, RectF rect, const char* msg) {
+    DrawList fastList;
+    Painter fastPainter(fastList);
+    fastPainter.pushClip(innerClip);
+    fastPainter.fillRoundedRect(rect, {}, {220, 60, 40, 255});
+    fastPainter.popClip();
+    require(!fastList.clipHasRoundedAncestor(fastList.prims()[0].clip_id),
+            "fast candidate uses rect clip");
+
+    DrawList slowList;
+    Painter slowPainter(slowList);
+    slowPainter.pushClip(outerRounded, CornerRadii::uniform(1));
+    slowPainter.pushClip(innerClip);
+    slowPainter.fillRoundedRect(rect, {}, {220, 60, 40, 255});
+    slowPainter.popClip();
+    slowPainter.popClip();
+    require(slowList.clipHasRoundedAncestor(slowList.prims()[0].clip_id),
+            "reference uses rounded ancestor clip");
+
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    SoftwareBackend fastBackend, slowBackend;
+    require(fastBackend.resize(width, height, FramebufferFormat::RGBA8), "parity fast resize");
+    require(slowBackend.resize(width, height, FramebufferFormat::RGBA8), "parity slow resize");
+    const Rgba8 clear{10, 20, 30, 255};
+    fastBackend.render(fastList, masks, sprites, clear);
+    slowBackend.render(slowList, masks, sprites, clear);
+    require(fastBackend.frameDigest() == slowBackend.frameDigest(), msg);
+    require(std::ranges::equal(fastBackend.pixels(), slowBackend.pixels()), msg);
+}
+
+void testExtremeCoordInteriorParity() {
+    requireFastMatchesRoundedRef(
+        8, 8, {-100, -100, 300, 300}, {0, 0, 8, 8}, {0, 0, 8, 33554432.0f},
+        "extreme coord fast path matches slow clipped reference");
+    requireFastMatchesRoundedRef(
+        8, 524289, {-100, -100, 300, 524500}, {0, 524288, 8, 1}, {0, 0.96875f, 8, 524288},
+        "subpixel tall rect fast path matches rounded clip reference");
+    requireFastMatchesRoundedRef(
+        8388610, 1, {8388500.0f, -100.0f, 220.0f, 200.0f}, {8388608, 0, 2, 1}, {8388606, 0, 8, 1},
+        "large viewport rect clip matches rounded ancestor reference");
+}
+
+void testAtlasMoveSemantics() {
+    SkylineAtlas src(AtlasFormat::R8, 1);
+    const auto r1 = src.allocate(2, 2);
+    require(r1.has_value(), "allocate initial atlas region before move");
+    const std::uint8_t bytes[]{10, 20, 30, 40};
+    require(src.write(*r1, bytes), "write initial atlas region before move");
+    const auto srcId = src.identity();
+
+    SkylineAtlas moved(std::move(src));
+    require(moved.identity() == srcId, "move ctor transfers atlas identity");
+    require(src.identity() != srcId, "move ctor assigns fresh identity to moved-from source");
+    require(moved.valid(*r1), "move ctor keeps moved region valid on destination");
+    require(!src.valid(*r1), "move ctor invalidates old region on moved-from source");
+    require(src.pageCount() == 0, "moved-from source has zero pages");
+
+    const auto rReused = src.allocate(2, 2);
+    require(rReused.has_value(), "reused moved-from source allocates new region");
+    require(rReused->epoch > r1->epoch, "reused moved-from source preserves epoch monotonicity");
+    require(!src.valid(*r1), "reused moved-from source rejects pre-move region");
+    require(!src.write(*r1, bytes), "reused moved-from source rejects writes to pre-move region");
+    require(src.valid(*rReused), "reused moved-from source accepts new region");
+
+    SkylineAtlas dst(AtlasFormat::R8, 1);
+    require(dst.allocate(2, 2).has_value(), "allocate dst page before overflow");
+    const auto rDst = dst.allocate(2046, 2046);
+    require(rDst.has_value(), "overflow dst to advance epoch");
+    const auto dstId = dst.identity();
+    const auto movedId = moved.identity();
+
+    dst = std::move(moved);
+    require(dst.identity() == movedId, "move assign transfers source identity");
+    require(moved.identity() != movedId, "move assign gives moved-from source fresh identity");
+    require(moved.identity() != dstId, "move assign fresh identity differs from old dst identity");
+    require(dst.valid(*r1), "move assign keeps source region valid on dst");
+    require(!dst.valid(*rDst), "move assign invalidates prior dst region");
+    require(!moved.valid(*r1), "move assign invalidates old region on moved-from source");
+    require(moved.pageCount() == 0, "move-assigned source has zero pages");
+
+    const auto rMovedReused = moved.allocate(2, 2);
+    require(rMovedReused.has_value(), "reused move-assigned source allocates new region");
+    require(rMovedReused->epoch > r1->epoch, "reused move-assigned source keeps epoch monotonic");
+    require(!moved.valid(*r1), "reused move-assigned source rejects pre-move region");
+    require(moved.valid(*rMovedReused), "reused move-assigned source validates new region");
+
+    const auto rDstNext = dst.allocate(2046, 2046);
+    require(rDstNext.has_value(), "dst allocates replacement page after move assign");
+    require(rDstNext->epoch > rDst->epoch, "dst keeps epoch monotonic across move assign");
+    require(!dst.valid(*rDst), "prior dst region remains invalid after replacement");
+    require(!dst.valid(*r1), "moved region becomes invalid after replacement");
+}
+
+void testAtlasCopySemantics() {
+    SkylineAtlas src(AtlasFormat::R8, 1);
+    const auto rSrc = src.allocate(2, 2);
+    require(rSrc.has_value(), "allocate source region for copy test");
+    const std::uint8_t srcBytes[]{11, 22, 33, 44};
+    const std::uint8_t modBytes[]{99, 88, 77, 66};
+    require(src.write(*rSrc, srcBytes), "write source region for copy test");
+
+    SkylineAtlas copied(src);
+    require(copied.identity() != src.identity(), "copy ctor assigns distinct identity");
+    require(copied.valid(*rSrc), "copy ctor preserves region validity");
+    require(copied.write(*rSrc, modBytes), "copy ctor storage is writable");
+    require(src.pagePixels(rSrc->page)[0] == 11, "writing copy does not mutate source pixels");
+
+    SkylineAtlas dst(AtlasFormat::R8, 1);
+    require(dst.allocate(2, 2).has_value(), "allocate copy dst page");
+    const auto rDstOld = dst.allocate(2046, 2046);
+    require(rDstOld.has_value(), "advance copy dst epoch");
+    const auto oldDstId = dst.identity();
+
+    dst = src;
+    require(dst.identity() != src.identity(), "copy assign produces identity distinct from source");
+    require(dst.identity() != oldDstId, "copy assign produces fresh identity distinct from old dst");
+    require(dst.valid(*rSrc), "copy assign preserves source region validity");
+    require(!dst.valid(*rDstOld), "copy assign invalidates prior dst region");
+
+    const auto rDstNext = dst.allocate(2046, 2046);
+    require(rDstNext.has_value(), "copy dst allocates replacement page");
+    require(rDstNext->epoch > rDstOld->epoch, "copy assign preserves destination epoch monotonicity");
+    require(!dst.valid(*rDstOld), "old copy dst region stays invalid after replacement");
+}
+
+void testIncrementalMaskAtlasSwap() {
+    SkylineAtlas masksDim(AtlasFormat::R8);
+    SkylineAtlas masksBright(AtlasFormat::R8);
+    SkylineAtlas sprites(AtlasFormat::RGBA8);
+    const auto gDim = masksDim.allocate(1, 1);
+    const auto gBright = masksBright.allocate(1, 1);
+    require(gDim.has_value(), "allocate dim mask region");
+    require(gBright.has_value(), "allocate bright mask region");
+    const std::uint8_t dimByte[]{64};
+    const std::uint8_t brightByte[]{255};
+    require(masksDim.write(*gDim, dimByte), "write dim mask");
+    require(masksBright.write(*gBright, brightByte), "write bright mask");
+
+    require(masksDim.identity() != masksBright.identity(), "distinct mask atlases have unique identities");
+    require(gDim->rect == gBright->rect, "identical glyph rect across mask atlases");
+    require(gDim->page == gBright->page, "identical glyph page across mask atlases");
+    require(gDim->epoch != gBright->epoch, "distinct mask atlases have unique page epochs");
+    require(masksDim.pageMutationSerial(gDim->page) == masksBright.pageMutationSerial(gBright->page),
+            "identical mutation serial across mask atlases");
+
+    DrawList list;
+    Painter painter(list);
+    painter.fillRoundedRect({8, 8, 32, 32}, {}, {60, 80, 120, 255});
+    painter.drawGlyph({136, 12, 32, 32}, *gDim, {255, 255, 255, 255});
+
+    SoftwareBackend inc;
+    require(inc.resize(256, 128, FramebufferFormat::RGBA8), "mask swap framebuffer");
+    const Rgba8 clear{0, 0, 0, 255};
+    inc.renderIncremental(list, masksDim, sprites, clear);
+    require(pixel(inc, 144, 20) == Rgba8{64, 64, 64, 255}, "frame 1 renders dim glyph mask");
+
+    inc.renderIncremental(list, masksBright, sprites, clear);
+    require(inc.damagedRects().size() == 1, "mask atlas swap invalidates glyph tile");
+    require(inc.damagedRects()[0].x == 128.0f, "mask atlas swap damage localized to glyph tile x");
+    require(inc.damagedRects()[0].y == 0.0f, "mask atlas swap damage localized to glyph tile y");
+    require(pixel(inc, 144, 20) == Rgba8{255, 255, 255, 255}, "frame 2 renders bright glyph after swap");
+    requireMatchesFreshRender(inc, list, masksBright, sprites, clear, "mask swap matches fresh render");
+}
+
+void testIncrementalAtlasIdentitySwap() {
+    SkylineAtlas masks(AtlasFormat::R8);
+    SkylineAtlas spritesRed(AtlasFormat::RGBA8);
+    SkylineAtlas spritesBlue(AtlasFormat::RGBA8);
+    const auto rRed = spritesRed.allocate(1, 1);
+    const auto rBlue = spritesBlue.allocate(1, 1);
+    require(rRed.has_value(), "allocate red atlas region");
+    require(rBlue.has_value(), "allocate blue atlas region");
+    const Rgba8 red{220, 20, 30, 255};
+    const Rgba8 blue{20, 60, 240, 255};
+    const std::uint8_t redBytes[]{red.r, red.g, red.b, red.a};
+    const std::uint8_t blueBytes[]{blue.r, blue.g, blue.b, blue.a};
+    require(spritesRed.write(*rRed, redBytes), "write red atlas");
+    require(spritesBlue.write(*rBlue, blueBytes), "write blue atlas");
+
+    require(spritesRed.identity() != spritesBlue.identity(), "distinct atlases have unique identities");
+    require(rRed->rect == rBlue->rect, "identical region rect across atlases");
+    require(rRed->page == rBlue->page, "identical page index across atlases");
+    require(rRed->epoch != rBlue->epoch, "distinct atlases have unique page epochs");
+    require(spritesRed.pageMutationSerial(rRed->page) == spritesBlue.pageMutationSerial(rBlue->page),
+            "identical mutation serial across atlases");
+
+    const SkylineAtlas copiedBlue = spritesBlue;
+    require(copiedBlue.identity() != spritesBlue.identity(), "copied atlas receives fresh identity");
+
+    DrawList list;
+    Painter painter(list);
+    painter.fillRoundedRect({8, 8, 32, 32}, {}, {60, 80, 120, 255});
+    painter.drawSprite({136, 12, 32, 32}, *rRed);
+
+    SoftwareBackend inc;
+    require(inc.resize(256, 128, FramebufferFormat::RGBA8), "atlas swap framebuffer");
+    const Rgba8 clear{15, 20, 25, 255};
+    inc.renderIncremental(list, masks, spritesRed, clear);
+    require(pixel(inc, 144, 20) == red, "frame 1 renders red sprite");
+
+    inc.renderIncremental(list, masks, spritesBlue, clear);
+    require(inc.damagedRects().size() == 1, "atlas swap invalidates sprite tile");
+    require(inc.damagedRects()[0].x == 128.0f, "atlas swap damage localized to sprite tile x");
+    require(inc.damagedRects()[0].y == 0.0f, "atlas swap damage localized to sprite tile y");
+    require(pixel(inc, 144, 20) == blue, "frame 2 renders blue sprite after atlas swap");
+    requireMatchesFreshRender(inc, list, masks, spritesBlue, clear, "atlas swap matches fresh render");
+}
+
+DrawList buildClipMutationScene(RectF clipBox, CornerRadii radii) {
+    DrawList list;
+    Painter painter(list);
+    painter.pushClip(clipBox, radii);
+    painter.fillRoundedRect({0, 0, 64, 64}, {}, {200, 60, 90, 255});
+    painter.popClip();
+    painter.fillRoundedRect({136, 8, 32, 32}, {}, {40, 140, 200, 255});
+    return list;
+}
+
+DrawList buildNestedClipMutationScene(RectF ancestorBox, CornerRadii ancestorRadii) {
+    DrawList list;
+    Painter painter(list);
+    painter.pushClip(ancestorBox, ancestorRadii);
+    painter.pushClip({12, 12, 40, 40});
+    painter.fillRoundedRect({0, 0, 64, 64}, {}, {200, 60, 90, 255});
+    painter.popClip();
+    painter.popClip();
+    painter.fillRoundedRect({136, 8, 32, 32}, {}, {40, 140, 200, 255});
+    return list;
+}
+
+bool samePrimBytes(const DrawPrim& a, const DrawPrim& b) {
+    return std::memcmp(&a, &b, sizeof(DrawPrim)) == 0;
+}
+
+void testIncrementalClipChainMutation() {
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    SoftwareBackend inc;
+    require(inc.resize(256, 192, FramebufferFormat::RGBA8), "clip mutation framebuffer");
+    const Rgba8 clear{12, 16, 20, 255};
+
+    const auto list1 = buildClipMutationScene({10, 10, 44, 44}, CornerRadii::uniform(4));
+    inc.renderIncremental(list1, masks, sprites, clear);
+    const auto digest1 = inc.frameDigest();
+
+    const auto list2 = buildClipMutationScene({10, 10, 44, 44}, CornerRadii::uniform(18));
+    require(list1.prims().size() == list2.prims().size(), "clip radius mutation keeps prim count");
+    require(samePrimBytes(list1.prims()[0], list2.prims()[0]),
+            "clip radius mutation keeps primitive bytes and clip_id unchanged");
+    inc.renderIncremental(list2, masks, sprites, clear);
+    require(inc.damagedRects().size() == 1, "clip radius mutation marks one tile dirty");
+    require(inc.damagedRects()[0].x == 0.0f, "clip radius mutation localized to tile x=0");
+    require(inc.damagedRects()[0].y == 0.0f, "clip radius mutation localized to tile y=0");
+    require(inc.frameDigest() != digest1, "clip radius mutation updates rendered pixels");
+    requireMatchesFreshRender(inc, list2, masks, sprites, clear, "clip radius mutation matches fresh render");
+
+    const auto digest2 = inc.frameDigest();
+    const auto list3 = buildClipMutationScene({14, 12, 36, 40}, CornerRadii::uniform(18));
+    require(samePrimBytes(list2.prims()[0], list3.prims()[0]),
+            "clip geometry mutation keeps primitive bytes and clip_id unchanged");
+    inc.renderIncremental(list3, masks, sprites, clear);
+    require(inc.damagedRects().size() == 1, "clip geometry mutation marks one tile dirty");
+    require(inc.frameDigest() != digest2, "clip geometry mutation updates rendered pixels");
+    requireMatchesFreshRender(inc, list3, masks, sprites, clear, "clip geometry mutation matches fresh render");
+
+    const auto nested1 = buildNestedClipMutationScene({10, 10, 44, 44}, CornerRadii::uniform(2));
+    inc.renderIncremental(nested1, masks, sprites, clear);
+    const auto digestNested1 = inc.frameDigest();
+
+    const auto nested2 = buildNestedClipMutationScene({10, 10, 44, 44}, CornerRadii::uniform(18));
+    const auto childClipId = nested1.prims()[0].clip_id;
+    require(samePrimBytes(nested1.prims()[0], nested2.prims()[0]),
+            "ancestor clip mutation keeps primitive bytes and clip_id unchanged");
+    require(nested1.clips()[childClipId] == nested2.clips()[childClipId],
+            "ancestor clip mutation keeps child clip rect identical");
+    require(nested1.clipParents()[childClipId] == nested2.clipParents()[childClipId],
+            "ancestor clip mutation keeps child clip parent id identical");
+    inc.renderIncremental(nested2, masks, sprites, clear);
+    require(inc.damagedRects().size() == 1, "ancestor clip mutation marks one tile dirty");
+    require(inc.damagedRects()[0].x == 0.0f, "ancestor clip mutation localized to tile x=0");
+    require(inc.damagedRects()[0].y == 0.0f, "ancestor clip mutation localized to tile y=0");
+    require(inc.frameDigest() != digestNested1, "ancestor clip mutation updates rendered pixels");
+    requireMatchesFreshRender(inc, nested2, masks, sprites, clear,
+                              "ancestor clip mutation matches fresh render");
+}
+
+void testAtlasUniquePageEpochsAcrossAssign() {
+    SkylineAtlas copyA(AtlasFormat::R8, 1);
+    SkylineAtlas copyB(AtlasFormat::R8, 1);
+    const auto oldCopyA = copyA.allocate(2, 2);
+    const auto regionCopyB = copyB.allocate(2, 2);
+    require(oldCopyA.has_value() && regionCopyB.has_value(), "allocate initial regions for copy assign");
+    require(oldCopyA->epoch != regionCopyB->epoch, "fresh atlases allocate distinct page epochs");
+    copyA = copyB;
+    require(!copyA.valid(*oldCopyA) && copyA.valid(*regionCopyB),
+            "copy assign invalidates old A region and preserves B region");
+
+    SkylineAtlas moveA(AtlasFormat::R8, 1);
+    SkylineAtlas moveB(AtlasFormat::R8, 1);
+    const auto oldMoveA = moveA.allocate(2, 2);
+    const auto regionMoveB = moveB.allocate(2, 2);
+    require(oldMoveA.has_value() && regionMoveB.has_value(), "allocate initial regions for move assign");
+    require(oldMoveA->epoch != regionMoveB->epoch, "fresh atlases allocate distinct move epochs");
+    moveA = std::move(moveB);
+    require(!moveA.valid(*oldMoveA) && moveA.valid(*regionMoveB),
+            "move assign invalidates old A region and preserves B region");
+}
+
+void testDamagedRectsOutwardRoundingAbove24Bit() {
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    SoftwareBackend backend;
+    require(backend.resize(16777217, 1, FramebufferFormat::RGBA8), "resize above 2^24 width");
+
+    DrawList empty;
+    backend.renderIncremental(empty, masks, sprites, {10, 20, 30, 255});
+    require(backend.damagedRects().size() == 1, "initial wide frame has one damaged rect");
+    const auto r0 = backend.damagedRects()[0];
+    require(double(r0.x) <= 0.0 && double(r0.x) + double(r0.width) >= 16777217.0,
+            "initial wide frame damage covers full width above 2^24");
+
+    backend.renderIncremental(empty, masks, sprites, {40, 50, 60, 255});
+    require(backend.damagedRects().size() == 1, "clearColor change on wide frame has one damaged rect");
+    const auto r = backend.damagedRects()[0];
+    require(double(r.x) <= 0.0 && double(r.x) + double(r.width) >= 16777217.0,
+            "clearColor damage covers full width above 2^24");
+    require(double(r.y) <= 0.0 && double(r.y) + double(r.height) >= 1.0,
+            "clearColor damage covers full height");
+}
+
+std::uint8_t scalarOverChannel(std::uint8_t src, std::uint8_t dst, std::uint8_t srcA) {
+    if (srcA == 0) return dst;
+    if (srcA == 255) return src;
+    const unsigned scaled = (unsigned(dst) * (255u - srcA) + 127u) / 255u;
+    return static_cast<std::uint8_t>(std::min(255u, unsigned(src) + scaled));
+}
+
+Rgba8 scalarOverPixel(Rgba8 src, Rgba8 dst) {
+    return {scalarOverChannel(src.r, dst.r, src.a),
+            scalarOverChannel(src.g, dst.g, src.a),
+            scalarOverChannel(src.b, dst.b, src.a),
+            scalarOverChannel(src.a, dst.a, src.a)};
+}
+
+DrawPrim makeRawOverlayPrim(float w, float h, Rgba8 premul) {
+    DrawPrim p{};
+    p.kind = std::uint8_t(PrimKind::RoundedRect);
+    p.x0 = -4.0f;
+    p.y0 = -4.0f;
+    p.x1 = w + 4.0f;
+    p.y1 = h + 4.0f;
+    p.fill_rgba = premul.pack();
+    return p;
+}
+
+void verifyExhaustiveSimdFormat(FramebufferFormat fmt) {
+    constexpr unsigned w = 263, h = 1;
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    const auto region = sprites.allocate(w, h);
+    require(region.has_value(), "allocate exhaustive blend sprite");
+    std::vector<std::uint8_t> dstBytes;
+    dstBytes.reserve(std::size_t(w) * 4);
+    for (unsigned x = 0; x < w; ++x) {
+        dstBytes.push_back(static_cast<std::uint8_t>(x & 255u));
+        dstBytes.push_back(static_cast<std::uint8_t>((255u - (x & 255u)) & 255u));
+        dstBytes.push_back(static_cast<std::uint8_t>((x * 7u) & 255u));
+        dstBytes.push_back(255u);
+    }
+    require(sprites.write(*region, dstBytes), "write exhaustive blend sprite");
+
+    SoftwareBackend sw;
+    require(sw.resize(w, h, fmt), "resize exhaustive blend framebuffer");
+    DrawList list;
+    for (unsigned a = 0; a <= 255; ++a) {
+        list.clear();
+        Painter(list).drawSprite({0, 0, float(w), float(h)}, *region, {255, 255, 255, 255}, 0);
+        const Rgba8 src{static_cast<std::uint8_t>(a), static_cast<std::uint8_t>(a / 2),
+                        255u, static_cast<std::uint8_t>(a)};
+        list.append(makeRawOverlayPrim(float(w), float(h), src));
+        sw.render(list, masks, sprites, {});
+        for (unsigned x = 0; x < w; ++x) {
+            const Rgba8 dst{dstBytes[x * 4], dstBytes[x * 4 + 1], dstBytes[x * 4 + 2],
+                            dstBytes[x * 4 + 3]};
+            Rgba8 expected = scalarOverPixel(src, dst);
+            if (fmt == FramebufferFormat::BGRA8) std::swap(expected.r, expected.b);
+            require(pixel(sw, x, 0) == expected, "SIMD span blend mismatch vs scalar");
+        }
+    }
+}
+
+void testExhaustiveSimdBlendIdentity() {
+    verifyExhaustiveSimdFormat(FramebufferFormat::RGBA8);
+    verifyExhaustiveSimdFormat(FramebufferFormat::BGRA8);
+}
+
+struct ComplexSceneAssets {
+    SkylineAtlas masks{AtlasFormat::R8};
+    SkylineAtlas sprites{AtlasFormat::RGBA8};
+    AtlasRegion glyph{};
+    AtlasRegion sprite{};
+
+    ComplexSceneAssets() {
+        glyph = masks.allocate(16, 16).value();
+        sprite = sprites.allocate(16, 16).value();
+        std::vector<std::uint8_t> maskBytes(256);
+        std::vector<std::uint8_t> spriteBytes(1024);
+        for (unsigned y = 0; y < 16; ++y) {
+            for (unsigned x = 0; x < 16; ++x) {
+                const unsigned idx = y * 16 + x;
+                maskBytes[idx] = (x + y) % 3 == 0 ? 0 : static_cast<std::uint8_t>((x * 13 + y * 9) % 256);
+                spriteBytes[idx * 4 + 0] = static_cast<std::uint8_t>(x * 14);
+                spriteBytes[idx * 4 + 1] = static_cast<std::uint8_t>(y * 14);
+                spriteBytes[idx * 4 + 2] = static_cast<std::uint8_t>(220 - x * 6);
+                spriteBytes[idx * 4 + 3] = 210;
+            }
+        }
+        require(masks.write(glyph, maskBytes), "write complex glyph");
+        require(sprites.write(sprite, spriteBytes), "write complex sprite");
+    }
+};
+
+void populateComplexPrimitives(Painter& painter, const ComplexSceneAssets& assets, int variant) {
+    painter.fillRoundedRect({0, 0, 320, 256}, {}, {24, 30, 42, 255});
+    painter.fillRoundedRect({-8, -8, 180, 160}, CornerRadii::uniform(6.5f), {46, 72, 110, 255});
+    painter.drawRoundedRect({60, 40, 220, 180}, {12.25f, 8.5f, 14.75f, 6.25f},
+                            {70, 96, 130, 255}, 3.5f, {240, 190, 60, 255});
+    painter.strokeRoundedRect({12, 12, 296, 232}, CornerRadii::uniform(10.5f), 2.0f,
+                              {200, 220, 255, 220});
+    painter.strokeRoundedRect({70, 50, 180, 140}, {4.5f, 9.25f, 6.75f, 11.5f}, 1.5f,
+                              {255, 120, 80, 255});
+    painter.fillRoundedRect({20, 24, 240, 96}, CornerRadii::uniform(5.25f), {220, 60, 90, 128});
+    painter.drawRoundedRect({40, 90, 240, 120}, CornerRadii::uniform(7.5f),
+                            {40, 180, 140, 160}, 2.5f, {255, 255, 200, 230});
+    painter.fillVerticalGradient({16, 140, 140, 96}, {5.5f, 8.25f, 6.5f, 4.75f},
+                                 {30, 120, 210, 255}, {180, 60, 160, 255});
+    painter.fillVerticalGradient({164, 140, 140, 96}, CornerRadii::uniform(9.25f),
+                                 {250, 200, 40, 190}, {60, 220, 180, 90});
+    painter.drawShadow({110, 80, 100, 72}, CornerRadii::uniform(8.5f), {3, 4}, 4.5f, {0, 0, 0, 150});
+    painter.drawCapsule({18, 220}, {300, 36}, 4.25f, {255, 245, 180, 210});
+    painter.drawGlyph({32, 32, 16, 16}, assets.glyph, {245, 245, 250, 255}, StemDarkening);
+    painter.drawGlyph({56, 32, 16, 16}, assets.glyph, {255, 210, 120, 180}, 0);
+    painter.drawGlyph({84, 32, 24, 24}, assets.glyph, {140, 230, 255, 255}, Bilinear | StemDarkening);
+    painter.drawSprite({120, 28, 16, 16}, assets.sprite, {255, 255, 255, 255}, 0);
+    painter.drawSprite({148, 28, 28, 24}, assets.sprite, {240, 220, 255, 220}, Bilinear);
+    painter.pushClip({20, 16, 280, 224});
+    painter.fillRoundedRect({float(180 + variant * 12), 18, 96, 80}, CornerRadii::uniform(4),
+                            {220, 120, 40, 255});
+    painter.popClip();
+    painter.pushClip({200, 150, 100, 90}, CornerRadii::uniform(18));
+    painter.fillRoundedRect({190, 140, 120, 110}, {}, {90, 210, 110, 200});
+    painter.popClip();
+}
+
+void verifyComplexFormatParity(const ComplexSceneAssets& assets, FramebufferFormat fmt) {
+    constexpr unsigned w = 320, h = 256;
+    const Rgba8 clear{11, 17, 29, 255};
+    DrawList fastList, slowList, altList;
+    {
+        Painter fp(fastList);
+        populateComplexPrimitives(fp, assets, 0);
+    }
+    {
+        Painter sp(slowList);
+        sp.pushClip({-1000, -1000, 3000, 3000}, CornerRadii::uniform(1));
+        populateComplexPrimitives(sp, assets, 0);
+        sp.popClip();
+    }
+    {
+        Painter ap(altList);
+        populateComplexPrimitives(ap, assets, 1);
+    }
+
+    SoftwareBackend refSw, fastSw, incSw;
+    require(refSw.resize(w, h, fmt) && fastSw.resize(w, h, fmt) && incSw.resize(w, h, fmt),
+            "resize complex parity backends");
+    refSw.render(slowList, assets.masks, assets.sprites, clear);
+    fastSw.render(fastList, assets.masks, assets.sprites, clear);
+    require(fastSw.frameDigest() == refSw.frameDigest(), "optimized digest matches scalar reference");
+    require(std::ranges::equal(fastSw.pixels(), refSw.pixels()),
+            "optimized pixels match scalar reference");
+
+    for (std::size_t workers : {std::size_t(1), std::size_t(2), std::size_t(4)}) {
+        nuski::ThreadPool pool(workers);
+        SoftwareBackend mtSw;
+        require(mtSw.resize(w, h, fmt), "resize MT backend");
+        mtSw.setThreadPool(&pool);
+        mtSw.render(fastList, assets.masks, assets.sprites, clear);
+        require(mtSw.frameDigest() == refSw.frameDigest(), "MT render digest matches reference");
+        require(std::ranges::equal(mtSw.pixels(), refSw.pixels()), "MT render pixels match reference");
+        mtSw.renderIncremental(fastList, assets.masks, assets.sprites, clear);
+        mtSw.renderIncremental(altList, assets.masks, assets.sprites, clear);
+        requireMatchesFreshRender(mtSw, altList, assets.masks, assets.sprites, clear,
+                                  "MT incremental matches fresh render");
+    }
+
+    incSw.renderIncremental(fastList, assets.masks, assets.sprites, clear);
+    require(incSw.frameDigest() == refSw.frameDigest(), "1T incremental frame 0 matches reference");
+    incSw.renderIncremental(altList, assets.masks, assets.sprites, clear);
+    requireMatchesFreshRender(incSw, altList, assets.masks, assets.sprites, clear,
+                              "1T incremental frame 1 matches fresh render");
+}
+
+void testThreadPoolQueueOverflowFallback(const ComplexSceneAssets& assets) {
+    constexpr unsigned w = 512, h = 512;
+    const Rgba8 clear{15, 22, 33, 255};
+    DrawList list;
+    {
+        Painter p(list);
+        populateComplexPrimitives(p, assets, 0);
+        p.fillRoundedRect({0, 260, 512, 240}, CornerRadii::uniform(12), {40, 90, 140, 255});
+    }
+    SoftwareBackend serialSw, tinyPoolSw;
+    require(serialSw.resize(w, h, FramebufferFormat::BGRA8), "resize serial overflow backend");
+    require(tinyPoolSw.resize(w, h, FramebufferFormat::BGRA8), "resize tiny pool backend");
+    serialSw.render(list, assets.masks, assets.sprites, clear);
+
+    nuski::ThreadPool tinyPool(1, 1);
+    tinyPoolSw.setThreadPool(&tinyPool);
+    tinyPoolSw.render(list, assets.masks, assets.sprites, clear);
+    require(tinyPoolSw.frameDigest() == serialSw.frameDigest(),
+            "queue-full fallback digest matches serial");
+    require(std::ranges::equal(tinyPoolSw.pixels(), serialSw.pixels()),
+            "queue-full fallback pixels match serial");
+}
+
+void testDrawRangeParity(const ComplexSceneAssets& assets) {
+    constexpr unsigned w = 320, h = 256;
+    const Rgba8 clear{14, 19, 28, 255};
+    DrawList list, empty;
+    {
+        Painter p(list);
+        populateComplexPrimitives(p, assets, 0);
+    }
+    SoftwareBackend fullSw, rangeSw;
+    require(fullSw.resize(w, h, FramebufferFormat::RGBA8), "resize full drawRange backend");
+    require(rangeSw.resize(w, h, FramebufferFormat::RGBA8), "resize split drawRange backend");
+    fullSw.render(list, assets.masks, assets.sprites, clear);
+
+    rangeSw.renderIncremental(empty, assets.masks, assets.sprites, clear);
+    rangeSw.renderIncremental(empty, assets.masks, assets.sprites, clear);
+    require(rangeSw.damagedRects().empty(), "clean frame has empty damagedRects before drawRange");
+    const std::size_t mid = list.prims().size() / 2;
+    rangeSw.drawRange(list, 0, mid, assets.masks, assets.sprites);
+    rangeSw.drawRange(list, mid, list.prims().size() + 10, assets.masks, assets.sprites);
+    require(rangeSw.damagedRects().empty(), "drawRange does not mutate damagedRects");
+    require(rangeSw.frameDigest() == fullSw.frameDigest(), "drawRange split digest matches full render");
+    require(std::ranges::equal(rangeSw.pixels(), fullSw.pixels()),
+            "drawRange split pixels match full render");
+
+    SoftwareBackend clearSw;
+    require(clearSw.resize(w, h, FramebufferFormat::RGBA8), "resize clear drawRange backend");
+    clearSw.render(empty, assets.masks, assets.sprites, clear);
+
+    rangeSw.renderIncremental(empty, assets.masks, assets.sprites, clear);
+    rangeSw.renderIncremental(empty, assets.masks, assets.sprites, clear);
+    require(rangeSw.damagedRects().empty(), "clean frame has empty damagedRects before overlay drawRange");
+
+    DrawList overlay;
+    Painter(overlay).fillRoundedRect({24, 24, 96, 64}, {}, {240, 80, 40, 255});
+    rangeSw.drawRange(overlay, 0, 0, assets.masks, assets.sprites);
+    rangeSw.renderIncremental(empty, assets.masks, assets.sprites, clear);
+    require(rangeSw.damagedRects().empty(), "empty drawRange preserves incremental cache");
+    rangeSw.drawRange(overlay, overlay.prims().size(), overlay.prims().size() + 4,
+                      assets.masks, assets.sprites);
+    rangeSw.renderIncremental(empty, assets.masks, assets.sprites, clear);
+    require(rangeSw.damagedRects().empty(), "out-of-range drawRange preserves incremental cache");
+
+    rangeSw.drawRange(overlay, 0, overlay.prims().size(), assets.masks, assets.sprites);
+    require(rangeSw.damagedRects().empty(), "drawRange overlay does not mutate damagedRects");
+    require(rangeSw.frameDigest() != clearSw.frameDigest(), "drawRange overlay visibly mutates framebuffer");
+
+    rangeSw.renderIncremental(empty, assets.masks, assets.sprites, clear);
+    require(rangeSw.damagedRects().size() == 1, "post-drawRange renderIncremental emits full-frame damage");
+    require(rangeSw.damagedRects()[0].x == 0.0f, "post-drawRange full-frame damage x");
+    require(rangeSw.damagedRects()[0].y == 0.0f, "post-drawRange full-frame damage y");
+    require(rangeSw.damagedRects()[0].width == float(w), "post-drawRange full-frame damage width");
+    require(rangeSw.damagedRects()[0].height == float(h), "post-drawRange full-frame damage height");
+    require(rangeSw.frameDigest() == clearSw.frameDigest(),
+            "post-drawRange renderIncremental clears overlay digest");
+    require(std::ranges::equal(rangeSw.pixels(), clearSw.pixels()),
+            "post-drawRange renderIncremental clears overlay pixels");
+}
+
+void testReentrantSingleWorkerThreadPool(const ComplexSceneAssets& assets) {
+    constexpr unsigned w = 512, h = 512;
+    const Rgba8 clear{15, 22, 33, 255};
+    DrawList list;
+    {
+        Painter p(list);
+        populateComplexPrimitives(p, assets, 0);
+        p.fillRoundedRect({0, 260, 512, 240}, CornerRadii::uniform(12), {40, 90, 140, 255});
+    }
+    SoftwareBackend serialSw;
+    require(serialSw.resize(w, h, FramebufferFormat::BGRA8), "resize serial reentrant backend");
+    serialSw.render(list, assets.masks, assets.sprites, clear);
+
+    struct RenderSnapshot {
+        std::uint64_t digest{};
+        std::vector<std::uint8_t> pixels;
+    };
+    nuski::ThreadPool singleWorker(1);
+    auto fut = singleWorker.submit([&]() -> RenderSnapshot {
+        SoftwareBackend reentrantSw;
+        require(reentrantSw.resize(w, h, FramebufferFormat::BGRA8), "resize reentrant backend");
+        reentrantSw.setThreadPool(&singleWorker);
+        reentrantSw.render(list, assets.masks, assets.sprites, clear);
+        return {reentrantSw.frameDigest(),
+                std::vector<std::uint8_t>(reentrantSw.pixels().begin(), reentrantSw.pixels().end())};
+    });
+    require(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+            "reentrant 1-worker ThreadPool render must not deadlock");
+    const RenderSnapshot snapshot = fut.get();
+    require(snapshot.digest == serialSw.frameDigest(), "reentrant render digest matches serial");
+    require(std::ranges::equal(snapshot.pixels, serialSw.pixels()),
+            "reentrant render pixels match serial");
+}
+
+void testParallelIncrementalDirtyTiles(const ComplexSceneAssets& assets) {
+    constexpr unsigned w = 512, h = 512;
+    const Rgba8 clear{12, 18, 28, 255};
+    DrawList frame0, frame1;
+    {
+        Painter p(frame0);
+        p.fillRoundedRect({0, 0, 512, 512}, {}, {20, 28, 40, 255});
+        populateComplexPrimitives(p, assets, 0);
+    }
+    {
+        Painter p(frame1);
+        p.fillRoundedRect({0, 0, 512, 512}, {}, {20, 28, 40, 255});
+        populateComplexPrimitives(p, assets, 0);
+        // Dirty exactly 18 tiles (3x6 = 18): >= 16 parallel threshold and <= 25 full-redraw cutoff.
+        for (unsigned ty = 0; ty < 6; ++ty) {
+            for (unsigned tx = 0; tx < 3; ++tx) {
+                const Rgba8 fill = ((tx + ty) % 2 == 0)
+                                       ? Rgba8{210, 90, 50, 255}
+                                       : Rgba8{50, 180, 220, 180};
+                p.fillRoundedRect({float(tx * 64 + 8), float(ty * 64 + 8), 48.0f, 48.0f},
+                                  CornerRadii::uniform(6.0f), fill);
+            }
+        }
+    }
+
+    nuski::ThreadPool pool(4);
+    SoftwareBackend sw;
+    require(sw.resize(w, h, FramebufferFormat::BGRA8), "resize parallel incremental backend");
+    sw.setThreadPool(&pool);
+    sw.renderIncremental(frame0, assets.masks, assets.sprites, clear);
+    sw.renderIncremental(frame1, assets.masks, assets.sprites, clear);
+
+    require(sw.damagedRects().size() == 1, "18-tile incremental coalesces to localized damage rect");
+    const RectF dmg = sw.damagedRects()[0];
+    require(dmg.x == 0.0f, "18-tile incremental damage x");
+    require(dmg.y == 0.0f, "18-tile incremental damage y");
+    require(dmg.width == 192.0f, "18-tile incremental damage width is localized");
+    require(dmg.height == 384.0f, "18-tile incremental damage height is localized");
+    requireMatchesFreshRender(sw, frame1, assets.masks, assets.sprites, clear,
+                              "parallel incremental 18-tile render matches fresh render");
+}
+
+void testDifferentialParityAndThreadPool() {
+    ComplexSceneAssets assets;
+    verifyComplexFormatParity(assets, FramebufferFormat::RGBA8);
+    verifyComplexFormatParity(assets, FramebufferFormat::BGRA8);
+    testThreadPoolQueueOverflowFallback(assets);
+    testReentrantSingleWorkerThreadPool(assets);
+    testParallelIncrementalDirtyTiles(assets);
+    testDrawRangeParity(assets);
+}
+
+void testResizeUnchangedPreservesCache() {
+    SkylineAtlas masks(AtlasFormat::R8), sprites(AtlasFormat::RGBA8);
+    SoftwareBackend sw;
+    require(sw.resize(256, 192, FramebufferFormat::BGRA8), "initial resize");
+    const Rgba8 clear{10, 20, 30, 255};
+
+    DrawList frame1, frame2;
+    Painter(frame1).fillRoundedRect({8, 8, 40, 40}, {}, {200, 80, 60, 255});
+    Painter(frame2).fillRoundedRect({8, 8, 40, 40}, {}, {200, 80, 60, 255});
+    Painter(frame2).fillRoundedRect({136, 72, 32, 32}, {}, {60, 200, 120, 255});
+
+    sw.renderIncremental(frame1, masks, sprites, clear);
+    require(sw.resize(256, 192, FramebufferFormat::BGRA8), "unchanged resize returns true");
+    sw.renderIncremental(frame1, masks, sprites, clear);
+    require(sw.damagedRects().empty(), "unchanged resize preserves incremental damage cache");
+
+    require(sw.resize(256, 192, FramebufferFormat::BGRA8), "second unchanged resize returns true");
+    sw.renderIncremental(frame2, masks, sprites, clear);
+    require(sw.damagedRects().size() == 1, "unchanged resize preserves partial tile damage");
+    require(sw.damagedRects()[0].width == 64.0f && sw.damagedRects()[0].height == 64.0f,
+            "partial damage stays localized to single tile after unchanged resize");
+    requireMatchesFreshRender(sw, frame2, masks, sprites, clear,
+                              "partial render after unchanged resize matches fresh");
+
+    require(sw.resize(256, 192, FramebufferFormat::RGBA8), "format change invalidates cache");
+    sw.renderIncremental(frame2, masks, sprites, clear);
+    require(sw.damagedRects().size() == 1 && sw.damagedRects()[0].width == 256.0f &&
+                sw.damagedRects()[0].height == 192.0f,
+            "format change triggers full frame damage");
+    requireMatchesFreshRender(sw, frame2, masks, sprites, clear,
+                              "render after format change matches fresh");
+}
+
 } // namespace
 
 int main() {
@@ -409,4 +1466,23 @@ int main() {
     testSdf();
     testRoundedStroke();
     testSoftwareBackend();
+    testClipInterningAndAncestry();
+    testPainterRoundedAndGradient();
+    testAtlasReadPinAndSerial();
+    testAtlasLruEviction();
+    testRectClipFastPathParity();
+    testIncrementalCoreMutations();
+    testIncrementalCollapseAndFallback();
+    testTransparentInsetBorder();
+    testExtremeCoordInteriorParity();
+    testAtlasMoveSemantics();
+    testAtlasCopySemantics();
+    testIncrementalAtlasIdentitySwap();
+    testIncrementalMaskAtlasSwap();
+    testIncrementalClipChainMutation();
+    testAtlasUniquePageEpochsAcrossAssign();
+    testDamagedRectsOutwardRoundingAbove24Bit();
+    testExhaustiveSimdBlendIdentity();
+    testDifferentialParityAndThreadPool();
+    testResizeUnchangedPreservesCache();
 }

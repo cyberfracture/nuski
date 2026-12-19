@@ -1,6 +1,39 @@
-#include <nuski/ui/ui_context.h>
+#include <nuski/ui/desktop_controls.h>
+#include <nuski/ui/rich_controls.h>
+#include <nuski/ui/text_controls.h>
+#include <nuski/ui/virtual_list.h>
+
+#include <atomic>
 
 namespace nuski::ui {
+namespace {
+NodeId allocateId(std::atomic<NodeId>& next, NodeId limit) {
+    auto id = next.load(std::memory_order_relaxed);
+    do {
+        if (id >= limit) throw std::overflow_error("Semantic IDs exhausted");
+    } while (!next.compare_exchange_weak(id, id + 1, std::memory_order_relaxed));
+    return id;
+}
+
+std::atomic<NodeId> nextNode{1}, nextOwner{1};
+
+struct ScopedDirection {
+    UiContext* context;
+    LayoutDirection previous;
+    ScopedDirection(UiContext* c, LayoutDirection direction)
+        : context(c), previous(c ? std::exchange(c->baseDirection, direction) : direction) {}
+    ~ScopedDirection() {
+        if (context) context->baseDirection = previous;
+    }
+};
+
+float clampSize(float value, float low, float high) {
+    float lo = low > 0.f ? low : 0.f;
+    float hi = high >= lo ? high : lo;
+    return std::min(hi, std::max(lo, value));
+}
+} // namespace
+
 bool contains(RectF b, float x, float y) {
     return x >= b.x && y >= b.y && x < b.right() && y < b.bottom();
 }
@@ -16,23 +49,84 @@ std::uint32_t semanticHash(std::string_view id) {
     return id.empty() ? 0 : h;
 }
 
-Widget::Widget(SemanticRole role, std::string name) : accessibleName(std::move(name)), role(role) {
+Widget::Widget(SemanticRole role, std::string name)
+    : accessibleName(std::move(name)), role(role), nodeId_(allocateId(nextNode, kVirtualNodeBit)) {
 }
 Widget::~Widget() {
     detachLifetime();
 }
 
-void Widget::bind(WeakRef<UiContext> context) {
-    context_ = context;
+std::uint32_t Widget::virtualOwnerSlot() const {
+    if (!ownerSlot_) ownerSlot_ = static_cast<std::uint32_t>(allocateId(nextOwner, 1ull << 31));
+    return ownerSlot_;
+}
+
+LayoutDirection Widget::resolvedDirection() const noexcept {
+    for (auto* w = this; w; w = w->parent_)
+        if (w->layoutDirection != LayoutDirection::Inherit) return w->layoutDirection;
+    auto* c = contextPtr();
+    return c && c->baseDirection == LayoutDirection::Rtl ? LayoutDirection::Rtl : LayoutDirection::Ltr;
+}
+
+std::uint32_t Widget::semanticActions() const {
+    auto mask = states.focusable ? actionBit(SemanticAction::Focus) : 0u;
+    if (dynamic_cast<const Button*>(this)) mask |= actionBit(SemanticAction::Click);
+    if (dynamic_cast<const RadioButton*>(this)) mask |= actionBit(SemanticAction::Select);
+    else if (dynamic_cast<const ToggleSwitch*>(this)) mask |= actionBit(SemanticAction::Toggle);
+    if (dynamic_cast<const Slider*>(this) || dynamic_cast<const SpinBox*>(this))
+        mask |= actionBit(SemanticAction::Increment) | actionBit(SemanticAction::Decrement) |
+                actionBit(SemanticAction::SetValue);
+    if (auto* edit = dynamic_cast<const LineEdit*>(this)) {
+        mask |= actionBit(SemanticAction::SetTextSelection);
+        if (!edit->readOnly) mask |= actionBit(SemanticAction::SetValue);
+    }
+    return mask;
+}
+
+std::optional<A11yRangeValue> Widget::semanticRange() const {
+    if (auto* s = dynamic_cast<const Slider*>(this)) {
+        double step = s->step > 0 ? s->step : (s->max - s->min) * 0.05;
+        return A11yRangeValue{s->value(), s->min, s->max, step};
+    }
+    if (auto* s = dynamic_cast<const SpinBox*>(this))
+        return A11yRangeValue{s->value(), s->min, s->max, s->step};
+    if (auto* p = dynamic_cast<const ProgressBar*>(this); p && !p->indeterminate())
+        return A11yRangeValue{p->progress(), 0, 1, 0};
+    return std::nullopt;
+}
+
+std::optional<A11yTextInfo> Widget::semanticTextInfo() const {
+    auto* edit = dynamic_cast<const LineEdit*>(this);
+    if (!edit) return std::nullopt;
+    return A11yTextInfo{edit->cursor(), edit->anchor(), value.size(), edit->passwordMode,
+                        edit->readOnly, role == SemanticRole::TextArea};
+}
+
+bool Widget::isPasswordProtected() const {
+    auto* edit = dynamic_cast<const LineEdit*>(this);
+    return edit && edit->passwordMode;
+}
+
+WeakRef<UiContext> Widget::context() const {
+    auto* c = contextPtr();
+    return c ? WeakRef<UiContext>(*c) : WeakRef<UiContext>{};
+}
+
+void Widget::bind(std::shared_ptr<UiContext*> contextCell) {
+    if (contextCell_ == contextCell) return;
+    contextCell_ = std::move(contextCell);
+    measureEpoch_ = 0;
+    ++structureVersion_;
     for (auto& child : children_)
-        child->bind(context);
+        child->bind(contextCell_);
 }
 
 Widget& Widget::add(std::unique_ptr<Widget> child) {
     if (!child) throw std::invalid_argument("null widget");
     child->parent_ = this;
-    child->bind(context_);
+    child->bind(contextCell_);
     children_.push_back(std::move(child));
+    ++structureVersion_;
     return *children_.back();
 }
 
@@ -41,6 +135,7 @@ std::unique_ptr<Widget> Widget::take(Widget& child) {
     if (it == children_.end()) return {};
     auto result = std::move(*it);
     children_.erase(it);
+    ++structureVersion_;
     result->parent_ = nullptr;
     result->bind({});
     return result;
@@ -66,21 +161,22 @@ bool Widget::interactive() const {
 }
 
 float Widget::textWidth(std::string_view text, float size) const {
-    float width = text.size() * size * 0.6f;
-    context_.invoke([&](UiContext& c) { width = c.width(text, size); });
-    return width;
+    if (auto* c = contextPtr()) return c->width(text, size);
+    return text.size() * size * 0.6f;
 }
 
 SizeF Widget::sized(SizeF s) const {
     if (preferred.width > 0) s.width = preferred.width;
     if (preferred.height > 0) s.height = preferred.height;
-    return s;
+    return {clampSize(s.width, minSize.width, maxSize.width),
+            clampSize(s.height, minSize.height, maxSize.height)};
 }
 
 SizeF Widget::measureCached(float w, float h) {
-    std::uint64_t epoch = 0;
-    context_.invoke([&](UiContext& c) { epoch = c.layoutEpoch(); });
+    auto* c = contextPtr();
+    std::uint64_t epoch = c ? c->layoutEpoch() : 0;
     if (epoch && epoch == measureEpoch_ && measureW_ == w && measureH_ == h) return measureResult_;
+    ScopedDirection direction(c, resolvedDirection());
     measureResult_ = measure(w, h);
     measureEpoch_ = epoch;
     measureW_ = w;
@@ -126,14 +222,46 @@ Color Widget::focusRingColor(const UiContext& c) const {
     return c.theme.focusRing;
 }
 
+std::uint32_t Widget::SemanticId::drawTag() const {
+    auto* ctx = owner_ ? owner_->contextPtr() : nullptr;
+    if (ctx) {
+        auto it = ctx->frameKeys_.find(owner_->nodeId());
+        if (it != ctx->frameKeys_.end() && ctx->frameSemanticId(it->second)->semanticId == *this)
+            return it->second;
+    }
+    return ui::semanticHash(*this);
+}
+
+std::uint32_t Widget::semanticHash(std::string_view id) const {
+    auto* list = dynamic_cast<const VirtualList*>(this);
+    auto* c = contextPtr();
+    if (!list || !c || c->nextVirtualRow_ >= list->items().size()) return ui::semanticHash(id);
+    // VirtualList::drawItem calls this once per visible row, in model order.
+    const auto row = c->nextVirtualRow_;
+    const auto& key = list->items()[row].key;
+    if (id.size() != semanticId.size() + 1 + key.size() || !id.ends_with(key))
+        return ui::semanticHash(id);
+    ++c->nextVirtualRow_;
+    if (row > UINT32_MAX) throw std::overflow_error("Virtual row ID exhausted");
+    return c->registerFrameId(makeVirtualNodeId(virtualOwnerSlot(), row), id);
+}
+
 void Widget::paintTree(Painter& p, UiContext& c) {
     if (!visible || clippedBounds.empty()) return;
     p.pushClip(c.physical(clippedBounds));
-    p.setSemanticId(semanticHash(semanticId));
+    ScopedDirection direction(&c, resolvedDirection());
+    const auto sid = c.registerFrameId(nodeId(), semanticId);
+    p.setSemanticId(sid);
     textTruncated = false;
-    paint(p, c);
+    if (auto* list = dynamic_cast<const VirtualList*>(this)) {
+        const auto previous = std::exchange(c.nextVirtualRow_, list->visibleRange().first);
+        paint(p, c);
+        c.nextVirtualRow_ = previous;
+    } else {
+        paint(p, c);
+    }
     paintChildren(p, c);
-    p.setSemanticId(semanticHash(semanticId));
+    p.setSemanticId(sid);
     paintForeground(p, c);
     if (states.focused) c.outline(p, inset(bounds, 1, 1), focusRingColor(c), 5, 2);
     p.popClip();

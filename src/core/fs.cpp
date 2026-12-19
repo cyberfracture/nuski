@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <random>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -27,9 +28,71 @@ namespace {
 using Path = std::filesystem::path;
 constexpr std::string_view hex = "0123456789abcdef";
 
+bool failFs(std::string* error, std::string_view message) {
+    if (error) *error = std::string(message);
+    return false;
+}
+
 #ifdef _WIN32
 std::error_code lastError() {
     return {static_cast<int>(GetLastError()), std::system_category()};
+}
+
+bool isAccessDenied(const std::error_code& ec) noexcept {
+    return ec.category() == std::system_category() && ec.value() == ERROR_ACCESS_DENIED;
+}
+
+std::error_code validateDirectory(const Path& directory) {
+    std::error_code ec;
+    const auto info = std::filesystem::status(directory, ec);
+    if (ec) {
+        return ec;
+    }
+    if (!std::filesystem::exists(info)) {
+        return std::make_error_code(std::errc::no_such_file_or_directory);
+    }
+    if (!std::filesystem::is_directory(info)) {
+        return std::make_error_code(std::errc::not_a_directory);
+    }
+    return {};
+}
+
+std::error_code syncFileHandle(HANDLE handle) {
+    if (!handle || handle == INVALID_HANDLE_VALUE) {
+        return std::make_error_code(std::errc::bad_file_descriptor);
+    }
+    if (!FlushFileBuffers(handle)) {
+        return lastError();
+    }
+    return {};
+}
+
+// On Windows/NTFS, unelevated processes cannot open a directory handle with
+// GENERIC_WRITE or call FlushFileBuffers on it (NTFS returns ERROR_ACCESS_DENIED).
+// AtomicFile::commit relies on MOVEFILE_WRITE_THROUGH when syncParentDir is true
+// so NTFS commits the rename metadata durably. Standalone fsyncDir verifies the
+// target exists and is a directory, attempts a FILE_FLAG_BACKUP_SEMANTICS flush
+// when permitted, and only ignores ERROR_ACCESS_DENIED on the verified directory.
+std::error_code syncDirectoryHandle(const Path& directory) {
+    if (auto invalid = validateDirectory(directory)) {
+        return invalid;
+    }
+    const HANDLE handle = CreateFileW(
+        directory.c_str(), GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const auto err = lastError();
+        return isAccessDenied(err) ? std::error_code{} : err;
+    }
+    auto status = syncFileHandle(handle);
+    if (isAccessDenied(status)) {
+        status.clear();
+    }
+    if (!CloseHandle(handle) && !status) {
+        status = lastError();
+    }
+    return status;
 }
 
 class TemporaryFile {
@@ -47,19 +110,34 @@ public:
         path.clear();
     }
 
-    ~TemporaryFile() {
-        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-        if (!path.empty()) DeleteFileW(path.c_str());
+    TemporaryFile(const TemporaryFile&) = delete;
+    TemporaryFile& operator=(const TemporaryFile&) = delete;
+
+    ~TemporaryFile() { discard(); }
+
+    void discard() noexcept {
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+        if (!path.empty()) {
+            DeleteFileW(path.c_str());
+            path.clear();
+        }
     }
 
-    std::error_code finish(const Path& destination) {
-        if (!FlushFileBuffers(handle)) return lastError();
+    std::error_code finish(const Path& destination, bool syncParentDir) {
+        if (auto status = syncFileHandle(handle)) return status;
         const auto file = handle;
         handle = INVALID_HANDLE_VALUE;
         if (!CloseHandle(file)) return lastError();
-        if (!MoveFileExW(path.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING |
-                                                           MOVEFILE_WRITE_THROUGH))
+        // On Windows/NTFS, MOVEFILE_WRITE_THROUGH flushes the rename metadata
+        // durably without requiring an elevated GENERIC_WRITE directory handle.
+        const DWORD flags = MOVEFILE_REPLACE_EXISTING |
+                            (syncParentDir ? MOVEFILE_WRITE_THROUGH : DWORD{0});
+        if (!MoveFileExW(path.c_str(), destination.c_str(), flags)) {
             return lastError();
+        }
         path.clear();
         return {};
     }
@@ -90,7 +168,60 @@ Path environmentPath(const wchar_t* name) {
     return value;
 }
 #else
+Path parentDirectory(const Path& destination) {
+    auto parent = destination.parent_path();
+    return parent.empty() ? Path(".") : parent;
+}
+
 std::error_code lastError() { return {errno, std::generic_category()}; }
+
+std::error_code fsyncRetry(int fd) {
+    int result = 0;
+    do { result = ::fsync(fd); } while (result < 0 && errno == EINTR);
+    return result == 0 ? std::error_code{} : lastError();
+}
+
+#ifdef __APPLE__
+bool isFullFsyncUnsupported(int code) noexcept {
+    return code == ENOTSUP || code == EINVAL || code == ENOTTY;
+}
+
+std::error_code syncFileHandle(int fd) {
+    if (fd < 0) {
+        return std::make_error_code(std::errc::bad_file_descriptor);
+    }
+    int result = 0;
+    do { result = ::fcntl(fd, F_FULLFSYNC); } while (result < 0 && errno == EINTR);
+    if (result == 0) {
+        return {};
+    }
+    if (isFullFsyncUnsupported(errno)) {
+        return fsyncRetry(fd);
+    }
+    return lastError();
+}
+#else
+std::error_code syncFileHandle(int fd) {
+    if (fd < 0) {
+        return std::make_error_code(std::errc::bad_file_descriptor);
+    }
+    return fsyncRetry(fd);
+}
+#endif
+
+std::error_code syncDirectoryHandle(const Path& directory) {
+    int fd = -1;
+    do { fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); }
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return lastError();
+    }
+    auto status = syncFileHandle(fd);
+    if (::close(fd) != 0 && !status) {
+        status = lastError();
+    }
+    return status;
+}
 
 class TemporaryFile {
 public:
@@ -107,20 +238,32 @@ public:
         path.clear();
     }
 
-    ~TemporaryFile() {
-        if (fd >= 0) ::close(fd);
-        if (!path.empty()) ::unlink(path.c_str());
+    TemporaryFile(const TemporaryFile&) = delete;
+    TemporaryFile& operator=(const TemporaryFile&) = delete;
+
+    ~TemporaryFile() { discard(); }
+
+    void discard() noexcept {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        if (!path.empty()) {
+            ::unlink(path.c_str());
+            path.clear();
+        }
     }
 
-    std::error_code finish(const Path& destination) {
-        int result;
-        do { result = ::fsync(fd); } while (result < 0 && errno == EINTR);
-        if (result < 0) return lastError();
+    std::error_code finish(const Path& destination, bool syncParentDir) {
+        if (auto status = syncFileHandle(fd)) return status;
         const int file = fd;
         fd = -1;
         if (::close(file) != 0) return lastError();
         if (::rename(path.c_str(), destination.c_str()) != 0) return lastError();
         path.clear();
+        if (syncParentDir) {
+            return syncDirectoryHandle(parentDirectory(destination));
+        }
         return {};
     }
 
@@ -298,22 +441,81 @@ void finishDigest(Digest& digest, std::string_view tail, std::uint64_t bitLength
 
 } // namespace
 
-bool AtomicFile::write(const Path& path, std::string_view bytes, std::string* error) {
+bool syncFileDurable(NativeFileHandle handle, std::string* error) {
     if (error) error->clear();
-    if (!validPath(path)) {
-        if (error) *error = "Invalid file path";
-        return false;
+    if (const auto status = syncFileHandle(handle)) return failFs(error, status.message());
+    return true;
+}
+
+bool fsyncDir(const Path& directory, std::string* error) {
+    if (error) error->clear();
+    if (!validPath(directory)) return failFs(error, "Invalid directory path");
+    if (const auto status = syncDirectoryHandle(directory)) return failFs(error, status.message());
+    return true;
+}
+
+struct AtomicFile::Impl {
+    explicit Impl(Path target) : destination(std::move(target)) {
+        if (!validPath(destination)) {
+            openError = "Invalid file path";
+            return;
+        }
+        temp.emplace(destination);
+        if (temp->path.empty()) {
+            openError = temp->error.message();
+            temp.reset();
+        }
     }
-    TemporaryFile temp(path);
-    auto status = temp.error;
-    if (temp.path.empty()) {
-        if (error) *error = status.message();
-        return false;
+
+    [[nodiscard]] bool isOpen() const noexcept {
+        return !finalized && temp.has_value() && !temp->path.empty();
     }
-    status = temp.write(bytes);
-    if (!status) status = temp.finish(path);
-    if (status && error) *error = status.message();
-    return !status;
+
+    Path destination;
+    std::optional<TemporaryFile> temp;
+    std::string openError;
+    bool finalized = false;
+};
+
+AtomicFile::AtomicFile(Path destination)
+    : impl_(std::make_unique<Impl>(std::move(destination))) {}
+
+AtomicFile::~AtomicFile() = default;
+AtomicFile::AtomicFile(AtomicFile&&) noexcept = default;
+AtomicFile& AtomicFile::operator=(AtomicFile&&) noexcept = default;
+
+bool AtomicFile::append(std::string_view bytes, std::string* error) {
+    if (error) error->clear();
+    if (!impl_ || impl_->finalized) return failFs(error, "AtomicFile is not open");
+    if (!impl_->temp) return failFs(error, impl_->openError);
+    if (const auto status = impl_->temp->write(bytes)) return failFs(error, status.message());
+    return true;
+}
+
+bool AtomicFile::commit(bool syncParentDir, std::string* error) {
+    if (error) error->clear();
+    if (!impl_ || impl_->finalized) return failFs(error, "AtomicFile is not open");
+    impl_->finalized = true;
+    if (!impl_->temp) return failFs(error, impl_->openError);
+    const auto status = impl_->temp->finish(impl_->destination, syncParentDir);
+    impl_->temp.reset();
+    if (status) return failFs(error, status.message());
+    return true;
+}
+
+void AtomicFile::abort() noexcept {
+    if (!impl_) return;
+    impl_->finalized = true;
+    impl_->temp.reset();
+}
+
+bool AtomicFile::isOpen() const noexcept { return impl_ && impl_->isOpen(); }
+
+bool AtomicFile::write(const Path& path, std::string_view bytes, std::string* error,
+                       bool syncParentDir) {
+    AtomicFile file(path);
+    if (!file.append(bytes, error)) return false;
+    return file.commit(syncParentDir, error);
 }
 
 Path StandardPaths::homeDir() {

@@ -2,19 +2,32 @@
 #include <nuski/ui/ui_context.h>
 
 namespace nuski::ui {
-// One vertically scrolling content widget. Positive deltaY advances down the page.
+// Vertically and optionally horizontally scrolling content viewport.
+// Positive deltaY advances down the page; positive deltaX advances right.
 class ScrollArea : public Widget {
 public:
+    enum class ScrollPolicy { Never, Auto, Always };
+
     ScrollArea();
     bool overlayScrollbar{};
+    ScrollPolicy verticalPolicy{ScrollPolicy::Auto};
+    ScrollPolicy horizontalPolicy{ScrollPolicy::Never};
+
     float offset() const { return offset_; }
-    float maximum() const { return std::max(0.f, extent_ - bounds.height); }
+    float offsetX() const { return offsetX_; }
+    float maximum() const;
+    float maximumX() const;
     bool scrollTo(float);
+    bool scrollToX(float);
     RectF handle() const;
+    RectF handleX() const;
+
     SizeF measure(float, float) override;
     void arrange(RectF) override;
     Widget* hitTest(float, float) override;
     bool onScroll(const ScrollEvent&, UiContext&) override;
+    bool onKey(const KeyEvent&, UiContext&) override;
+    bool canConsumeScroll(float dx, float dy) const override;
     bool onPointer(const PointerButtonEvent&, UiContext&) override;
     bool onMove(const PointerMoveEvent&, UiContext&) override;
     void onCancel() override;
@@ -22,11 +35,21 @@ public:
 protected:
     static constexpr float gutter = 10;
     virtual float contentHeight(float width, float height);
+    virtual float contentWidth(float width, float height);
     void paintForeground(Painter&, UiContext&) override;
     bool tracking_{};
 
 private:
+    float viewportWidth() const;
+    float viewportHeight() const;
+    float trackWidth() const;
+    float trackHeight() const;
+    bool barsVisible(const UiContext& c) const;
+    void measureExtents(float width, float height);
     void placeContent();
     float extent_{}, offset_{}, grab_{};
+    float extentX_{}, offsetX_{}, grabX_{};
+    float reserveV_{}, reserveH_{};
+    bool trackingX_{};
 };
 } // namespace nuski::ui

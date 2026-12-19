@@ -1,5 +1,9 @@
 #include <nuski/ui/layout.h>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <numeric>
+#include <span>
 
 namespace nuski::ui {
 namespace {
@@ -14,58 +18,145 @@ struct Axes {
     }
 };
 
-struct Cell {
-    Widget* item;
-    float length, depth;
-};
-struct Line {
-    std::vector<Cell> cells;
-    float length{}, depth{}, grow{}, shrink{};
-    void append(Cell cell, float gap) {
-        if (!cells.empty()) length += gap;
-        cells.push_back(cell);
-        length += cell.length;
-        depth = std::max(depth, cell.depth);
-        grow += std::max(0.f, cell.item->flexGrow);
-        shrink += std::max(0.f, cell.item->flexShrink) * cell.length;
-    }
-};
+gfx::EdgeInsets effectiveInsets(const FlexBox& box) {
+    auto i = box.insets;
+    if (i.left != 0.f || i.top != 0.f || i.right != 0.f || i.bottom != 0.f) return i;
+    return {box.padding, box.padding, box.padding, box.padding};
+}
 
-std::vector<Line> lines(const FlexBox& box, Axes axes, SizeF space) {
-    std::vector<Line> result;
+RectF insetBox(RectF b, gfx::EdgeInsets i) {
+    return {b.x + i.left, b.y + i.top,
+            std::max(0.f, b.width - i.left - i.right),
+            std::max(0.f, b.height - i.top - i.bottom)};
+}
+
+float clampAxis(float value, float low, float high) {
+    float lo = low > 0.f ? low : 0.f;
+    float hi = high >= lo ? high : lo;
+    return std::min(hi, std::max(lo, value));
+}
+
+float cellMin(const detail::FlexCell& cell, Axes axes) {
+    float v = axes.main(cell.item->minSize);
+    return v > 0.f ? v : 0.f;
+}
+
+float cellMax(const detail::FlexCell& cell, Axes axes) {
+    float lo = cellMin(cell, axes);
+    float hi = axes.main(cell.item->maxSize);
+    return hi >= lo ? hi : lo;
+}
+
+void appendFlexCell(detail::FlexScratchFrame& frame, detail::FlexCell cell, float gap, bool wrap,
+                    float availMain) {
+    const bool startLine =
+        frame.lines.empty() || (wrap && frame.lines.back().length + gap + cell.length > availMain);
+    if (startLine) {
+        frame.lines.push_back({frame.cells.size(), 0, 0.f, 0.f});
+    }
+    auto& line = frame.lines.back();
+    if (line.count > 0) line.length += gap;
+    frame.cells.push_back(cell);
+    ++line.count;
+    line.length += cell.length;
+    line.depth = std::max(line.depth, cell.depth);
+}
+
+void buildLines(const FlexBox& box, Axes axes, SizeF space, detail::FlexScratchFrame& frame) {
+    frame.reset();
+    const float availMain = axes.main(space);
     for (auto& child : box.children()) {
         if (!child->visible) continue;
         auto s = child->measureCached(space.width, space.height);
-        float length = axes.main(s);
-        if (result.empty() || (box.wrap && result.back().length + box.gap + length > axes.main(space)))
-            result.emplace_back();
-        result.back().append({child.get(), length, axes.cross(s)}, box.gap);
+        appendFlexCell(frame, {child.get(), axes.main(s), axes.cross(s)}, box.gap, box.wrap, availMain);
     }
-    return result;
 }
 
-float distribute(Line& line, float extra) {
-    if (extra >= 0) {
-        if (!line.grow) return extra;
-        for (auto& cell : line.cells)
-            cell.length += extra * std::max(0.f, cell.item->flexGrow) / line.grow;
-        return 0;
+float activeGrowWeight(std::span<detail::FlexCell> cells, std::vector<std::uint8_t>& frozen, Axes axes) {
+    float weight = 0.f;
+    for (size_t i = 0; i < cells.size(); ++i) {
+        const auto& cell = cells[i];
+        if (frozen[i] || cell.item->flexGrow <= 0.f || cell.length >= cellMax(cell, axes))
+            frozen[i] = 1;
+        else
+            weight += cell.item->flexGrow;
     }
-    // Freeze exhausted cells and redistribute any remaining deficit.
-    while (extra < 0 && line.shrink > 0) {
-        float deficit = -extra;
-        extra = 0;
-        float weight = 0;
-        for (auto& cell : line.cells) {
-            float shrink = std::max(0.f, cell.item->flexShrink);
-            float next = cell.length - deficit * shrink * cell.length / line.shrink;
-            extra += std::min(0.f, next);
-            cell.length = std::max(0.f, next);
-            weight += cell.length * shrink;
+    return weight;
+}
+
+float distributeGrow(detail::FlexScratchFrame& frame, detail::FlexLine& line, float extra, Axes axes) {
+    auto cells = std::span<detail::FlexCell>(frame.cells).subspan(line.first, line.count);
+    frame.frozen.assign(line.count, 0);
+    while (extra > 0.f) {
+        float weight = activeGrowWeight(cells, frame.frozen, axes);
+        if (weight <= 0.f) return extra;
+        float used = 0.f;
+        bool clamped = false;
+        for (size_t i = 0; i < cells.size(); ++i) {
+            if (frame.frozen[i]) continue;
+            auto& cell = cells[i];
+            float limit = cellMax(cell, axes);
+            float share = extra * cell.item->flexGrow / weight;
+            if (cell.length + share >= limit) {
+                used += limit - cell.length;
+                cell.length = limit;
+                frame.frozen[i] = 1;
+                clamped = true;
+            } else {
+                cell.length += share;
+                used += share;
+            }
         }
-        line.shrink = weight;
+        if (!clamped) return 0.f;
+        extra = std::max(0.f, extra - used);
     }
-    return 0;
+    return 0.f;
+}
+
+float activeShrinkWeight(std::span<detail::FlexCell> cells, std::vector<std::uint8_t>& frozen, Axes axes) {
+    float weight = 0.f;
+    for (size_t i = 0; i < cells.size(); ++i) {
+        const auto& cell = cells[i];
+        if (frozen[i] || cell.item->flexShrink <= 0.f || cell.length <= cellMin(cell, axes))
+            frozen[i] = 1;
+        else
+            weight += cell.item->flexShrink * cell.length;
+    }
+    return weight;
+}
+
+void distributeShrink(detail::FlexScratchFrame& frame, detail::FlexLine& line, float deficit, Axes axes) {
+    auto cells = std::span<detail::FlexCell>(frame.cells).subspan(line.first, line.count);
+    frame.frozen.assign(line.count, 0);
+    while (deficit > 0.f) {
+        float weight = activeShrinkWeight(cells, frame.frozen, axes);
+        if (weight <= 0.f) return;
+        float used = 0.f;
+        bool clamped = false;
+        for (size_t i = 0; i < cells.size(); ++i) {
+            if (frame.frozen[i]) continue;
+            auto& cell = cells[i];
+            float limit = cellMin(cell, axes);
+            float cut = deficit * cell.item->flexShrink * cell.length / weight;
+            if (cell.length - cut <= limit) {
+                used += cell.length - limit;
+                cell.length = limit;
+                frame.frozen[i] = 1;
+                clamped = true;
+            } else {
+                cell.length -= cut;
+                used += cut;
+            }
+        }
+        if (!clamped) return;
+        deficit = std::max(0.f, deficit - used);
+    }
+}
+
+float distribute(detail::FlexScratchFrame& frame, detail::FlexLine& line, float extra, Axes axes) {
+    if (extra > 0.f) return distributeGrow(frame, line, extra, axes);
+    if (extra < 0.f) distributeShrink(frame, line, -extra, axes);
+    return 0.f;
 }
 
 float offset(Align align, float space) {
@@ -73,14 +164,17 @@ float offset(Align align, float space) {
     return align == Align::Center ? space / 2 : 0;
 }
 
-void arrangeLine(const FlexBox& box, Line& line, RectF b, float cross, Axes axes) {
-    float free = distribute(line, axes.main({b.width, b.height}) - line.length);
+void arrangeLine(const FlexBox& box, detail::FlexScratchFrame& frame, detail::FlexLine& line, RectF b,
+                 float cross, Axes axes) {
+    float free = distribute(frame, line, axes.main({b.width, b.height}) - line.length, axes);
     float gap = box.gap, cursor = 0;
-    if (box.justify == Justify::SpaceBetween && line.cells.size() > 1) gap += free / (line.cells.size() - 1);
+    if (box.justify == Justify::SpaceBetween && line.count > 1) gap += free / (line.count - 1);
     if (box.justify == Justify::Center) cursor = free / 2;
     if (box.justify == Justify::End) cursor = free;
-    for (auto& cell : line.cells) {
+    for (size_t i = 0; i < line.count; ++i) {
+        const auto& cell = frame.cells[line.first + i];
         float depth = box.align == Align::Stretch ? line.depth : std::min(line.depth, cell.depth);
+        depth = clampAxis(depth, axes.cross(cell.item->minSize), axes.cross(cell.item->maxSize));
         float start = cross + offset(box.align, line.depth - depth);
         cell.item->arrange(axes.place(b, cursor, start, cell.length, depth));
         cursor += cell.length + gap;
@@ -89,8 +183,392 @@ void arrangeLine(const FlexBox& box, Line& line, RectF b, float cross, Axes axes
 
 float total(const std::vector<float>& tracks, float gap) {
     if (tracks.empty()) return 0;
-    return std::accumulate(tracks.begin(), tracks.end(), gap * (tracks.size() - 1));
+    return std::accumulate(tracks.begin(), tracks.end(), gap * float(tracks.size() - 1));
 }
+
+bool isDotToken(std::string_view token) noexcept {
+    if (token.empty()) return true;
+    for (char ch : token) {
+        if (ch != '.') return false;
+    }
+    return true;
+}
+
+bool isGridSpace(char ch) noexcept {
+    return ch == ' ' || ch == '\t';
+}
+
+std::vector<std::string_view> splitTokens(std::string_view line) {
+    std::vector<std::string_view> out;
+    std::size_t i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && isGridSpace(line[i])) ++i;
+        const std::size_t start = i;
+        while (i < line.size() && !isGridSpace(line[i])) ++i;
+        if (i > start) out.push_back(line.substr(start, i - start));
+    }
+    return out;
+}
+
+struct RawAreaBounds {
+    std::size_t minR{}, maxR{}, minC{}, maxC{}, count{};
+};
+
+void recordAreaCell(std::unordered_map<std::string, RawAreaBounds>& raw, std::string_view token,
+                    std::size_t r, std::size_t c) {
+    if (isDotToken(token)) return;
+    std::string key(token);
+    auto it = raw.find(key);
+    if (it == raw.end()) {
+        raw.emplace(std::move(key), RawAreaBounds{r, r, c, c, 1});
+        return;
+    }
+    auto& b = it->second;
+    b.minR = std::min(b.minR, r);
+    b.maxR = std::max(b.maxR, r);
+    b.minC = std::min(b.minC, c);
+    b.maxC = std::max(b.maxC, c);
+    ++b.count;
+}
+
+struct GridOccupancy {
+    std::size_t cols{1};
+    std::size_t rows{0};
+    std::vector<std::uint8_t> cells;
+
+    void ensureRows(std::size_t needed) {
+        if (needed <= rows) return;
+        rows = needed;
+        cells.resize(rows * cols, 0);
+    }
+
+    void ensureCols(std::size_t needed) {
+        if (needed <= cols) return;
+        std::vector<std::uint8_t> grown(rows * needed, 0);
+        for (std::size_t r = 0; r < rows; ++r) {
+            std::copy_n(cells.data() + r * cols, cols, grown.data() + r * needed);
+        }
+        cols = needed;
+        cells = std::move(grown);
+    }
+
+    bool isFree(std::size_t r, std::size_t c, std::size_t rs, std::size_t cs) const {
+        if (c + cs > cols) return false;
+        for (std::size_t dr = 0; dr < rs; ++dr) {
+            const std::size_t rowIdx = r + dr;
+            if (rowIdx >= rows) continue;
+            for (std::size_t dc = 0; dc < cs; ++dc) {
+                if (cells[rowIdx * cols + c + dc]) return false;
+            }
+        }
+        return true;
+    }
+
+    void occupy(std::size_t r, std::size_t c, std::size_t rs, std::size_t cs) {
+        ensureRows(r + rs);
+        for (std::size_t dr = 0; dr < rs; ++dr) {
+            for (std::size_t dc = 0; dc < cs; ++dc) {
+                if (c + dc < cols) cells[(r + dr) * cols + c + dc] = 1;
+            }
+        }
+    }
+};
+
+std::optional<std::size_t> findRowFreeCol(const GridOccupancy& occ, std::size_t r,
+                                          std::size_t rs, std::size_t cs) {
+    for (std::size_t c = 0; c + cs <= occ.cols; ++c) {
+        if (occ.isFree(r, c, rs, cs)) return c;
+    }
+    return std::nullopt;
+}
+
+std::size_t findColFreeRow(const GridOccupancy& occ, std::size_t c,
+                           std::size_t rs, std::size_t cs) {
+    std::size_t r = 0;
+    while (!occ.isFree(r, c, rs, cs)) ++r;
+    return r;
+}
+
+void advanceAutoCursor(std::size_t cols, std::size_t cs, std::size_t& r, std::size_t& c) {
+    ++c;
+    if (c + cs > cols) {
+        c = 0;
+        ++r;
+    }
+}
+
+void findAutoSlot(const GridOccupancy& occ, std::size_t rs, std::size_t cs,
+                  std::size_t& r, std::size_t& c) {
+    if (c + cs > occ.cols) {
+        c = 0;
+        ++r;
+    }
+    while (!occ.isFree(r, c, rs, cs)) advanceAutoCursor(occ.cols, cs, r, c);
+}
+
+bool isIntrinsicTrack(const GridTrack& t) noexcept {
+    return t.kind == GridTrack::Kind::Auto || (t.kind == GridTrack::Kind::MinMax && !t.maxIsFr);
+}
+
+bool isFlexTrack(const GridTrack& t) noexcept {
+    return t.kind == GridTrack::Kind::Fr || (t.kind == GridTrack::Kind::MinMax && t.maxIsFr);
+}
+
+float flexFactor(const GridTrack& t) noexcept {
+    const float raw = t.kind == GridTrack::Kind::Fr ? t.units : t.maxVal;
+    return raw > 0.f ? raw : 0.f;
+}
+
+bool spanHasIntrinsicTrack(const std::vector<GridTrack>& tracks, std::size_t start,
+                           std::size_t span) noexcept {
+    const std::size_t end = std::min(tracks.size(), start + span);
+    for (std::size_t i = start; i < end; ++i) {
+        if (isIntrinsicTrack(tracks[i])) return true;
+    }
+    return false;
+}
+
+float spanExtent(const std::vector<float>& sizes, std::size_t start, std::size_t span,
+                 float gap) noexcept {
+    const std::size_t end = std::min(sizes.size(), start + span);
+    if (start >= end) return 0.f;
+    float sum = gap * float(end - start - 1);
+    for (std::size_t i = start; i < end; ++i) sum += sizes[i];
+    return sum;
+}
+
+void initTrackSizes(const std::vector<GridTrack>& tracks, std::vector<float>& sizes,
+                    std::vector<float>& limits) {
+    const std::size_t n = tracks.size();
+    sizes.assign(n, 0.f);
+    limits.assign(n, std::numeric_limits<float>::infinity());
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto& t = tracks[i];
+        if (t.kind == GridTrack::Kind::Fixed) {
+            sizes[i] = std::max(0.f, t.units);
+            limits[i] = sizes[i];
+        } else if (t.kind == GridTrack::Kind::MinMax) {
+            sizes[i] = std::max(0.f, t.minPx);
+            if (!t.maxIsFr) limits[i] = std::max(sizes[i], t.maxVal);
+        }
+    }
+}
+
+std::size_t countIntrinsicGrowable(const std::vector<GridTrack>& tracks,
+                                   const std::vector<float>& sizes,
+                                   const std::vector<float>& limits,
+                                   std::size_t start, std::size_t end) noexcept {
+    std::size_t count = 0;
+    for (std::size_t i = start; i < end; ++i) {
+        if (isIntrinsicTrack(tracks[i]) && sizes[i] < limits[i]) ++count;
+    }
+    return count;
+}
+
+float applyIntrinsicStep(const std::vector<GridTrack>& tracks, std::vector<float>& sizes,
+                         const std::vector<float>& limits, std::size_t start, std::size_t end,
+                         float share) noexcept {
+    float used = 0.f;
+    for (std::size_t i = start; i < end; ++i) {
+        if (!isIntrinsicTrack(tracks[i]) || sizes[i] >= limits[i]) continue;
+        const float room = limits[i] - sizes[i];
+        const float add = std::min(share, room);
+        sizes[i] += add;
+        used += add;
+    }
+    return used;
+}
+
+void distributeSpanDeficit(const std::vector<GridTrack>& tracks, std::vector<float>& sizes,
+                           const std::vector<float>& limits, std::size_t start,
+                           std::size_t span, float required, float gap) noexcept {
+    float deficit = required - spanExtent(sizes, start, span, gap);
+    const std::size_t end = std::min(tracks.size(), start + span);
+    for (std::size_t iter = 0; iter < span && deficit > 1e-4f; ++iter) {
+        const std::size_t count = countIntrinsicGrowable(tracks, sizes, limits, start, end);
+        if (count == 0) break;
+        const float used = applyIntrinsicStep(tracks, sizes, limits, start, end,
+                                              deficit / float(count));
+        if (used <= 1e-5f) break;
+        deficit = std::max(0.f, deficit - used);
+    }
+}
+
+std::size_t countBoundedGrowable(const std::vector<float>& sizes,
+                                 const std::vector<float>& limits) noexcept {
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        if (std::isfinite(limits[i]) && sizes[i] < limits[i]) ++count;
+    }
+    return count;
+}
+
+float applyBoundedStep(std::vector<float>& sizes, const std::vector<float>& limits,
+                       float share) noexcept {
+    float used = 0.f;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        if (!std::isfinite(limits[i]) || sizes[i] >= limits[i]) continue;
+        const float add = std::min(share, limits[i] - sizes[i]);
+        sizes[i] += add;
+        used += add;
+    }
+    return used;
+}
+
+void maximizeBoundedTracks(std::vector<float>& sizes, const std::vector<float>& limits,
+                           float availSpace, float gap) noexcept {
+    if (!std::isfinite(availSpace)) return;
+    float freeSpace = availSpace - total(sizes, gap);
+    for (std::size_t iter = 0; iter < sizes.size() && freeSpace > 1e-4f; ++iter) {
+        const std::size_t count = countBoundedGrowable(sizes, limits);
+        if (count == 0) break;
+        const float used = applyBoundedStep(sizes, limits, freeSpace / float(count));
+        if (used <= 1e-5f) break;
+        freeSpace = std::max(0.f, freeSpace - used);
+    }
+}
+
+void sumFlexState(const std::vector<GridTrack>& tracks, const std::vector<float>& sizes,
+                  const std::vector<std::uint8_t>& frozen, float& usedFixed,
+                  float& flexSum) noexcept {
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        if (frozen[i]) usedFixed += sizes[i];
+        else flexSum += flexFactor(tracks[i]);
+    }
+}
+
+bool freezeConstrainedFlex(const std::vector<GridTrack>& tracks, const std::vector<float>& sizes,
+                           std::vector<std::uint8_t>& frozen, float unit) noexcept {
+    bool frozeAny = false;
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        if (frozen[i]) continue;
+        if (unit * flexFactor(tracks[i]) < sizes[i]) {
+            frozen[i] = 1;
+            frozeAny = true;
+        }
+    }
+    return frozeAny;
+}
+
+std::vector<std::uint8_t> initialFrozenFlexMask(const std::vector<GridTrack>& tracks) {
+    std::vector<std::uint8_t> frozen(tracks.size(), 0);
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        if (!isFlexTrack(tracks[i])) frozen[i] = 1;
+    }
+    return frozen;
+}
+
+void applyFlexibleSizes(const std::vector<GridTrack>& tracks, std::vector<float>& sizes,
+                        const std::vector<std::uint8_t>& frozen, float unit) noexcept {
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        if (!frozen[i]) sizes[i] = unit * flexFactor(tracks[i]);
+    }
+}
+
+void spanFlexSummary(const std::vector<GridTrack>& tracks, const std::vector<float>& sizes,
+                     std::size_t start, std::size_t span, float gap, float& totalFr,
+                     float& nonFlexSize) noexcept {
+    const std::size_t end = std::min(tracks.size(), start + span);
+    totalFr = 0.f;
+    nonFlexSize = end > start ? gap * float(end - start - 1) : 0.f;
+    for (std::size_t i = start; i < end; ++i) {
+        if (isFlexTrack(tracks[i])) totalFr += flexFactor(tracks[i]);
+        else nonFlexSize += sizes[i];
+    }
+}
+
+void applyIntrinsicFlexUnit(const std::vector<GridTrack>& tracks, std::vector<float>& sizes,
+                            float unit) noexcept {
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        if (isFlexTrack(tracks[i])) sizes[i] = std::max(sizes[i], unit * flexFactor(tracks[i]));
+    }
+}
+
+template <class PlacedVec, class MeasureFn>
+void resolveIntrinsicFlexTracks(const PlacedVec& items, const std::vector<GridTrack>& tracks,
+                                std::vector<float>& sizes, float gap, bool isCol,
+                                MeasureFn&& measureItem) {
+    if (tracks.empty()) return;
+    float unit = 0.f;
+    for (const auto& item : items) {
+        const std::size_t start = isCol ? item.col : item.row;
+        const std::size_t span = isCol ? item.colSpan : item.rowSpan;
+        float totalFr = 0.f;
+        float nonFlexSize = 0.f;
+        spanFlexSummary(tracks, sizes, start, span, gap, totalFr, nonFlexSize);
+        if (totalFr <= 0.f) continue;
+        const float req = measureItem(item);
+        if (!std::isfinite(req)) continue;
+        const float childNeed = std::max(0.f, req - nonFlexSize);
+        unit = std::max(unit, childNeed / totalFr);
+    }
+    applyIntrinsicFlexUnit(tracks, sizes, unit);
+}
+
+void expandFlexibleTracks(const std::vector<GridTrack>& tracks, std::vector<float>& sizes,
+                          float availSpace, float gap) {
+    if (!std::isfinite(availSpace) || tracks.empty()) return;
+    const std::size_t n = tracks.size();
+    auto frozen = initialFrozenFlexMask(tracks);
+    const float gapTotal = n > 1 ? gap * float(n - 1) : 0.f;
+    for (std::size_t iter = 0; iter <= n; ++iter) {
+        float usedFixed = gapTotal;
+        float flexSum = 0.f;
+        sumFlexState(tracks, sizes, frozen, usedFixed, flexSum);
+        if (flexSum <= 0.f) return;
+        const float unit = std::max(0.f, availSpace - usedFixed) / flexSum;
+        if (freezeConstrainedFlex(tracks, sizes, frozen, unit)) continue;
+        applyFlexibleSizes(tracks, sizes, frozen, unit);
+        return;
+    }
+}
+
+std::vector<float> computeTrackOffsets(const std::vector<float>& sizes, float gap) {
+    std::vector<float> offsets(sizes.size(), 0.f);
+    for (std::size_t i = 1; i < sizes.size(); ++i) {
+        offsets[i] = offsets[i - 1] + sizes[i - 1] + gap;
+    }
+    return offsets;
+}
+
+struct ResolvedGridSpec {
+    Widget* widget{};
+    std::optional<std::size_t> row{};
+    std::optional<std::size_t> col{};
+    std::size_t rowSpan{1};
+    std::size_t colSpan{1};
+};
+
+bool isBetterBreakpoint(const ContainerBreakpoint& cand, const ContainerBreakpoint& best) noexcept {
+    if (cand.minWidth != best.minWidth) return cand.minWidth > best.minWidth;
+    if (cand.minHeight != best.minHeight) return cand.minHeight > best.minHeight;
+    return true;
+}
+
+bool isDefiniteConstraint(float availW, float availH) noexcept {
+    return std::isfinite(availW) && availW >= 0.f && !std::isnan(availH) && availH >= 0.f;
+}
+
+bool matchesHeight(float availH, float minHeight, float maxHeight) noexcept {
+    if (minHeight > 0.f && !std::isfinite(availH)) return false;
+    return availH >= minHeight && availH <= maxHeight;
+}
+
+bool constraintChanged(SizeF prev, bool hasPrev, float availW, float availH) noexcept {
+    return !hasPrev || prev.width != availW || prev.height != availH;
+}
+
+std::size_t clampChildIndex(std::size_t idx, std::size_t count) noexcept {
+    return count == 0 ? 0 : std::min(idx, count - 1);
+}
+
+struct ScopedBoolFlag {
+    bool& flag;
+    explicit ScopedBoolFlag(bool& f) noexcept : flag(f) { flag = true; }
+    ~ScopedBoolFlag() { flag = false; }
+    ScopedBoolFlag(const ScopedBoolFlag&) = delete;
+    ScopedBoolFlag& operator=(const ScopedBoolFlag&) = delete;
+};
 
 RectF position(RectF area, SizeF size, std::optional<RectF> anchor) {
     float w = std::clamp(size.width, 0.f, area.width), h = std::clamp(size.height, 0.f, area.height);
@@ -100,86 +578,439 @@ RectF position(RectF area, SizeF size, std::optional<RectF> anchor) {
     if (y + h > area.bottom()) y = anchor->y - h;
     return {std::clamp(x, area.x, area.right() - w), std::clamp(y, area.y, area.bottom() - h), w, h};
 }
+template <class PlacedVec>
+void placeDefiniteItems(const std::vector<ResolvedGridSpec>& specs, GridOccupancy& occ,
+                        PlacedVec& items) {
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        const auto& s = specs[i];
+        if (!s.row.has_value() || !s.col.has_value()) continue;
+        occ.occupy(*s.row, *s.col, s.rowSpan, s.colSpan);
+        items[i] = {s.widget, *s.row, *s.col, s.rowSpan, s.colSpan};
+    }
+}
+
+template <class PlacedVec>
+void placeRowLockedItems(const std::vector<ResolvedGridSpec>& specs, GridOccupancy& occ,
+                         PlacedVec& items) {
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        const auto& s = specs[i];
+        if (!s.row.has_value() || s.col.has_value()) continue;
+        std::size_t r = *s.row;
+        std::size_t c = 0;
+        if (auto found = findRowFreeCol(occ, r, s.rowSpan, s.colSpan)) {
+            c = *found;
+        } else {
+            c = occ.cols;
+            occ.ensureCols(c + s.colSpan);
+        }
+        occ.occupy(r, c, s.rowSpan, s.colSpan);
+        items[i] = {s.widget, r, c, s.rowSpan, s.colSpan};
+    }
+}
+
+template <class PlacedVec>
+void placeAutoItems(const std::vector<ResolvedGridSpec>& specs, GridOccupancy& occ,
+                    PlacedVec& items) {
+    std::size_t cursorR = 0;
+    std::size_t cursorC = 0;
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        const auto& s = specs[i];
+        if (s.row.has_value()) continue;
+        std::size_t r = cursorR;
+        std::size_t c = cursorC;
+        if (s.col.has_value()) {
+            c = *s.col;
+            r = findColFreeRow(occ, c, s.rowSpan, s.colSpan);
+        } else {
+            findAutoSlot(occ, s.rowSpan, s.colSpan, cursorR, cursorC);
+            r = cursorR;
+            c = cursorC;
+            cursorC += s.colSpan;
+            if (cursorC >= occ.cols) {
+                cursorC = 0;
+                ++cursorR;
+            }
+        }
+        occ.occupy(r, c, s.rowSpan, s.colSpan);
+        items[i] = {s.widget, r, c, s.rowSpan, s.colSpan};
+    }
+}
+
+std::size_t computeRequiredCols(const std::vector<ResolvedGridSpec>& specs,
+                                std::size_t explicitCols, std::size_t areaCols) noexcept {
+    std::size_t cols = std::max<std::size_t>({1, explicitCols, areaCols});
+    for (const auto& s : specs) {
+        const std::size_t needed = s.col.has_value() ? (*s.col + s.colSpan) : s.colSpan;
+        cols = std::max(cols, needed);
+    }
+    return cols;
+}
+
+void buildResolvedTracks(const std::vector<GridTrack>& explicitTracks, const GridTrack& implicitTrack,
+                         std::size_t count, std::vector<GridTrack>& out) {
+    out.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        out[i] = i < explicitTracks.size() ? explicitTracks[i] : implicitTrack;
+    }
+}
+
+template <class PlacedVec>
+void measureSingleColItems(const PlacedVec& items, const std::vector<GridTrack>& cols,
+                           std::vector<float>& widths, const std::vector<float>& limits,
+                           float w, float h) {
+    for (const auto& item : items) {
+        if (item.colSpan != 1 || !isIntrinsicTrack(cols[item.col])) continue;
+        const float req = item.widget->measureCached(w, h).width;
+        widths[item.col] = std::max(widths[item.col], std::min(limits[item.col], req));
+    }
+}
+
+template <class PlacedVec>
+void measureSpanColItems(const PlacedVec& items, const std::vector<GridTrack>& cols,
+                         std::vector<float>& widths, const std::vector<float>& limits,
+                         float w, float h, float colGapPx) {
+    std::vector<std::size_t> spanIndices;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        if (item.colSpan > 1 && spanHasIntrinsicTrack(cols, item.col, item.colSpan))
+            spanIndices.push_back(i);
+    }
+    std::stable_sort(spanIndices.begin(), spanIndices.end(), [&](std::size_t a, std::size_t b) {
+        return items[a].colSpan < items[b].colSpan;
+    });
+    for (std::size_t idx : spanIndices) {
+        const auto& item = items[idx];
+        const float req = item.widget->measureCached(w, h).width;
+        distributeSpanDeficit(cols, widths, limits, item.col, item.colSpan, req, colGapPx);
+    }
+}
+
+template <class PlacedVec>
+void measureSingleRowItems(const PlacedVec& items, const std::vector<GridTrack>& rows,
+                           const std::vector<float>& widths, std::vector<float>& heights,
+                           const std::vector<float>& limits, float h, float colGapPx) {
+    for (const auto& item : items) {
+        if (item.rowSpan != 1 || !isIntrinsicTrack(rows[item.row])) continue;
+        const float itemW = spanExtent(widths, item.col, item.colSpan, colGapPx);
+        const float req = item.widget->measureCached(itemW, h).height;
+        heights[item.row] = std::max(heights[item.row], std::min(limits[item.row], req));
+    }
+}
+
+template <class PlacedVec>
+void measureSpanRowItems(const PlacedVec& items, const std::vector<GridTrack>& rows,
+                         const std::vector<float>& widths, std::vector<float>& heights,
+                         const std::vector<float>& limits, float h, float rowGapPx,
+                         float colGapPx) {
+    std::vector<std::size_t> spanIndices;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        if (item.rowSpan > 1 && spanHasIntrinsicTrack(rows, item.row, item.rowSpan))
+            spanIndices.push_back(i);
+    }
+    std::stable_sort(spanIndices.begin(), spanIndices.end(), [&](std::size_t a, std::size_t b) {
+        return items[a].rowSpan < items[b].rowSpan;
+    });
+    for (std::size_t idx : spanIndices) {
+        const auto& item = items[idx];
+        const float itemW = spanExtent(widths, item.col, item.colSpan, colGapPx);
+        const float req = item.widget->measureCached(itemW, h).height;
+        distributeSpanDeficit(rows, heights, limits, item.row, item.rowSpan, req, rowGapPx);
+    }
+}
 } // namespace
 
 SizeF FlexBox::measure(float w, float h) {
     Axes axes{direction == Direction::Row};
-    auto space = inset({0, 0, w, h}, padding, padding);
-    auto rows = lines(*this, axes, {space.width, space.height});
+    auto pad = effectiveInsets(*this);
+    auto space = insetBox({0, 0, w, h}, pad);
+    detail::ScopedFlexScratch scratch(contextPtr());
+    buildLines(*this, axes, {space.width, space.height}, scratch.frame);
     float length = 0, depth = 0;
-    for (auto& row : rows) {
+    for (const auto& row : scratch.frame.lines) {
         length = std::max(length, row.length);
         depth += row.depth;
     }
-    if (!rows.empty()) depth += gap * (rows.size() - 1);
-    return sized(axes.size(length + 2 * padding, depth + 2 * padding));
+    if (!scratch.frame.lines.empty()) depth += gap * (scratch.frame.lines.size() - 1);
+    auto totalSize = axes.size(length, depth);
+    return sized({totalSize.width + pad.left + pad.right, totalSize.height + pad.top + pad.bottom});
 }
 
 void FlexBox::arrange(RectF rect) {
     setBounds(rect);
-    auto b = inset(rect, padding, padding);
+    auto b = insetBox(rect, effectiveInsets(*this));
     Axes axes{direction == Direction::Row};
-    auto rows = lines(*this, axes, {b.width, b.height});
+    detail::ScopedFlexScratch scratch(contextPtr());
+    buildLines(*this, axes, {b.width, b.height}, scratch.frame);
     float cross = 0;
-    for (auto& row : rows) {
+    for (auto& row : scratch.frame.lines) {
         if (!wrap) row.depth = axes.cross({b.width, b.height});
-        arrangeLine(*this, row, b, cross, axes);
+        arrangeLine(*this, scratch.frame, row, b, cross, axes);
         cross += row.depth + gap;
     }
 }
 
-GridBox::GridBox(std::vector<GridTrack> columns, float gap) : gap(gap), columns_(std::move(columns)) {
+GridBox::GridBox(std::vector<GridTrack> columns, float gap)
+    : gap(gap), columns_(std::move(columns)) {
     if (columns_.empty()) columns_.push_back(GridTrack::fr());
 }
 
-void GridBox::measureColumns(float w, float h) {
-    using Kind = GridTrack::Kind;
-    auto n = columns_.size();
-    widths_.assign(n, 0);
-    cells_.clear();
-    float weight = 0;
-    for (size_t i = 0; i < n; ++i) {
-        auto t = columns_[i];
-        if (t.kind == Kind::Fixed) widths_[i] = t.units;
-        if (t.kind == Kind::Fr) weight += t.units;
+GridBox::GridBox(std::vector<GridTrack> columns, std::vector<GridTrack> rows,
+                 float rowGapVal, float colGapVal)
+    : gap(colGapVal), rowGap(rowGapVal), colGap(colGapVal),
+      columns_(std::move(columns)), rows_(std::move(rows)) {
+    if (columns_.empty()) columns_.push_back(GridTrack::fr());
+}
+
+void GridBox::setColumns(std::vector<GridTrack> columns) {
+    columns_ = std::move(columns);
+    if (columns_.empty()) columns_.push_back(GridTrack::fr());
+    ++configVersion_;
+}
+
+void GridBox::setRows(std::vector<GridTrack> rows) {
+    rows_ = std::move(rows);
+    ++configVersion_;
+}
+
+void GridBox::setAreas(std::vector<std::string> areas) {
+    areas_.clear();
+    areaRows_ = areas.size();
+    areaCols_ = 0;
+    std::unordered_map<std::string, RawAreaBounds> raw;
+    for (std::size_t r = 0; r < areas.size(); ++r) {
+        auto tokens = splitTokens(areas[r]);
+        areaCols_ = std::max(areaCols_, tokens.size());
+        for (std::size_t c = 0; c < tokens.size(); ++c) recordAreaCell(raw, tokens[c], r, c);
     }
+    for (const auto& [name, b] : raw) {
+        const std::size_t rs = b.maxR - b.minR + 1;
+        const std::size_t cs = b.maxC - b.minC + 1;
+        if (b.count == rs * cs) areas_.emplace(name, AreaRect{b.minR, b.minC, rs, cs});
+    }
+    ++configVersion_;
+}
+
+void GridBox::setPlacement(const Widget& child, GridPlacement placement) {
+    placements_[child.nodeId()] = std::move(placement);
+    ++configVersion_;
+}
+
+void GridBox::clearPlacement(const Widget& child) {
+    if (placements_.erase(child.nodeId()) > 0) ++configVersion_;
+}
+
+std::optional<GridPlacement> GridBox::placement(const Widget& child) const {
+    auto it = placements_.find(child.nodeId());
+    if (it == placements_.end()) return std::nullopt;
+    return it->second;
+}
+
+void GridBox::setImplicitRowTrack(GridTrack track) {
+    implicitRow_ = track;
+    ++configVersion_;
+}
+
+void GridBox::setImplicitColTrack(GridTrack track) {
+    implicitCol_ = track;
+    ++configVersion_;
+}
+
+bool GridBox::versionsMatch() const noexcept {
+    auto* c = contextPtr();
+    auto epoch = c ? c->layoutEpoch() : 0;
+    return epoch != 0 && epoch == trackEpoch_ && structureVersion() == trackVersion_ &&
+           configVersion_ == trackConfigVersion_;
+}
+
+bool GridBox::metricsMatch(float w, float h) const noexcept {
+    return trackW_ == w && trackH_ == h && trackRowGap_ == effectiveRowGap() &&
+           trackColGap_ == effectiveColGap() && trackDirection_ == resolvedDirection();
+}
+
+bool GridBox::tracksValid(float w, float h) const noexcept {
+    return versionsMatch() && metricsMatch(w, h);
+}
+
+void GridBox::buildPlacementGrid() {
+    std::vector<ResolvedGridSpec> specs;
+    specs.reserve(children().size());
     for (auto& child : children()) {
         if (!child->visible) continue;
-        size_t col = cells_.size() % n;
-        cells_.push_back(child.get());
-        if (columns_[col].kind == Kind::Auto)
-            widths_[col] = std::max(widths_[col], child->measureCached(w, h).width);
+        ResolvedGridSpec spec{child.get(), std::nullopt, std::nullopt, 1, 1};
+        if (auto it = placements_.find(child->nodeId()); it != placements_.end()) {
+            const auto& p = it->second;
+            if (auto ait = areas_.find(p.areaName); !p.areaName.empty() && ait != areas_.end()) {
+                spec.row = ait->second.row;
+                spec.col = ait->second.col;
+                spec.rowSpan = ait->second.rowSpan;
+                spec.colSpan = ait->second.colSpan;
+            } else {
+                spec.row = p.row;
+                spec.col = p.col;
+                spec.rowSpan = std::max<std::size_t>(1, p.rowSpan);
+                spec.colSpan = std::max<std::size_t>(1, p.colSpan);
+            }
+        }
+        specs.push_back(spec);
     }
-    float unit = weight > 0 ? std::max(0.f, w - total(widths_, gap)) / weight : 0;
-    for (size_t i = 0; i < n; ++i)
-        if (columns_[i].kind == Kind::Fr) widths_[i] = unit * columns_[i].units;
+    const std::size_t numCols = computeRequiredCols(specs, columns_.size(), areaCols_);
+    GridOccupancy occ{numCols, 0, {}};
+    items_.assign(specs.size(), {});
+    placeDefiniteItems(specs, occ, items_);
+    placeRowLockedItems(specs, occ, items_);
+    placeAutoItems(specs, occ, items_);
+    const std::size_t numRows = std::max({rows_.size(), areaRows_, occ.rows});
+    buildResolvedTracks(columns_, implicitCol_, occ.cols, resolvedCols_);
+    buildResolvedTracks(rows_, implicitRow_, numRows, resolvedRows_);
+}
+
+void GridBox::sizeColumnTracks(float w, float h, float colGapPx) {
+    std::vector<float> limits;
+    initTrackSizes(resolvedCols_, widths_, limits);
+    measureSingleColItems(items_, resolvedCols_, widths_, limits, w, h);
+    measureSpanColItems(items_, resolvedCols_, widths_, limits, w, h, colGapPx);
+    maximizeBoundedTracks(widths_, limits, w, colGapPx);
+    if (std::isfinite(w)) {
+        expandFlexibleTracks(resolvedCols_, widths_, w, colGapPx);
+    } else {
+        resolveIntrinsicFlexTracks(items_, resolvedCols_, widths_, colGapPx, true,
+                                   [&](const PlacedItem& item) {
+                                       return item.widget->measureCached(w, h).width;
+                                   });
+    }
+}
+
+void GridBox::sizeRowTracks(float h, float rowGapPx, float colGapPx) {
+    std::vector<float> limits;
+    initTrackSizes(resolvedRows_, heights_, limits);
+    measureSingleRowItems(items_, resolvedRows_, widths_, heights_, limits, h, colGapPx);
+    measureSpanRowItems(items_, resolvedRows_, widths_, heights_, limits, h, rowGapPx, colGapPx);
+    maximizeBoundedTracks(heights_, limits, h, rowGapPx);
+    if (std::isfinite(h)) {
+        expandFlexibleTracks(resolvedRows_, heights_, h, rowGapPx);
+    } else {
+        resolveIntrinsicFlexTracks(items_, resolvedRows_, heights_, rowGapPx, false,
+                                   [&](const PlacedItem& item) {
+                                       const float itemW =
+                                           spanExtent(widths_, item.col, item.colSpan, colGapPx);
+                                       return item.widget->measureCached(itemW, h).height;
+                                   });
+    }
 }
 
 SizeF GridBox::measure(float w, float h) {
-    measureColumns(w, h);
-    auto n = columns_.size();
-    heights_.assign((cells_.size() + n - 1) / n, 0);
-    for (size_t i = 0; i < cells_.size(); ++i) {
-        auto& row = heights_[i / n];
-        row = std::max(row, cells_[i]->measureCached(widths_[i % n], h).height);
-    }
-    return sized({total(widths_, gap), total(heights_, gap)});
+    const float rowGapPx = effectiveRowGap();
+    const float colGapPx = effectiveColGap();
+    buildPlacementGrid();
+    sizeColumnTracks(w, h, colGapPx);
+    sizeRowTracks(h, rowGapPx, colGapPx);
+    auto* c = contextPtr();
+    trackEpoch_ = c ? c->layoutEpoch() : 0;
+    trackVersion_ = structureVersion();
+    trackConfigVersion_ = configVersion_;
+    trackDirection_ = resolvedDirection();
+    trackW_ = w;
+    trackH_ = h;
+    trackRowGap_ = rowGapPx;
+    trackColGap_ = colGapPx;
+    return sized({total(widths_, colGapPx), total(heights_, rowGapPx)});
 }
 
 void GridBox::arrange(RectF b) {
     setBounds(b);
-    measure(b.width, b.height);
-    float x = b.x, y = b.y;
-    for (size_t i = 0; i < cells_.size(); ++i) {
-        auto col = i % columns_.size();
-        auto h = heights_[i / columns_.size()];
-        cells_[i]->arrange({x, y, widths_[col], h});
-        x += widths_[col] + gap;
-        if (col + 1 == columns_.size()) {
-            x = b.x;
-            y += h + gap;
-        }
+    if (!tracksValid(b.width, b.height)) measure(b.width, b.height);
+    const float rowGapPx = effectiveRowGap();
+    const float colGapPx = effectiveColGap();
+    const auto colOffsets = computeTrackOffsets(widths_, colGapPx);
+    const auto rowOffsets = computeTrackOffsets(heights_, rowGapPx);
+    const bool rtl = resolvedDirection() == LayoutDirection::Rtl;
+    for (const auto& item : items_) {
+        const float itemW = spanExtent(widths_, item.col, item.colSpan, colGapPx);
+        const float itemH = spanExtent(heights_, item.row, item.rowSpan, rowGapPx);
+        const float x = rtl ? (b.right() - colOffsets[item.col] - itemW)
+                            : (b.x + colOffsets[item.col]);
+        const float y = b.y + rowOffsets[item.row];
+        item.widget->arrange({x, y, itemW, itemH});
     }
+}
+
+bool ContainerBreakpoint::matches(float availW, float availH) const noexcept {
+    return std::isfinite(availW) && availW >= minWidth && availW <= maxWidth &&
+           matchesHeight(availH, minHeight, maxHeight);
+}
+
+Widget& ContainerQueryBox::addBreakpoint(float minWidth, std::unique_ptr<Widget> child,
+                                         float minHeight, std::string name) {
+    ContainerBreakpoint rule;
+    rule.minWidth = minWidth;
+    rule.minHeight = minHeight;
+    rule.childIndex = children().size();
+    rule.name = std::move(name);
+    return addBreakpoint(std::move(rule), std::move(child));
+}
+
+Widget& ContainerQueryBox::addBreakpoint(ContainerBreakpoint rule, std::unique_ptr<Widget> child) {
+    rule.childIndex = children().size();
+    breakpoints_.push_back(std::move(rule));
+    hasConstraint_ = false;
+    return add(std::move(child));
+}
+
+void ContainerQueryBox::setBreakpoints(std::vector<ContainerBreakpoint> rules) {
+    breakpoints_ = std::move(rules);
+    hasConstraint_ = false;
+}
+
+std::pair<std::size_t, std::string> ContainerQueryBox::resolveSelection(float availW,
+                                                                        float availH) const {
+    const std::size_t count = children().size();
+    if (selector) return {clampChildIndex(selector(availW, availH), count), {}};
+    const ContainerBreakpoint* best = nullptr;
+    for (const auto& bp : breakpoints_) {
+        if (!bp.matches(availW, availH)) continue;
+        if (!best || isBetterBreakpoint(bp, *best)) best = &bp;
+    }
+    if (best) return {clampChildIndex(best->childIndex, count), best->name};
+    return {0, {}};
+}
+
+void ContainerQueryBox::syncVisibility() {
+    if (breakpoints_.empty() && !selector) {
+        for (auto& child : children()) child->visible = true;
+        return;
+    }
+    activeIndex_ = clampChildIndex(activeIndex_, children().size());
+    for (std::size_t i = 0; i < children().size(); ++i) {
+        children()[i]->visible = (i == activeIndex_);
+    }
+}
+
+void ContainerQueryBox::evaluateConstraint(float availW, float availH) {
+    if (evaluating_) return;
+    if (!isDefiniteConstraint(availW, availH)) {
+        syncVisibility();
+        return;
+    }
+    ScopedBoolFlag guard(evaluating_);
+    auto [nextIdx, nextName] = resolveSelection(availW, availH);
+    activeIndex_ = nextIdx;
+    activeName_ = std::move(nextName);
+    syncVisibility();
+    const bool changed = constraintChanged(lastConstraint_, hasConstraint_, availW, availH);
+    lastConstraint_ = {availW, availH};
+    hasConstraint_ = true;
+    if (changed && onBreakpoint) onBreakpoint(availW, availH);
+}
+
+SizeF ContainerQueryBox::measure(float availW, float availH) {
+    evaluateConstraint(availW, availH);
+    return Widget::measure(availW, availH);
+}
+
+void ContainerQueryBox::arrange(RectF box) {
+    evaluateConstraint(box.width, box.height);
+    Widget::arrange(box);
 }
 
 void StackBox::sync() {
@@ -247,7 +1078,7 @@ void OverlayStack::arrange(RectF b) {
         RectF box = b;
         for (auto& layer : layers_)
             layer.widget.invoke([&](Widget& w) {
-                if (&w == child.get()) box = position(b, w.measure(b.width, b.height), layer.anchor);
+                if (&w == child.get()) box = position(b, w.measureCached(b.width, b.height), layer.anchor);
             });
         child->arrange(box);
     }

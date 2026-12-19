@@ -1,10 +1,14 @@
 #include <nuski/gfx/font.h>
+#include <nuski/gfx/image.h>
 #include <nuski/gfx/text_layout.h>
+#include <nuski/ui/icons.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
@@ -189,6 +193,24 @@ Bytes simpleRectangle() {
     return bytes;
 }
 
+Bytes simpleBowtie() {
+    Bytes bytes = words({1, 32, 32, 544, 544, 3, 0});
+    append(bytes, Bytes{0x01, 0x01, 0x21, 0x01});
+    append(bytes, words({32, 512, -512, 512, 32, 512, -512}));
+    return bytes;
+}
+
+Bytes bowtieFont() {
+    auto core = coreTables();
+    patchWord(core[0].second, 18, 1024);
+    std::vector<Table> tables(core.begin(), core.end());
+    auto glyph = simpleBowtie();
+    const int end = int(glyph.size() / 2);
+    tables.emplace_back("loca", words({0, 0, end, end}));
+    tables.emplace_back("glyf", std::move(glyph));
+    return sfnt(tables, 0x10000);
+}
+
 Bytes shortLoca(bool cycle = false, bool overlap = false) {
     auto core = coreTables();
     std::vector<Table> tables(core.begin(), core.end());
@@ -255,6 +277,15 @@ void fixtureRaster(const FontFace& face) {
     check(std::adjacent_find(hashes.begin(), hashes.end()) == hashes.end());
     check(face.rasterize(glyph, std::numeric_limits<double>::infinity()).alpha.empty());
     check(face.rasterize(glyph, 21, 4).alpha.empty());
+
+    for (auto cp : {U'B', U'8', U'&', U'@', U'W'}) {
+        const auto id = face.glyphId(cp);
+        check(id != 0);
+        const auto b24 = face.rasterize(id, 24, 0);
+        const auto b24Again = face.rasterize(id, 24, 0);
+        check(b24.width > 0 && b24.height > 0);
+        check(b24.alpha == b24Again.alpha);
+    }
 }
 
 void checkRectangle(const FontFace& face) {
@@ -287,6 +318,91 @@ void checkOverlap() {
     auto bitmap = face->rasterize(2, 20);
     check(bitmap.width == 15 && bitmap.height == 10);
     check(std::ranges::all_of(bitmap.alpha, [](auto alpha) { return alpha == 255; }));
+}
+
+uint64_t alphaSum(const GlyphBitmap& bitmap) {
+    uint64_t total = 0;
+    for (auto a : bitmap.alpha) total += a;
+    return total;
+}
+
+void checkBowtieSymmetry(const GlyphBitmap& bitmap) {
+    const auto w = size_t(bitmap.width);
+    const auto h = size_t(bitmap.height);
+    for (size_t y = 0; y < h; ++y) {
+        for (size_t x = 0; x < w; ++x) {
+            const auto v = bitmap.alpha[y * w + x];
+            check(v == bitmap.alpha[y * w + (w - 1 - x)]);
+            check(v == bitmap.alpha[(h - 1 - y) * w + x]);
+        }
+    }
+}
+
+void checkSelfIntersectingRaster() {
+    auto face = FontFace::load(bowtieFont());
+    check(face.has_value());
+
+    const auto b16 = face->rasterize(1, 16, 0);
+    check(b16.width == 9 && b16.height == 9);
+    check(b16.alpha.at(4 * 9 + 4) == 128);
+    check(b16.alpha.at(3 * 9 + 4) == 255);
+    check(b16.alpha.at(5 * 9 + 4) == 255);
+    check(b16.alpha.at(0 * 9 + 0) == 32);
+    check(b16.alpha.at(4 * 9 + 0) == 0);
+    check(b16.alpha.at(4 * 9 + 8) == 0);
+    check(alphaSum(b16) == 8174);
+    checkBowtieSymmetry(b16);
+
+    const auto b32 = face->rasterize(1, 32, 0);
+    check(b32.width == 16 && b32.height == 16);
+    check(alphaSum(b32) == 32656);
+    checkBowtieSymmetry(b32);
+
+    const auto b16Again = face->rasterize(1, 16, 0);
+    check(b16Again.alpha == b16.alpha);
+}
+
+struct RasterCase {
+    uint16_t glyph{};
+    double size{};
+    unsigned phase{};
+    GlyphBitmap bitmap;
+};
+
+std::vector<RasterCase> collectRasterCases(const FontFace& face) {
+    constexpr std::array<char32_t, 9> codepoints{U'A', U'B', U'g', U'8', U'&', U'@', U'W', U'Q', U'é'};
+    constexpr std::array<std::pair<double, unsigned>, 4> configs{
+        {{14.0, 0}, {19.0, 1}, {24.0, 2}, {32.0, 3}}
+    };
+    std::vector<RasterCase> cases;
+    for (auto cp : codepoints) {
+        const auto id = face.glyphId(cp);
+        check(id != 0);
+        for (const auto& [size, phase] : configs) {
+            cases.push_back({id, size, phase, face.rasterize(id, size, phase)});
+        }
+    }
+    return cases;
+}
+
+void checkDeterministicCoverage(const FontFace& face) {
+    const auto cases = collectRasterCases(face);
+    for (const auto& c : cases) {
+        check(c.bitmap.width > 0 && c.bitmap.height > 0);
+        check(alphaSum(c.bitmap) > 0);
+    }
+    for (size_t i = 0; i + 3 < cases.size(); i += 4) {
+        check(alphaSum(cases[i + 3].bitmap) > alphaSum(cases[i].bitmap));
+    }
+    for (size_t i = cases.size(); i-- > 0;) {
+        const auto& c = cases[i];
+        const auto again = face.rasterize(c.glyph, c.size, c.phase);
+        check(again.width == c.bitmap.width);
+        check(again.height == c.bitmap.height);
+        check(again.bearing_x == c.bitmap.bearing_x);
+        check(again.bearing_y == c.bitmap.bearing_y);
+        check(again.alpha == c.bitmap.alpha);
+    }
 }
 
 void collections() {
@@ -384,6 +500,304 @@ void ellipsis(const FontFace& face) {
     check(TextLayout::ellipsize(text, face, 20, 1000) == text);
 }
 
+Bytes cmap12Single(char32_t cp, uint32_t glyph) {
+    auto bytes = words({0, 1, 3, 10, 0, 12, 12, 0, 0, 28, 0, 0, 0, 1});
+    dword(bytes, uint32_t(cp));
+    dword(bytes, uint32_t(cp));
+    dword(bytes, glyph);
+    return bytes;
+}
+
+Bytes markCmap12() {
+    auto bytes = words({0, 1, 3, 10, 0, 12, 12, 0, 0, 52, 0, 0, 0, 3});
+    dword(bytes, U'a'); dword(bytes, U'a'); dword(bytes, 1);
+    dword(bytes, 0x0301); dword(bytes, 0x0301); dword(bytes, 2);
+    dword(bytes, 0x0308); dword(bytes, 0x0308); dword(bytes, 3);
+    return bytes;
+}
+
+Bytes gdefFormat1() {
+    return words({1, 0, 12, 0, 0, 0, 1, 1, 3, 1, 3, 3});
+}
+
+Bytes gdefFormat2() {
+    return words({1, 0, 12, 0, 0, 0, 2, 2, 1, 1, 1, 2, 3, 3});
+}
+
+Bytes markSubtable(const Bytes& markCov, const Bytes& baseCov,
+                   const Bytes& markArray, const Bytes& baseArray) {
+    Bytes sub = words({1, 0, 0, 1, 0, 0});
+    patchWord(sub, 2, uint16_t(sub.size()));
+    append(sub, markCov);
+    patchWord(sub, 4, uint16_t(sub.size()));
+    append(sub, baseCov);
+    patchWord(sub, 8, uint16_t(sub.size()));
+    append(sub, markArray);
+    patchWord(sub, 10, uint16_t(sub.size()));
+    append(sub, baseArray);
+    return sub;
+}
+
+Bytes buildMarkLookup() {
+    auto markCov = words({1, 2, 2, 3});
+    auto baseCov = words({1, 1, 1});
+    // MarkArray: 2 records (at 2 and 6), AnchorFormat2 at 10 (100,450), AnchorFormat3 at 18 (120,460).
+    auto markArray = words({2, 0, 10, 0, 18, 2, 100, 450, 7, 3, 120, 460, 0, 0});
+    // BaseArray: 1 record (at 2), AnchorFormat1 at 4 (300,500).
+    auto baseArray = words({1, 4, 1, 300, 500});
+    auto sub = markSubtable(markCov, baseCov, markArray, baseArray);
+    Bytes lookup = words({4, 0, 1, 8});
+    append(lookup, sub);
+    return lookup;
+}
+
+Bytes buildExtMkmkLookup() {
+    auto mark1Cov = words({1, 1, 3});
+    auto mark2Cov = words({1, 1, 2});
+    auto mark1Array = words({1, 0, 6, 1, 120, 460});
+    auto mark2Array = words({1, 4, 1, 100, 650});
+    auto inner = markSubtable(mark1Cov, mark2Cov, mark1Array, mark2Array);
+    Bytes ext = words({1, 6});
+    dword(ext, 8);
+    append(ext, inner);
+    Bytes lookup = words({9, 0, 1, 8});
+    append(lookup, ext);
+    return lookup;
+}
+
+Bytes buildMarkGpos() {
+    auto l0 = buildMarkLookup();
+    auto l1 = buildExtMkmkLookup();
+    // FeatureList: 2 features ("mark" -> lookup 0, "mkmk" -> lookup 1)
+    Bytes features = words({2, 0x6d61, 0x726b, 14, 0x6d6b, 0x6d6b, 20, 0, 1, 0, 0, 1, 1});
+    Bytes lookups = words({2, 0, 0});
+    patchWord(lookups, 2, uint16_t(lookups.size()));
+    append(lookups, l0);
+    patchWord(lookups, 4, uint16_t(lookups.size()));
+    append(lookups, l1);
+    Bytes gpos = words({1, 0, 0, 10, uint16_t(10 + features.size())});
+    append(gpos, features);
+    append(gpos, lookups);
+    return gpos;
+}
+
+Bytes markFont(Bytes gdef, Bytes gpos) {
+    Bytes head(54), hhea(36);
+    patchDword(head, 12, 0x5f0f3cf5);
+    patchWord(head, 18, 1000);
+    patchWord(hhea, 4, 800);
+    patchWord(hhea, 6, uint16_t(-200));
+    patchWord(hhea, 34, 4);
+    auto rect = simpleRectangle();
+    const int end = int(rect.size() / 2);
+    std::vector<Table> tables{
+        {"head", head},
+        {"hhea", hhea},
+        {"maxp", words({0, 0x5000, 4})},
+        {"hmtx", words({500, 0, 600, 0, 200, 0, 250, 0})},
+        {"cmap", markCmap12()},
+        {"loca", words({0, 0, end, end, end})},
+        {"glyf", std::move(rect)},
+    };
+    if (!gdef.empty()) tables.emplace_back("GDEF", std::move(gdef));
+    if (!gpos.empty()) tables.emplace_back("GPOS", std::move(gpos));
+    return sfnt(tables, 0x10000);
+}
+
+void checkMarkTables(const FontFace& face) {
+    check(face.glyphClass(0) == GlyphClass::Unclassified);
+    check(face.glyphClass(1) == GlyphClass::Base);
+    check(face.glyphClass(2) == GlyphClass::Mark);
+    check(face.glyphClass(3) == GlyphClass::Mark);
+    check(face.glyphClass(99) == GlyphClass::Unclassified);
+
+    auto m1 = face.markAdjustment(1, 2, false);
+    check(m1.matched);
+    check(m1.dx == 200);
+    check(m1.dy == 50);
+    auto m2 = face.markAdjustment(1, 3, false);
+    check(m2.matched);
+    check(m2.dx == 180);
+    check(m2.dy == 40);
+    auto mm = face.markAdjustment(2, 3, true);
+    check(mm.matched);
+    check(mm.dx == -20);
+    check(mm.dy == 190);
+    check(!face.markAdjustment(2, 2, true).matched);
+}
+
+void checkMarkShaping(const FontFace& face) {
+    auto single = TextLayout::shape("a\xcc\x81", face, 1000.0);
+    check(single.glyphs.size() == 2);
+    check(single.glyphs[0].advance_26_6 == 600 * 64);
+    check(single.glyphs[1].advance_26_6 == 0);
+    check(single.glyphs[1].offset_x == -400 * 64);
+    check(single.glyphs[1].offset_y == 50 * 64);
+
+    auto stacked = TextLayout::shape("a\xcc\x81\xcc\x88", face, 1000.0);
+    check(stacked.glyphs.size() == 3);
+    check(stacked.glyphs[0].advance_26_6 == 600 * 64);
+    check(stacked.glyphs[1].advance_26_6 == 0);
+    check(stacked.glyphs[2].advance_26_6 == 0);
+    check(stacked.glyphs[1].offset_x == -400 * 64);
+    check(stacked.glyphs[1].offset_y == 50 * 64);
+    check(stacked.glyphs[2].offset_x == -420 * 64);
+    check(stacked.glyphs[2].offset_y == 240 * 64);
+}
+
+void checkMarkPositioning() {
+    auto face = FontFace::load(markFont(gdefFormat1(), buildMarkGpos()));
+    check(face.has_value());
+    checkMarkTables(*face);
+    checkMarkShaping(*face);
+
+    auto f2 = FontFace::load(markFont(gdefFormat2(), buildMarkGpos()));
+    check(f2.has_value());
+    check(f2->glyphClass(1) == GlyphClass::Base);
+    check(f2->glyphClass(2) == GlyphClass::Mark);
+    check(f2->glyphClass(3) == GlyphClass::Mark);
+}
+
+void checkMalformedGdefAndGpos() {
+    auto goodGpos = buildMarkGpos();
+    const std::array<Bytes, 5> badGdefs{
+        words({1, 0}),
+        words({2, 0, 12, 0, 0, 0}),
+        words({1, 0, 99, 0, 0, 0}),
+        words({1, 0, 12, 0, 0, 0, 1, 1, 50}),
+        words({1, 0, 12, 0, 0, 0, 2, 50, 1, 1}),
+    };
+    for (const auto& bad : badGdefs) {
+        auto face = FontFace::load(markFont(bad, goodGpos));
+        check(face.has_value());
+        check(face->glyphClass(1) == GlyphClass::Unclassified);
+        check(face->markAdjustment(1, 2, false).matched);
+    }
+    for (size_t len : {size_t(2), size_t(8), size_t(14), size_t(28), size_t(48), goodGpos.size() - 3}) {
+        Bytes trunc(goodGpos.begin(), goodGpos.begin() + std::min(len, goodGpos.size()));
+        auto face = FontFace::load(markFont(gdefFormat1(), trunc));
+        if (!face) continue;
+        (void)face->markAdjustment(1, 2, false);
+        (void)face->markAdjustment(2, 3, true);
+        (void)TextLayout::shape("a\xcc\x81\xcc\x88", *face, 24.0);
+    }
+}
+
+Bytes mathFallbackFont() {
+    Bytes head(54), hhea(36), os2(74);
+    patchDword(head, 12, 0x5f0f3cf5);
+    patchWord(head, 18, 1000);
+    patchWord(hhea, 4, 800);
+    patchWord(hhea, 6, uint16_t(-200));
+    patchWord(hhea, 34, 2);
+    patchWord(os2, 4, 400);
+    patchDword(os2, 46, 1u << 6); // Unicode range bit 38 (Mathematical Operators)
+    auto rect = simpleRectangle();
+    const int end = int(rect.size() / 2);
+    std::vector<Table> tables{
+        {"head", head}, {"hhea", hhea}, {"maxp", words({0, 0x5000, 2})},
+        {"hmtx", words({500, 0, 700, 0})}, {"cmap", cmap12Single(0x2211, 1)},
+        {"OS/2", os2}, {"loca", words({0, 0, end})}, {"glyf", std::move(rect)},
+    };
+    return sfnt(tables, 0x10000);
+}
+
+struct TempFileGuard {
+    std::filesystem::path path;
+    ~TempFileGuard() {
+        std::error_code ec;
+        if (!path.empty()) std::filesystem::remove(path, ec);
+    }
+};
+
+void checkLazyFallbacks() {
+    auto primary = FontFace::load(shortLoca());
+    check(primary.has_value());
+    auto fbBytes = mathFallbackFont();
+    auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    TempFileGuard guard{std::filesystem::temp_directory_path() /
+                        ("nuski_test_lazy_fb_" + std::to_string(tick) + ".ttf")};
+    {
+        std::ofstream out(guard.path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(fbBytes.data()), static_cast<std::streamsize>(fbBytes.size()));
+        check(bool(out));
+    }
+
+    FontNames cjkNames{"SyntheticCJK", "Regular", 400, false, {0, 1u << 27, 0, 0}};
+    FontNames mathNames{"SyntheticMath", "Regular", 400, false, {0, 1u << 6, 0, 0}};
+    FontCollection collection(*primary);
+    collection.setFallbackCandidates({
+        SystemFont{guard.path.parent_path() / "nonexistent_cjk.ttf", 0, cjkNames},
+        SystemFont{guard.path, 0, mathNames},
+    });
+    check(collection.faceCount() == 1);
+    check(collection.resolve(U'A') == 0);
+    check(collection.faceCount() == 1);
+
+    const auto rev0 = collection.revision();
+    const auto mathFace = collection.resolve(0x2211);
+    check(mathFace == 1);
+    check(collection.faceCount() == 2);
+    check(collection.revision() > rev0);
+    check(collection.face(mathFace).glyphId(0x2211) == 1);
+
+    const auto rev1 = collection.revision();
+    std::error_code ec;
+    std::filesystem::remove(guard.path, ec);
+    check(collection.resolve(0x2211) == 1);
+    check(collection.revision() == rev1);
+    check(collection.resolve(0x03a9) == 0);
+    check(collection.faceCount() == 2);
+    check(collection.revision() == rev1);
+    check(collection.resolve(0x03a9) == 0);
+    check(collection.revision() == rev1);
+    check(!collection.hasGlyph(0x03a9));
+    check(collection.hasGlyph(0x2211));
+}
+
+constexpr std::array<std::string_view, 25> builtinIcons() {
+    namespace ic = nuski::ui::icons;
+    return {
+        ic::search, ic::close, ic::check, ic::chevronRight, ic::chevronDown, ic::chevronUp,
+        ic::folder, ic::file, ic::plus, ic::minus, ic::settings, ic::info, ic::warning, ic::error,
+        ic::command, ic::menu, ic::sortAsc, ic::sortDesc, ic::refresh, ic::copy, ic::trash,
+        ic::sun, ic::moon, ic::upload, ic::download,
+    };
+}
+
+void checkIconAtSize(std::string_view svg, unsigned px) {
+    auto mask = rasterizeSvgMask(svg, px, px);
+    check(mask.has_value());
+    check(mask->width == px);
+    check(mask->height == px);
+    check(mask->pixels.size() == size_t(px) * px);
+    check(std::ranges::any_of(mask->pixels, [](uint8_t a) { return a > 0; }));
+    auto rendered = nuski::ui::icons::render(svg, px);
+    check(rendered.width == px);
+    check(rendered.height == px);
+    check(rendered.pixels == mask->pixels);
+}
+
+void checkSvgMaskAndIcons() {
+    check(!rasterizeSvgMask("", 16, 16).has_value());
+    check(!rasterizeSvgMask(nuski::ui::icons::search, 0, 16).has_value());
+    constexpr std::string_view boxSvg =
+        "<svg viewBox='0 0 24 24'><rect x='4' y='4' width='16' height='16' fill='white'/></svg>";
+    auto rgba = rasterizeSvg(boxSvg, 24, 24);
+    auto mask = rasterizeSvgMask(boxSvg, 24, 24);
+    check(rgba.has_value());
+    check(mask.has_value());
+    check(mask->width == 24);
+    check(mask->height == 24);
+    check(mask->pixels.size() == 24 * 24);
+    for (size_t i = 0; i < mask->pixels.size(); ++i) {
+        check(mask->pixels[i] == rgba->pixels[i * 4 + 3]);
+    }
+    for (auto svg : builtinIcons()) {
+        for (unsigned px : {16u, 24u, 32u}) checkIconAtSize(svg, px);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -394,11 +808,17 @@ int main() {
     fixtureOutlines(*face);
     fixturePairs(*face);
     fixtureRaster(*face);
+    checkDeterministicCoverage(*face);
     segmentation();
     layout(*face);
     ellipsis(*face);
     collections();
     checkOverlap();
+    checkSelfIntersectingRaster();
+    checkMarkPositioning();
+    checkMalformedGdefAndGpos();
+    checkLazyFallbacks();
+    checkSvgMaskAndIcons();
     corrupt(raw);
     corrupt(openType());
     for (auto tag : {std::string_view("GPOS"), std::string_view("kern")}) {

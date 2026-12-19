@@ -42,7 +42,6 @@ layout(push_constant) uniform Push {
 } pc;
 
 layout(location = 0) flat in uint vPrimIdx;
-layout(location = 1) in vec2 vPos;
 layout(location = 0) out vec4 outColor;
 
 vec4 unpackRgba(uint c) {
@@ -52,6 +51,47 @@ vec4 unpackRgba(uint c) {
         float((c >> 16u) & 0xFFu),
         float((c >> 24u) & 0xFFu)
     ) / 255.0;
+}
+
+// glyphStemDarkening, four consecutive coverage bytes per word, low byte first.
+const uint stemTable[64] = uint[64](
+    0x0c090600u, 0x1513110fu, 0x1d1b1917u, 0x2422211fu,
+    0x2b292726u, 0x312f2e2cu, 0x36353332u, 0x3c3a3938u,
+    0x41403e3du, 0x46454342u, 0x4b4a4847u, 0x4f4e4d4cu,
+    0x54535251u, 0x59575655u, 0x5d5c5b5au, 0x61605f5eu,
+    0x65646362u, 0x6a696866u, 0x6e6d6c6bu, 0x7271706fu,
+    0x76757473u, 0x79797877u, 0x7d7c7b7au, 0x81807f7eu,
+    0x85848382u, 0x88888786u, 0x8c8b8a89u, 0x908f8e8du,
+    0x93929191u, 0x97969594u, 0x9a999898u, 0x9e9d9c9bu,
+    0xa1a09f9fu, 0xa4a4a3a2u, 0xa8a7a6a5u, 0xabaaa9a9u,
+    0xaeaeadacu, 0xb2b1b0afu, 0xb5b4b3b2u, 0xb8b7b7b6u,
+    0xbbbabab9u, 0xbebebdbcu, 0xc2c1c0bfu, 0xc5c4c3c2u,
+    0xc8c7c6c5u, 0xcbcac9c9u, 0xcecdccccu, 0xd1d0cfcfu,
+    0xd4d3d2d2u, 0xd7d6d5d5u, 0xdad9d8d8u, 0xdddcdbdbu,
+    0xe0dfdedeu, 0xe3e2e1e1u, 0xe6e5e4e3u, 0xe8e8e7e6u,
+    0xebebeae9u, 0xeeededecu, 0xf1f0f0efu, 0xf4f3f2f2u,
+    0xf7f6f5f5u, 0xf9f9f8f7u, 0xfcfcfbfau, 0xfffefefdu
+);
+
+float darken(float a) {
+    uint i = uint(floor(clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f));
+    return float((stemTable[i >> 2u] >> ((i & 3u) * 8u)) & 255u) / 255.0f;
+}
+
+vec4 quantize(vec4 color) {
+    return floor(color * 255.0f + 0.5f) / 255.0f;
+}
+
+float coverage(float value) {
+    return floor(value * 255.0f + 0.5f) / 255.0f;
+}
+
+// The integer products and sums fit exactly in a float.
+vec4 byteLerp(vec4 a, vec4 b, float u) {
+    float t = floor(clamp(u, 0.0f, 1.0f) * 256.0f + 0.5f);
+    a = floor(a * 255.0f + 0.5f);
+    b = floor(b * 255.0f + 0.5f);
+    return floor((a * (256.0f - t) + b * t + 128.0f) / 256.0f) / 255.0f;
 }
 
 float evalClip(uint id, vec2 p) {
@@ -73,65 +113,88 @@ float evalClip(uint id, vec2 p) {
     return cov;
 }
 
+vec4 atlasTexel(sampler2D tex, ivec2 coord) {
+    return texelFetch(tex, coord, 0);
+}
+
+vec4 sampleAtlas(sampler2D tex, vec2 uv, float scale, uint page, uint flags) {
+    int side = textureSize(tex, 0).x;
+    vec2 localTex = uv * scale * float(side);
+    ivec2 base = ivec2(0, int(page) * side);
+    ivec2 last = ivec2(side - 1, side - 1);
+    if ((flags & 2u) == 0u)
+        return atlasTexel(tex, base + clamp(ivec2(floor(localTex)), ivec2(0, 0), last));
+
+    // Software rounds the two horizontal samples before vertical interpolation.
+    vec2 xy = clamp(localTex - 0.5f, vec2(0.0f, 0.0f), vec2(last));
+    ivec2 lo = ivec2(xy);
+    ivec2 hi = min(lo + ivec2(1, 1), last);
+    vec2 f = xy - vec2(lo);
+    vec4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + ivec2(hi.x, lo.y)), f.x);
+    vec4 b = byteLerp(atlasTexel(tex, base + ivec2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+    return byteLerp(a, b, f.y);
+}
+
+vec4 rectangle(DrawPrim p, vec2 pos, float param, uint flags) {
+    vec2 halfExt = (p.bounds.zw - p.bounds.xy) * 0.5;
+    vec2 rel = pos - (p.bounds.xy + halfExt);
+    float d = sdRoundedBox(rel.x, rel.y, halfExt.x, halfExt.y,
+                           p.params.x, p.params.y, p.params.z, p.params.w);
+    vec4 fill = unpackRgba(p.fill_rgba), aux = unpackRgba(p.aux_rgba);
+    float outer = coverage(sdfCoverage(d));
+    if (param > 0.0) {
+        float border = coverage(insetBorderCoverage(d, param));
+        return quantize(fill * max(0.0, outer - border)) + quantize(aux * border);
+    }
+    if ((flags & 1u) != 0u)
+        fill = byteLerp(fill, aux, (pos.y - p.bounds.y) / (p.bounds.w - p.bounds.y));
+    return fill * outer;
+}
+
+vec4 atlasColor(DrawPrim p, vec2 pos, uint kind, uint page, uint flags) {
+    if (any(lessThan(pos, p.bounds.xy)) || any(greaterThanEqual(pos, p.bounds.zw))) discard;
+    vec2 local = (pos - p.bounds.xy) / (p.bounds.zw - p.bounds.xy);
+    vec2 uv = p.params.xy + local * (p.params.zw - p.params.xy);
+    vec4 fill = unpackRgba(p.fill_rgba);
+    if (kind == 2u) {
+        float a = sampleAtlas(uMaskAtlas, uv, pc.maskScale, page, flags).r;
+        return fill * (((flags & 4u) != 0u) ? darken(a) : a);
+    }
+    return fill * sampleAtlas(uSpriteAtlas, uv, pc.spriteScale, page, flags);
+}
+
 void main() {
+    vec2 pos = gl_FragCoord.xy;
     DrawPrim p = prims[vPrimIdx];
     uint clipId = p.clip_flags & 0xFFFFu;
     uint flags = (p.clip_flags >> 16u) & 0xFFFFu;
     uint kind = p.kind_page_p & 0xFFu;
+    uint page = (p.kind_page_p >> 8u) & 0xFFu;
     float param = float((p.kind_page_p >> 16u) & 0xFFFFu) / 256.0;
 
-    float clipCov = evalClip(clipId, vPos);
+    float clipCov = evalClip(clipId, pos);
     if (clipCov <= 0.0) {
         discard;
     }
 
     vec4 fill = unpackRgba(p.fill_rgba);
-    vec4 aux = unpackRgba(p.aux_rgba);
     vec4 col = vec4(0.0);
-
-    if (kind == 0u) { // RoundedRect
-        vec2 halfExt = (p.bounds.zw - p.bounds.xy) * 0.5;
-        vec2 rel = vPos - (p.bounds.xy + halfExt);
-        float d = sdRoundedBox(rel.x, rel.y, halfExt.x, halfExt.y,
-                               p.params.x, p.params.y, p.params.z, p.params.w);
-        float outer = sdfCoverage(d);
-        if (param > 0.0) {
-            float border = insetBorderCoverage(d, param);
-            col = fill * max(0.0, outer - border) + aux * border;
-        } else if ((flags & 1u) != 0u) {
-            float t = clamp((vPos.y - p.bounds.y) / max(p.bounds.w - p.bounds.y, 1e-5), 0.0, 1.0);
-            col = mix(fill, aux, t) * outer;
-        } else {
-            col = fill * outer;
-        }
+    if (kind == 0u) {
+        col = rectangle(p, pos, param, flags);
     } else if (kind == 1u) { // Shadow
         vec2 center = (p.bounds.xy + p.bounds.zw) * 0.5;
-        vec2 rel = vPos - center;
+        vec2 rel = pos - center;
         float cov = roundedBoxShadow(rel.x, rel.y, p.aux0, p.aux1,
                                      p.params.x, p.params.y, p.params.z, p.params.w, param);
-        col = fill * cov;
+        col = fill * coverage(cov);
     } else if (kind == 2u || kind == 3u) { // GlyphMask | SpriteRgba
-        if (vPos.x < p.bounds.x || vPos.x >= p.bounds.z || vPos.y < p.bounds.y || vPos.y >= p.bounds.w) {
-            discard;
-        }
-        vec2 local = (vPos - p.bounds.xy) / max(p.bounds.zw - p.bounds.xy, vec2(1e-5));
-        vec2 uv = mix(p.params.xy, p.params.zw, local);
-        if (kind == 2u) {
-            float a = texture(uMaskAtlas, uv * pc.maskScale).r;
-            if ((flags & 4u) != 0u) {
-                a = pow(clamp(a, 0.0, 1.0), 1.0 / 1.45);
-            }
-            col = fill * a;
-        } else {
-            vec4 tex = texture(uSpriteAtlas, uv * pc.spriteScale);
-            col = tex * fill;
-        }
+        col = atlasColor(p, pos, kind, page, flags);
     } else if (kind == 4u) { // Capsule
-        float d = sdCapsule(vPos.x, vPos.y, p.params.x, p.params.y, p.params.z, p.params.w, param);
-        col = fill * sdfCoverage(d);
+        float d = sdCapsule(pos.x, pos.y, p.params.x, p.params.y, p.params.z, p.params.w, param);
+        col = fill * coverage(sdfCoverage(d));
     }
 
-    col *= clipCov;
+    col = quantize(quantize(col) * coverage(clipCov));
     if (col.a <= 0.0) {
         discard;
     }

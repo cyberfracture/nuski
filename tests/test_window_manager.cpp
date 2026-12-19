@@ -1,0 +1,234 @@
+#include <nuski/window/window_manager.h>
+
+#include <cstdlib>
+#include <iostream>
+
+namespace {
+using namespace nuski;
+using namespace nuski::window;
+
+void require(bool value, const char* reason) {
+    if (value) return;
+    std::cerr << reason << '\n';
+    std::abort();
+}
+
+void placement() {
+    constexpr gfx::RectF area{10, 20, 300, 200};
+    constexpr gfx::SizeF size{80, 60};
+    constexpr gfx::RectF edge{280, 185, 10, 15};
+    auto rect = solvePopupPlacement({30, 40, 5, 10}, size, area);
+    require(rect.x == 30 && rect.y == 50, "anchor below left");
+    rect = solvePopupPlacement(edge, size, area);
+    require(rect.x == 210 && rect.y == 125, "flip both axes");
+    rect = solvePopupPlacement(edge, size, area, false, true);
+    require(rect.x == 230 && rect.y == 125, "slide x only");
+    rect = solvePopupPlacement(edge, size, area, true, false);
+    require(rect.x == 210 && rect.y == 160, "slide y only");
+    rect = solvePopupPlacement({-20, -10, 1, 1}, size, area, false, false);
+    require(rect.x == 10 && rect.y == 20, "clamp negative coordinates");
+    rect = solvePopupPlacement(edge, {400, 500}, area);
+    require(rect.x == 10 && rect.y == 20 && rect.width == 400 && rect.height == 500,
+            "oversize retains requested dimensions");
+}
+
+void placementAtLimits() {
+    constexpr gfx::RectF area{10, 20, 300, 120};
+    constexpr gfx::SizeF size{80, 60};
+    auto rect = solvePopupPlacement({-10, 80, 120, 10}, size, area);
+    require(rect.x == 30 && rect.y == 20, "flip from left overflow and fit exactly above");
+    rect = solvePopupPlacement({-10, -20, 120, 10}, size, area);
+    require(rect.x == 30 && rect.y == 20, "flip x and slide down to the top edge");
+    rect = solvePopupPlacement({140, 70, 20, 10}, {200, 90}, area);
+    require(rect.x == 110 && rect.y == 50, "slide preferred position when neither side fits");
+}
+
+void independentWindows() {
+    HeadlessEventLoop loop;
+    WindowManager manager(loop);
+    auto a = manager.createHeadless();
+    auto b = manager.createHeadless();
+    require(a && b && a != b && manager.topLevelCount() == 2, "two roots");
+    require(manager.state(a) == WindowState::Visible, "configured headless window");
+    require(manager.close(a) && !manager.close(a), "close once");
+    require(manager.state(a) == WindowState::Closing, "closing before dispatch");
+    require(!manager.createPopup(a), "reject closing parent");
+    loop.run();
+    require(!manager.get(a) && manager.state(a) == WindowState::Retired, "retired");
+    require(!manager.get(b)->isClosed() && manager.topLevelCount() == 1, "independent root");
+}
+
+void staleHandles() {
+    HeadlessEventLoop loop;
+    WindowManager manager(loop);
+    auto a = manager.createHeadless();
+    manager.close(a);
+    loop.run();
+    auto c = manager.createHeadless();
+    require(a.index == c.index && a.generation != c.generation, "slot reuse");
+    require(!manager.get(a) && !manager.close(a) && !manager.createPopup(a), "stale handle");
+    require(!manager.get({UINT32_MAX, 12}) && !manager.close({}), "invalid handles");
+    require(!manager.get(c)->isClosed(), "replacement unaffected");
+}
+
+void cascadingClose() {
+    HeadlessEventLoop loop;
+    std::vector<WindowHandle> order;
+    WindowManager manager(loop);
+    auto root = manager.createHeadless();
+    auto first = manager.createPopup(root);
+    auto second = manager.createPopup(root);
+    auto nested = manager.createPopup(second);
+    require(manager.parent(nested) == second && manager.parent(second) == root, "popup parents");
+    require(manager.topLevelCount() == 1, "popups excluded");
+    for (auto handle : {root, first, second, nested}) {
+        manager.get(handle)->setEventCallback([&, handle](const InputEvent& event) {
+            if (!std::holds_alternative<CloseEvent>(event)) return;
+            require(manager.state(handle) == WindowState::Closing, "callback before retirement");
+            order.push_back(handle);
+        });
+    }
+    manager.get(root)->injectEvent(CloseEvent{});
+    require(manager.get(nested)->isClosed() && manager.get(first)->isClosed(), "cascade immediate");
+    loop.run();
+    require(order == std::vector{nested, second, first, root}, "child-first dismissal");
+    for (auto handle : order) require(!manager.get(handle), "cascade retirement");
+}
+
+void destroyActiveHierarchy() {
+    HeadlessEventLoop loop;
+    std::vector<WindowHandle> order;
+    WindowHandle root, popup, nested;
+    struct TrackDestruction {
+        std::vector<WindowHandle>& order;
+        WindowHandle handle;
+        ~TrackDestruction() { order.push_back(handle); }
+    };
+    {
+        WindowManager manager(loop);
+        auto spare = manager.createHeadless();
+        root = manager.createHeadless();
+        manager.close(spare);
+        loop.run();
+        popup = manager.createPopup(root);
+        nested = manager.createPopup(popup);
+        require(popup.index == spare.index && nested, "active hierarchy with a reused slot");
+        // Each callback holds the last reference to its tracker until window destruction.
+        for (auto handle : {root, popup, nested}) {
+            auto* window = manager.get(handle);
+            auto tracker = std::make_shared<TrackDestruction>(order, handle);
+            window->setEventCallback([tracker](const InputEvent&) {
+                require(false, "queued event outlived manager");
+            });
+            window->injectEvent(FocusEvent{true});
+        }
+    }
+    require(order == std::vector{nested, popup, root},
+            "destroy descendants before their parents");
+    loop.run();
+}
+
+void directPopups() {
+    HeadlessEventLoop loop, other;
+    WindowConfig config;
+    config.scale = 2;
+    auto parent = Window::createHeadless(config, loop);
+    PopupConfig popup{25, 30, 100, 40};
+    require(!Window::createPopup(*parent, popup, other), "reject different loop");
+    auto child = Window::createHeadlessPopup(*parent, popup, loop);
+    require(child && child->physicalWidth() == 200, "inherit parent scale");
+    require(child->popupRect()->x == 25 && child->popupRect()->y == 30, "point placement");
+    popup.anchorRect = {80, 30, 10, 5};
+    popup.width = 30;
+    popup.height = 20;
+    auto sub = Window::createPopup(*child, popup, loop);
+    require(sub && sub->popupRect()->x == 60 && sub->popupRect()->y == 10, "local flip");
+    popup.width = 0;
+    require(!Window::createPopup(*parent, popup, loop), "reject zero width");
+    parent.reset();
+    require(child->isClosed() && sub->isClosed(), "owner destruction dismisses descendants");
+}
+
+void retiredCallbacks() {
+    HeadlessEventLoop loop;
+    int calls = 0;
+    {
+        WindowManager manager(loop);
+        auto h = manager.createHeadless();
+        auto* w = manager.get(h);
+        w->setEventCallback([&](const InputEvent& e) {
+            require(manager.get(h) != nullptr, "no retired input");
+            if (std::holds_alternative<CloseEvent>(e)) ++calls;
+        });
+        w->setPlatformEventCallback([&](const PlatformEvent&) { ++calls; });
+        w->requestFrame();
+        w->close();
+        loop.post([&] {
+            require(!manager.get(h), "retired before next post");
+            auto replacement = manager.createHeadless();
+            manager.get(replacement)->requestFrame();
+        });
+        loop.run();
+        require(calls == 1, "exactly one close delivered");
+        auto abandoned = manager.createHeadless();
+        manager.get(abandoned)->setEventCallback([&](const InputEvent&) { ++calls; });
+        manager.get(abandoned)->setPlatformEventCallback([&](const PlatformEvent&) { ++calls; });
+        manager.get(abandoned)->injectEvent(FocusEvent{true});
+        manager.get(abandoned)->injectPlatformEvent(PointerLeaveEvent{});
+    }
+    loop.run();
+    require(calls == 1, "queued input and platform callbacks expire with manager");
+}
+
+void replacementDuringClose() {
+    HeadlessEventLoop loop;
+    WindowManager manager(loop);
+    manager.quitOnLastWindowClosed(true);
+    auto original = manager.createHeadless();
+    WindowHandle replacement;
+    manager.get(original)->setEventCallback([&](const InputEvent& event) {
+        if (!std::holds_alternative<CloseEvent>(event)) return;
+        replacement = manager.createHeadless();
+        require(replacement.index != original.index, "closing slot stays reserved");
+    });
+    manager.close(original);
+    loop.run();
+    require(manager.get(replacement) && !manager.get(original), "callback can grow slot table");
+    require(manager.topLevelCount() == 1 && loop.post([] {}), "replacement prevents early quit");
+}
+
+void quitPolicy() {
+    HeadlessEventLoop loop;
+    WindowManager manager(loop);
+    manager.quitOnLastWindowClosed(true);
+    auto a = manager.createHeadless();
+    auto b = manager.createHeadless();
+    auto popup = manager.createPopup(a);
+    manager.close(popup);
+    manager.close(a);
+    loop.run();
+    require(loop.post([] {}), "surviving root keeps loop alive");
+    manager.quitOnLastWindowClosed(false);
+    manager.close(b);
+    loop.run();
+    require(loop.post([] {}), "auto quit disabled");
+    manager.quitOnLastWindowClosed(true);
+    auto last = manager.createHeadless();
+    manager.get(last)->close();
+    loop.run();
+    require(!loop.post([] {}) && !manager.get(last), "quit on last root retirement");
+}
+} // namespace
+
+int main() {
+    placement();
+    placementAtLimits();
+    independentWindows();
+    staleHandles();
+    cascadingClose();
+    destroyActiveHierarchy();
+    directPopups();
+    retiredCallbacks();
+    replacementDuringClose();
+    quitPolicy();
+}

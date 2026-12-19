@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 
 namespace nuski {
 namespace {
@@ -30,17 +29,29 @@ constexpr std::uint8_t unpremultiply(unsigned channel, unsigned alpha) noexcept 
     return static_cast<std::uint8_t>(std::min(straight, maxChannel));
 }
 
-double linearChannel(double srgb) noexcept {
-    return srgb <= 0.04045 ? srgb / 12.92 : std::pow((srgb + 0.055) / 1.055, 2.4);
+constexpr double pow24(double base) noexcept {
+    const double sq = base * base;
+    double root = 1.0;
+    for (int i = 0; i < 24; ++i) {
+        const double r2 = root * root;
+        root = 0.2 * (4.0 * root + sq / (r2 * r2));
+    }
+    return sq * root;
 }
 
-std::array<double, 256> luminanceTable() noexcept {
+constexpr double linearChannel(double srgb) noexcept {
+    return srgb <= 0.04045 ? srgb / 12.92 : pow24((srgb + 0.055) / 1.055);
+}
+
+constexpr std::array<double, 256> luminanceTable() noexcept {
     std::array<double, 256> table{};
     for (std::size_t i = 0; i < table.size(); ++i) {
         table[i] = linearChannel(static_cast<double>(i) / maxChannel);
     }
     return table;
 }
+
+constexpr auto linearLuminance = luminanceTable();
 
 double minimumContrast(Color color, std::span<const Color> backgrounds) noexcept {
     double result = 21.0;
@@ -106,6 +117,32 @@ void setTextAndControls(ThemeTokens& tokens, Color text, Color accent,
     tokens.scrollbar = tokens.borderStrong;
 }
 
+void setPaletteTextAndControls(ThemeTokens& tokens, Color text, Color muted, Color accent,
+                               std::span<const Color> surfaces) noexcept {
+    tokens.text = ensureContrastOnAll(text, surfaces);
+    tokens.textSecondary = ensureContrastOnAll(muted, surfaces);
+    const auto mutedText = [&](std::uint8_t opacity) {
+        return ensureContrastOnAll(blend(withAlpha(tokens.text, opacity), tokens.surface), surfaces);
+    };
+    tokens.textMuted = mutedText(164);
+    tokens.textDisabled = mutedText(130);
+    tokens.border = blend(withAlpha(tokens.text, 45), tokens.surface);
+    tokens.borderStrong = ensureContrastOnAll(tokens.border, surfaces, 3.0);
+    tokens.divider = blend(withAlpha(tokens.text, 30), tokens.surface);
+    tokens.accent = ensureContrastOnAll(accent, surfaces, 3.0);
+    tokens.onAccent = readableText(tokens.accent);
+    tokens.accentHover = ensureContrast(blend(withAlpha(tokens.onAccent, 18), tokens.accent),
+                                       tokens.onAccent);
+    tokens.accentPressed = ensureContrast(blend(withAlpha(tokens.onAccent, 30), tokens.accent),
+                                          tokens.onAccent);
+    tokens.focusRing = tokens.accent;
+    tokens.selection = blend(withAlpha(tokens.accent, 72), tokens.surface);
+    tokens.onSelection = ensureContrast(readableText(tokens.selection), tokens.selection);
+    tokens.link = ensureContrastOnAll(tokens.accent, surfaces);
+    tokens.linkHover = ensureContrastOnAll(blend(withAlpha(tokens.text, 42), tokens.link), surfaces);
+    tokens.scrollbar = tokens.borderStrong;
+}
+
 void setStatusAndOverlays(ThemeTokens& tokens, std::span<const Color> surfaces) noexcept {
     tokens.success = ensureContrastOnAll(rgb(0x348455), surfaces);
     tokens.onSuccess = readableText(tokens.success);
@@ -138,8 +175,8 @@ std::uint32_t Color::premultipliedRgba8() const noexcept {
 }
 
 double relativeLuminance(Color color) noexcept {
-    static const auto linear = luminanceTable();
-    return 0.2126 * linear[color.r] + 0.7152 * linear[color.g] + 0.0722 * linear[color.b];
+    return 0.2126 * linearLuminance[color.r] + 0.7152 * linearLuminance[color.g] +
+           0.0722 * linearLuminance[color.b];
 }
 
 double contrast(Color first, Color second) noexcept {
@@ -209,6 +246,25 @@ ThemeTokens themeTokens(Theme theme) noexcept {
     const std::array surfaces{tokens.window, tokens.surface, tokens.surfaceRaised,
                               tokens.surfaceSunken, tokens.surfaceHover, tokens.surfacePressed};
     setTextAndControls(tokens, text, rgb(palette.accent), surfaces);
+    setStatusAndOverlays(tokens, surfaces);
+    return tokens;
+}
+
+ThemeTokens themeTokensFromPalette(const SystemPalette& palette) noexcept {
+    ThemeTokens tokens{};
+    const Color fallback = palette.dark ? black : white;
+    tokens.window = blend(palette.window, fallback);
+    tokens.surface = blend(palette.surface, tokens.window);
+    tokens.surfaceRaised = shade(tokens.surface, white, palette.dark ? 28 : 42);
+    tokens.surfaceSunken = shade(tokens.surface, black, palette.dark ? 28 : 18);
+    const auto text = blend(palette.text, tokens.surface);
+    tokens.surfaceHover = blend(withAlpha(text, 12), tokens.surface);
+    tokens.surfacePressed = blend(withAlpha(text, 22), tokens.surface);
+    const std::array surfaces{tokens.window, tokens.surface, tokens.surfaceRaised,
+                              tokens.surfaceSunken, tokens.surfaceHover, tokens.surfacePressed};
+    const auto muted = blend(palette.muted, tokens.surface);
+    const auto accent = blend(palette.accent, tokens.surface);
+    setPaletteTextAndControls(tokens, text, muted, accent, surfaces);
     setStatusAndOverlays(tokens, surfaces);
     return tokens;
 }

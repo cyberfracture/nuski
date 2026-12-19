@@ -2,11 +2,53 @@
 #include "nuski/gfx/software_backend.h"
 #include "nuski/window/window.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace nuski::gpu {
 namespace detail {
+
+constexpr std::size_t kMaxClearEpochEntries = 1024;
+
+struct ClearEpochTable {
+    std::mutex mutex;
+    std::uint64_t globalEpoch = 1;
+    std::uint64_t nextEpoch = 1;
+    std::map<std::pair<std::uint64_t, unsigned>, std::uint64_t> epochs;
+};
+
+static ClearEpochTable& clearEpochTable() {
+    static ClearEpochTable table;
+    return table;
+}
+
+static std::uint64_t currentClearEpoch(std::uint64_t atlasIdentity, unsigned page) {
+    auto& table = clearEpochTable();
+    std::scoped_lock lock(table.mutex);
+    const auto it = table.epochs.find({atlasIdentity, page});
+    return it == table.epochs.end() ? table.globalEpoch : it->second;
+}
+
+static void bumpClearEpoch(std::uint64_t atlasIdentity, unsigned page) {
+    auto& table = clearEpochTable();
+    std::scoped_lock lock(table.mutex);
+    const std::pair<std::uint64_t, unsigned> key{atlasIdentity, page};
+    if (auto it = table.epochs.find(key); it != table.epochs.end()) {
+        it->second = ++table.nextEpoch;
+        return;
+    }
+    if (table.epochs.size() >= kMaxClearEpochEntries) {
+        table.epochs.clear();
+        table.globalEpoch = ++table.nextEpoch;
+    }
+    table.epochs.emplace(key, ++table.nextEpoch);
+}
 
 bool validSize(unsigned width, unsigned height) {
     return width && height && width <= 64 * 1024 * 1024 / height;
@@ -37,37 +79,43 @@ const std::uint8_t* AtlasLayout::source(unsigned page, gfx::AtlasRect rect) cons
     return atlas.pagePixels(page).data() + stride(page) * rect.y + unsigned(atlas.format()) * rect.x;
 }
 
-static void packImage(gfx::DrawPrim& p, AtlasLayout& layout) {
+gfx::AtlasRect AtlasUploadTracker::dirtyForPage(const AtlasLayout& layout, unsigned page,
+                                                bool fresh) const {
+    const auto id = layout.atlas.identity();
+    const auto epoch = layout.atlas.pageEpoch(page);
+    if (fresh || atlasIdentity != id || page >= epochs.size() || epochs[page] != epoch)
+        return layout.dirty(page, true);
+    if (serials[page] == layout.atlas.pageMutationSerial(page)) return {};
+    const auto rect = layout.dirty(page, false);
+    if (clearEpochs[page] == currentClearEpoch(id, page) && !rect.empty()) return rect;
+    return layout.dirty(page, true);
+}
+
+void AtlasUploadTracker::markUploaded(const AtlasLayout& layout) {
+    const auto id = layout.atlas.identity();
+    const unsigned count = layout.atlas.pageCount();
+    atlasIdentity = id;
+    epochs.resize(count);
+    serials.resize(count);
+    clearEpochs.resize(count);
+    for (unsigned i = 0; i < count; ++i) {
+        epochs[i] = layout.atlas.pageEpoch(i);
+        serials[i] = layout.atlas.pageMutationSerial(i);
+        clearEpochs[i] = currentClearEpoch(id, i);
+    }
+}
+
+static void pinImagePage(const gfx::DrawPrim& p, AtlasLayout& layout, std::uint64_t token) {
     if (p.atlas_page >= layout.atlas.pageCount()) throw std::runtime_error("invalid atlas page");
-#if !defined(__APPLE__) && !defined(_WIN32)
-    // SPIR-V has one combined sampler per atlas. Pixel-aligned 1:1 images
-    // sample texel centers with either filter, so only scaled/offset images constrain it.
-    const float side = gfx::SkylineAtlas::maxSize;
-    const bool aligned = p.x0 == std::floor(p.x0) && p.y0 == std::floor(p.y0);
-    const bool native = p.x1 - p.x0 == (p.p2 - p.p0) * side && p.y1 - p.y0 == (p.p3 - p.p1) * side;
-    if (!aligned || !native) {
-        const bool linear = (p.flags & gfx::Bilinear) != 0;
-        if (layout.filterChosen && layout.linear != linear)
-            throw std::runtime_error("mixed atlas filtering requires software");
-        layout.linear = linear;
-        layout.filterChosen = true;
-    }
-#endif
-    // The checked-in shaders use sampler2D. Stack pages in equal-height slots.
-    const float offset = p.atlas_page / layout.scale();
-    p.p1 = (p.p1 + offset) / layout.pages;
-    p.p3 = (p.p3 + offset) / layout.pages;
+    if (!layout.atlas.pinPageForRead(p.atlas_page, token))
+        throw std::runtime_error("atlas read pin failed");
 }
 
-static void packPrims(Frame& frame) {
-    for (auto& p : frame.prims) {
-        if (p.kind == unsigned(gfx::PrimKind::GlyphMask)) packImage(p, frame.masks);
-        if (p.kind == unsigned(gfx::PrimKind::SpriteRgba)) packImage(p, frame.sprites);
+static void pinUsedPages(Frame& frame) {
+    for (const auto& p : frame.prims) {
+        if (p.kind == unsigned(gfx::PrimKind::GlyphMask)) pinImagePage(p, frame.masks, frame.token);
+        if (p.kind == unsigned(gfx::PrimKind::SpriteRgba)) pinImagePage(p, frame.sprites, frame.token);
     }
-}
-
-static void prepareAtlas(AtlasLayout& layout, std::uint64_t token) {
-    for (unsigned i = 0; i < layout.atlas.pageCount(); ++i) layout.atlas.pinPage(i, token);
 }
 
 static void packClips(Frame& frame, const gfx::DrawList& list) {
@@ -77,7 +125,7 @@ static void packClips(Frame& frame, const gfx::DrawList& list) {
         auto parent = list.clipParents()[i];
         if (i) depths[i] = depths[parent] + 1;
         // All three fragment shaders bound their parent traversal to 16.
-        if (depths[i] > 16) throw std::runtime_error("clip depth requires software");
+        if (depths[i] > 16) throw FrameUnsupportedError("clip depth requires software");
         frame.clips.push_back({list.clips()[i], parent, {}});
     }
 }
@@ -87,27 +135,32 @@ Frame::Frame(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas&
     if (m.format() != gfx::AtlasFormat::R8 || s.format() != gfx::AtlasFormat::RGBA8)
         throw std::runtime_error("invalid atlas format");
     packClips(*this, list);
-    packPrims(*this);
     static std::atomic<std::uint64_t> next{1ull << 63};
     token = next++;
     try {
-        prepareAtlas(masks, token);
-        prepareAtlas(sprites, token);
+        pinUsedPages(*this);
     } catch (...) {
         m.releaseFrameFence(token);
         s.releaseFrameFence(token);
+        token = 0;
         throw;
     }
 }
 
 Frame::~Frame() {
+    if (!token) return;
     masks.atlas.releaseFrameFence(token);
     sprites.atlas.releaseFrameFence(token);
 }
 
 void Frame::uploaded() {
-    for (auto* a : {&masks.atlas, &sprites.atlas})
-        for (unsigned i = 0; i < a->pageCount(); ++i) a->clearDirty(i);
+    for (auto* a : {&masks.atlas, &sprites.atlas}) {
+        for (unsigned i = 0; i < a->pageCount(); ++i) {
+            if (a->dirtyRect(i).empty()) continue;
+            a->clearDirty(i);
+            bumpClearEpoch(a->identity(), i);
+        }
+    }
 }
 
 Push Frame::push(unsigned width, unsigned height) const {
@@ -121,7 +174,38 @@ class Hybrid final : public HybridPresenter {
     RendererPolicy policy;
     Window* sink;
     gfx::SoftwareBackend software;
-    std::unique_ptr<Presenter> gpu;
+    std::unique_ptr<detail::GpuBackend> gpu;
+    mutable std::optional<std::uint64_t> digest;
+    bool lastUsedGpu{};
+    bool softwareStale{};
+
+    bool commitSoftwareFrame() {
+        if (!sink) return true;
+        if (handle.kind == window::SurfaceKind::Cocoa ||
+            handle.kind == window::SurfaceKind::Xcb ||
+            handle.kind == window::SurfaceKind::Win32) {
+            return sink->commitSoftwarePixels(software.pixels(), handle.widthPx, handle.heightPx);
+        }
+        return sink->commitSoftwarePixels(software.pixels(), handle.widthPx, handle.heightPx,
+                                          software.damagedRects());
+    }
+
+    PresentResult presentSoftware(const gfx::DrawList& list, gfx::SkylineAtlas& masks,
+                                  gfx::SkylineAtlas& sprites, gfx::Rgba8 clear) {
+        const bool fullRedraw = lastUsedGpu || softwareStale;
+        lastUsedGpu = false;
+        softwareStale = true;
+        if (!software.resize(handle.widthPx, handle.heightPx))
+            return {false, false, 0, PresentStatus::Failed};
+        if (fullRedraw) {
+            software.render(list, masks, sprites, clear);
+        } else {
+            software.renderIncremental(list, masks, sprites, clear);
+        }
+        const bool ok = commitSoftwareFrame();
+        if (ok) softwareStale = false;
+        return {ok, false, 0, ok ? PresentStatus::Ok : PresentStatus::Failed};
+    }
 
 public:
     Hybrid(NativeSurfaceHandle h, RendererPolicy p, Window* w) : handle(h), policy(p), sink(w) {
@@ -130,8 +214,19 @@ public:
 
     bool upgradeToGpu() override {
         if (policy == RendererPolicy::Software) return false;
-        if (!gpu) gpu = createGpuPresenter(handle, handle.kind == window::SurfaceKind::Headless);
+        if (!gpu) {
+            gpu = detail::makeGpuBackend(handle, handle.kind == window::SurfaceKind::Headless);
+            if (gpu) gpu->eagerDigest = false;
+        }
         return bool(gpu);
+    }
+
+    std::uint64_t frameDigest() const override {
+        if (!digest) {
+            if (lastUsedGpu && gpu) digest = gpu->readbackDigest();
+            else if (!software.pixels().empty()) digest = software.frameDigest();
+        }
+        return digest.value_or(0);
     }
 
     bool isGpu() const noexcept override { return bool(gpu); }
@@ -140,28 +235,33 @@ public:
     }
 
     bool resize(unsigned w, unsigned h, float scale) override {
+        digest.reset();
         handle.widthPx = w;
         handle.heightPx = h;
         handle.scale = scale;
         if (gpu && !gpu->resize(w, h, scale)) gpu.reset();
+        if (!gpu) lastUsedGpu = false;
         return gpu || software.resize(w, h);
     }
 
     PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& masks,
                           gfx::SkylineAtlas& sprites, gfx::Rgba8 clear) override {
+        digest.reset();
         if (gpu) {
             auto result = gpu->present(list, masks, sprites, clear);
-            if (result.ok) return result;
-            gpu.reset();
+            if (result.ok) {
+                if (sink && !lastUsedGpu) sink->discardPendingSoftwarePixels();
+                lastUsedGpu = true;
+                softwareStale = true;
+                return result;
+            }
+            if (result.status != PresentStatus::FrameUnsupported) gpu.reset();
         }
-        if (!software.resize(handle.widthPx, handle.heightPx)) return {};
-        software.render(list, masks, sprites, clear);
-        bool ok = !sink || sink->commitSoftwarePixels(software.pixels(), handle.widthPx, handle.heightPx);
-        return {ok, false, software.frameDigest()};
+        return presentSoftware(list, masks, sprites, clear);
     }
 
     bool readbackRgba(std::vector<std::uint8_t>& out, unsigned& w, unsigned& h) const override {
-        if (gpu) return gpu->readbackRgba(out, w, h);
+        if (lastUsedGpu && gpu) return gpu->readbackRgba(out, w, h);
         if (software.pixels().empty()) return false;
         w = software.width();
         h = software.height();
@@ -171,6 +271,10 @@ public:
     }
 };
 } // namespace
+
+std::unique_ptr<Presenter> createGpuPresenter(const NativeSurfaceHandle& handle, bool offscreen) {
+    return detail::makeGpuBackend(handle, offscreen);
+}
 
 std::unique_ptr<HybridPresenter> createPresenter(const NativeSurfaceHandle& handle,
                                                  RendererPolicy policy, Window* sink) {

@@ -1,0 +1,662 @@
+#include <nuski/ui/a11y_observer.h>
+#include <nuski/ui/data_views.h>
+#include <nuski/ui/desktop_controls.h>
+#include <nuski/ui/rich_controls.h>
+#include <nuski/ui/text_controls.h>
+#include <nuski/ui/virtual_list.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <type_traits>
+#include <utility>
+
+namespace nuski::ui {
+namespace {
+
+bool eqFloat(float a, float b) noexcept {
+    return !std::isnan(a) && std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+}
+
+bool eqRect(RectF a, RectF b) noexcept {
+    return eqFloat(a.x, b.x) && eqFloat(a.y, b.y) &&
+           eqFloat(a.width, b.width) && eqFloat(a.height, b.height);
+}
+
+bool eqStates(const SemanticStates& a, const SemanticStates& b) noexcept {
+    return a.enabled == b.enabled && a.focusable == b.focusable && a.focused == b.focused &&
+           a.checked == b.checked && a.selected == b.selected && a.expanded == b.expanded &&
+           a.pressed == b.pressed;
+}
+
+A11yUpdate makeUpdate(A11yUpdateKind kind, const A11yNode& snap) {
+    return A11yUpdate{kind, snap.semanticId, snap.role, snap.name,
+                      snap.value, snap.states, snap.bounds, snap.clippedBounds, true};
+}
+
+A11yUpdate removedBeforeRename(const A11yNode& prev, const A11yNode& cur) {
+    auto removed = makeUpdate(A11yUpdateKind::Removed, prev);
+    if (cur.text && cur.text->password) removed.value.clear();
+    return removed;
+}
+
+void diffExistingNode(const A11yNode& prev,
+                      const A11yNode& cur,
+                      std::vector<A11yUpdate>& out) {
+    if (cur.name != prev.name) out.push_back(makeUpdate(A11yUpdateKind::NameChanged, cur));
+    if (cur.value != prev.value) out.push_back(makeUpdate(A11yUpdateKind::ValueChanged, cur));
+    const bool visibleChanged = cur.clippedBounds.empty() != prev.clippedBounds.empty();
+    if (!eqStates(cur.states, prev.states) || visibleChanged)
+        out.push_back(makeUpdate(A11yUpdateKind::StateChanged, cur));
+    if (!eqRect(cur.bounds, prev.bounds) || !eqRect(cur.clippedBounds, prev.clippedBounds))
+        out.push_back(makeUpdate(A11yUpdateKind::BoundsChanged, cur));
+}
+
+A11yNode snapshotWidget(const Widget& w, std::string path) {
+    A11yNode n;
+    n.id = w.nodeId();
+    if (w.semanticId.empty()) n.semanticId = std::move(path);
+    else n.semanticId = w.semanticId;
+    n.role = w.role;
+    n.name = w.accessibleName;
+    n.description = w.semanticDescription();
+    n.states = w.states;
+    n.states.enabled = w.interactive();
+    n.actions = w.semanticActions();
+    n.bounds = w.bounds;
+    n.clippedBounds = w.clippedBounds;
+    n.range = w.semanticRange();
+    n.text = w.semanticTextInfo();
+    const bool password = w.isPasswordProtected() || (n.text && n.text->password);
+    if (password) {
+        if (!n.text) n.text.emplace();
+        n.text->password = true;
+    } else {
+        n.value = w.value;
+    }
+    return n;
+}
+
+A11yNode virtualRow(const Widget& owner, std::size_t index, std::size_t count, RectF bounds,
+                    SemanticRole role, bool selected) {
+    if (index > UINT32_MAX) throw std::overflow_error("Virtual row ID exhausted");
+    A11yNode n;
+    n.id = makeVirtualNodeId(owner.virtualOwnerSlot(), index);
+    n.role = role;
+    n.bounds = bounds;
+    n.clippedBounds = bounds.intersected(owner.clippedBounds);
+    n.states = owner.states;
+    n.states.enabled = owner.interactive();
+    n.states.selected = selected;
+    n.states.focused &= selected;
+    n.actions = actionBit(SemanticAction::Select);
+    n.posInSet = static_cast<std::uint32_t>(std::min<std::size_t>(index, UINT32_MAX - 1)) + 1;
+    n.setSize = static_cast<std::uint32_t>(std::min<std::size_t>(count, UINT32_MAX));
+    return n;
+}
+
+using Nodes = std::vector<A11yNode>;
+
+std::size_t appendNode(Nodes& nodes, std::size_t parent, A11yNode node) {
+    if (parent != std::string::npos) {
+        node.parentId = nodes[parent].id;
+        nodes[parent].children.push_back(node.id);
+    }
+    nodes.push_back(std::move(node));
+    return nodes.size() - 1;
+}
+
+void collectList(const VirtualList& list, Nodes& nodes, std::size_t parent) {
+    auto [lo, hi] = list.visibleRange();
+    for (auto i = lo; i < hi; ++i) {
+        auto n = virtualRow(list, i, list.items().size(), list.itemBounds(i),
+                            SemanticRole::ListItem, list.currentIndex() == i);
+        if (n.clippedBounds.empty()) continue;
+        n.semanticId = list.itemId(i);
+        n.name = list.items()[i].title;
+        n.description = list.items()[i].subtitle;
+        n.value = list.items()[i].key;
+        appendNode(nodes, parent, std::move(n));
+    }
+}
+
+void collectTable(const TableView& table, Nodes& nodes, std::size_t parent) {
+    auto [lo, hi] = table.visibleRowRange();
+    auto body = table.bounds;
+    body.y += TableView::kHeaderHeight;
+    body.height -= TableView::kHeaderHeight;
+    for (auto i = lo; i < hi; ++i) {
+        auto n = virtualRow(table, i, table.rowCount(), table.rowBounds(i),
+                            SemanticRole::TableRow, table.selectedRow() == i);
+        n.clippedBounds = n.clippedBounds.intersected(body);
+        if (n.clippedBounds.empty()) continue;
+        n.semanticId = nodes[parent].semanticId + "/" + std::to_string(i);
+        n.name = "Row " + std::to_string(n.posInSet);
+        appendNode(nodes, parent, std::move(n));
+    }
+}
+
+using Models = std::unordered_map<NodeId, detail::VirtualModel>;
+using TreeRows = std::vector<detail::VirtualModel::TreeRow>;
+
+// Number the full model in preorder. Collapsing a branch changes flat indices
+// but must never transfer a hidden child's ID to a different visible row.
+void indexTree(const std::vector<TreeView::Node>& children, bool visible,
+               std::uint64_t& slot, TreeRows& rows) {
+    if (children.size() > UINT32_MAX) throw std::overflow_error("Too many tree siblings");
+    const auto count = static_cast<std::uint32_t>(children.size());
+    std::uint32_t position{};
+    for (const auto& child : children) {
+        if (slot > UINT32_MAX) throw std::overflow_error("Tree row ID exhausted");
+        if (visible) rows.push_back({static_cast<std::uint32_t>(slot), ++position, count});
+        ++slot;
+        if (!child.children.empty()) indexTree(child.children, visible && child.expanded, slot, rows);
+    }
+}
+
+struct Collection {
+    Nodes& nodes;
+    Models& previous;
+    Models models{};
+    bool modelChanged{};
+
+    template<class View>
+    detail::VirtualModel& model(const View& view) {
+        auto entry = previous.extract(view.nodeId());
+        if (!entry.empty() && entry.mapped().revision == view.modelRevision())
+            return models.insert(std::move(entry)).position->second;
+        modelChanged = true;
+        auto& model = models[view.nodeId()];
+        model.revision = view.modelRevision();
+        if constexpr (std::is_same_v<View, TreeView>) {
+            std::uint64_t slot{};
+            model.rows.reserve(view.visibleRowCount());
+            indexTree(view.roots(), true, slot, model.rows);
+        }
+        return model;
+    }
+};
+
+void collectTree(const TreeView& tree, Nodes& nodes, std::size_t parent, const TreeRows& rows) {
+    auto [lo, hi] = tree.visibleRange();
+    if (lo == hi) return;
+    // Preserve the ancestor chain even when the viewport starts inside a branch.
+    std::vector<std::size_t> indices;
+    for (auto i = tree.visibleRows()[lo].parentFlatIndex; i != TreeView::kNone;
+         i = tree.visibleRows()[i].parentFlatIndex)
+        indices.push_back(i);
+    std::reverse(indices.begin(), indices.end());
+    for (auto i = lo; i < hi; ++i) indices.push_back(i);
+
+    std::vector<std::size_t> ancestors{parent};
+    for (auto i : indices) {
+        const auto& row = tree.visibleRows()[i];
+        const auto& identity = rows[i];
+        auto n = virtualRow(tree, identity.slot, identity.siblings, tree.rowBounds(i),
+                            SemanticRole::TreeItem, tree.selectedId() == row.id);
+        n.posInSet = identity.position;
+        n.semanticId = nodes[parent].semanticId + "/" + row.id;
+        n.name = row.label;
+        n.description = row.detail;
+        n.value = row.id;
+        n.level = row.depth + 1;
+        n.states.expanded = row.expanded;
+        if (row.hasChildren)
+            n.actions |= actionBit(row.expanded ? SemanticAction::Collapse : SemanticAction::Expand);
+        ancestors.resize(row.depth + 1);
+        ancestors.push_back(appendNode(nodes, ancestors.back(), std::move(n)));
+    }
+}
+
+void collectRows(const Widget& w, Collection& out, std::size_t parent) {
+    if (w.clippedBounds.empty()) return;
+    if (auto* list = dynamic_cast<const VirtualList*>(&w)) collectList(*list, out.nodes, parent);
+    if (auto* table = dynamic_cast<const TableView*>(&w)) {
+        out.model(*table);
+        collectTable(*table, out.nodes, parent);
+    }
+    if (auto* tree = dynamic_cast<const TreeView*>(&w))
+        collectTree(*tree, out.nodes, parent, out.model(*tree).rows);
+}
+
+void collectWidget(const Widget& w, Collection& out, std::size_t parent, std::size_t index) {
+    if (!w.visible || w.isDevToolsOverlay) return;
+    auto& nodes = out.nodes;
+    std::string path;
+    if (w.semanticId.empty()) {
+        if (parent != std::string::npos) path = nodes[parent].semanticId;
+        path += "/@" + std::to_string(index);
+    }
+    const auto here = appendNode(nodes, parent, snapshotWidget(w, std::move(path)));
+    collectRows(w, out, here);
+    std::size_t childIndex = 0;
+    for (const auto& child : w.children())
+        collectWidget(*child, out, here, childIndex++);
+}
+
+bool sameMetadata(const A11yNode& a, const A11yNode& b) {
+    return a.semanticId == b.semanticId && a.role == b.role && a.name == b.name &&
+           a.description == b.description && a.value == b.value && eqStates(a.states, b.states) &&
+           a.actions == b.actions && a.range == b.range && a.text == b.text;
+}
+
+bool sameNode(const A11yNode& a, const A11yNode& b) {
+    return a.parentId == b.parentId && a.children == b.children && a.level == b.level &&
+           a.posInSet == b.posInSet && a.setSize == b.setSize && eqRect(a.bounds, b.bounds) &&
+           eqRect(a.clippedBounds, b.clippedBounds) && sameMetadata(a, b);
+}
+
+using Batch = detail::QueuedA11yBatch;
+
+struct NodeMatch {
+    const A11yNode& current;
+    const A11yNode* previous{};
+};
+
+// Legacy observers key by semanticId. Retire every old binding before reusing a path.
+void emitRemovals(const SemanticSnapshot& prev, std::unordered_map<NodeId, NodeMatch>& matches,
+                  Batch& batch, bool legacy) {
+    for (const auto& n : prev.nodes) {
+        auto it = matches.find(n.id);
+        if (it == matches.end()) {
+            batch.delta.removed.push_back(n.id);
+            if (legacy) batch.diffUpdates.push_back(makeUpdate(A11yUpdateKind::Removed, n));
+            continue;
+        }
+        const auto& cur = it->second.current;
+        if (legacy && (cur.role != n.role || cur.semanticId != n.semanticId))
+            batch.diffUpdates.push_back(removedBeforeRename(n, cur));
+        else
+            it->second.previous = &n;
+    }
+}
+
+void diffNodes(const SemanticSnapshot& prev, const SemanticSnapshot& next,
+               Batch& batch, bool legacy) {
+    std::unordered_map<NodeId, NodeMatch> matches;
+    matches.reserve(next.nodes.size());
+    for (const auto& n : next.nodes) matches.emplace(n.id, NodeMatch{n});
+    emitRemovals(prev, matches, batch, legacy);
+    for (const auto& n : next.nodes) {
+        const auto* old = matches.at(n.id).previous;
+        if (old && sameNode(*old, n)) continue;
+        batch.delta.upserts.push_back(n);
+        if (!legacy) continue;
+        if (old) diffExistingNode(*old, n, batch.diffUpdates);
+        else batch.diffUpdates.push_back(makeUpdate(A11yUpdateKind::Created, n));
+    }
+}
+
+void appendFocus(const SemanticSnapshot& snapshot, std::vector<A11yUpdate>& out) {
+    if (const auto* n = snapshot.find(snapshot.focusedId))
+        out.push_back(makeUpdate(A11yUpdateKind::FocusChanged, *n));
+    else
+        out.push_back(A11yUpdate{A11yUpdateKind::FocusChanged, {}, SemanticRole::Window,
+                                 {}, {}, {}, {}, {}, true});
+}
+
+void appendAnnouncements(const SemanticDelta& delta, std::vector<A11yUpdate>& out) {
+    for (const auto& a : delta.announcements)
+        out.push_back(A11yUpdate{A11yUpdateKind::Announcement, {}, SemanticRole::Alert,
+                                 a.title, a.detail, {}, {}, {}, a.polite});
+}
+
+void buildLegacyInitial(Batch& batch) {
+    for (const auto& n : batch.snapshot->nodes)
+        batch.initUpdates.push_back(makeUpdate(A11yUpdateKind::Created, n));
+    if (batch.snapshot->focusedId) appendFocus(*batch.snapshot, batch.initUpdates);
+    appendAnnouncements(batch.delta, batch.initUpdates);
+}
+
+bool changed(const SemanticDelta& delta, bool modelChanged, bool layoutChanged) {
+    return modelChanged || layoutChanged || delta.focusedId || !delta.upserts.empty() ||
+           !delta.removed.empty() || !delta.announcements.empty();
+}
+
+std::shared_ptr<const SemanticSnapshot> advanceSnapshot(
+    const UiContext& ctx, Widget& root, Batch& batch, bool legacy, Models& models) {
+    auto prev = ctx.semanticSnapshot();
+    auto next = std::make_shared<SemanticSnapshot>();
+    next->windowGeneration = ctx.windowGeneration;
+    next->layoutRevision = ctx.layoutRevision;
+    Collection out{next->nodes, models};
+    collectWidget(root, out, std::string::npos, 0);
+    models = std::move(out.models);
+    if (!next->nodes.empty()) next->rootId = next->nodes.front().id;
+    if (auto* focus = ctx.focused(); focus && next->find(focus->nodeId()))
+        next->focusedId = focus->nodeId();
+    next->revision = batch.delta.baseRevision + 1;
+    if (!prev || prev->windowGeneration != next->windowGeneration) return next;
+    diffNodes(*prev, *next, batch, legacy);
+    if (prev->focusedId != next->focusedId) {
+        batch.delta.focusedId = next->focusedId;
+        if (legacy) appendFocus(*next, batch.diffUpdates);
+    }
+    if (!changed(batch.delta, out.modelChanged, next->layoutRevision != prev->layoutRevision)) return prev;
+    return next;
+}
+
+template<class Entries, class Observer>
+void requestInit(Entries& entries, Observer* observer) {
+    for (auto& entry : entries)
+        if (!observer || entry.key == observer) entry.pendingInit = true;
+}
+
+template<class Entries>
+void collectInit(Entries& entries, Batch& batch, bool reset) {
+    for (auto& entry : entries) {
+        if (entry.pendingInit || reset) batch.initTokens.push_back(entry.token);
+        entry.pendingInit = false;
+    }
+}
+
+template<class Entries, class Callback>
+void deliver(const WeakRef<UiContext>& ctx, const Entries& entries, const Batch& batch, Callback send) {
+    const auto recipients = entries;
+    for (const auto& entry : recipients) {
+        if (!ctx.alive()) return;
+        if (entry.token >= batch.tokenLimit) continue;
+        auto registered = std::find_if(entries.begin(), entries.end(),
+                                       [&](const auto& e) { return e.token == entry.token; });
+        if (registered == entries.end()) continue;
+        const auto& tokens = batch.initTokens;
+        bool init = std::find(tokens.begin(), tokens.end(), entry.token) != tokens.end();
+        entry.ref.invoke([&](auto& observer) { send(observer, init); });
+    }
+}
+
+template<class Entries>
+void deliverSnapshots(const WeakRef<UiContext>& ctx, const Entries& entries, const Batch& batch) {
+    deliver(ctx, entries, batch, [&](SemanticSnapshotObserver& obs, bool init) {
+        if (init || batch.delta.baseRevision != batch.delta.nextRevision)
+            obs.onSnapshot(batch.snapshot, init ? nullptr : &batch.delta);
+    });
+    if (!ctx.alive() || batch.initTokens.empty() || batch.delta.announcements.empty()) return;
+
+    // The full snapshot already covers this revision. Recheck registrations after callbacks.
+    SemanticDelta announcements;
+    announcements.baseRevision = announcements.nextRevision = batch.snapshot->revision;
+    announcements.announcements = batch.delta.announcements;
+    deliver(ctx, entries, batch, [&](SemanticSnapshotObserver& obs, bool init) {
+        if (init) obs.onSnapshot(batch.snapshot, &announcements);
+    });
+}
+
+} // namespace
+
+void BufferedA11yObserver::onUpdates(const std::vector<A11yUpdate>& updates) {
+    for (const auto& u : updates) {
+        if (queue_.size() >= capacity_) {
+            queue_.pop_front();
+            overflowed_ = true;
+        }
+        queue_.push_back(u);
+    }
+}
+
+std::vector<A11yUpdate> BufferedA11yObserver::drain() {
+    std::vector<A11yUpdate> out;
+    out.reserve(queue_.size());
+    for (auto& item : queue_) out.push_back(std::move(item));
+    queue_.clear();
+    return out;
+}
+
+bool BufferedA11yObserver::takeOverflowed() noexcept {
+    return std::exchange(overflowed_, false);
+}
+
+void UiContext::pruneA11yObservers() {
+    auto dead = [](const auto& entry) { return !entry.ref.alive(); };
+    std::erase_if(a11yObservers_, dead);
+    std::erase_if(snapshotObservers_, dead);
+    if (!primaryA11yObserver_.alive()) {
+        primaryA11yKey_ = nullptr;
+        primaryA11yObserver_ = {};
+    }
+}
+
+AccessibilityObserver* UiContext::accessibilityObserver() const {
+    AccessibilityObserver* ptr = nullptr;
+    auto observe = [&](AccessibilityObserver& obs) { ptr = &obs; };
+    if (primaryA11yObserver_.invoke(observe)) return ptr;
+    for (const auto& entry : a11yObservers_)
+        if (entry.ref.invoke(observe)) return ptr;
+    return nullptr;
+}
+
+void UiContext::addAccessibilityObserver(AccessibilityObserver* observer) {
+    if (!observer) return;
+    pruneA11yObservers();
+    for (const auto& entry : a11yObservers_)
+        if (entry.key == observer) return;
+    a11yObservers_.push_back({observer, WeakRef<AccessibilityObserver>(*observer),
+                              nextA11yObserverToken_++});
+}
+
+void UiContext::removeAccessibilityObserver(AccessibilityObserver* observer) {
+    std::erase_if(a11yObservers_, [&](const auto& e) { return e.key == observer; });
+    if (primaryA11yKey_ == observer) {
+        primaryA11yKey_ = nullptr;
+        primaryA11yObserver_ = {};
+    }
+}
+
+void UiContext::setAccessibilityObserver(AccessibilityObserver* observer) {
+    pruneA11yObservers();
+    if (primaryA11yKey_ == observer) return;
+    if (primaryA11yKey_) removeAccessibilityObserver(primaryA11yKey_);
+    if (!observer) return;
+    addAccessibilityObserver(observer);
+    primaryA11yKey_ = observer;
+    primaryA11yObserver_ = WeakRef<AccessibilityObserver>(*observer);
+}
+
+void UiContext::requestA11yResync(AccessibilityObserver* observer) {
+    requestInit(a11yObservers_, observer);
+}
+
+void UiContext::addSemanticSnapshotObserver(SemanticSnapshotObserver* observer) {
+    if (!observer) return;
+    pruneA11yObservers();
+    for (const auto& entry : snapshotObservers_)
+        if (entry.key == observer) return;
+    snapshotObservers_.push_back({observer, WeakRef<SemanticSnapshotObserver>(*observer),
+                                  nextA11yObserverToken_++});
+}
+
+void UiContext::removeSemanticSnapshotObserver(SemanticSnapshotObserver* observer) {
+    std::erase_if(snapshotObservers_, [&](const auto& e) { return e.key == observer; });
+}
+
+void UiContext::requestSemanticResync(SemanticSnapshotObserver* observer) {
+    requestInit(snapshotObservers_, observer);
+}
+
+void UiContext::announce(std::string_view title, std::string_view detail, bool polite) {
+    if (a11yObservers_.empty() && snapshotObservers_.empty()) return;
+    if (title.empty() && detail.empty()) return;
+    announcements_.push_back({kInvalidNodeId, std::string(title), std::string(detail), polite});
+}
+
+void UiContext::deliverA11yBatch(const Batch& batch) {
+    WeakRef<UiContext> ctx(*this);
+    deliverSnapshots(ctx, snapshotObservers_, batch);
+    if (!ctx.alive()) return;
+    deliver(ctx, a11yObservers_, batch, [&](AccessibilityObserver& obs, bool init) {
+        const auto& updates = init ? batch.initUpdates : batch.diffUpdates;
+        if (!updates.empty()) obs.onUpdates(updates);
+    });
+}
+
+void UiContext::dispatchA11yUpdates(Batch batch) {
+    if (a11yObservers_.empty() && snapshotObservers_.empty()) return;
+    pendingBatches_.push_back(std::move(batch));
+    if (dispatchingA11y_) return;
+    dispatchingA11y_ = true;
+    struct DispatchGuard {
+        WeakRef<UiContext> ctx;
+        ~DispatchGuard() {
+            ctx.invoke([](UiContext& c) { c.dispatchingA11y_ = false; });
+        }
+    } guard{WeakRef<UiContext>(*this)};
+    while (guard.ctx.alive() && !pendingBatches_.empty()) {
+        auto next = std::move(pendingBatches_.front());
+        pendingBatches_.pop_front();
+        deliverA11yBatch(next);
+    }
+}
+
+void UiContext::syncA11yTree(Widget& root, bool retained) {
+    pruneA11yObservers();
+    const bool reset = !snapshot_ || snapshot_->windowGeneration != windowGeneration;
+    Batch batch;
+    batch.tokenLimit = nextA11yObserverToken_;
+    batch.delta.baseRevision = snapshot_ ? snapshot_->revision : 0;
+    batch.delta.announcements = std::exchange(announcements_, {});
+    if (!retained || reset || !batch.delta.announcements.empty())
+        snapshot_ = advanceSnapshot(*this, root, batch, !a11yObservers_.empty(), virtualModels_);
+    batch.snapshot = snapshot_;
+    batch.delta.nextRevision = snapshot_->revision;
+    collectInit(a11yObservers_, batch, reset);
+    if (!batch.initTokens.empty()) buildLegacyInitial(batch);
+    if (!a11yObservers_.empty()) appendAnnouncements(batch.delta, batch.diffUpdates);
+    collectInit(snapshotObservers_, batch, reset);
+    if (batch.initTokens.empty() && batch.delta.nextRevision == batch.delta.baseRevision) return;
+    dispatchA11yUpdates(std::move(batch));
+}
+
+namespace {
+
+Widget* findNode(Widget& w, NodeId id) {
+    if (w.isDevToolsOverlay || !w.visible || !w.states.enabled) return nullptr;
+    if (w.nodeId() == id) return &w;
+    for (const auto& child : w.children())
+        if (auto* found = findNode(*child, id)) return found;
+    return nullptr;
+}
+
+bool setValue(Widget& w, const SemanticActionRequest& request) {
+    if (auto* edit = dynamic_cast<LineEdit*>(&w)) {
+        if (edit->readOnly) return false;
+        edit->setText(request.stringArg);
+        return true;
+    }
+    auto range = w.semanticRange();
+    const auto v = request.numberArg;
+    if (!range || !std::isfinite(v) || v < range->min || v > range->max) return false;
+    if (auto* s = dynamic_cast<Slider*>(&w)) s->setValue(static_cast<float>(v));
+    else if (auto* s = dynamic_cast<SpinBox*>(&w)) s->setValue(v);
+    else return false;
+    return true;
+}
+
+bool sendActionKey(Widget& target, UiContext& ctx, SemanticAction action) {
+    KeyEvent e;
+    e.pressed = true;
+    switch (action) {
+    case SemanticAction::Click:
+    case SemanticAction::Select: e.key = Key::Return; break;
+    case SemanticAction::Toggle: e.key = Key::Space; break;
+    case SemanticAction::Increment: e.key = Key::Up; break;
+    case SemanticAction::Decrement: e.key = Key::Down; break;
+    case SemanticAction::Expand: e.key = Key::Right; break;
+    case SemanticAction::Collapse: e.key = Key::Left; break;
+    default: return false;
+    }
+    return target.onKey(e, ctx);
+}
+
+bool performAction(Widget& w, UiContext& ctx, const SemanticActionRequest& request) {
+    if (!(w.semanticActions() & actionBit(request.action))) return false;
+    if (request.action == SemanticAction::Focus) {
+        if (!w.states.focusable) return false;
+        ctx.focus(&w);
+        return true;
+    }
+    if (request.action == SemanticAction::SetValue) return setValue(w, request);
+    if (request.action == SemanticAction::SetTextSelection) {
+        auto* edit = dynamic_cast<LineEdit*>(&w);
+        if (!edit || std::max(request.selAnchor, request.selCaret) > edit->text().size()) return false;
+        edit->select(request.selAnchor, request.selCaret);
+        return true;
+    }
+    return sendActionKey(w, ctx, request.action);
+}
+
+bool treeAction(TreeView& tree, const A11yNode& node, SemanticAction action, const Models& models) {
+    auto model = models.find(tree.nodeId());
+    if (model == models.end() || model->second.revision != tree.modelRevision()) return false;
+    const auto& rows = model->second.rows;
+    const auto slot = static_cast<std::uint32_t>(node.id);
+    auto it = std::ranges::lower_bound(rows, slot, {}, &detail::VirtualModel::TreeRow::slot);
+    if (it == rows.end() || it->slot != slot) return false;
+    const auto& row = tree.visibleRows()[it - rows.begin()];
+    if (row.id != node.value) return false;
+    if (action == SemanticAction::Select) {
+        tree.selectId(node.value);
+        return true;
+    }
+    const bool expand = action == SemanticAction::Expand;
+    if (!row.hasChildren || row.expanded == expand) return false;
+    return tree.setExpanded(node.value, expand);
+}
+
+bool tableAction(TableView& table, std::size_t index, const Models& models) {
+    auto model = models.find(table.nodeId());
+    if (model == models.end() || model->second.revision != table.modelRevision()) return false;
+    if (index >= table.rowCount()) return false;
+    table.selectRow(index);
+    return true;
+}
+
+bool rowAction(Widget& owner, const A11yNode& node, SemanticAction action, const Models& models) {
+    auto index = static_cast<std::uint32_t>(node.id);
+    if (makeVirtualNodeId(owner.virtualOwnerSlot(), index) != node.id) return false;
+    if (auto* tree = dynamic_cast<TreeView*>(&owner)) return treeAction(*tree, node, action, models);
+    if (action != SemanticAction::Select) return false;
+    if (auto* table = dynamic_cast<TableView*>(&owner)) return tableAction(*table, index, models);
+    auto* list = dynamic_cast<VirtualList*>(&owner);
+    if (!list || index >= list->items().size() || list->itemId(index) != node.semanticId) return false;
+    list->select(index);
+    return true;
+}
+
+NodeId ownerId(const SemanticSnapshot& snapshot, const A11yNode& node) {
+    auto id = node.parentId;
+    while (isVirtualNodeId(id)) {
+        const auto* parent = snapshot.find(id);
+        if (!parent) return kInvalidNodeId;
+        id = parent->parentId;
+    }
+    return id;
+}
+
+bool currentRequest(const SemanticSnapshot* snapshot, const SemanticActionRequest& request,
+                    std::uint64_t generation, const Widget& root) {
+    return snapshot && request.windowGeneration == generation &&
+           snapshot->windowGeneration == generation && snapshot->revision == request.expectedRevision &&
+           root.nodeId() == snapshot->rootId;
+}
+
+bool validTarget(const A11yNode* node, SemanticAction action) {
+    auto bit = actionBit(action);
+    return node && node->states.enabled && std::has_single_bit(bit) && (node->actions & bit);
+}
+
+} // namespace
+
+bool UiContext::dispatchSemanticAction(Widget& root, const SemanticActionRequest& request) {
+    auto snapshot = snapshot_;
+    if (root.contextPtr() != this) return false;
+    if (!currentRequest(snapshot.get(), request, windowGeneration, root)) return false;
+    const auto* node = snapshot->find(request.targetId);
+    if (!validTarget(node, request.action)) return false;
+    const bool row = isVirtualNodeId(node->id);
+    auto* target = findNode(root, row ? ownerId(*snapshot, *node) : node->id);
+    if (!target || !target->interactive() || !target->within(*root.focusScope())) return false;
+    if (row) return rowAction(*target, *node, request.action, virtualModels_);
+    return performAction(*target, *this, request);
+}
+
+} // namespace nuski::ui

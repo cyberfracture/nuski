@@ -1,0 +1,766 @@
+#include <nuski/ui/app_chrome.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <stdexcept>
+#include <utility>
+
+namespace nuski::ui {
+namespace {
+
+constexpr float kPaletteRowHeight = 34.f;
+
+char asciiLower(char ch) noexcept {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+}
+
+bool isWordBoundary(char prev) noexcept {
+    return prev == ' ' || prev == '-' || prev == '_' || prev == '.' || prev == '/' || prev == ':';
+}
+
+int charMatchBonus(std::string_view candidate, std::size_t pos, std::size_t prevPos, bool hasPrev,
+                   char qChar) noexcept {
+    int score = 10;
+    if (pos == 0) score += 15;
+    else if (isWordBoundary(candidate[pos - 1])) score += 12;
+    if (hasPrev && pos == prevPos + 1) score += 8;
+    else if (hasPrev) score -= std::min<int>(5, static_cast<int>(pos - prevPos - 1));
+    if (candidate[pos] == qChar) score += 2;
+    return score;
+}
+
+std::string menuEntryLabel(const Action& action) {
+    if (action.shortcutHint.empty()) return action.label;
+    return action.label + "  (" + action.shortcutHint + ")";
+}
+
+std::string fallbackGlyph(const Action& action) {
+    if (!action.label.empty()) return action.label.substr(0, 1);
+    return "*";
+}
+
+WeakRef<ActionRegistry> weakRegistry(ActionRegistry* registry) {
+    return registry ? WeakRef<ActionRegistry>(*registry) : WeakRef<ActionRegistry>{};
+}
+
+std::uint64_t hashSvgText(std::string_view text) noexcept {
+    std::uint64_t h = 14695981039346656037ull;
+    for (unsigned char ch : text) {
+        h ^= ch;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+void applyToolButtonIcon(ToolButton& btn, const std::string& actionId,
+                         const std::string& iconSvg, std::string& lastIconSvg) {
+    if (iconSvg == lastIconSvg) return;
+    lastIconSvg = iconSvg;
+    if (iconSvg.empty()) {
+        btn.setMaskProvider({}, {});
+        return;
+    }
+    std::string key = "toolbar/" + actionId + "#" + std::to_string(hashSvgText(iconSvg));
+    std::string svg = iconSvg;
+    btn.setMaskProvider(std::move(key), [svg = std::move(svg)](unsigned px) {
+        return icons::render(svg, px);
+    });
+}
+
+std::optional<int> bestActionScore(std::string_view query, const Action& action) {
+    auto labelScore = fuzzyScore(query, action.label);
+    auto idScore = fuzzyScore(query, action.id);
+    if (labelScore && idScore) return std::max(*labelScore, *idScore - 4);
+    if (labelScore) return labelScore;
+    return idScore;
+}
+
+bool isPaletteBubbleKey(const KeyEvent& e, bool emptyText) noexcept {
+    static constexpr Key kAlwaysBubble[]{Key::Up,     Key::Down,   Key::PageUp,
+                                         Key::PageDown, Key::Return, Key::Escape};
+    for (Key k : kAlwaysBubble) {
+        if (e.key == k) return true;
+    }
+    if (e.key == Key::Home || e.key == Key::End) {
+        return emptyText || (e.mods & window::ModCtrl) != 0;
+    }
+    return false;
+}
+
+std::optional<std::size_t> paletteNavTarget(Key key, std::size_t cur, std::size_t count,
+                                            std::size_t page) noexcept {
+    if (key == Key::Home) return 0;
+    if (key == Key::End) return count - 1;
+    if (key == Key::PageUp) return cur > page ? cur - page : 0;
+    if (key == Key::PageDown) return std::min(count - 1, cur + page);
+    return std::nullopt;
+}
+
+class PaletteFilterEdit final : public LineEdit {
+public:
+    bool onKey(const KeyEvent& e, UiContext& c) override {
+        if (isPaletteBubbleKey(e, text().empty())) return false;
+        return LineEdit::onKey(e, c);
+    }
+};
+
+} // namespace
+
+// --- ActionRegistry ---
+
+void ActionRegistry::registerAction(Action action) {
+    const std::string actionId = action.id;
+    if (auto* existing = find(actionId)) {
+        *existing = std::move(action);
+    } else {
+        actions_.push_back(std::move(action));
+    }
+    actionChanged.emit(actionId);
+}
+
+Action* ActionRegistry::find(std::string_view id) noexcept {
+    for (auto& action : actions_) {
+        if (action.id == id) return &action;
+    }
+    return nullptr;
+}
+
+const Action* ActionRegistry::find(std::string_view id) const noexcept {
+    for (const auto& action : actions_) {
+        if (action.id == id) return &action;
+    }
+    return nullptr;
+}
+
+bool ActionRegistry::trigger(std::string_view id) {
+    auto* action = find(id);
+    if (!action || !action->enabled) return false;
+    auto callback = action->trigger;
+    const std::string actionId = action->id;
+    if (action->checkable) {
+        action->checked = !action->checked;
+        actionChanged.emit(actionId);
+    }
+    if (callback) callback();
+    return true;
+}
+
+bool ActionRegistry::setEnabled(std::string_view id, bool enabled) {
+    auto* action = find(id);
+    if (!action) return false;
+    if (action->enabled == enabled) return true;
+    action->enabled = enabled;
+    const std::string actionId = action->id;
+    actionChanged.emit(actionId);
+    return true;
+}
+
+bool ActionRegistry::setChecked(std::string_view id, bool checked) {
+    auto* action = find(id);
+    if (!action) return false;
+    if (action->checked == checked) return true;
+    action->checked = checked;
+    const std::string actionId = action->id;
+    actionChanged.emit(actionId);
+    return true;
+}
+
+void ActionRegistry::bindShortcuts(UiContext& context) {
+    WeakRef<ActionRegistry> self(*this);
+    for (const auto& action : actions_) {
+        if (action.key == Key::Unknown) continue;
+        std::string actionId = action.id;
+        context.shortcut(action.key, action.mods, [self, actionId = std::move(actionId)] {
+            self.invoke([actionId](ActionRegistry& reg) { reg.trigger(actionId); });
+        });
+    }
+}
+
+// --- MenuBar ---
+
+MenuBar::MenuBar(ActionRegistry* registry)
+    : FlexBox(Direction::Row, 2.f, 4.f), registry_(weakRegistry(registry)) {
+    role = SemanticRole::MenuBar;
+    align = Align::Center;
+}
+
+void MenuBar::setRegistry(ActionRegistry* registry) {
+    registry_ = weakRegistry(registry);
+}
+
+const MenuBar::MenuGroup* MenuBar::findGroup(std::string_view key) const noexcept {
+    for (const auto& g : groups_) {
+        if (g.key == key) return &g;
+    }
+    return nullptr;
+}
+
+Button& MenuBar::addMenu(std::string key, std::string title, std::vector<std::string> actionIds) {
+    auto& btn = emplace<Button>(std::move(title), ButtonVariant::Ghost);
+    btn.semanticId = (semanticId.empty() ? std::string("menubar") : semanticId) + "/" + key;
+    btn.minSize = {44.f, 28.f};
+    btn.preferred.height = 28.f;
+    btn.flexShrink = 0;
+    std::string groupKey = key;
+    btn.keep(btn.clicked.connect(WeakRef<MenuBar>(*this), [groupKey](MenuBar& bar) {
+        if (auto* c = bar.contextPtr()) bar.openMenu(groupKey, *c);
+    }));
+    groups_.push_back(MenuGroup{std::move(key), WeakRef<Button>(btn), std::move(actionIds)});
+    return btn;
+}
+
+void MenuBar::populateMenu(PopupMenu& menu, const MenuGroup& group, const ActionRegistry& registry) {
+    for (const auto& actionId : group.actionIds) {
+        if (actionId.empty()) {
+            menu.addSeparator();
+            continue;
+        }
+        const auto* action = registry.find(actionId);
+        if (!action) continue;
+        auto& item = menu.addItem(action->id, menuEntryLabel(*action), action->checkable, action->checked);
+        item.states.enabled = action->enabled;
+    }
+}
+
+bool MenuBar::openMenu(std::string_view key, UiContext& context) {
+    const auto* group = findGroup(key);
+    auto* stack = OverlayStack::ancestor(*this);
+    if (!group || !stack) return false;
+    std::string popupId;
+    RectF anchorBounds{};
+    bool hasButton = group->button.invoke([&](Button& btn) {
+        popupId = btn.semanticId + "/popup";
+        anchorBounds = btn.bounds;
+    });
+    if (!hasButton) return false;
+    std::unique_ptr<PopupMenu> popup;
+    bool hasReg = registry_.invoke([&](ActionRegistry& reg) {
+        popup = std::make_unique<PopupMenu>();
+        popup->semanticId = std::move(popupId);
+        popup->minimumWidth = 180.f;
+        populateMenu(*popup, *group, reg);
+        popup->keep(popup->triggered.connect(
+            registry_, [](ActionRegistry& target, std::string id) { target.trigger(id); }));
+    });
+    if (!hasReg || !popup) return false;
+    stack->push(std::move(popup), context, anchorBounds);
+    return true;
+}
+
+void MenuBar::paint(Painter& p, UiContext& c) {
+    c.fill(p, bounds, c.theme.surfaceRaised);
+    c.fill(p, {bounds.x, bounds.bottom() - 1.f, bounds.width, 1.f}, c.theme.divider);
+}
+
+// --- ToolBar ---
+
+ToolBar::ToolBar(ActionRegistry* registry)
+    : FlexBox(Direction::Row, 4.f, 4.f), registry_(weakRegistry(registry)) {
+    role = SemanticRole::ToolBar;
+    align = Align::Center;
+    connectRegistry();
+}
+
+void ToolBar::setRegistry(ActionRegistry* registry) {
+    registry_ = weakRegistry(registry);
+    connectRegistry();
+    syncFromRegistry();
+}
+
+void ToolBar::connectRegistry() {
+    registryConn_.disconnect();
+    registry_.invoke([this](ActionRegistry& reg) {
+        registryConn_ = reg.actionChanged.connect(
+            WeakRef<ToolBar>(*this), [](ToolBar& bar, std::string) { bar.syncFromRegistry(); });
+    });
+}
+
+void ToolBar::syncItem(Item& item) {
+    registry_.invoke([&item](const ActionRegistry& reg) {
+        const auto* action = reg.find(item.actionId);
+        if (!action) return;
+        item.button.invoke([&](ToolButton& btn) {
+            btn.states.enabled = action->enabled;
+            btn.states.checked = action->checkable && action->checked;
+            btn.accessibleName = action->label;
+            btn.tooltip = action->label;
+            applyToolButtonIcon(btn, item.actionId, action->iconSvg, item.lastIconSvg);
+        });
+    });
+}
+
+void ToolBar::syncFromRegistry() {
+    std::erase_if(items_, [](const Item& item) { return !item.button.alive(); });
+    for (auto& item : items_) syncItem(item);
+}
+
+ToolButton& ToolBar::addAction(std::string actionId) {
+    std::string tip = actionId;
+    std::string glyph = "*";
+    registry_.invoke([&](const ActionRegistry& reg) {
+        if (const Action* action = reg.find(actionId)) {
+            tip = action->label;
+            glyph = fallbackGlyph(*action);
+        }
+    });
+    auto& btn = emplace<ToolButton>(std::move(glyph), std::move(tip));
+    btn.semanticId = (semanticId.empty() ? std::string("toolbar") : semanticId) + "/" + actionId;
+    btn.preferred = {30.f, 30.f};
+    btn.minSize = {28.f, 28.f};
+    btn.flexShrink = 0;
+    std::string idCopy = actionId;
+    btn.keep(btn.clicked.connect(WeakRef<ToolBar>(*this), [idCopy](ToolBar& bar) {
+        WeakRef<ActionRegistry> regRef = bar.registry_;
+        regRef.invoke([&idCopy](ActionRegistry& reg) { reg.trigger(idCopy); });
+    }));
+    items_.push_back(Item{std::move(actionId), WeakRef<ToolButton>(btn), {}});
+    syncItem(items_.back());
+    return btn;
+}
+
+void ToolBar::addSeparator() {
+    auto& div = emplace<Divider>();
+    div.preferred = {1.f, 22.f};
+    div.flexShrink = 0;
+}
+
+void ToolBar::paint(Painter& p, UiContext& c) {
+    c.fill(p, bounds, c.theme.surface);
+    c.fill(p, {bounds.x, bounds.bottom() - 1.f, bounds.width, 1.f}, c.theme.divider);
+}
+
+// --- StatusBar ---
+
+StatusBar::StatusBar() : FlexBox(Direction::Row, 8.f, 4.f) {
+    role = SemanticRole::StatusBar;
+    align = Align::Center;
+    auto& lead = emplace<FlexBox>(Direction::Row, 12.f, 0.f);
+    lead.align = Align::Center;
+    lead.flexShrink = 0;
+    leading_ = WeakRef<FlexBox>(lead);
+    auto& spacer = emplace<Widget>();
+    spacer.flexGrow = 1.f;
+    spacer.minSize = {0.f, 1.f};
+    auto& trail = emplace<FlexBox>(Direction::Row, 12.f, 0.f);
+    trail.align = Align::Center;
+    trail.flexShrink = 0;
+    trailing_ = WeakRef<FlexBox>(trail);
+}
+
+StatusBar::Segment* StatusBar::findSegment(std::string_view key) noexcept {
+    for (auto& seg : segments_) {
+        if (seg.key == key) return &seg;
+    }
+    return nullptr;
+}
+
+const StatusBar::Segment* StatusBar::findSegment(std::string_view key) const noexcept {
+    for (const auto& seg : segments_) {
+        if (seg.key == key) return &seg;
+    }
+    return nullptr;
+}
+
+void StatusBar::setSegment(std::string key, std::string text, bool trailing) {
+    if (auto* existing = findSegment(key)) {
+        if (existing->trailing == trailing) {
+            bool updated = existing->label.invoke([&text](Label& lbl) {
+                lbl.accessibleName = text;
+                lbl.value = text;
+            });
+            if (updated) return;
+        }
+        removeSegment(key);
+    }
+    WeakRef<FlexBox> boxRef = trailing ? trailing_ : leading_;
+    boxRef.invoke([&](FlexBox& box) {
+        auto& lbl = box.emplace<Label>(text, 12.f, true);
+        lbl.semanticId = (semanticId.empty() ? std::string("statusbar") : semanticId) + "/" + key;
+        lbl.value = std::move(text);
+        lbl.flexShrink = 0;
+        segments_.push_back(Segment{std::move(key), trailing, WeakRef<Label>(lbl)});
+    });
+}
+
+bool StatusBar::removeSegment(std::string_view key) {
+    auto it = std::find_if(segments_.begin(), segments_.end(),
+                           [key](const Segment& s) { return s.key == key; });
+    if (it == segments_.end()) return false;
+    WeakRef<FlexBox> boxRef = it->trailing ? trailing_ : leading_;
+    WeakRef<Label> labelRef = it->label;
+    segments_.erase(it);
+    boxRef.invoke([&labelRef](FlexBox& box) {
+        labelRef.invoke([&box](Label& lbl) {
+            if (lbl.parent() == &box) box.take(lbl);
+        });
+    });
+    return true;
+}
+
+std::string_view StatusBar::segmentText(std::string_view key) const noexcept {
+    const auto* seg = findSegment(key);
+    if (!seg) return {};
+    std::string_view out;
+    seg->label.invoke([&out](const Label& lbl) { out = lbl.accessibleName; });
+    return out;
+}
+
+SizeF StatusBar::measure(float availW, float availH) {
+    auto sz = FlexBox::measure(availW, availH);
+    return sized({sz.width, std::max(26.f, sz.height)});
+}
+
+void StatusBar::paint(Painter& p, UiContext& c) {
+    c.fill(p, bounds, c.theme.surfaceRaised);
+    c.fill(p, {bounds.x, bounds.y, bounds.width, 1.f}, c.theme.divider);
+}
+
+// --- fuzzyScore ---
+
+std::optional<int> fuzzyScore(std::string_view query, std::string_view candidate) {
+    if (query.empty()) return 0;
+    int score = 0;
+    std::size_t prevPos = 0;
+    bool hasPrev = false;
+    std::size_t pos = 0;
+    for (char qChar : query) {
+        char ql = asciiLower(qChar);
+        while (pos < candidate.size() && asciiLower(candidate[pos]) != ql) ++pos;
+        if (pos == candidate.size()) return std::nullopt;
+        score += charMatchBonus(candidate, pos, prevPos, hasPrev, qChar);
+        prevPos = pos;
+        hasPrev = true;
+        ++pos;
+    }
+    score -= static_cast<int>(candidate.size() - query.size()) / 4;
+    return score;
+}
+
+// --- CommandPalette ---
+
+class CommandPalette::ResultList final : public Widget {
+public:
+    explicit ResultList(CommandPalette& owner)
+        : Widget(SemanticRole::List), owner_(owner) {
+        allowElide = true;
+    }
+
+    std::size_t visibleRows() const noexcept {
+        float h = bounds.height > 0.f ? bounds.height : kPaletteRowHeight * 7.f;
+        return static_cast<std::size_t>(std::max(1.f, std::floor(h / kPaletteRowHeight)));
+    }
+
+    std::size_t matchCount() const noexcept {
+        std::size_t count = 0;
+        owner_.invoke([&count](const CommandPalette& cp) { count = cp.matches_.size(); });
+        return count;
+    }
+
+    std::size_t maxScrollOffset() const noexcept {
+        std::size_t rows = visibleRows();
+        std::size_t total = matchCount();
+        return total > rows ? total - rows : 0;
+    }
+
+    void clampScroll() noexcept {
+        scrollOffset_ = std::min(scrollOffset_, maxScrollOffset());
+    }
+
+    void resetScroll() noexcept {
+        scrollOffset_ = 0;
+        hoveredIdx_ = std::string::npos;
+    }
+
+    void ensureSelectedVisible() noexcept {
+        owner_.invoke([this](const CommandPalette& cp) {
+            if (cp.matches_.empty()) {
+                scrollOffset_ = 0;
+                return;
+            }
+            std::size_t rows = visibleRows();
+            if (cp.selected_ < scrollOffset_) scrollOffset_ = cp.selected_;
+            else if (cp.selected_ >= scrollOffset_ + rows) scrollOffset_ = cp.selected_ - rows + 1;
+            clampScroll();
+        });
+    }
+
+    SizeF measure(float availW, float availH) override {
+        float h = std::max(kPaletteRowHeight, float(std::min<std::size_t>(matchCount(), 7)) *
+                                                  kPaletteRowHeight);
+        float w = availW > 0.f && std::isfinite(availW) ? availW : 420.f;
+        return sized({w, availH > 0.f && std::isfinite(availH) ? std::min(availH, h) : h});
+    }
+
+    void arrange(RectF box) override {
+        setBounds(box);
+        clampScroll();
+    }
+
+    window::CursorShape cursorShape() const override {
+        return hoveredIdx_ < matchCount() ? window::CursorShape::Pointer
+                                          : window::CursorShape::Default;
+    }
+
+    void paint(Painter& p, UiContext& c) override {
+        owner_.invoke([&](const CommandPalette& cp) { paintMatches(p, c, cp); });
+    }
+
+    bool onMove(const PointerMoveEvent& e, UiContext&) override {
+        std::size_t idx = indexAt(e.x, e.y);
+        bool changed = std::exchange(hoveredIdx_, idx) != idx;
+        owner_.invoke([idx](CommandPalette& cp) {
+            if (idx < cp.matches_.size()) {
+                cp.selected_ = idx;
+                cp.syncSelectionValue();
+            }
+        });
+        return changed;
+    }
+
+    bool onPointer(const PointerButtonEvent& e, UiContext& c) override {
+        if (e.button != MouseButton::Left || !e.pressed) return false;
+        std::size_t idx = indexAt(e.x, e.y);
+        if (idx >= matchCount()) return false;
+        WeakRef<CommandPalette> ownerRef = owner_;
+        return ownerRef.invoke([idx, &c](CommandPalette& cp) { cp.executeIndex(idx, c); });
+    }
+
+    bool canConsumeScroll(float, float dy) const override {
+        if (dy > 0.f) return scrollOffset_ < maxScrollOffset();
+        if (dy < 0.f) return scrollOffset_ > 0;
+        return false;
+    }
+
+    bool onScroll(const ScrollEvent& e, UiContext&) override {
+        std::size_t total = matchCount();
+        if (e.deltaY == 0.f || total == 0) return false;
+        std::size_t prev = scrollOffset_;
+        std::size_t steps = static_cast<std::size_t>(
+            std::max(1.f, std::round(std::abs(e.deltaY) / kPaletteRowHeight)));
+        if (e.deltaY > 0.f) {
+            scrollOffset_ = std::min(maxScrollOffset(), scrollOffset_ + steps);
+        } else {
+            scrollOffset_ = scrollOffset_ > steps ? scrollOffset_ - steps : 0;
+        }
+        if (scrollOffset_ == prev) return false;
+        std::size_t lastVisible = std::min(total - 1, scrollOffset_ + visibleRows() - 1);
+        owner_.invoke([this, lastVisible](CommandPalette& cp) {
+            cp.selected_ = std::clamp(cp.selected_, scrollOffset_, lastVisible);
+            cp.syncSelectionValue();
+        });
+        return true;
+    }
+
+    void onCancel() override {
+        hoveredIdx_ = std::string::npos;
+        Widget::onCancel();
+    }
+
+private:
+    std::size_t indexAt(float x, float y) const noexcept {
+        std::size_t total = matchCount();
+        if (!contains(clippedBounds, x, y) || total == 0) return std::string::npos;
+        std::size_t rel = static_cast<std::size_t>(std::floor((y - bounds.y) / kPaletteRowHeight));
+        if (rel >= visibleRows()) return std::string::npos;
+        std::size_t idx = scrollOffset_ + rel;
+        return idx < total ? idx : std::string::npos;
+    }
+
+    void paintMatches(Painter& p, UiContext& c, const CommandPalette& cp) {
+        const auto& t = c.theme;
+        if (cp.matches_.empty()) {
+            c.text(p, inset(bounds, 10.f, 0.f), "No matching commands", t.textSecondary, 13.f);
+            return;
+        }
+        std::size_t maxRows = visibleRows();
+        clampScroll();
+        std::size_t end = std::min(cp.matches_.size(), scrollOffset_ + maxRows);
+        for (std::size_t i = scrollOffset_; i < end; ++i) {
+            paintMatchRow(p, c, cp, i, bounds.y + float(i - scrollOffset_) * kPaletteRowHeight);
+        }
+    }
+
+    void paintMatchRow(Painter& p, UiContext& c, const CommandPalette& cp, std::size_t idx,
+                       float y) const {
+        const auto& t = c.theme;
+        const auto& m = cp.matches_[idx];
+        RectF row{bounds.x, y, bounds.width, kPaletteRowHeight};
+        bool sel = idx == cp.selected_;
+        if (sel) c.fill(p, inset(row, 2.f, 2.f), t.selection, 6.f);
+        else if (hovered && idx == hoveredIdx_) c.fill(p, inset(row, 2.f, 2.f), t.surfaceHover, 6.f);
+        Color fg = sel ? ensureContrast(t.onSelection, t.selection) : t.text;
+        RectF inner = inset(row, 10.f, 0.f);
+        if (m.shortcutHint.empty()) {
+            c.text(p, inner, m.label, fg, 14.f, false, true);
+            return;
+        }
+        float hintW = std::min(inner.width * 0.4f, c.width(m.shortcutHint, 12.f) + 6.f);
+        c.text(p, {inner.x, inner.y, std::max(0.f, inner.width - hintW - 8.f), inner.height},
+               m.label, fg, 14.f, false, true);
+        Color hintFg = sel ? fg : t.textSecondary;
+        c.text(p, {inner.right() - hintW, inner.y, hintW, inner.height},
+               m.shortcutHint, hintFg, 12.f, false, true);
+    }
+
+    WeakRef<CommandPalette> owner_;
+    std::size_t scrollOffset_{0};
+    std::size_t hoveredIdx_{std::string::npos};
+};
+
+CommandPalette::CommandPalette(ActionRegistry& registry)
+    : FlexBox(Direction::Column, 8.f, 12.f), registry_(registry) {
+    role = SemanticRole::Dialog;
+    accessibleName = "Command Palette";
+    semanticId = "command_palette";
+    preferred = {460.f, 300.f};
+
+    auto& edit = emplace<PaletteFilterEdit>();
+    edit.semanticId = "command_palette/filter";
+    edit.accessibleName = "Filter commands";
+    edit.placeholder = "Type a command...";
+    edit.setLeadingMask("palette/search",
+                        [](unsigned px) { return icons::render(icons::search, px); });
+    edit.keep(edit.changed.connect(WeakRef<CommandPalette>(*this),
+                                   [](CommandPalette& cp, std::string) { cp.rebuildMatches(); }));
+    edit.keep(edit.enterPressed.connect(WeakRef<CommandPalette>(*this), [](CommandPalette& cp) {
+        if (auto* c = cp.contextPtr()) cp.executeSelected(*c);
+    }));
+    edit.keep(edit.escapePressed.connect(WeakRef<CommandPalette>(*this), [](CommandPalette& cp) {
+        if (auto* c = cp.contextPtr()) cp.dismiss(*c);
+    }));
+    filter_ = WeakRef<LineEdit>(edit);
+
+    auto& list = emplace<ResultList>(*this);
+    list.semanticId = "command_palette/results";
+    list.flexGrow = 1.f;
+    results_ = WeakRef<ResultList>(list);
+    rebuildMatches();
+}
+
+LineEdit* CommandPalette::filterPtr() const noexcept {
+    LineEdit* ptr = nullptr;
+    filter_.invoke([&ptr](LineEdit& edit) { ptr = &edit; });
+    return ptr;
+}
+
+LineEdit& CommandPalette::filter() const {
+    if (auto* ptr = filterPtr()) return *ptr;
+    throw std::logic_error("CommandPalette filter has been destroyed");
+}
+
+CommandPalette& CommandPalette::open(ActionRegistry& registry, OverlayStack& overlays,
+                                     UiContext& context) {
+    return open(std::make_unique<CommandPalette>(registry), overlays, context);
+}
+
+CommandPalette& CommandPalette::open(std::unique_ptr<CommandPalette> palette, OverlayStack& overlays,
+                                     UiContext& context) {
+    auto& ref = static_cast<CommandPalette&>(overlays.push(std::move(palette), context));
+    if (auto* edit = ref.filterPtr()) context.focus(edit);
+    return ref;
+}
+
+void CommandPalette::dismiss(UiContext& context) {
+    if (auto* stack = OverlayStack::ancestor(*this); stack && stack->top() == this) {
+        stack->close(context);
+        return;
+    }
+    visible = false;
+    onDismiss(context);
+}
+
+void CommandPalette::onDismiss(UiContext&) {
+    if (std::exchange(dismissedFlag_, true)) return;
+    dismissed.emit();
+}
+
+std::string_view CommandPalette::selectedActionId() const noexcept {
+    if (selected_ >= matches_.size()) return {};
+    return matches_[selected_].id;
+}
+
+void CommandPalette::setQuery(std::string query) {
+    filter_.invoke([&query](LineEdit& edit) { edit.setText(std::move(query)); });
+}
+
+void CommandPalette::syncSelectionValue() {
+    Widget::value = selected_ < matches_.size() ? matches_[selected_].id : std::string{};
+}
+
+void CommandPalette::rebuildMatches() {
+    matches_.clear();
+    std::string q;
+    filter_.invoke([&q](const LineEdit& edit) { q = edit.text(); });
+    registry_.invoke([&](const ActionRegistry& reg) {
+        for (const auto& action : reg.all()) {
+            if (!action.enabled) continue;
+            auto sc = bestActionScore(q, action);
+            if (!sc) continue;
+            matches_.push_back(Match{action.id, action.label, action.shortcutHint, *sc});
+        }
+    });
+    std::stable_sort(matches_.begin(), matches_.end(),
+                     [](const Match& a, const Match& b) { return a.score > b.score; });
+    selected_ = 0;
+    syncSelectionValue();
+    results_.invoke([](ResultList& list) { list.resetScroll(); });
+}
+
+void CommandPalette::selectIndex(std::size_t index) {
+    if (matches_.empty()) return;
+    selected_ = std::min(index, matches_.size() - 1);
+    syncSelectionValue();
+    results_.invoke([](ResultList& list) { list.ensureSelectedVisible(); });
+}
+
+void CommandPalette::moveSelection(int delta) {
+    if (matches_.empty()) return;
+    const std::size_t n = matches_.size();
+    selected_ = (selected_ + (delta > 0 ? 1 : n - 1)) % n;
+    syncSelectionValue();
+    results_.invoke([](ResultList& list) { list.ensureSelectedVisible(); });
+}
+
+void CommandPalette::executeIndex(std::size_t index, UiContext& c) {
+    if (index >= matches_.size()) return;
+    std::string actionId = matches_[index].id;
+    WeakRef<ActionRegistry> regRef = registry_;
+    WeakRef<CommandPalette> self(*this);
+    dismiss(c);
+    bool triggered = false;
+    regRef.invoke([&](ActionRegistry& reg) { triggered = reg.trigger(actionId); });
+    if (triggered) {
+        self.invoke([&](CommandPalette& cp) { cp.executed.emit(actionId); });
+    }
+}
+
+void CommandPalette::executeSelected(UiContext& c) {
+    if (matches_.empty()) {
+        dismiss(c);
+        return;
+    }
+    executeIndex(selected_, c);
+}
+
+void CommandPalette::paint(Painter& p, UiContext& c) {
+    c.fill(p, bounds, c.theme.surfaceRaised, 10.f);
+    c.outline(p, bounds, c.theme.border, 10.f);
+}
+
+bool CommandPalette::onKey(const KeyEvent& e, UiContext& c) {
+    if (e.key == Key::Return) { executeSelected(c); return true; }
+    if (e.key == Key::Escape) { dismiss(c); return true; }
+    if (e.key == Key::Down) { moveSelection(1); return true; }
+    if (e.key == Key::Up) { moveSelection(-1); return true; }
+    if (matches_.empty()) return false;
+    std::size_t page = 7u;
+    results_.invoke([&page](const ResultList& list) { page = list.visibleRows(); });
+    if (auto target = paletteNavTarget(e.key, selected_, matches_.size(), page)) {
+        selectIndex(*target);
+        return true;
+    }
+    return false;
+}
+
+} // namespace nuski::ui

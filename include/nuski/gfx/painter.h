@@ -4,18 +4,36 @@
 #include "nuski/gfx/draw_list.h"
 #include "nuski/gfx/image.h"
 
+#include "nuski/gfx/vector_sink.h"
+
+#include <vector>
+
 namespace nuski::gfx {
+
+namespace detail {
+void roundedPath(VectorPathData&, RectF, CornerRadii);
+bool vectorTile(const VectorCommand&, std::span<const VectorCommand> clips, RectF tile,
+                std::vector<std::uint8_t>& pixels);
+} // namespace detail
 
 class Painter {
 public:
     explicit Painter(DrawList& list) : list_(list) {}
 
-    void pushClip(RectF box, CornerRadii radii = {}) { list_.pushClip(box, radii); }
-    void popClip() { list_.popClip(); }
+    void setVectorSink(VectorSink* sink) noexcept { sink_ = sink; }
+    VectorSink* vectorSink() const noexcept { return sink_; }
+    // Non-owning. Supply the source atlas to embed straight RGBA in sprite recordings.
+    void setSpriteAtlas(const SkylineAtlas* atlas) noexcept { sprites_ = atlas; }
+    void pushClip(RectF box, CornerRadii radii = {}) ;
+    void popClip();
     void setSemanticId(std::uint32_t id) { semanticId_ = id; }
+    std::uint32_t semanticId() const noexcept { return semanticId_; }
 
     void fillRoundedRect(RectF box, CornerRadii radii, Rgba8 color);
     void strokeRoundedRect(RectF box, CornerRadii radii, float width, Rgba8 color);
+    void drawRoundedRect(RectF box, CornerRadii radii, Rgba8 fillColor,
+                         float borderWidth, Rgba8 borderColor);
+    void fillVerticalGradient(RectF box, CornerRadii radii, Rgba8 topColor, Rgba8 bottomColor);
     void drawShadow(RectF box, CornerRadii radii, Vec2 offset, float sigma, Rgba8 color);
     void drawCapsule(Vec2 from, Vec2 to, float radius, Rgba8 color);
     void drawGlyph(RectF box, AtlasRegion region, Rgba8 color, std::uint16_t flags = Bilinear);
@@ -28,8 +46,11 @@ public:
 private:
     DrawPrim makePrim(PrimKind kind, RectF box, Rgba8 color) const;
     void drawImage(PrimKind kind, RectF box, AtlasRegion region, Rgba8 color, std::uint16_t flags);
+    VectorSink* sink_{};
+    const SkylineAtlas* sprites_{};
     DrawList& list_;
     std::uint32_t semanticId_{};
+    std::vector<VectorSink*> clipSinks_;
 };
 
 } // namespace nuski::gfx

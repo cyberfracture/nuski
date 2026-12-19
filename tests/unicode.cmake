@@ -1,0 +1,3 @@
+add_executable(test_unicode_bidi tests/test_unicode_bidi.cpp)
+target_link_libraries(test_unicode_bidi PRIVATE nuski_gfx nuski_warnings)
+add_test(NAME test_unicode_bidi COMMAND test_unicode_bidi)

@@ -78,9 +78,19 @@ struct ThemeTokens {
     Color scrollbar;
 };
 
+struct SystemPalette {
+    bool dark = false;
+    Color window;
+    Color surface;
+    Color text;
+    Color muted;
+    Color accent;
+};
+
 enum class Theme { System, Midnight, Graphite, Nord, SolarizedDark, Daylight, Paper, Sage, Amber };
 
 // System uses Daylight as the portable fallback.
 [[nodiscard]] ThemeTokens themeTokens(Theme theme = Theme::System) noexcept;
+[[nodiscard]] ThemeTokens themeTokensFromPalette(const SystemPalette& palette) noexcept;
 
 } // namespace nuski

@@ -1,13 +1,58 @@
 #pragma once
 
+#include <nuski/ui/a11y_observer.h>
+#include <nuski/ui/animation.h>
 #include <nuski/ui/widget.h>
 #include <nuski/core/theme.h>
 #include <nuski/gfx/text_layout.h>
 #include <nuski/window/window.h>
 #include <map>
-#include <tuple>
+#include <memory>
+#include <unordered_map>
+#include <vector>
 
 namespace nuski::ui {
+
+namespace detail {
+struct VirtualModel {
+    struct TreeRow {
+        std::uint32_t slot, position, siblings;
+    };
+    std::uint64_t revision{};
+    std::vector<TreeRow> rows;
+};
+
+struct FlexCell {
+    Widget* item{};
+    float length{};
+    float depth{};
+};
+struct FlexLine {
+    std::size_t first{};
+    std::size_t count{};
+    float length{};
+    float depth{};
+};
+struct FlexScratchFrame {
+    std::vector<FlexCell> cells;
+    std::vector<FlexLine> lines;
+    std::vector<std::uint8_t> frozen;
+    void reset() noexcept {
+        cells.clear();
+        lines.clear();
+        frozen.clear();
+    }
+};
+struct ScopedFlexScratch {
+    UiContext* ctx{};
+    FlexScratchFrame local{};
+    FlexScratchFrame& frame;
+    explicit ScopedFlexScratch(UiContext* c);
+    ~ScopedFlexScratch();
+    ScopedFlexScratch(const ScopedFlexScratch&) = delete;
+    ScopedFlexScratch& operator=(const ScopedFlexScratch&) = delete;
+};
+} // namespace detail
 
 class IconMask {
 public:
@@ -26,20 +71,49 @@ private:
 
 class GlyphAtlasCache {
 public:
-    explicit GlyphAtlasCache(gfx::FontFace face) : font(std::move(face)) {}
+    explicit GlyphAtlasCache(gfx::FontFace face)
+        : font(std::move(face)),
+          fonts(font),
+          cacheRevision_(fonts.revision()) {}
     const gfx::FontFace font;
+    gfx::FontCollection fonts;
     gfx::SkylineAtlas atlas{gfx::AtlasFormat::R8};
     std::uint64_t missingGlyphs{};
+    std::uint64_t rasterizations{};
+    std::uint64_t allocationFailures{};
+    std::uint64_t pageEvictions{};
+    std::uint32_t addFallback(gfx::FontFace face) { return fonts.addFace(std::move(face)); }
+    std::uint64_t glyphMapGeneration() const noexcept { return glyphMapGeneration_; }
+    void invalidateGlyphMap() const;
     void draw(Painter&, const gfx::ShapedRun&, float x, float baseline, float px, Color);
     std::optional<gfx::AtlasRegion> mask(std::string key, const gfx::MaskImage&);
 
 private:
     struct Glyph {
-        gfx::AtlasRegion region;
-        int left, top;
+        gfx::AtlasRegion region{};
+        int left{}, top{};
+        float width{}, height{};
+        bool empty{};
+        bool valid(const gfx::SkylineAtlas& a) const { return empty || a.valid(region); }
     };
-    std::optional<Glyph> lookup(std::uint16_t id, float px, unsigned phase);
-    std::map<std::tuple<std::uint16_t, float, unsigned>, Glyph> entries_;
+    struct GlyphSlot {
+        std::uint64_t key{};
+        Glyph glyph{};
+        bool occupied{};
+    };
+    void syncFontRevision() const;
+    void clearGlyphTable() const noexcept;
+    const Glyph* findGlyph(std::uint64_t key) const noexcept;
+    void growGlyphTable(std::size_t minCap);
+    const Glyph& storeGlyph(std::uint64_t key, const Glyph& glyph);
+    std::optional<gfx::AtlasRegion> allocateAtlasRegion(unsigned w, unsigned h);
+    const Glyph* lookup(std::uint32_t faceId, std::uint16_t id, float px, std::uint64_t pxQ,
+                        unsigned phase);
+    mutable std::uint64_t cacheRevision_{0};
+    mutable std::uint64_t glyphMapGeneration_{0};
+    mutable std::vector<GlyphSlot> entries_;
+    mutable std::size_t entryCount_{0};
+    std::vector<std::uint64_t> prevPageEpochs_;
     std::map<std::string, gfx::AtlasRegion> masks_;
 };
 
@@ -54,24 +128,115 @@ private:
     std::map<std::string, gfx::AtlasRegion> entries_;
 };
 
+// Share the font collection, glyph atlas and bounded caches on the same UI thread.
+class TextResources {
+public:
+    explicit TextResources(gfx::FontFace font) : glyphs(std::move(font)) {}
+    GlyphAtlasCache glyphs;
+
+private:
+    friend class UiContext;
+    template <class Key, class Value, class Hash, class Eq>
+    struct TwoGenCache {
+        static constexpr size_t limit = 2048;
+        std::unordered_map<Key, Value, Hash, Eq> current, previous;
+        void rotateIfFull() {
+            if (current.size() < limit) return;
+            previous.clear();
+            previous.swap(current);
+        }
+        template <class Lookup>
+        Value* find(const Lookup& key) {
+            if (auto it = current.find(key); it != current.end()) return &it->second;
+            auto it = previous.find(key);
+            if (it == previous.end()) return nullptr;
+            auto node = previous.extract(it);
+            rotateIfFull();
+            return &current.insert(std::move(node)).position->second;
+        }
+        Value& insert(Key key, Value value) {
+            rotateIfFull();
+            return current.emplace(std::move(key), std::move(value)).first->second;
+        }
+    };
+    template<class String> struct Key {
+        String text, language;
+        std::uint64_t fontRevision;
+        std::uint32_t sizeBits, widthBits, scaleBits;
+        LayoutDirection baseDirection;
+    };
+    using TextKey = Key<std::string>;
+    using KeyView = Key<std::string_view>;
+    struct Hash {
+        using is_transparent = void;
+        template<class String> std::size_t operator()(const Key<String>& k) const noexcept {
+            std::size_t h = std::hash<std::string_view>{}(k.text);
+            auto mix = [&](std::size_t v) { h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2); };
+            mix(std::hash<std::string_view>{}(k.language));
+            mix(std::hash<std::uint64_t>{}(k.fontRevision));
+            mix(k.sizeBits);
+            mix(k.widthBits);
+            mix(k.scaleBits);
+            mix(static_cast<unsigned>(k.baseDirection));
+            return h;
+        }
+    };
+    struct Equal {
+        using is_transparent = void;
+        template<class A, class B> bool operator()(const Key<A>& a, const Key<B>& b) const noexcept {
+            return a.fontRevision == b.fontRevision && a.sizeBits == b.sizeBits &&
+                   a.widthBits == b.widthBits && a.scaleBits == b.scaleBits &&
+                   a.baseDirection == b.baseDirection && a.language == b.language && a.text == b.text;
+        }
+    };
+    static TextKey own(KeyView k) {
+        return {std::string(k.text), std::string(k.language), k.fontRevision,
+                k.sizeBits, k.widthBits, k.scaleBits, k.baseDirection};
+    }
+    TwoGenCache<TextKey, gfx::ShapedRun, Hash, Equal> shapes_;
+    TwoGenCache<TextKey, std::string, Hash, Equal> ellipses_;
+};
+
+struct FrameSemanticId {
+    NodeId nodeId;
+    std::string semanticId;
+};
+
 class UiContext : public WeakAnchor {
+    std::shared_ptr<TextResources> resources_;
 public:
     explicit UiContext(gfx::FontFace font, ThemeTokens tokens = themeTokens(), EventLoop* loop = nullptr);
+    explicit UiContext(std::shared_ptr<TextResources> resources, ThemeTokens tokens = themeTokens(),
+                       EventLoop* loop = nullptr);
     ~UiContext();
+    std::shared_ptr<TextResources> textResources() const { return resources_; }
+    LayoutDirection baseDirection{LayoutDirection::Ltr};
+    std::string language;
+    std::uint64_t windowGeneration{1};
     ThemeTokens theme;
-    GlyphAtlasCache glyphs;
+    GlyphAtlasCache& glyphs;
     SpriteAtlasCache sprites;
-    const gfx::FontFace& font() const { return glyphs.font; }
+    const gfx::FontFace& font() const {
+        return glyphs.fonts.faceCount() > 0 ? glyphs.fonts.face(0) : glyphs.font;
+    }
+    std::uint32_t addFallbackFont(gfx::FontFace face);
     EventLoop* loop;
     window::Window* window{};
     window::Presenter* presenter{};
     float scale{1};
+    bool followSystemTheme{false};
+    bool reducedMotion{false};
+    Animator* animator();
     std::uint64_t layoutRevision{};
+    std::uint64_t retainedHits{};
+    mutable std::uint64_t shapeMisses{};
+    mutable std::uint64_t ellipsizeMisses{};
     std::uint64_t layoutEpoch() const noexcept { return layoutEpoch_; }
     void RenderFrame(Widget& root, gfx::DrawList&, float width, float height, float scale = 1);
     void destroyLater(Widget&);
     void flushDeferred();
     bool dispatch(Widget& root, const window::InputEvent&);
+    bool dispatch(Widget& root, const window::PlatformEvent&);
     void focus(Widget*);
     bool traverse(Widget& scope, bool backwards = false);
     Widget* focused() const;
@@ -81,17 +246,56 @@ public:
     void shortcut(Key key, std::uint8_t mods, std::function<void()> action);
     void copy(std::string text);
     std::string paste() const;
+    std::shared_ptr<const SemanticSnapshot> semanticSnapshot() const { return snapshot_; }
+    void addSemanticSnapshotObserver(SemanticSnapshotObserver*);
+    void removeSemanticSnapshotObserver(SemanticSnapshotObserver*);
+    void requestSemanticResync(SemanticSnapshotObserver* observer = nullptr);
+    bool dispatchSemanticAction(Widget& root, const SemanticActionRequest&);
+    // Valid until the next frame.
+    const FrameSemanticId* frameSemanticId(std::uint32_t id) const noexcept;
+    void setAccessibilityObserver(AccessibilityObserver* observer);
+    void addAccessibilityObserver(AccessibilityObserver* observer);
+    void removeAccessibilityObserver(AccessibilityObserver* observer);
+    void requestA11yResync(AccessibilityObserver* observer = nullptr);
+    AccessibilityObserver* accessibilityObserver() const;
+    void announce(std::string_view title, std::string_view detail = {}, bool polite = true);
 
     RectF physical(RectF) const;
     void fill(Painter&, RectF, Color, float radius = 0) const;
     void outline(Painter&, RectF, Color, float radius = 0, float width = 1) const;
     float width(std::string_view, float size = 14) const;
+    // Wraps sanitized display text; byte offsets in the returned ParagraphLayout
+    // refer to the sanitized display string rather than raw input bytes.
+    gfx::ParagraphLayout wrapText(std::string_view, float size, float maxWidth) const;
     bool text(Painter&, RectF, std::string_view, Color, float size = 14, bool centered = false,
               bool ellipsis = true);
     static gfx::Rgba8 rgba(Color c) { return gfx::Rgba8::unpack(c.rgba8()); }
 
 private:
+    friend struct detail::ScopedFlexScratch;
+    struct RetainedFrame;
+    detail::FlexScratchFrame& acquireFlexScratch();
+    void releaseFlexScratch() noexcept;
+    bool hasInvalidFocus(Widget& root) const;
+    bool matchesRetainedViewport(const Widget& root, float w, float h, float nextScale) const noexcept;
+    bool matchesRetainedContext() const noexcept;
+    bool canCheckRetained(const Widget& root, float w, float h, float nextScale) const noexcept;
+    bool verifyRetainedNode(const Widget& w, std::size_t idx) const noexcept;
+    bool verifyRetainedSubtree(const Widget& w, std::size_t& idx) const noexcept;
+    bool captureRetainedSubtree(Widget& w, bool parentPainted, std::size_t& stringBytes) const;
+    bool tryReplayRetained(Widget& root, gfx::DrawList& list, float w, float h, float nextScale);
+    void captureRetained(Widget& root, const gfx::DrawList& list, float w, float h, float nextScale,
+                         std::uint64_t missingGlyphDelta);
+    void invalidateRetained() noexcept;
+    void pruneA11yObservers();
+    friend class Widget;
+    std::uint32_t registerFrameId(NodeId node, std::string_view name);
+    void deliverA11yBatch(const detail::QueuedA11yBatch&);
+    void dispatchA11yUpdates(detail::QueuedA11yBatch);
+    void syncA11yTree(Widget& root, bool retained = false);
+    TextResources::KeyView textKey(std::string_view, float size, float width) const;
     const gfx::ShapedRun& shapeCached(std::string_view, float size) const;
+    const std::string& ellipsizeCached(std::string_view, float size, float maxWidth) const;
     void paintTooltip(Painter&, float, float);
     void scheduleTooltip(Widget*);
     void cancelTooltip();
@@ -104,19 +308,16 @@ private:
     bool handle(Widget&, const window::ImePreeditEvent&);
     bool handle(Widget&, const window::FocusEvent&);
     template <class T> bool handle(Widget&, const T&) { return false; }
+    bool handlePlatform(Widget&, const window::PointerLeaveEvent&);
+    bool handlePlatform(Widget&, const window::ThemeChangedEvent&);
+    bool handlePlatform(Widget&, const window::WindowStateEvent&);
+    bool handlePlatform(Widget&, const window::FileDropEvent&);
     void hover(Widget*);
     void syncCursor();
+    std::shared_ptr<UiContext*> contextCell_{std::make_shared<UiContext*>(this)};
+    std::unique_ptr<Animator> animator_;
+    EventLoop* animatorLoop_{};
     window::CursorShape lastCursor_{window::CursorShape::Default};
-    struct ShapeKey {
-        std::string text;
-        float size;
-    };
-    struct ShapeKeyLess {
-        using is_transparent = void;
-        static std::tuple<std::string_view, float> view(const ShapeKey& k) { return {k.text, k.size}; }
-        static std::tuple<std::string_view, float> view(const std::pair<std::string_view, float>& k) { return k; }
-        template <class A, class B> bool operator()(const A& a, const B& b) const { return view(a) < view(b); }
-    };
     WeakRef<Widget> focus_, hover_, capture_;
     std::vector<WeakRef<Widget>> deferred_;
     std::map<std::pair<Key, std::uint8_t>, std::function<void()>> shortcuts_;
@@ -124,7 +325,30 @@ private:
     std::uint64_t previousLayout_{}, layoutEpoch_{};
     EventLoop::TimerId tooltipTimer_{};
     bool tooltipReady_{};
-    mutable float shapeCacheScale_{0};
-    mutable std::map<ShapeKey, gfx::ShapedRun, ShapeKeyLess> shapeCache_;
+    std::unordered_map<std::uint32_t, FrameSemanticId> frameIds_;
+    std::unordered_map<NodeId, std::uint32_t> frameKeys_;
+    std::uint32_t nextFrameId_{1};
+    std::size_t nextVirtualRow_{std::string::npos};
+    std::vector<std::unique_ptr<detail::FlexScratchFrame>> flexScratch_;
+    std::size_t flexScratchDepth_{0};
+    std::unique_ptr<RetainedFrame> retainedFrame_;
+    template<class Observer> struct ObserverEntry {
+        const Observer* key{};
+        WeakRef<Observer> ref;
+        std::uint64_t token{0};
+        bool pendingInit{true};
+    };
+    using A11yObserverEntry = ObserverEntry<AccessibilityObserver>;
+    using SnapshotEntry = ObserverEntry<SemanticSnapshotObserver>;
+    AccessibilityObserver* primaryA11yKey_{nullptr};
+    WeakRef<AccessibilityObserver> primaryA11yObserver_;
+    std::uint64_t nextA11yObserverToken_{1};
+    std::vector<A11yObserverEntry> a11yObservers_;
+    std::vector<SnapshotEntry> snapshotObservers_;
+    std::shared_ptr<const SemanticSnapshot> snapshot_;
+    std::unordered_map<NodeId, detail::VirtualModel> virtualModels_;
+    std::vector<A11yAnnouncement> announcements_;
+    bool dispatchingA11y_{};
+    std::deque<detail::QueuedA11yBatch> pendingBatches_;
 };
 } // namespace nuski::ui

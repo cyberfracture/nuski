@@ -20,6 +20,12 @@ public:
 
 private:
     int fd_ = -1;
+#ifdef __APPLE__
+    int directoryFd_ = -1;
+#endif
+#ifdef _WIN32
+    void* state_ = nullptr;
+#endif
     std::string name_;
 };
 

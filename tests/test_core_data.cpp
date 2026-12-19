@@ -7,6 +7,7 @@
 #include "nuski/core/regex.h"
 #include "nuski/core/url.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -259,12 +260,20 @@ void testAtomicFile(const Path& root) {
     CHECK(contents(file) == std::string("a\0b", 3));
 
     FileWatcher watcher;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
     CHECK(watcher.watch(file, &error));
+#if defined(__linux__) || defined(__APPLE__)
     CHECK(watcher.fd() >= 0);
+#else
+    CHECK(watcher.fd() == -1);
+#endif
     CHECK(!watcher.poll());
     CHECK(AtomicFile::write(root / "elsewhere", "ignore"));
+#ifdef __APPLE__
+    (void)watcher.poll();
+#else
     CHECK(!watcher.poll());
+#endif
 #else
     CHECK(!watcher.watch(file, &error));
     CHECK(watcher.fd() == -1);
@@ -273,7 +282,7 @@ void testAtomicFile(const Path& root) {
         const auto payload = std::to_string(i);
         CHECK(AtomicFile::write(file, payload, &error));
         CHECK(contents(file) == payload);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
         CHECK(watcher.poll());
         CHECK(!watcher.poll());
 #endif
@@ -285,7 +294,7 @@ void testAtomicFile(const Path& root) {
     for (const auto& entry : std::filesystem::directory_iterator(root))
         CHECK(!entry.path().filename().string().starts_with(".nuski-"));
     std::filesystem::remove(file);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
     CHECK(watcher.poll());
     CHECK(AtomicFile::write(file, ""));
     CHECK(watcher.poll());
@@ -502,6 +511,34 @@ int childProcess(int argc, char** argv) {
     return 37;
 }
 
+int execChildProcess(int argc, char** argv) {
+    if (argc < 2) return 2;
+    const std::string_view mode(argv[1]);
+    if (mode == "--exec-basic") {
+        const std::string input(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
+        std::cout << "out:" << input;
+        std::cerr << "err";
+        return 23;
+    }
+    if (mode == "--exec-cwd") {
+        std::cout << std::filesystem::current_path().string();
+        return 0;
+    }
+    if (mode == "--exec-sleep") {
+        std::this_thread::sleep_for(500ms);
+        return 0;
+    }
+    if (mode == "--exec-flood") {
+        std::cout << std::string(65536, 'x');
+        return 0;
+    }
+    if (mode == "--exec-env") {
+        const auto* value = std::getenv("NUSKI_EXEC_TEST");
+        return value && std::string_view(value) == "present" ? 17 : 2;
+    }
+    return 2;
+}
+
 void testProcess(const Path& self, const Path& root) {
 #ifdef _WIN32
     CHECK(_putenv_s(removedVariable, "present") == 0);
@@ -523,6 +560,88 @@ void testProcess(const Path& self, const Path& root) {
     CHECK(!Process::run(self, {}, {{"invalid=key", "value"}}, &error));
 }
 
+void testProcessExec(const Path& self, const Path& root) {
+    ProcessSpec spec;
+    spec.executable = self;
+    spec.arguments = {"--exec-basic"};
+    spec.stdinData = std::string(70000, 'x');
+    std::string error;
+    auto output = Process::exec(spec, &error);
+    CHECK(output);
+    CHECK(error.empty());
+    CHECK(output->exitCode == 23);
+    CHECK(output->stdoutData == "out:" + spec.stdinData);
+    CHECK(output->stderrData == "err");
+    CHECK(!output->timedOut);
+
+    spec.arguments = {"--exec-cwd"};
+    spec.stdinData.clear();
+    spec.workingDirectory = root;
+    output = Process::exec(spec, &error);
+    CHECK(output);
+    CHECK(output->exitCode == 0);
+    CHECK(std::filesystem::equivalent(Path(output->stdoutData), root));
+
+    spec = {};
+    spec.executable = self;
+    spec.arguments = {"--exec-env"};
+    spec.environment = {{"NUSKI_EXEC_TEST", "present"}};
+    output = Process::exec(spec, &error);
+    CHECK(output);
+    CHECK(output->exitCode == 17);
+}
+
+void testProcessExecBounds(const Path& self) {
+    ProcessSpec spec;
+    spec.executable = self;
+    spec.arguments = {"--exec-flood"};
+    spec.maxOutputBytes = 4096;
+    auto output = Process::exec(spec);
+    CHECK(output);
+    CHECK(output->exitCode == 0);
+    CHECK(output->stdoutData.size() == 4096);
+
+    spec.arguments = {"--exec-sleep"};
+    spec.maxOutputBytes = 16 * 1024 * 1024;
+    spec.timeoutMs = 30;
+    const auto start = std::chrono::steady_clock::now();
+    output = Process::exec(spec);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(output);
+    CHECK(output->timedOut);
+    CHECK(output->exitCode != 0);
+    CHECK(elapsed < 450ms);
+
+    spec.timeoutMs = -1;
+    spec.executable = self;
+    spec.workingDirectory = self.parent_path() / ("missing-dir-" + uuidV4());
+    std::string error;
+    CHECK(!Process::exec(spec, &error));
+    CHECK(!error.empty());
+
+    spec.workingDirectory.clear();
+    spec.executable = self.parent_path() / ("missing-" + uuidV4());
+    CHECK(!Process::exec(spec, &error));
+    CHECK(!error.empty());
+}
+
+void testDetachedBurst(const Path& self, const Path& root) {
+    std::vector<Path> markers;
+    for (int i = 0; i != 16; ++i) {
+        markers.push_back(root / ("detached-" + std::to_string(i)));
+        CHECK(Process::spawnDetached(self, {"--detached-child", markers.back().string()}));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    for (;;) {
+        const auto ready = static_cast<std::size_t>(std::count_if(markers.begin(), markers.end(),
+            [](const Path& marker) { return std::filesystem::exists(marker); }));
+        if (ready == markers.size()) break;
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(2ms);
+    }
+    for (const auto& marker : markers) CHECK(contents(marker) == "ready");
+}
+
 void testDetachedProcess(const Path& self, const Path& root) {
     const auto marker = root / "child-exited";
     CHECK(Process::spawnDetached(self, {"--detached-child", marker.string()}));
@@ -535,6 +654,7 @@ void testDetachedProcess(const Path& self, const Path& root) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]).starts_with("--exec-")) return execChildProcess(argc, argv);
     if (argc > 1 && std::string_view(argv[1]) == "--process-child") return childProcess(argc, argv);
     if (argc == 3 && std::string_view(argv[1]) == "--detached-child")
         return AtomicFile::write(argv[2], "ready") ? 0 : 1;
@@ -561,5 +681,8 @@ int main(int argc, char** argv) {
     testFragmentedLength(endpoint);
 #endif
     testProcess(self, temp.path);
+    testProcessExec(self, temp.path);
+    testProcessExecBounds(self);
     testDetachedProcess(self, temp.path);
+    testDetachedBurst(self, temp.path);
 }

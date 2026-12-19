@@ -165,8 +165,17 @@ void crossing(std::vector<double>& cuts, const Edge& a, const Edge& b, double to
         cuts.push_back(std::lerp(low, high, start / (start - end)));
 }
 
-std::vector<double> scanCuts(std::span<const Edge* const> active, double y, size_t& budget) {
-    std::vector<double> cuts{y, y + 1};
+struct ScanScratch {
+    std::vector<const Edge*> active;
+    std::vector<const Edge*> order;
+    std::vector<double> cuts;
+    std::vector<double> coverage;
+};
+
+void scanCuts(std::vector<double>& cuts, std::span<const Edge* const> active, double y, size_t& budget) {
+    cuts.clear();
+    cuts.push_back(y);
+    cuts.push_back(y + 1);
     if (!active.empty() && active.size() > budget / active.size()) throw font_detail::InvalidFont{};
     spend(budget, active.size() * active.size());
     for (size_t i = 0; i < active.size(); ++i) {
@@ -177,13 +186,12 @@ std::vector<double> scanCuts(std::span<const Edge* const> active, double y, size
     }
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
-    return cuts;
 }
 
 void sweep(std::span<double> row, std::span<const Edge* const> active,
-           double top, double bottom, int origin, size_t& budget) {
+           std::vector<const Edge*>& order, double top, double bottom, int origin, size_t& budget) {
     double mid_y = (top + bottom) / 2;
-    std::vector<const Edge*> order;
+    order.clear();
     spend(budget, active.size());
     for (auto edge : active) {
         if (edge->y0 <= top && edge->y1 >= bottom) order.push_back(edge);
@@ -200,22 +208,27 @@ void sweep(std::span<double> row, std::span<const Edge* const> active,
 
 void scan(GlyphBitmap& bitmap, std::vector<Edge>& edges, int top) {
     std::sort(edges.begin(), edges.end(), [](auto a, auto b) { return a.y0 < b.y0; });
-    std::vector<const Edge*> active;
-    std::vector<double> coverage(bitmap.width);
+    ScanScratch scratch;
+    const size_t initialActive = std::min(edges.size(), size_t(64));
+    scratch.active.reserve(initialActive);
+    scratch.order.reserve(initialActive);
+    scratch.cuts.reserve(64);
+    scratch.coverage.resize(size_t(bitmap.width));
     size_t next = 0, budget = 16 * 1024 * 1024;
     for (int row = 0; row < bitmap.height; ++row) {
         double y = top + row;
-        std::erase_if(active, [y](auto edge) { return edge->y1 <= y; });
+        std::erase_if(scratch.active, [y](auto edge) { return edge->y1 <= y; });
         while (next < edges.size() && edges[next].y0 < y + 1) {
-            if (edges[next].y1 > y) active.push_back(&edges[next]);
+            if (edges[next].y1 > y) scratch.active.push_back(&edges[next]);
             ++next;
         }
-        std::fill(coverage.begin(), coverage.end(), 0.0);
-        auto cuts = scanCuts(active, y, budget);
-        for (size_t i = 1; i < cuts.size(); ++i)
-            sweep(coverage, active, cuts[i - 1], cuts[i], bitmap.bearing_x, budget);
+        std::fill(scratch.coverage.begin(), scratch.coverage.end(), 0.0);
+        scanCuts(scratch.cuts, scratch.active, y, budget);
+        for (size_t i = 1; i < scratch.cuts.size(); ++i)
+            sweep(scratch.coverage, scratch.active, scratch.order,
+                  scratch.cuts[i - 1], scratch.cuts[i], bitmap.bearing_x, budget);
         for (int x = 0; x < bitmap.width; ++x) {
-            auto alpha = std::clamp(coverage[x], 0.0, 1.0);
+            auto alpha = std::clamp(scratch.coverage[x], 0.0, 1.0);
             bitmap.alpha[size_t(row) * bitmap.width + x] = static_cast<uint8_t>(std::lround(alpha * 255));
         }
     }
@@ -246,12 +259,17 @@ void draw(GlyphBitmap& bitmap, const GlyphOutline& outline, double scale, double
 } // namespace
 
 GlyphBitmap FontFace::rasterize(uint16_t glyph, double px_size, unsigned phase) const {
+    return rasterize(glyph, px_size, FontInstanceKey{}, phase);
+}
+
+GlyphBitmap FontFace::rasterize(uint16_t glyph, double px_size, const FontInstanceKey& instance,
+                                unsigned phase) const {
     if (!(px_size > 0 && px_size <= max_dimension) || phase >= 4) return {};
     double scale = px_size / metrics().units_per_em;
     GlyphBitmap bitmap;
-    bitmap.advance = glyphMetrics(glyph).advance * scale;
+    bitmap.advance = glyphMetrics(glyph, instance).advance * scale;
     try {
-        auto shape = outline(glyph);
+        auto shape = outline(glyph, instance);
         if (shape && !shape->empty()) draw(bitmap, *shape, scale, phase * 0.25);
     } catch (const font_detail::InvalidFont&) {
         GlyphBitmap empty;

@@ -1,5 +1,10 @@
+#include <nuski/window/software_presenter.h>
 #include <nuski/window/window.h>
-#include <nuski/gfx/software_backend.h>
+
+#include <algorithm>
+#include <cmath>
+#include <thread>
+#include <utility>
 
 namespace nuski::window {
 namespace {
@@ -8,7 +13,7 @@ struct Surface {
     NativeSurfaceHandle handle;
     WeakRef<Window> owner;
 
-    bool matches(const NativeSurfaceHandle& other) const {
+    bool matches(const NativeSurfaceHandle& other) const noexcept {
         return handle.kind == other.kind && handle.display == other.display &&
                handle.surface == other.surface && handle.windowId == other.windowId;
     }
@@ -18,53 +23,149 @@ struct Surface {
 // stale presenter can never send a frame to a reused native handle.
 thread_local std::vector<Surface> surfaces;
 
-class SoftwarePresenter final : public Presenter {
-public:
-    explicit SoftwarePresenter(const NativeSurfaceHandle& handle)
-        : headless_(handle.kind == SurfaceKind::Headless) {
-        for (const auto& surface : surfaces) {
-            if (surface.matches(handle)) owner_ = surface.owner;
-        }
-        resize(handle.widthPx, handle.heightPx, handle.scale);
-    }
+std::size_t defaultWorkerCount() noexcept {
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (hw <= 1u) return 0;
+    return static_cast<std::size_t>(std::min(hw, 8u) - 1u);
+}
 
-    std::string_view backendName() const noexcept override { return "software"; }
-    bool isGpu() const noexcept override { return false; }
+std::uint64_t mixToken(std::uint64_t h, std::uint64_t v) noexcept {
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 31;
+    return h;
+}
 
-    bool resize(unsigned w, unsigned h, float scale) override {
-        if (!std::isfinite(scale) || scale <= 0) return false;
-        return backend_.resize(w, h, headless_ ? gfx::FramebufferFormat::RGBA8
-                                               : gfx::FramebufferFormat::BGRA8);
-    }
+std::uint64_t makeFrameToken(std::uint64_t generation, unsigned width, unsigned height,
+                             gfx::Rgba8 clear, std::size_t primCount) noexcept {
+    std::uint64_t h = 14695981039346656037ull;
+    h = mixToken(h, generation);
+    h = mixToken(h, (std::uint64_t(width) << 32) | height);
+    h = mixToken(h, clear.pack());
+    h = mixToken(h, static_cast<std::uint64_t>(primCount));
+    return h == 0 ? 1ull : h;
+}
 
-    PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& masks,
-                          gfx::SkylineAtlas& sprites, gfx::Rgba8 clear) override {
-        if (backend_.pixels().empty()) return {};
-        backend_.render(list, masks, sprites, clear);
-        bool ok = headless_;
-        owner_.invoke([&](Window& window) {
-            ok = window.commitSoftwarePixels(backend_.pixels(), backend_.width(), backend_.height());
-        });
-        return {ok, false, backend_.frameDigest()};
-    }
-
-    bool readbackRgba(std::vector<std::uint8_t>& out, unsigned& w, unsigned& h) const override {
-        w = backend_.width();
-        h = backend_.height();
-        auto bytes = backend_.pixels();
-        out.assign(bytes.begin(), bytes.end());
-        if (backend_.format() == gfx::FramebufferFormat::BGRA8) {
-            for (std::size_t i = 0; i < out.size(); i += 4) std::swap(out[i], out[i + 2]);
-        }
-        return !out.empty();
-    }
-
-private:
-    bool headless_;
-    WeakRef<Window> owner_;
-    gfx::SoftwareBackend backend_;
-};
 } // namespace
+
+SoftwarePresenter::SoftwarePresenter(const NativeSurfaceHandle& handle, ThreadPool* pool)
+    : headless_(handle.kind == SurfaceKind::Headless) {
+    for (const auto& surface : surfaces) {
+        if (surface.matches(handle)) owner_ = surface.owner;
+    }
+    if (pool != nullptr) {
+        autoWorkers_ = false;
+        activePool_ = pool;
+        backend_.setThreadPool(pool);
+    }
+    resize(handle.widthPx, handle.heightPx, handle.scale);
+}
+
+SoftwarePresenter::~SoftwarePresenter() {
+    backend_.setThreadPool(nullptr);
+    activePool_ = nullptr;
+    ownedPool_.reset();
+}
+
+bool SoftwarePresenter::matchesTarget(std::uint32_t w, std::uint32_t h,
+                                      gfx::FramebufferFormat fmt) const noexcept {
+    return w == backend_.width() && h == backend_.height() &&
+           fmt == backend_.format() && !backend_.pixels().empty();
+}
+
+void SoftwarePresenter::setThreadPool(ThreadPool* pool) noexcept {
+    autoWorkers_ = false;
+    ownedPool_.reset();
+    activePool_ = pool;
+    backend_.setThreadPool(pool);
+}
+
+void SoftwarePresenter::enableWorkerPool(std::size_t workerCount) {
+    const std::size_t count = workerCount > 0 ? workerCount : defaultWorkerCount();
+    autoWorkers_ = false;
+    if (count == 0) {
+        ownedPool_.reset();
+        activePool_ = nullptr;
+        backend_.setThreadPool(nullptr);
+        return;
+    }
+    ownedPool_ = std::make_unique<ThreadPool>(count);
+    activePool_ = ownedPool_.get();
+    backend_.setThreadPool(activePool_);
+}
+
+void SoftwarePresenter::ensureWorkerPool() {
+    if (!autoWorkers_ || activePool_ != nullptr) return;
+    const unsigned tilesX = (backend_.width() + 63u) / 64u;
+    const unsigned tilesY = (backend_.height() + 63u) / 64u;
+    if (std::size_t(tilesX) * tilesY < 16u) return;
+    const std::size_t count = defaultWorkerCount();
+    if (count == 0) {
+        autoWorkers_ = false;
+        return;
+    }
+    ownedPool_ = std::make_unique<ThreadPool>(count);
+    activePool_ = ownedPool_.get();
+    backend_.setThreadPool(activePool_);
+}
+
+bool SoftwarePresenter::resize(std::uint32_t w, std::uint32_t h, float scale) {
+    if (!std::isfinite(scale) || scale <= 0) return false;
+    const auto fmt = headless_ ? gfx::FramebufferFormat::RGBA8 : gfx::FramebufferFormat::BGRA8;
+    const bool same = matchesTarget(w, h, fmt);
+    const bool ok = backend_.resize(w, h, fmt);
+    if (!same || !ok) {
+        digestValid_.store(false, std::memory_order_release);
+        hasPresented_ = false;
+        frameToken_ = 0;
+    }
+    return ok;
+}
+
+PresentResult SoftwarePresenter::present(const gfx::DrawList& list, gfx::SkylineAtlas& masks,
+                                         gfx::SkylineAtlas& sprites, gfx::Rgba8 clear) {
+    if (backend_.pixels().empty()) return {};
+    ensureWorkerPool();
+    backend_.renderIncremental(list, masks, sprites, clear);
+    if (!hasPresented_ || !backend_.damagedRects().empty()) {
+        digestValid_.store(false, std::memory_order_release);
+        ++frameGeneration_;
+        frameToken_ = makeFrameToken(frameGeneration_, backend_.width(), backend_.height(),
+                                     clear, list.prims().size());
+        hasPresented_ = true;
+    }
+    bool ok = headless_;
+    owner_.invoke([&](Window& window) {
+        ok = window.commitSoftwarePixels(backend_.pixels(), backend_.width(), backend_.height(),
+                                         backend_.damagedRects());
+    });
+    const std::uint64_t digest = eagerFrameDigest_ ? frameDigest() : frameToken_;
+    return {ok, false, digest};
+}
+
+std::uint64_t SoftwarePresenter::frameDigest() const {
+    if (backend_.pixels().empty()) return 0;
+    if (digestValid_.load(std::memory_order_acquire)) {
+        return cachedDigest_.load(std::memory_order_relaxed);
+    }
+    const std::uint64_t digest = backend_.frameDigest();
+    cachedDigest_.store(digest, std::memory_order_relaxed);
+    digestValid_.store(true, std::memory_order_release);
+    return digest;
+}
+
+bool SoftwarePresenter::readbackRgba(std::vector<std::uint8_t>& out,
+                                     std::uint32_t& w,
+                                     std::uint32_t& h) const {
+    w = backend_.width();
+    h = backend_.height();
+    const auto bytes = backend_.pixels();
+    out.assign(bytes.begin(), bytes.end());
+    if (backend_.format() == gfx::FramebufferFormat::BGRA8) {
+        for (std::size_t i = 0; i < out.size(); i += 4) std::swap(out[i], out[i + 2]);
+    }
+    return !out.empty();
+}
 
 namespace detail {
 void registerSurface(NativeSurfaceHandle handle, WeakRef<Window> owner) {
@@ -76,4 +177,5 @@ void registerSurface(NativeSurfaceHandle handle, WeakRef<Window> owner) {
 std::unique_ptr<Presenter> createSoftwarePresenter(const NativeSurfaceHandle& handle) {
     return std::make_unique<SoftwarePresenter>(handle);
 }
+
 } // namespace nuski::window

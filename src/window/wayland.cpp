@@ -1,6 +1,8 @@
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #define NUSKI_WINDOW_BASE_ONLY
 #include "headless.cpp"
+#include "platform_logic.h"
+#include "xkb_helper.h"
 
 #include <array>
 #include <cerrno>
@@ -13,7 +15,6 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 namespace nuski::window {
@@ -61,87 +62,6 @@ KeyEvent evdevKey(U code, bool down, std::uint8_t mods) {
 }
 
 namespace {
-struct Symbol { const char* name; void* slot; };
-bool load(void* lib, std::initializer_list<Symbol> table) {
-    if (!lib) return false;
-    for (const auto& item : table) {
-        void* address = dlsym(lib, item.name);
-        if (!address) return false;
-        std::memcpy(item.slot, &address, sizeof address);
-    }
-    return true;
-}
-
-class Keyboard {
-    void* lib = nullptr;
-    void* context = nullptr;
-    void* state = nullptr;
-    void* (*newContext)(int){};
-    void (*freeContext)(void*){};
-    void* (*newMap)(void*, const char*, int, int){};
-    void (*freeMap)(void*){};
-    void* (*newState)(void*){};
-    void (*freeState)(void*){};
-    int (*update)(void*, U, U, U, U, U, U){};
-    int (*active)(void*, const char*, int){};
-    int (*utf8)(void*, U, char*, std::size_t){};
-    bool init() {
-        if (lib) return context != nullptr;
-        lib = dlopen("libxkbcommon.so.0", RTLD_NOW | RTLD_LOCAL);
-        if (!load(lib, {{"xkb_context_new",&newContext}, {"xkb_context_unref",&freeContext},
-                        {"xkb_keymap_new_from_string",&newMap}, {"xkb_keymap_unref",&freeMap},
-                        {"xkb_state_new",&newState}, {"xkb_state_unref",&freeState},
-                        {"xkb_state_update_mask",&update}, {"xkb_state_mod_name_is_active",&active},
-                        {"xkb_state_key_get_utf8",&utf8}})) return false;
-        context = newContext(0);
-        return context != nullptr;
-    }
-public:
-    std::uint8_t mods{};
-    ~Keyboard() {
-        if (state) freeState(state);
-        if (context) freeContext(context);
-        if (lib) dlclose(lib);
-    }
-
-    void keymap(int fd, U length) {
-        if (state) freeState(std::exchange(state, nullptr));
-        if (!length || length > 16 * 1024 * 1024 || !init()) return;
-        struct stat status{};
-        if (fstat(fd, &status) != 0 || status.st_size < off_t(length)) return;
-        void* data = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (data == MAP_FAILED) return;
-        auto* text = static_cast<const char*>(data);
-        void* map = text[length - 1] == 0 ? newMap(context, text, 1, 0) : nullptr;
-        munmap(data, length);
-        if (!map) return;
-        state = newState(map);
-        freeMap(map);
-    }
-
-    void modifiers(U pressed, U latched, U locked, U group) {
-        if (state) update(state, pressed, latched, locked, 0, 0, group);
-        constexpr const char* names[] = {"Shift", "Control", "Mod1", "Mod4"};
-        constexpr U bits[] = {1, 4, 8, 64};
-        mods = 0;
-        for (unsigned i = 0; i < 4; ++i) {
-            if (state ? active(state, names[i], 8) > 0 : ((pressed | latched) & bits[i]) != 0)
-                mods |= 1u << i;
-        }
-    }
-
-    KeyEvent key(U code, bool down) {
-        auto e = evdevKey(code, down, mods);
-        if (!state || !down || (mods & (ModCtrl | ModAlt | ModSuper))) return e;
-        char bytes[64]{};
-        int size = utf8(state, code + 8, bytes, sizeof bytes);
-        e.text.clear();
-        if (size > 0 && size < int(sizeof bytes) && std::uint8_t(bytes[0]) >= 32 && bytes[0] != 127)
-            e.text.assign(bytes, size);
-        return e;
-    }
-};
-
 // Minimal libwayland ABI. Bind extension version 1 so the request opcodes and
 // event tables below need only cover that protocol version.
 struct Proxy;
@@ -159,7 +79,8 @@ struct Interface {
     int events;
     const Message* incoming;
 };
-union Arg { int i; U u; const char* s; Proxy* object; int fd; };
+struct Array { std::size_t size, alloc; void* data; };
+union Arg { int i; U u; const char* s; Proxy* object; Array* a; int fd; };
 using Dispatcher = int (*)(const void*, void*, U, const Message*, Arg*);
 constexpr const Interface* emptyTypes[6]{};
 constexpr Message destroy{"destroy", "", emptyTypes};
@@ -172,12 +93,24 @@ constexpr Message surfaceOps[] = {destroy, {"get_toplevel","n",emptyTypes},
     {"get_popup","n?oo",emptyTypes}, {"set_window_geometry","iiii",emptyTypes},
     {"ack_configure","u",emptyTypes}};
 constexpr Interface xdgSurface{"xdg_surface",1,5,surfaceOps,1,&configure};
+constexpr Message positionerOps[] = {destroy, {"set_size","ii",emptyTypes},
+    {"set_anchor_rect","iiii",emptyTypes}, {"set_anchor","u",emptyTypes},
+    {"set_gravity","u",emptyTypes}, {"set_constraint_adjustment","u",emptyTypes},
+    {"set_offset","ii",emptyTypes}};
+constexpr Interface positionerType{"xdg_positioner",1,7,positionerOps,0,nullptr};
+constexpr Message popupOps[] = {destroy, {"grab","ou",emptyTypes}};
+constexpr Message popupEvents[] = {{"configure","iiii",emptyTypes}, {"popup_done","",emptyTypes}};
+constexpr Interface popupType{"xdg_popup",1,2,popupOps,2,popupEvents};
+
 constexpr Message topOps[] = {destroy, {"set_parent","?o",emptyTypes},
     {"set_title","s",emptyTypes}, {"set_app_id","s",emptyTypes},
     {"show_window_menu","ouii",emptyTypes}, {"move","ou",emptyTypes},
-    {"resize","ouu",emptyTypes}, {"set_max_size","ii",emptyTypes}, {"set_min_size","ii",emptyTypes}};
+    {"resize","ouu",emptyTypes}, {"set_max_size","ii",emptyTypes}, {"set_min_size","ii",emptyTypes},
+    {"set_maximized","",emptyTypes}, {"unset_maximized","",emptyTypes},
+    {"set_fullscreen","?o",emptyTypes}, {"unset_fullscreen","",emptyTypes},
+    {"set_minimized","",emptyTypes}};
 constexpr Message topEvents[] = {{"configure","iia",emptyTypes}, {"close","",emptyTypes}};
-constexpr Interface toplevel{"xdg_toplevel",1,9,topOps,2,topEvents};
+constexpr Interface toplevel{"xdg_toplevel",1,14,topOps,2,topEvents};
 
 constexpr Message fractionalOps[] = {destroy, {"get_fractional_scale","no",emptyTypes}};
 constexpr Interface fractionalManager{"wp_fractional_scale_manager_v1",1,2,fractionalOps,0,nullptr};
@@ -230,7 +163,7 @@ struct Api {
     ~Api() { if (lib) dlclose(lib); }
     bool init() {
         lib = dlopen("libwayland-client.so.0", RTLD_NOW | RTLD_LOCAL);
-        return load(lib, {{"wl_display_connect",&connect}, {"wl_display_disconnect",&disconnect},
+        return detail::loadDlSymbols(lib, {{"wl_display_connect",&connect}, {"wl_display_disconnect",&disconnect},
             {"wl_display_roundtrip",&roundtrip}, {"wl_display_dispatch",&dispatch},
             {"wl_display_flush",&flush}, {"wl_display_get_fd",&fd},
             {"wl_proxy_marshal_flags",&marshal}, {"wl_proxy_add_dispatcher",&listen},
@@ -281,6 +214,8 @@ struct Buffer {
     void* bytes = MAP_FAILED;
     U width{}, height{};
     bool busy{};
+    bool fullDamage = true;
+    std::vector<detail::PixelRect> pendingDamage;
 
     void reset(Api& api) {
         api.release(proxy);
@@ -305,6 +240,41 @@ struct Buffer {
         return proxy != nullptr;
     }
 };
+
+bool isFullRect(detail::PixelRect r, U w, U h) {
+    return r.x == 0 && r.y == 0 && r.width == w && r.height == h;
+}
+
+std::pair<std::vector<detail::PixelRect>, bool>
+clampDamageList(std::span<const gfx::RectF> damage, U w, U h) {
+    std::vector<detail::PixelRect> rects;
+    if (damage.empty() || damage.size() > 16) return {rects, true};
+    rects.reserve(damage.size());
+    for (const auto& rect : damage) {
+        const auto r = detail::clampDamage(rect, w, h);
+        if (r.empty()) continue;
+        if (isFullRect(r, w, h)) return {{}, true};
+        rects.push_back(r);
+    }
+    return {rects, rects.empty()};
+}
+
+void recordBufferDamage(Buffer& buf, std::span<const detail::PixelRect> rects, bool full) {
+    if (buf.fullDamage || full || rects.empty() || buf.pendingDamage.size() + rects.size() > 16) {
+        buf.fullDamage = true;
+        buf.pendingDamage.clear();
+        return;
+    }
+    buf.pendingDamage.insert(buf.pendingDamage.end(), rects.begin(), rects.end());
+}
+
+bool isModifierCode(U code) {
+    constexpr U mods[]{29, 42, 54, 56, 58, 69, 70, 97, 100, 125, 126};
+    for (U m : mods) {
+        if (code == m) return true;
+    }
+    return false;
+}
 
 // A clipboard recipient can close its pipe at any point. Block SIGPIPE only on
 // this thread and consume just the signal generated by our failed write.
@@ -341,7 +311,19 @@ std::string readSelection(int fd) {
     return {};
 }
 
-class WaylandWindow final : public detail::HeadlessWindow {
+struct WaylandTarget : detail::HeadlessWindow {
+    using HeadlessWindow::HeadlessWindow;
+    MultiClickTracker clicks;
+    void restoreCursor() { setCursor(cursor_); }
+    void restoreIme() { setImeCursorRect(ime_); }
+};
+
+struct WaylandDisplay : WeakAnchor {
+    EventLoop* loop_;
+    std::map<Proxy*, WaylandTarget*> windows;
+    WaylandTarget *pointerFocus{}, *keyboardFocus{}, *textFocus{}, *dragFocus{};
+    std::string clipboard_;
+    U grabSerial{};
     Api api;
     // libwayland checks incoming object arguments against the loaded core
     // interface. Keep this metadata alive as long as the text input proxy.
@@ -350,35 +332,51 @@ class WaylandWindow final : public detail::HeadlessWindow {
         {"preedit_string","?sii",emptyTypes}, {"commit_string","?s",emptyTypes},
         {"delete_surrounding_text","uu",emptyTypes}, {"done","u",emptyTypes}};
     const Interface textType{"zwp_text_input_v3",1,8,textOps,6,textEvents};
-    Keyboard keys;
-    Proxy *display{}, *registry{}, *compositor{}, *shm{}, *wm{}, *surface{}, *xdg{}, *top{};
-    Proxy *fractionMgr{}, *fraction{}, *views{}, *view{}, *activationMgr{}, *decorMgr{}, *decor{};
+    detail::XkbHelper keys;
+    Proxy *display{}, *registry{}, *compositor{}, *shm{}, *wm{};
+    Proxy *fractionMgr{}, *views{}, *activationMgr{}, *decorMgr{};
     Proxy *seat{}, *pointer{}, *keyboard{}, *inputMgr{}, *input{}, *cursorMgr{}, *cursor{};
-    Proxy *dataMgr{}, *device{}, *source{}, *selection{};
-    std::map<Proxy*, std::string> offers;
-    std::map<Proxy*, std::function<void(std::string)>> tokens;
+    Proxy *dataMgr{}, *device{}, *source{}, *selection{}, *dragOffer_{};
+    struct OfferInfo {
+        std::string textMime;
+        bool hasUriList{false};
+    };
+    std::map<Proxy*, OfferInfo> offers;
     struct Transfer {
         EventLoop::FdWatchId watch;
         std::string bytes;
         std::size_t offset{};
     };
+    struct DropRead {
+        EventLoop::FdWatchId watch{};
+        EventLoop::TimerId timeout{};
+        WeakRef<WaylandTarget> target;
+        Proxy* offer{};
+        float x{};
+        float y{};
+        std::string bytes;
+    };
     std::map<int, Transfer> transfers;
+    std::map<int, DropRead> dropReads_;
     EventLoop::FdWatchId watch{}, writable{};
-    Buffer buffers[2];
-    std::vector<std::uint8_t> pending;
-    U serial{}, enterSerial{}, nextWidth{}, nextHeight{}, scrollSource_{};
-    float x{}, y{}, scrollX_{}, scrollY_{};
-    bool configured{}, editing{}, mapped{};
+    EventLoop::TimerId repeatTimer_{};
+    U serial{}, enterSerial{}, dragSerial_{}, scrollSource_{}, repeatCode_{};
+    int repeatRate_{}, repeatDelay_{};
+    float x{}, y{}, dragX_{}, dragY_{}, scrollX_{}, scrollY_{};
+    bool repeatActive_{}, destroying_{false};
     std::optional<ImePreeditEvent> preedit;
     std::string committed;
+#if defined(__linux__)
+    detail::LinuxThemeWatcher themeWatcher_;
+#endif
 
-    using Handler = void (WaylandWindow::*)(Proxy*, Arg*);
+    using Handler = void (WaylandDisplay::*)(Proxy*, Arg*);
     template<Handler... handlers>
     void listen(Proxy* object) {
         if (!object) return;
         api.listen(object, [](const void* data, void* target, U op, const Message*, Arg* args) {
             static constexpr Handler table[] = {handlers...};
-            auto& self = *static_cast<WaylandWindow*>(const_cast<void*>(data));
+            auto& self = *static_cast<WaylandDisplay*>(const_cast<void*>(data));
             if (op < std::size(table) && table[op])
                 (self.*table[op])(static_cast<Proxy*>(target), args);
             return 0;
@@ -391,7 +389,7 @@ class WaylandWindow final : public detail::HeadlessWindow {
             {api.compositor,&compositor,4}, {api.shm,&shm}, {&shell,&wm},
             {&fractionalManager,&fractionMgr}, {&viewporter,&views}, {&activation,&activationMgr},
             {&decoManager,&decorMgr}, {api.seat,&seat,5}, {&inputManager,&inputMgr},
-            {api.dataManager,&dataMgr}, {&cursorManager,&cursorMgr}};
+            {api.dataManager,&dataMgr,3}, {&cursorManager,&cursorMgr}};
         for (auto [type, slot, maxVersion] : bindings) {
             if (*slot || std::strcmp(type->name, args[1].s) != 0) continue;
             U version = std::min(args[2].u, maxVersion);
@@ -401,50 +399,44 @@ class WaylandWindow final : public detail::HeadlessWindow {
     }
 
     void pong(Proxy* object, Arg* args) { api.send(object, 3, args[0].u); }
-    void sizeHint(Proxy*, Arg* args) {
-        nextWidth = args[0].i > 0 ? U(args[0].i) : logicalWidth();
-        nextHeight = args[1].i > 0 ? U(args[1].i) : logicalHeight();
+
+    WaylandTarget* find(Proxy* surface) const {
+        auto it = windows.find(surface);
+        return it == windows.end() ? nullptr : it->second;
     }
-    void updateSize(U w, U h, float factor) {
-        if (view) api.send(view, 2, int(w), int(h));
-        if (w == logicalWidth() && h == logicalHeight() && factor == scale()) return;
-        pending.clear();
-        injectEvent(ResizeEvent{w, h, 0, 0, factor});
-        requestFrame();
-    }
-    void acknowledge(Proxy*, Arg* args) {
-        api.send(xdg, 4, args[0].u);
-        configured = true;
-        if (nextWidth && nextHeight) updateSize(nextWidth, nextHeight, scale());
-        if (config_.visible) submitPending();
-    }
-    void preferredScale(Proxy*, Arg* args) {
-        if (args[0].u) updateSize(logicalWidth(), logicalHeight(), args[0].u / 120.f);
-    }
-    void closing(Proxy*, Arg*) { close(); }
-    void tokenDone(Proxy* token, Arg* args) {
-        auto node = tokens.extract(token);
-        api.release(token, 4);
-        if (node.empty()) return;
-        loop_->post([fn = std::move(node.mapped()), value = std::string(args[0].s)] { fn(value); });
+    void remove(Proxy* surface) {
+        auto* target = find(surface);
+        if (!target) return;
+        if (target == keyboardFocus) {
+            stopKeyRepeat();
+            keyboardFocus = nullptr;
+        }
+        if (target == pointerFocus) pointerFocus = nullptr;
+        if (target == dragFocus) dragFocus = nullptr;
+        if (target == textFocus) textLeave(nullptr, nullptr);
+        windows.erase(surface);
     }
 
     void capabilities(Proxy*, Arg* args) {
         if (!(args[0].u & 1)) {
+            pointerFocus = nullptr;
             api.release(cursor);
             releaseInput(pointer, 1);
         } else if (!pointer) {
             pointer = api.make(seat, 0, api.pointer);
-            listen<&WaylandWindow::enter, &WaylandWindow::leave, &WaylandWindow::motion,
-                   &WaylandWindow::button, &WaylandWindow::axis, &WaylandWindow::pointerFrame,
-                   &WaylandWindow::axisSource, nullptr, nullptr>(pointer);
+            listen<&WaylandDisplay::enter, &WaylandDisplay::leave, &WaylandDisplay::motion,
+                   &WaylandDisplay::button, &WaylandDisplay::axis, &WaylandDisplay::pointerFrame,
+                   &WaylandDisplay::axisSource, nullptr, nullptr>(pointer);
             if (pointer) cursor = api.make(cursorMgr, 1, &cursorType, pointer);
         }
-        if (!(args[0].u & 2)) releaseInput(keyboard, 0);
-        else if (!keyboard) {
+        if (!(args[0].u & 2)) {
+            stopKeyRepeat();
+            keyboardFocus = nullptr;
+            releaseInput(keyboard, 0);
+        } else if (!keyboard) {
             keyboard = api.make(seat, 1, api.keyboard);
-            listen<&WaylandWindow::keymap, &WaylandWindow::focus, &WaylandWindow::unfocus,
-                   &WaylandWindow::key, &WaylandWindow::modifiers, nullptr>(keyboard);
+            listen<&WaylandDisplay::keymap, &WaylandDisplay::focus, &WaylandDisplay::unfocus,
+                   &WaylandDisplay::key, &WaylandDisplay::modifiers, &WaylandDisplay::repeatInfo>(keyboard);
         }
     }
     void releaseInput(Proxy*& p, U op) {
@@ -454,30 +446,42 @@ class WaylandWindow final : public detail::HeadlessWindow {
     void position(Arg* coords) {
         x = coords[0].i / 256.f;
         y = coords[1].i / 256.f;
-        injectEvent(PointerMoveEvent{x, y, keys.mods});
+        if (pointerFocus) pointerFocus->injectEvent(PointerMoveEvent{x, y, keys.mods});
     }
     void enter(Proxy*, Arg* args) {
         enterSerial = args[0].u;
-        setCursor(cursor_);
+        pointerFocus = find(args[1].object);
+        if (pointerFocus) pointerFocus->restoreCursor();
         position(args + 2);
     }
     void leave(Proxy*, Arg*) {
         enterSerial = 0;
-        injectEvent(PointerMoveEvent{-1e9f, -1e9f, keys.mods});
+        if (pointerFocus) pointerFocus->injectEvent(PointerMoveEvent{-1e9f, -1e9f, keys.mods});
+        if (pointerFocus) pointerFocus->injectPlatformEvent(PointerLeaveEvent{});
+        pointerFocus = nullptr;
+        scrollX_ = scrollY_ = 0;
+        scrollSource_ = 0;
     }
     void motion(Proxy*, Arg* args) { position(args + 1); }
     void button(Proxy*, Arg* args) {
         serial = args[0].u;
         constexpr MouseButton buttons[]{MouseButton::Left, MouseButton::Right, MouseButton::Middle};
         U index = args[2].u - 0x110;
-        if (index < std::size(buttons))
-            injectEvent(PointerButtonEvent{x, y, buttons[index], args[3].u != 0, keys.mods});
+        if (index >= std::size(buttons)) return;
+        const bool down = args[3].u != 0;
+        if (!pointerFocus) return;
+        if (down) grabSerial = serial;
+        const std::uint8_t count =
+            down ? pointerFocus->clicks.recordPress(buttons[index], x, y, loop_->now().count()) : std::uint8_t{1};
+        pointerFocus->injectEvent(PointerButtonEvent{x, y, buttons[index], down, keys.mods, count});
     }
     void axis(Proxy*, Arg* args) {
         const float delta = args[2].i / 256.f;
+        if (!pointerFocus) return;
         if (api.version(pointer) < 5) {
             const float scaled = delta * 3.f;
-            injectEvent(ScrollEvent{x, y, args[1].u ? scaled : 0, args[1].u ? 0 : scaled, keys.mods});
+            pointerFocus->injectEvent(ScrollEvent{x, y, args[1].u ? scaled : 0,
+                                                  args[1].u ? 0 : scaled, keys.mods});
             return;
         }
         if (args[1].u) scrollX_ += delta;
@@ -487,7 +491,7 @@ class WaylandWindow final : public detail::HeadlessWindow {
     void pointerFrame(Proxy*, Arg*) {
         if (scrollX_ == 0.f && scrollY_ == 0.f) return;
         const float mult = scrollSource_ == 0 ? 3.f : 1.f;
-        injectEvent(ScrollEvent{x, y, scrollX_ * mult, scrollY_ * mult, keys.mods});
+        if (pointerFocus) pointerFocus->injectEvent(ScrollEvent{x, y, scrollX_ * mult, scrollY_ * mult, keys.mods});
         scrollX_ = scrollY_ = 0.f;
         scrollSource_ = 0;
     }
@@ -497,29 +501,72 @@ class WaylandWindow final : public detail::HeadlessWindow {
     }
     void focus(Proxy*, Arg* args) {
         serial = args[0].u;
-        injectEvent(FocusEvent{true});
+        stopKeyRepeat();
+        keyboardFocus = find(args[1].object);
+        if (keyboardFocus) keyboardFocus->injectEvent(FocusEvent{true});
+    }
+    bool keyboardIdle() const { return !keyboardFocus || keyboardFocus->isClosed(); }
+    void stopKeyRepeat() {
+        if (repeatTimer_) loop_->cancelTimer(std::exchange(repeatTimer_, 0));
+        repeatActive_ = false;
+        repeatCode_ = 0;
+    }
+    void emitKeyRepeat() {
+        if (keyboardIdle() || repeatRate_ <= 0 || !repeatActive_) return stopKeyRepeat();
+        auto event = keys.key(repeatCode_, true);
+        event.repeat = true;
+        keyboardFocus->injectEvent(event);
+    }
+    void startKeyRepeat(U code) {
+        stopKeyRepeat();
+        if (keyboardIdle() || repeatRate_ <= 0 || isModifierCode(code)) return;
+        repeatActive_ = true;
+        repeatCode_ = code;
+        const int delay = std::max(0, repeatDelay_);
+        const int interval = std::max(1, 1000 / repeatRate_);
+        repeatTimer_ = loop_->addTimer(delay, false, [this, interval] {
+            repeatTimer_ = 0;
+            emitKeyRepeat();
+            if (!keyboardIdle() && repeatRate_ > 0 && repeatActive_)
+                repeatTimer_ = loop_->addTimer(interval, true, [this] { emitKeyRepeat(); });
+        });
+    }
+    void repeatInfo(Proxy*, Arg* args) {
+        repeatRate_ = args[0].i;
+        repeatDelay_ = args[1].i;
+        if (repeatRate_ <= 0) stopKeyRepeat();
     }
     void unfocus(Proxy*, Arg*) {
+        stopKeyRepeat();
+        keys.resetCompose();
         keys.mods = 0;
-        injectEvent(FocusEvent{false});
+        if (keyboardFocus) keyboardFocus->injectEvent(FocusEvent{false});
+        keyboardFocus = nullptr;
     }
     void key(Proxy*, Arg* args) {
         serial = args[0].u;
-        injectEvent(keys.key(args[2].u, args[3].u != 0));
+        const U code = args[2].u;
+        const bool down = args[3].u != 0;
+        if (keyboardIdle()) return;
+        if (down) grabSerial = serial;
+        keyboardFocus->injectEvent(keys.key(code, down));
+        if (down) startKeyRepeat(code);
+        else if (repeatActive_ && code == repeatCode_) stopKeyRepeat();
     }
     void modifiers(Proxy*, Arg* args) {
         keys.modifiers(args[1].u, args[2].u, args[3].u, args[4].u);
     }
-    void textEnter(Proxy*, Arg*) {
-        editing = true;
+    void textEnter(Proxy*, Arg* args) {
+        textFocus = find(args[0].object);
+        if (!textFocus) return;
         api.send(input, 1);
-        setImeCursorRect(ime_);
+        textFocus->restoreIme();
     }
     void textLeave(Proxy*, Arg*) {
-        editing = false;
+        auto* previous = std::exchange(textFocus, nullptr);
         committed.clear();
         preedit.reset();
-        injectEvent(ImePreeditEvent{});
+        if (previous) previous->injectEvent(ImePreeditEvent{});
     }
     void textPreedit(Proxy*, Arg* args) {
         preedit = ImePreeditEvent{args[0].s ? args[0].s : "", U(std::max(0, args[1].i)),
@@ -529,25 +576,143 @@ class WaylandWindow final : public detail::HeadlessWindow {
         if (args[0].s) committed += args[0].s;
     }
     void textDone(Proxy*, Arg*) {
-        if (!committed.empty()) injectEvent(TextInputEvent{std::exchange(committed, {})});
-        if (preedit) injectEvent(*preedit);
+        if (textFocus && !committed.empty()) textFocus->injectEvent(TextInputEvent{std::exchange(committed, {})});
+        if (textFocus && preedit) textFocus->injectEvent(*preedit);
+        committed.clear();
         preedit.reset();
     }
 
     static constexpr const char* mime = "text/plain;charset=utf-8";
     void offer(Proxy*, Arg* args) {
-        offers.emplace(args[0].object, "");
-        listen<&WaylandWindow::format>(args[0].object);
+        offers.emplace(args[0].object, OfferInfo{});
+        listen<&WaylandDisplay::format, nullptr, nullptr>(args[0].object);
     }
     void format(Proxy* object, Arg* args) {
+        if (!args[0].s) return;
         std::string_view type(args[0].s);
-        auto& chosen = offers[object];
-        if (type == mime || (chosen.empty() && type == "text/plain")) chosen = type;
+        auto& info = offers[object];
+        if (type == mime || (info.textMime.empty() && type == "text/plain")) info.textMime = type;
+        if (type == "text/uri-list") info.hasUriList = true;
     }
     void discard(Proxy* object) {
-        if (offers.erase(object)) api.release(object, 2);
+        if (object && offers.erase(object)) api.release(object, 2);
     }
-    void drag(Proxy*, Arg* args) { discard(args[4].object); }
+    bool offerAcceptsUriList(Proxy* object) const {
+        auto it = offers.find(object);
+        return it != offers.end() && it->second.hasUriList;
+    }
+    void updateDragOfferAcceptance(bool accept) {
+        if (!dragOffer_) return;
+        const char* chosen = accept ? "text/uri-list" : nullptr;
+        api.send(dragOffer_, 0, dragSerial_, chosen);
+        if (api.version(dragOffer_) >= 3) {
+            const U action = accept ? 1u : 0u;
+            api.send(dragOffer_, 4, action, action);
+        }
+        flush();
+    }
+    void dndEnter(Proxy*, Arg* args) {
+        discard(std::exchange(dragOffer_, nullptr));
+        dragSerial_ = args[0].u;
+        dragFocus = find(args[1].object);
+        dragX_ = args[2].i / 256.f;
+        dragY_ = args[3].i / 256.f;
+        dragOffer_ = args[4].object;
+        if (!dragOffer_) return;
+        const bool accept = dragFocus && offerAcceptsUriList(dragOffer_);
+        updateDragOfferAcceptance(accept);
+    }
+    void dndLeave(Proxy*, Arg*) {
+        discard(std::exchange(dragOffer_, nullptr));
+        dragFocus = nullptr;
+        dragSerial_ = 0;
+    }
+    void dndMotion(Proxy*, Arg* args) {
+        dragX_ = args[1].i / 256.f;
+        dragY_ = args[2].i / 256.f;
+        if (dragOffer_) updateDragOfferAcceptance(dragFocus && offerAcceptsUriList(dragOffer_));
+    }
+    static constexpr std::size_t kDropReadBudgetBytes = 64u * 1024u;
+    static constexpr int kDropInactivityTimeoutMs = 5000;
+    enum class DropStep { More, Yield, Complete, Abort };
+
+    static bool appendDropChunk(DropRead& dr, const char* buf, std::size_t n) {
+        if (n > detail::kMaxUriListBytes - dr.bytes.size()) return false;
+        dr.bytes.append(buf, n);
+        return true;
+    }
+    void releaseDropOffer(Proxy* offerProxy, bool ok) {
+        if (!offerProxy) return;
+        if (ok && api.version(offerProxy) >= 3) api.send(offerProxy, 3);
+        discard(offerProxy);
+        flush();
+    }
+    void resetDropTimeout(int fd, DropRead& dr) {
+        if (dr.timeout) loop_->cancelTimer(std::exchange(dr.timeout, 0));
+        auto selfRef = WeakRef<WaylandDisplay>(*this, *this);
+        dr.timeout = loop_->addTimer(kDropInactivityTimeoutMs, false, [selfRef, fd] {
+            selfRef.invoke([fd](WaylandDisplay& self) {
+                auto it = self.dropReads_.find(fd);
+                if (it != self.dropReads_.end()) it->second.timeout = 0;
+                self.finishDropRead(fd, false);
+            });
+        });
+    }
+    void finishDropRead(int fd, bool ok) {
+        auto node = dropReads_.extract(fd);
+        if (node.empty()) return;
+        auto& dr = node.mapped();
+        if (dr.timeout) loop_->cancelTimer(dr.timeout);
+        if (dr.watch) loop_->removeFdWatch(dr.watch);
+        ::close(fd);
+        auto paths = ok ? detail::parseUriList(dr.bytes) : std::vector<std::string>{};
+        const bool accepted = ok && !paths.empty();
+        releaseDropOffer(dr.offer, accepted);
+        if (accepted) dr.target.invoke([&](WaylandTarget& target) {
+            target.injectPlatformEvent(FileDropEvent{dr.x, dr.y, std::move(paths)});
+        });
+    }
+    static DropStep readDropOnce(DropRead& dr, int fd, std::size_t& budget, bool& progress) {
+        char buf[4096];
+        const ssize_t n = ::read(fd, buf, std::min(sizeof buf, budget));
+        if (n > 0) {
+            progress = true;
+            budget -= std::size_t(n);
+            return appendDropChunk(dr, buf, std::size_t(n)) ? DropStep::More : DropStep::Abort;
+        }
+        if (n == 0) return DropStep::Complete;
+        if (errno == EINTR) return DropStep::More;
+        return (errno == EAGAIN || errno == EWOULDBLOCK) ? DropStep::Yield : DropStep::Abort;
+    }
+    void readDrop(int fd) {
+        auto it = dropReads_.find(fd);
+        if (it == dropReads_.end()) return;
+        std::size_t budget = kDropReadBudgetBytes;
+        bool progress = false;
+        while (budget > 0) {
+            const DropStep step = readDropOnce(it->second, fd, budget, progress);
+            if (step == DropStep::More) continue;
+            if (step == DropStep::Yield) break;
+            return finishDropRead(fd, step == DropStep::Complete);
+        }
+        if (progress) resetDropTimeout(fd, it->second);
+    }
+    void dndDrop(Proxy*, Arg*) {
+        Proxy* offerProxy = std::exchange(dragOffer_, nullptr);
+        if (!offerProxy) return;
+        if (!dragFocus || !offerAcceptsUriList(offerProxy)) return discard(offerProxy);
+        int fds[2]{-1, -1};
+        if (!detail::createNonBlockingReadPipe(fds)) return discard(offerProxy);
+        api.send(offerProxy, 1, "text/uri-list", fds[1]);
+        ::close(fds[1]);
+        flush();
+        const int readFd = fds[0];
+        auto watchId = loop_->addFdWatch(readFd, true, [this, readFd] { readDrop(readFd); });
+        auto& dr = dropReads_[readFd];
+        dr = DropRead{watchId, 0, WeakRef<WaylandTarget>(*dragFocus), offerProxy, dragX_, dragY_, {}};
+        if (!watchId) return finishDropRead(readFd, false);
+        resetDropTimeout(readFd, dr);
+    }
     void selected(Proxy*, Arg* args) {
         discard(selection);
         selection = args[0].object;
@@ -579,29 +744,20 @@ class WaylandWindow final : public detail::HeadlessWindow {
         writeTransfer(fd);
     }
 
-    void released(Proxy* object, Arg*) {
-        for (auto& b : buffers) {
-            if (object == b.proxy) b.busy = false;
-        }
-        submitPending();
+    void armWritableWatch() {
+        if (destroying_ || writable || !loop_ || !display) return;
+        writable = loop_->addFdWatch(api.fd(display), false, [this] { flush(); });
     }
-    void submitPending() {
-        if (pending.empty() || !configured || !config_.visible) return;
-        auto frame = std::move(pending);
-        pending.clear();
-        commitSoftwarePixels(frame, physicalWidth(), physicalHeight());
+    void removeDisplayWatches() {
+        if (!loop_) return;
+        if (watch) loop_->removeFdWatch(std::exchange(watch, 0));
+        if (writable) loop_->removeFdWatch(std::exchange(writable, 0));
     }
-    bool prepare(Buffer& buf, U w, U h) {
-        if (buf.proxy && buf.width == w && buf.height == h) return true;
-        if (!buf.allocate(api, shm, w, h)) return false;
-        listen<&WaylandWindow::released>(buf.proxy);
-        return true;
-    }
-
     bool flush() {
+        if (!display) return false;
         int result = api.flush(display);
         if (result < 0 && errno == EAGAIN) {
-            if (!writable) writable = loop_->addFdWatch(api.fd(display), false, [this] { flush(); });
+            armWritableWatch();
             return true;
         }
         if (writable) loop_->removeFdWatch(std::exchange(writable, 0));
@@ -609,50 +765,30 @@ class WaylandWindow final : public detail::HeadlessWindow {
     }
     void dispatch() {
         if (api.dispatch(display) >= 0 && flush()) return;
-        loop_->removeFdWatch(std::exchange(watch, 0));
-        close();
+        removeDisplayWatches();
+        for (auto& entry : windows) entry.second->close();
     }
     void setupInput() {
         if (!seat) return;
-        listen<&WaylandWindow::capabilities, nullptr>(seat);
+        listen<&WaylandDisplay::capabilities, nullptr>(seat);
         input = api.make(inputMgr, 1, &textType, seat);
-        listen<&WaylandWindow::textEnter, &WaylandWindow::textLeave, &WaylandWindow::textPreedit,
-               &WaylandWindow::textCommit, nullptr, &WaylandWindow::textDone>(input);
+        listen<&WaylandDisplay::textEnter, &WaylandDisplay::textLeave, &WaylandDisplay::textPreedit,
+               &WaylandDisplay::textCommit, nullptr, &WaylandDisplay::textDone>(input);
         device = api.make(dataMgr, 1, api.device, seat);
-        listen<&WaylandWindow::offer, &WaylandWindow::drag, nullptr, nullptr,
-               nullptr, &WaylandWindow::selected>(device);
-    }
-    void setupRemap() {
-        api.send(top, 2, config_.title.c_str());
-        api.send(top, 3, config_.appId.c_str());
-        if (config_.resizable) api.send(top, 8, int(config_.minWidth), int(config_.minHeight));
-        else {
-            api.send(top, 7, int(logicalWidth()), int(logicalHeight()));
-            api.send(top, 8, int(logicalWidth()), int(logicalHeight()));
-        }
-    }
-    void setupRole() {
-        setupRemap();
-        decor = api.make(decorMgr, 1, &decoration, top);
-        api.send(decor, 1, config_.decorated ? 2u : 1u);
-        view = api.make(views, 1, &viewport, surface);
-        if (view) {
-            fraction = api.make(fractionMgr, 1, &fractional, surface);
-            listen<&WaylandWindow::preferredScale>(fraction);
-            api.send(view, 2, int(logicalWidth()), int(logicalHeight()));
-        } else {
-            updateSize(logicalWidth(), logicalHeight(), 1);
-        }
+        listen<&WaylandDisplay::offer, &WaylandDisplay::dndEnter, &WaylandDisplay::dndLeave,
+               &WaylandDisplay::dndMotion, &WaylandDisplay::dndDrop, &WaylandDisplay::selected>(device);
     }
     bool connect() {
         if (!api.init()) return false;
         display = api.connect(nullptr);
         if (!display) return false;
         registry = api.marshal(display, 1, api.registry, 1, 0, nullptr);
-        listen<&WaylandWindow::global, nullptr>(registry);
+        listen<&WaylandDisplay::global, nullptr>(registry);
         return registry && api.roundtrip(display) >= 0 && compositor && shm && wm;
     }
     void cleanupInput() {
+        while (!dropReads_.empty()) finishDropRead(dropReads_.begin()->first, false);
+        discard(std::exchange(dragOffer_, nullptr));
         while (!transfers.empty()) finishTransfer(transfers.begin()->first);
         while (!offers.empty()) discard(offers.begin()->first);
         api.release(source, 1);
@@ -664,48 +800,320 @@ class WaylandWindow final : public detail::HeadlessWindow {
         api.forget(seat);
     }
 
-public:
-    WaylandWindow(const WindowConfig& c, EventLoop& loop) : HeadlessWindow(c, &loop) {}
-    ~WaylandWindow() override {
+    void setClipboardText(std::string_view text) {
+        clipboard_ = text;
+        if (!device || !serial) return;
+        api.release(source, 1);
+        source = api.make(dataMgr, 0, api.source);
+        listen<nullptr, &WaylandDisplay::sendSelection, &WaylandDisplay::cancelled>(source);
+        api.send(source, 0, mime);
+        api.send(source, 0, "text/plain");
+        api.send(device, 1, source, serial);
+        flush();
+    }
+    std::string clipboardText() const {
+        if (source || !selection) return clipboard_;
+        auto it = offers.find(selection);
+        if (it == offers.end() || it->second.textMime.empty()) return {};
+        int fds[2];
+        if (pipe2(fds, O_CLOEXEC) != 0) return {};
+        api.marshal(selection, 1, nullptr, api.version(selection), 0, it->second.textMime.c_str(), fds[1]);
+        ::close(fds[1]);
+        api.flush(display);
+        auto result = readSelection(fds[0]);
+        ::close(fds[0]);
+        return result;
+    }
+
+    explicit WaylandDisplay(EventLoop& loop) : loop_(&loop) {}
+    bool init() {
+        if (!connect()) return false;
+        listen<&WaylandDisplay::pong>(wm);
+        setupInput();
+        watch = loop_->addFdWatch(api.fd(display), true, [this] { dispatch(); });
+#if defined(__linux__)
+        themeWatcher_.start(*loop_, [this](const SystemThemeInfo& info) {
+            ThemeChangedEvent event{info.dark, detail::paletteFromThemeInfo(info)};
+            for (auto& entry : windows) entry.second->injectPlatformEvent(event);
+        });
+#endif
+        return watch && flush();
+    }
+    ~WaylandDisplay() {
+        destroying_ = true;
         detachLifetime();
-        if (watch) loop_->removeFdWatch(watch);
-        if (writable) loop_->removeFdWatch(writable);
+#if defined(__linux__)
+        themeWatcher_.stop();
+#endif
+        stopKeyRepeat();
+        removeDisplayWatches();
         if (!display) return;
         cleanupInput();
-        for (auto& [proxy, fn] : tokens) api.drop(proxy);
-        for (auto& buf : buffers) buf.reset(api);
-        for (auto p : {decor, fraction, view, top, xdg, surface, cursorMgr, inputMgr,
-                       decorMgr, activationMgr, fractionMgr, views, wm, dataMgr, shm, compositor, registry})
+        for (auto p : {cursorMgr, inputMgr, decorMgr, activationMgr, fractionMgr,
+                       views, wm, dataMgr, shm, compositor, registry})
             if (p) api.drop(p);
         api.disconnect(display);
     }
+};
 
-    bool init() {
-        if (!connect()) return false;
-        listen<&WaylandWindow::pong>(wm);
-        surface = api.make(compositor, 0, api.surface);
-        if (!surface) return false;
-        xdg = api.make(wm, 2, &xdgSurface, surface);
-        top = api.make(xdg, 1, &toplevel);
-        if (!top) return false;
-        listen<&WaylandWindow::acknowledge>(xdg);
-        listen<&WaylandWindow::sizeHint, &WaylandWindow::closing>(top);
-        setupRole();
-        setupInput();
-        api.send(surface, 6);
-        while (!configured && !isClosed()) {
-            if (api.dispatch(display) < 0) return false;
+class WaylandWindow final : public WaylandTarget {
+    std::shared_ptr<WaylandDisplay> session;
+    Api& api;
+    Proxy *surface{}, *xdg{}, *top{}, *popup{}, *decor{}, *fraction{}, *view{};
+    U nextWidth{}, nextHeight{};
+    bool mapped{}, grabbed{};
+    bool flush() { return session->flush(); }
+    std::map<Proxy*, std::function<void(std::string)>> tokens;
+    Buffer buffers[2];
+    std::vector<std::uint8_t> pending;
+    using Handler = void (WaylandWindow::*)(Proxy*, Arg*);
+    template<Handler... handlers>
+    void listen(Proxy* object) {
+        if (!object) return;
+        api.listen(object, [](const void* data, void* target, U op, const Message*, Arg* args) {
+            static constexpr Handler table[] = {handlers...};
+            auto& self = *static_cast<WaylandWindow*>(const_cast<void*>(data));
+            if (op < std::size(table) && table[op])
+                (self.*table[op])(static_cast<Proxy*>(target), args);
+            return 0;
+        }, this, nullptr);
+    }
+
+    void sizeHint(Proxy*, Arg* args) {
+        nextWidth = args[0].i > 0 ? U(args[0].i) : logicalWidth();
+        nextHeight = args[1].i > 0 ? U(args[1].i) : logicalHeight();
+        if (!args[2].a || !args[2].a->data) return;
+        bool maxState{}, fullState{};
+        const auto* begin = static_cast<const U*>(args[2].a->data);
+        const auto* end = begin + args[2].a->size / sizeof(U);
+        for (const U* it = begin; it != end; ++it) {
+            if (*it == 1) maxState = true;
+            else if (*it == 2) fullState = true;
         }
-        if (isClosed() || !flush()) return false;
-        attach(SurfaceKind::Wayland, display, surface);
-        watch = loop_->addFdWatch(api.fd(display), true, [this] { dispatch(); });
+        emitWindowState({false, maxState, fullState});
+    }
+    void updateSize(U w, U h, float factor) {
+        if (view) api.send(view, 2, int(w), int(h));
+        if (w == logicalWidth() && h == logicalHeight() && factor == scale()) return;
+        pending.clear();
+        for (auto& b : buffers) {
+            b.fullDamage = true;
+            b.pendingDamage.clear();
+        }
+        injectEvent(ResizeEvent{w, h, 0, 0, factor});
         requestFrame();
+    }
+    void acknowledge(Proxy*, Arg* args) {
+        if (isClosed()) return;
+        api.send(xdg, 4, args[0].u);
+        const bool first = !ready_;
+        ready_ = true;
+        if (first && onConfigured) onConfigured();
+        if (first) requestFrame();
+        if (nextWidth && nextHeight) updateSize(nextWidth, nextHeight, scale());
+        if (config_.visible) submitPending();
+    }
+    void preferredScale(Proxy*, Arg* args) {
+        if (args[0].u) updateSize(logicalWidth(), logicalHeight(), args[0].u / 120.f);
+    }
+    void closing(Proxy*, Arg*) { close(); }
+    void tokenDone(Proxy* token, Arg* args) {
+        auto node = tokens.extract(token);
+        api.release(token, 4);
+        if (node.empty()) return;
+        loop_->post(WeakRef<WaylandWindow>(*this),
+                    [fn = std::move(node.mapped()), value = std::string(args[0].s)](WaylandWindow& w) {
+                        if (!w.isClosed()) fn(value);
+                    });
+    }
+
+    void released(Proxy* object, Arg*) {
+        for (auto& b : buffers) {
+            if (object == b.proxy) b.busy = false;
+        }
+        submitPending();
+    }
+    enum class CommitState { Committed, Deferred, Failed };
+
+    void sendLogicalDamage(detail::PixelRect r) {
+        const float s = scale();
+        const int x0 = int(std::floor(r.x / s));
+        const int y0 = int(std::floor(r.y / s));
+        const int x1 = int(std::ceil((r.x + r.width) / s));
+        const int y1 = int(std::ceil((r.y + r.height) / s));
+        api.send(surface, 2, x0, y0, std::max(1, x1 - x0), std::max(1, y1 - y0));
+    }
+    void sendSurfaceDamage(const Buffer& buffer, U w, U h) {
+        const bool useBufferDamage = api.version(surface) >= 4;
+        if (buffer.fullDamage || buffer.pendingDamage.empty()) {
+            if (useBufferDamage) api.send(surface, 9, 0, 0, int(w), int(h));
+            else api.send(surface, 2, 0, 0, int(logicalWidth()), int(logicalHeight()));
+            return;
+        }
+        for (const auto& r : buffer.pendingDamage) {
+            if (useBufferDamage) api.send(surface, 9, int(r.x), int(r.y), int(r.width), int(r.height));
+            else sendLogicalDamage(r);
+        }
+    }
+    void copyBufferPixels(Buffer& buffer, std::span<const std::uint8_t> bytes, U w) {
+        if (buffer.fullDamage || buffer.pendingDamage.empty()) {
+            std::memcpy(buffer.bytes, bytes.data(), bytes.size());
+            return;
+        }
+        auto* dst = static_cast<std::uint8_t*>(buffer.bytes);
+        for (const auto& r : buffer.pendingDamage) detail::copyPixelRect(dst, bytes.data(), w * 4, r);
+    }
+    CommitState commitToFreeBuffer(std::span<const std::uint8_t> bytes, U w, U h) {
+        if (!ready_ || !config_.visible) return CommitState::Deferred;
+        for (auto& buffer : buffers) {
+            if (buffer.busy) continue;
+            if (!prepare(buffer, w, h)) return CommitState::Failed;
+            copyBufferPixels(buffer, bytes, w);
+            buffer.busy = mapped = true;
+            api.send(surface, 1, buffer.proxy, 0, 0);
+            sendSurfaceDamage(buffer, w, h);
+            buffer.fullDamage = false;
+            buffer.pendingDamage.clear();
+            api.send(surface, 6);
+            return flush() ? CommitState::Committed : CommitState::Failed;
+        }
+        return CommitState::Deferred;
+    }
+    void submitPending() {
+        if (pending.empty() || !ready_ || !config_.visible) return;
+        if (!validFrame(pending, physicalWidth(), physicalHeight())) {
+            pending.clear();
+            return;
+        }
+        if (commitToFreeBuffer(pending, physicalWidth(), physicalHeight()) != CommitState::Deferred)
+            pending.clear();
+    }
+    bool prepare(Buffer& buf, U w, U h) {
+        if (buf.proxy && buf.width == w && buf.height == h) return true;
+        if (!buf.allocate(api, session->shm, w, h)) return false;
+        listen<&WaylandWindow::released>(buf.proxy);
         return true;
     }
 
+    void setupRemap() {
+        api.send(top, 2, config_.title.c_str());
+        api.send(top, 3, config_.appId.c_str());
+        if (config_.resizable) api.send(top, 8, int(config_.minWidth), int(config_.minHeight));
+        else {
+            api.send(top, 7, int(logicalWidth()), int(logicalHeight()));
+            api.send(top, 8, int(logicalWidth()), int(logicalHeight()));
+        }
+    }
+
+    void popupSize(Proxy*, Arg* args) {
+        nextWidth = args[2].i > 0 ? U(args[2].i) : logicalWidth();
+        nextHeight = args[3].i > 0 ? U(args[3].i) : logicalHeight();
+        popupRect_ = gfx::RectF{float(args[0].i), float(args[1].i),
+                                float(nextWidth), float(nextHeight)};
+    }
+
+    void setAnchor(Proxy* positioner, const WaylandWindow& parent, const PopupConfig& config) {
+        // xdg_positioner requires a positive rectangle inside the parent.
+        auto anchor = detail::popupAnchor(config);
+        const int w = int(std::min(parent.logicalWidth(), U(INT32_MAX)));
+        const int h = int(std::min(parent.logicalHeight(), U(INT32_MAX)));
+        const int x = int(std::clamp(double(anchor.x), 0., double(w - 1)));
+        const int y = int(std::clamp(double(anchor.y), 0., double(h - 1)));
+        const int width = int(std::clamp(double(anchor.width), 1., double(w - x)));
+        const int height = int(std::clamp(double(anchor.height), 1., double(h - y)));
+        api.send(positioner, 2, x, y, width, height);
+        api.send(positioner, 3, 6u); // bottom left
+        api.send(positioner, 4, 8u); // grow down and right
+        constexpr U slide = 1u | 2u;
+        api.send(positioner, 5, slide | (config.flipX ? 4u : 0u) | (config.flipY ? 8u : 0u));
+        if (anchor.empty()) api.send(positioner, 6, 0, -1);
+    }
+
+    bool setupPopup(const WaylandWindow& parent, const PopupConfig& config) {
+        auto positioner = api.make(session->wm, 1, &positionerType);
+        if (!positioner) return false;
+        api.send(positioner, 1, int(logicalWidth()), int(logicalHeight()));
+        setAnchor(positioner, parent, config);
+        popup = api.make(xdg, 2, &popupType, parent.xdg, positioner);
+        api.release(positioner);
+        if (!popup) return false;
+        listen<&WaylandWindow::popupSize, &WaylandWindow::closing>(popup);
+        grabbed = config.grabInput && session->seat && session->grabSerial &&
+                  (parent.top || parent.grabbed);
+        if (grabbed) api.send(popup, 1, session->seat, session->grabSerial);
+        return true;
+    }
+
+    bool setupTop() {
+        top = api.make(xdg, 1, &toplevel);
+        if (!top) return false;
+        listen<&WaylandWindow::sizeHint, &WaylandWindow::closing>(top);
+        setupRemap();
+        decor = api.make(session->decorMgr, 1, &decoration, top);
+        api.send(decor, 1, config_.decorated ? 2u : 1u);
+        return true;
+    }
+
+    void setupScale() {
+        view = api.make(session->views, 1, &viewport, surface);
+        if (view) {
+            fraction = api.make(session->fractionMgr, 1, &fractional, surface);
+            listen<&WaylandWindow::preferredScale>(fraction);
+            api.send(view, 2, int(logicalWidth()), int(logicalHeight()));
+        } else {
+            updateSize(logicalWidth(), logicalHeight(), 1);
+        }
+    }
+
+    std::unique_ptr<HeadlessWindow> makePopup(const WindowConfig& c, const PopupConfig& config,
+                                              EventLoop& loop) const override {
+        if (!logicalWidth() || !logicalHeight()) return {};
+        auto child = std::make_unique<WaylandWindow>(c, loop, session);
+        if (!child->init(this, &config)) return {};
+        return child;
+    }
+
+public:
+    WaylandWindow(const WindowConfig& c, EventLoop& loop, std::shared_ptr<WaylandDisplay> display)
+        : WaylandTarget(c, &loop), session(std::move(display)), api(session->api) {
+        ready_ = false;
+    }
+    ~WaylandWindow() override {
+        dismissChildren();
+        detachLifetime();
+        session->remove(surface);
+        for (auto& entry : tokens) {
+            auto proxy = entry.first;
+            api.release(proxy, 4);
+        }
+        for (auto& buf : buffers) buf.reset(api);
+        api.release(decor);
+        api.release(fraction);
+        api.release(view);
+        api.release(popup);
+        api.release(top);
+        api.release(xdg);
+        api.release(surface);
+        flush();
+    }
+
+    bool init(const WaylandWindow* parent = nullptr, const PopupConfig* config = nullptr) {
+        surface = api.make(session->compositor, 0, api.surface);
+        if (!surface) return false;
+        xdg = api.make(session->wm, 2, &xdgSurface, surface);
+        if (!xdg) return false;
+        listen<&WaylandWindow::acknowledge>(xdg);
+        if (!(parent ? setupPopup(*parent, *config) : setupTop())) return false;
+        setupScale();
+        session->windows.emplace(surface, this);
+        attach(SurfaceKind::Wayland, session->display, surface);
+        api.send(surface, 6);
+        return flush();
+    }
+
     void show() override {
-        if (!configured && !isClosed()) {
-            setupRemap();
+        if (!ready_ && !isClosed()) {
+            if (top) setupRemap();
             api.send(surface, 6);
             flush();
         }
@@ -715,11 +1123,40 @@ public:
     void hide() override {
         HeadlessWindow::hide();
         pending.clear();
+        for (auto& b : buffers) {
+            b.fullDamage = true;
+            b.pendingDamage.clear();
+        }
+        if (isClosed() && popup) {
+            api.release(popup);
+            mapped = ready_ = false;
+            flush();
+            return;
+        }
         if (!mapped) return;
         api.send(surface, 1, nullptr, 0, 0);
         api.send(surface, 6);
-        mapped = configured = false;
+        mapped = ready_ = false;
         flush();
+    }
+    void minimize() override {
+        if (isClosed() || !top) return;
+        api.send(top, 13);
+        flush();
+        HeadlessWindow::minimize();
+    }
+    void setMaximized(bool maximized) override {
+        if (isClosed() || !top) return;
+        api.send(top, maximized ? 9u : 10u);
+        flush();
+        HeadlessWindow::setMaximized(maximized);
+    }
+    void setFullscreen(bool fullscreen) override {
+        if (isClosed() || !top) return;
+        if (fullscreen) api.send(top, 11, static_cast<Proxy*>(nullptr));
+        else api.send(top, 12);
+        flush();
+        HeadlessWindow::setFullscreen(fullscreen);
     }
     void setTitle(std::string_view title) override {
         HeadlessWindow::setTitle(title);
@@ -729,75 +1166,52 @@ public:
     void setCursor(CursorShape shape) override {
         cursor_ = shape;
         constexpr U shapes[]{1, 4, 9, 16, 17, 26, 27};
-        if (!cursor || !enterSerial || U(shape) >= std::size(shapes)) return;
-        api.send(cursor, 1, enterSerial, shapes[U(shape)]);
+        if (session->pointerFocus != this || !session->cursor || !session->enterSerial) return;
+        if (U(shape) >= std::size(shapes)) return;
+        api.send(session->cursor, 1, session->enterSerial, shapes[U(shape)]);
         flush();
     }
     void setImeCursorRect(gfx::RectF rect) override {
         ime_ = rect;
-        if (!editing) return;
-        api.send(input, 6, int(rect.x), int(rect.y), int(rect.width), int(rect.height));
-        api.send(input, 7);
+        if (session->textFocus != this) return;
+        api.send(session->input, 6, int(rect.x), int(rect.y), int(rect.width), int(rect.height));
+        api.send(session->input, 7);
         flush();
     }
     void activate(std::string_view token) override {
         if (token.empty()) return;
-        api.send(activationMgr, 2, std::string(token).c_str(), surface);
+        api.send(session->activationMgr, 2, std::string(token).c_str(), surface);
         flush();
     }
     void requestActivationToken(std::string_view id, std::function<void(std::string)> cb) override {
         if (!cb) return;
-        auto token = api.make(activationMgr, 1, &tokenType);
+        auto token = api.make(session->activationMgr, 1, &tokenType);
         if (!token) return cb({});
         tokens.emplace(token, std::move(cb));
         listen<&WaylandWindow::tokenDone>(token);
-        if (serial && seat) api.send(token, 0, serial, seat);
+        if (session->serial && session->seat) api.send(token, 0, session->serial, session->seat);
         if (!id.empty()) api.send(token, 1, std::string(id).c_str());
         api.send(token, 2, surface);
         api.send(token, 3);
         flush();
     }
-    void setClipboardText(std::string_view text) override {
-        clipboard_ = text;
-        if (!device || !serial) return;
-        api.release(source, 1);
-        source = api.make(dataMgr, 0, api.source);
-        listen<nullptr, &WaylandWindow::sendSelection, &WaylandWindow::cancelled>(source);
-        api.send(source, 0, mime);
-        api.send(source, 0, "text/plain");
-        api.send(device, 1, source, serial);
-        flush();
-    }
-    std::string clipboardText() const override {
-        if (source || !selection) return clipboard_;
-        auto it = offers.find(selection);
-        if (it == offers.end() || it->second.empty()) return {};
-        int fds[2];
-        if (pipe2(fds, O_CLOEXEC) != 0) return {};
-        api.marshal(selection, 1, nullptr, api.version(selection), 0, it->second.c_str(), fds[1]);
-        ::close(fds[1]);
-        api.flush(display);
-        auto result = readSelection(fds[0]);
-        ::close(fds[0]);
-        return result;
-    }
+    void setClipboardText(std::string_view text) override { session->setClipboardText(text); }
+    std::string clipboardText() const override { return session->clipboardText(); }
 
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, U w, U h) override {
+        return commitSoftwarePixels(bytes, w, h, {});
+    }
+    bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, U w, U h,
+                              std::span<const gfx::RectF> damage) override {
         if (!validFrame(bytes, w, h)) return false;
-        for (auto& buffer : buffers) {
-            if (buffer.busy || !configured || !config_.visible) continue;
-            if (!prepare(buffer, w, h)) return false;
-            std::memcpy(buffer.bytes, bytes.data(), bytes.size());
-            buffer.busy = mapped = true;
-            api.send(surface, 1, buffer.proxy, 0, 0);
-            api.send(surface, 2, 0, 0, int(logicalWidth()), int(logicalHeight()));
-            api.send(surface, 6);
-            return flush();
-        }
-        // Never overwrite an in-flight buffer. Coalesce frames until release.
-        pending.assign(bytes.begin(), bytes.end());
+        const auto [rects, full] = clampDamageList(damage, w, h);
+        for (auto& buffer : buffers) recordBufferDamage(buffer, rects, full);
+        const auto state = commitToFreeBuffer(bytes, w, h);
+        if (state == CommitState::Failed) return false;
+        if (state == CommitState::Deferred) pending.assign(bytes.begin(), bytes.end());
         return true;
     }
+    void discardPendingSoftwarePixels() override { pending.clear(); }
 };
 } // namespace
 
@@ -807,9 +1221,10 @@ std::unique_ptr<Window> Window::createNative(const WindowConfig& config, EventLo
     auto* wayland = std::getenv("WAYLAND_DISPLAY");
     auto* x11 = std::getenv("DISPLAY");
     if (wayland && *wayland) {
-        auto window = std::make_unique<WaylandWindow>(config, loop);
-        if (window->init()) return window;
-        return {};
+        if (auto session = detail::sessionFor<WaylandDisplay>(loop)) {
+            auto window = std::make_unique<WaylandWindow>(config, loop, std::move(session));
+            if (window->init()) return window;
+        }
     }
     if (x11 && *x11) return createXcb(config, loop);
     return {};

@@ -1,9 +1,12 @@
+#include <nuski/ui/animation.h>
 #include <nuski/ui/kit.h>
 #include <nuski/ui/overlays.h>
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/virtual_list.h>
 #include <nuski/gfx/software_backend.h>
 
+#include <chrono>
+#include <cstring>
 #include <iostream>
 #include <source_location>
 
@@ -706,6 +709,2118 @@ void noMissingGlyphTofu(gfx::FontFace face) {
     check(countKind(pua.list, gfx::PrimKind::GlyphMask) == 0);
     check(pua.c.glyphs.missingGlyphs == 1);
 }
+
+void reversedDestruction(gfx::FontFace face) {
+    OverlayStack root;
+    auto& col = root.emplace<FlexBox>(Direction::Column, 4, 4);
+    auto& label = col.emplace<Label>("Hello world");
+    auto& btn = col.emplace<Button>("Click");
+    gfx::DrawList list;
+    {
+        UiContext ctx(face);
+        ctx.RenderFrame(root, list, 320, 200);
+        ctx.focus(&btn);
+        ctx.dispatch(root, PointerMoveEvent{btn.bounds.x + 5, btn.bounds.y + 5});
+        ctx.dispatch(root, PointerButtonEvent{btn.bounds.x + 5, btn.bounds.y + 5, MouseButton::Left, true});
+        check(btn.states.focused);
+        check(btn.hovered);
+        check(ctx.captured() == &btn);
+    }
+    check(!btn.states.focused);
+    check(!btn.hovered);
+    check(!btn.states.pressed);
+    auto fallback = label.measureCached(320, 200);
+    check(fallback.width > 0);
+
+    UiContext ctx2(face);
+    ctx2.RenderFrame(root, list, 320, 200, 1.5f);
+    auto& extra = col.emplace<Label>("Added after bind");
+    check(std::abs(extra.measure(320, 200).width - ctx2.width("Added after bind", 14)) < 0.01f);
+    ctx2.RenderFrame(root, list, 320, 200, 1.5f);
+    check(extra.bounds.width > 0);
+}
+
+void saveBarAccessors(gfx::FontFace face) {
+    Scene s(face);
+    auto& bar = s.root.emplace<SaveBar>("Profile changes");
+    bar.setDirty(true);
+    bar.discardButton().semanticId = "changes/discard";
+    bar.saveButton().semanticId = "changes/save";
+    check(&bar.discardButton() != &bar.saveButton());
+    check(bar.discardButton().accessibleName == "Discard");
+    check(bar.saveButton().accessibleName == "Save");
+    check(s.root.find("changes/discard") == &bar.discardButton());
+    check(s.root.find("changes/save") == &bar.saveButton());
+    int discards = 0, saves = 0;
+    auto dConn = bar.discardRequested.connect([&] { ++discards; });
+    auto sConn = bar.saveRequested.connect([&] { ++saves; });
+    s.frame(480, 80);
+    s.click(bar.discardButton());
+    check(discards == 1);
+    check(saves == 0);
+    s.click(bar.saveButton());
+    check(discards == 1);
+    check(saves == 1);
+}
+
+void steadyStateCaches(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4, 6);
+    col.emplace<Label>("Hello   world   with   spaces");
+    auto& elided = col.emplace<Label>("A very long label with spaces that must be ellipsized inside a narrow box");
+    elided.allowElide = true;
+    col.emplace<Button>("Save changes");
+    s.frame(160, 140);
+    check(elided.textTruncated);
+    check(s.c.glyphs.rasterizations > 0);
+    check(s.c.shapeMisses > 0);
+    check(s.c.ellipsizeMisses > 0);
+    s.c.glyphs.rasterizations = 0;
+    s.c.shapeMisses = 0;
+    s.c.ellipsizeMisses = 0;
+    s.frame(160, 140);
+    check(s.c.glyphs.rasterizations == 0);
+    check(s.c.shapeMisses == 0);
+    check(s.c.ellipsizeMisses == 0);
+
+    Scene fit(face);
+    fit.root.emplace<Button>("OK");
+    fit.frame(200, 40);
+    Scene clipped(face);
+    clipped.root.emplace<Button>(std::string(80, 'A'));
+    clipped.frame(200, 40);
+    check(fit.list.clips().size() < clipped.list.clips().size());
+}
+
+void layoutConstraintsAndInsets(gfx::FontFace face) {
+    Scene s(face);
+    auto& wMin = s.root.emplace<Widget>();
+    wMin.preferred = {20, 10};
+    wMin.minSize = {50, 30};
+    auto m1 = wMin.measure(400, 400);
+    check(m1.width == 50);
+    check(m1.height == 30);
+
+    auto& wMax = s.root.emplace<Widget>();
+    wMax.preferred = {200, 100};
+    wMax.maxSize = {120, 60};
+    auto m2 = wMax.measure(400, 400);
+    check(m2.width == 120);
+    check(m2.height == 60);
+
+    Scene insetScene(face);
+    auto& fb = insetScene.root.emplace<FlexBox>(Direction::Row, 0, 99);
+    fb.insets = {10, 4, 20, 8};
+    auto& inner = fb.emplace<Widget>();
+    inner.preferred = {40, 20};
+    inner.flexGrow = 1;
+    auto fbSize = fb.measure(400, 400);
+    check(fbSize.width == 70);
+    check(fbSize.height == 32);
+    insetScene.frame(200, 100);
+    check(inner.bounds.x == 10);
+    check(inner.bounds.y == 4);
+    check(inner.bounds.width == 170);
+    check(inner.bounds.height == 88);
+
+    Scene flexScene(face);
+    auto& row = flexScene.root.emplace<FlexBox>(Direction::Row, 0, 0);
+    auto& a = row.emplace<Widget>();
+    auto& b = row.emplace<Widget>();
+    a.preferred = {50, 20};
+    b.preferred = {50, 20};
+    a.flexGrow = 1;
+    b.flexGrow = 1;
+    a.maxSize.width = 100;
+    flexScene.frame(300, 60);
+    check(a.bounds.width == 100);
+    check(b.bounds.width == 200);
+
+    b.maxSize.width = 120;
+    row.justify = Justify::End;
+    flexScene.frame(300, 60);
+    check(a.bounds.width == 100);
+    check(b.bounds.width == 120);
+    check(a.bounds.x == 80);
+    check(b.bounds.x == 180);
+
+    row.justify = Justify::Start;
+    a.preferred = {100, 20};
+    b.preferred = {100, 20};
+    a.flexGrow = 0;
+    b.flexGrow = 0;
+    a.maxSize.width = std::numeric_limits<float>::infinity();
+    b.maxSize.width = std::numeric_limits<float>::infinity();
+    a.minSize.width = 80;
+    b.minSize.width = 0;
+    flexScene.frame(140, 60);
+    check(a.bounds.width == 80);
+    check(b.bounds.width == 60);
+}
+
+struct CountingWidget : public Widget {
+    int measures{};
+    SizeF measure(float w, float h) override {
+        ++measures;
+        return Widget::measure(w, h);
+    }
+};
+
+void gridAndOverlayCaching(gfx::FontFace face) {
+    Scene s(face);
+    auto& grid = s.root.emplace<GridBox>(
+        std::vector<GridTrack>{GridTrack::fixed(40), GridTrack::automatic(), GridTrack::fr(1), GridTrack::fr(2)},
+        6);
+    auto& c0 = grid.emplace<CountingWidget>();
+    auto& c1 = grid.emplace<CountingWidget>();
+    auto& c2 = grid.emplace<CountingWidget>();
+    auto& c3 = grid.emplace<CountingWidget>();
+    c0.preferred = {30, 20};
+    c1.preferred = {50, 25};
+    c2.preferred = {20, 15};
+    c3.preferred = {20, 35};
+    s.frame(240, 100);
+    check(c0.bounds.width == 40);
+    check(c1.bounds.width == 50);
+    check(c2.bounds.width == 44);
+    check(c3.bounds.width == 88);
+    check(c0.bounds.height == 35);
+    check(c3.bounds.height == 35);
+    check(c0.measures == 1);
+    check(c1.measures == 2);
+    check(c2.measures == 1);
+    check(c3.measures == 1);
+    s.frame(300, 100);
+    check(c2.bounds.width == 64);
+    check(c3.bounds.width == 128);
+
+    Scene ov(face);
+    auto modalPtr = std::make_unique<CountingWidget>();
+    modalPtr->preferred = {120, 60};
+    auto& modal = static_cast<CountingWidget&>(ov.root.push(std::move(modalPtr), ov.c));
+    ov.frame(480, 320);
+    check(modal.bounds.x == 180);
+    check(modal.bounds.y == 130);
+    check(modal.bounds.width == 120);
+    check(modal.bounds.height == 60);
+    modal.measures = 0;
+    ov.frame(480, 320);
+    check(modal.measures == 1);
+}
+
+struct ImeSpyWindow final : public window::Window {
+    int imeCalls{};
+    RectF lastIme{};
+    window::NativeSurfaceHandle surfaceHandle() const noexcept override { return {}; }
+    std::uint32_t logicalWidth() const noexcept override { return 320; }
+    std::uint32_t logicalHeight() const noexcept override { return 120; }
+    std::uint32_t physicalWidth() const noexcept override { return 320; }
+    std::uint32_t physicalHeight() const noexcept override { return 120; }
+    float scale() const noexcept override { return 1.0f; }
+    void setTitle(std::string_view) override {}
+    void setCursor(window::CursorShape) override {}
+    void setImeCursorRect(RectF logicalRect) override {
+        ++imeCalls;
+        lastIme = logicalRect;
+    }
+    void show() override {}
+    void hide() override {}
+    void close() override {}
+    bool isClosed() const noexcept override { return false; }
+    void requestFrame() override {}
+    void activate(std::string_view) override {}
+    void requestActivationToken(std::string_view, std::function<void(std::string)>) override {}
+    void setClipboardText(std::string_view) override {}
+    std::string clipboardText() const override { return {}; }
+    void setEventCallback(EventCallback) override {}
+    void injectEvent(const window::InputEvent&) override {}
+    bool commitSoftwarePixels(std::span<const std::uint8_t>, std::uint32_t, std::uint32_t) override {
+        return false;
+    }
+};
+
+float runTweenSteps(Easing easing, int stepMs, int totalMs) {
+    HeadlessEventLoop loop;
+    Animator anim(loop);
+    float last = -1.f;
+    int doneCount = 0;
+    anim.tween(1, 0.f, 100.f, 200, easing, [&](float v) { last = v; }, [&] { ++doneCount; });
+    check(loop.activeTimerCount() == 1);
+    for (int elapsed = 0; elapsed < totalMs; elapsed += stepMs) {
+        loop.advance(Clock::Time(stepMs));
+        loop.run();
+    }
+    check(doneCount == 1);
+    check(!anim.hasActive());
+    check(anim.activeCount() == 0);
+    check(loop.activeTimerCount() == 0);
+    return last;
+}
+
+float runSpringSteps(int stepMs) {
+    HeadlessEventLoop loop;
+    Animator anim(loop);
+    float last = -1.f;
+    int doneCount = 0;
+    anim.spring(1, 0.f, 100.f, [&](float v) { last = v; }, [&] { ++doneCount; });
+    check(loop.activeTimerCount() == 1);
+    for (int elapsed = 0; elapsed < 2200; elapsed += stepMs) {
+        loop.advance(Clock::Time(stepMs));
+        loop.run();
+    }
+    check(doneCount == 1);
+    check(!anim.hasActive());
+    check(loop.activeTimerCount() == 0);
+    return last;
+}
+
+void animatorStepInvariance(gfx::FontFace) {
+    float s1 = runTweenSteps(Easing::Smoothstep, 1, 240);
+    float s16 = runTweenSteps(Easing::Smoothstep, 16, 240);
+    float s100 = runTweenSteps(Easing::Smoothstep, 100, 300);
+    check(s1 == 100.f);
+    check(s16 == 100.f);
+    check(s100 == 100.f);
+
+    float c1 = runTweenSteps(Easing::CubicOut, 1, 240);
+    float c16 = runTweenSteps(Easing::CubicOut, 16, 240);
+    float c100 = runTweenSteps(Easing::CubicOut, 100, 300);
+    check(c1 == 100.f);
+    check(c16 == 100.f);
+    check(c100 == 100.f);
+
+    HeadlessEventLoop loopA, loopB;
+    Animator a(loopA), b(loopB);
+    float midA = 0.f, midB = 0.f;
+    a.tween(7, 0.f, 100.f, 192, Easing::CubicOut, [&](float v) { midA = v; });
+    b.tween(7, 0.f, 100.f, 192, Easing::CubicOut, [&](float v) { midB = v; });
+    for (int i = 0; i < 96; ++i) {
+        loopA.advance(Clock::Time(1));
+        loopA.run();
+    }
+    loopB.advance(Clock::Time(96));
+    loopB.run();
+    check(std::abs(midA - 87.5f) < 0.01f);
+    check(std::abs(midB - 87.5f) < 0.01f);
+    a.cancelAll();
+    b.cancelAll();
+    check(loopA.activeTimerCount() == 0);
+    check(loopB.activeTimerCount() == 0);
+
+    check(runSpringSteps(1) == 100.f);
+    check(runSpringSteps(16) == 100.f);
+    check(runSpringSteps(100) == 100.f);
+}
+
+void animatorSpringAndLifecycle(gfx::FontFace) {
+    HeadlessEventLoop loop;
+    Animator anim(loop);
+    float pos = 0.f;
+    int firstDone = 0, secondDone = 0;
+    anim.spring(10, 0.f, 100.f, [&](float v) { pos = v; }, [&] { ++firstDone; });
+    loop.advance(Clock::Time(48));
+    loop.run();
+    float midPos = pos;
+    check(midPos > 20.f);
+    check(midPos < 95.f);
+    check(firstDone == 0);
+
+    anim.spring(10, -999.f, 20.f, [&](float v) { pos = v; }, [&] { ++secondDone; });
+    loop.advance(Clock::Time(16));
+    loop.run();
+    check(pos > 0.f);
+    check(pos < 120.f);
+    for (int i = 0; i < 150 && anim.hasActive(); ++i) {
+        loop.advance(Clock::Time(16));
+        loop.run();
+    }
+    check(pos == 20.f);
+    check(firstDone == 0);
+    check(secondDone == 1);
+    check(loop.activeTimerCount() == 0);
+
+    anim.reducedMotion = true;
+    float snapped = 0.f;
+    int snapDone = 0;
+    anim.tween(20, 5.f, 75.f, 300, Easing::Smoothstep, [&](float v) { snapped = v; }, [&] { ++snapDone; });
+    check(snapped == 75.f);
+    check(snapDone == 1);
+    check(!anim.hasActive());
+    check(loop.activeTimerCount() == 0);
+    anim.spring(21, 75.f, 12.f, [&](float v) { snapped = v; }, [&] { ++snapDone; });
+    check(snapped == 12.f);
+    check(snapDone == 2);
+    check(loop.activeTimerCount() == 0);
+
+    anim.reducedMotion = false;
+    auto target = std::make_unique<Widget>();
+    int updates = 0;
+    anim.tween(WeakRef<Widget>(*target), 30, 0.f, 50.f, 200, Easing::Smoothstep,
+               [&](float) { ++updates; });
+    loop.advance(Clock::Time(16));
+    loop.run();
+    check(updates == 1);
+    target.reset();
+    loop.advance(Clock::Time(16));
+    loop.run();
+    check(updates == 1);
+    check(!anim.hasActive());
+    check(loop.activeTimerCount() == 0);
+}
+
+void scrollHorizontalAndKeys(gfx::FontFace face) {
+    Scene s(face);
+    auto& area = s.root.emplace<ScrollArea>();
+    area.horizontalPolicy = ScrollArea::ScrollPolicy::Auto;
+    area.verticalPolicy = ScrollArea::ScrollPolicy::Auto;
+    auto& content = area.emplace<Widget>();
+    content.preferred = {600, 400};
+    s.frame(240, 140);
+    check(area.maximumX() > 0.f);
+    check(area.maximum() > 0.f);
+    check(area.canConsumeScroll(10.f, 0.f));
+    check(!area.canConsumeScroll(-10.f, 0.f));
+    check(area.canConsumeScroll(0.f, 10.f));
+    check(!area.canConsumeScroll(0.f, -10.f));
+
+    check(s.send(ScrollEvent{20, 20, 40, 0}));
+    check(area.offsetX() == 40.f);
+    check(area.canConsumeScroll(-10.f, 0.f));
+
+    check(s.send(ScrollEvent{20, 20, 0, 30, window::ModShift}));
+    check(area.offsetX() == 70.f);
+    check(area.offset() == 0.f);
+
+    auto thumbX = area.handleX();
+    check(!thumbX.empty());
+    s.send(PointerButtonEvent{thumbX.x + 2, thumbX.y + 2, MouseButton::Left, true});
+    s.send(PointerMoveEvent{thumbX.x + 80, thumbX.y + 2});
+    s.send(PointerButtonEvent{thumbX.x + 80, thumbX.y + 2, MouseButton::Left, false});
+    check(area.offsetX() > 70.f);
+
+    check(area.scrollToX(area.maximumX()));
+    check(!area.canConsumeScroll(10.f, 0.f));
+    check(area.canConsumeScroll(-10.f, 0.f));
+
+    area.states.focusable = true;
+    s.c.focus(&area);
+    s.key(Key::PageDown);
+    check(area.offset() > 0.f);
+    float afterPageDown = area.offset();
+    s.key(Key::PageUp);
+    check(area.offset() < afterPageDown);
+    s.key(Key::End);
+    check(area.offset() == area.maximum());
+    s.key(Key::Home);
+    check(area.offset() == 0.f);
+}
+
+void virtualListRangeAndOverlay(gfx::FontFace face) {
+    Scene s(face);
+    auto& list = s.root.emplace<VirtualList>(rows());
+    list.listStride = 40;
+    list.overlayScrollbar = true;
+    s.frame(300, 120);
+    check(list.itemBounds(0).width == 300.f);
+    auto range0 = list.visibleRange();
+    check(range0.first == 0);
+    check(range0.second == 3);
+    check(list.scrollTo(60));
+    auto range1 = list.visibleRange();
+    check(range1.first == 1);
+    check(range1.second == 5);
+    list.overlayScrollbar = false;
+    s.frame(300, 120);
+    check(list.itemBounds(0).width == 290.f);
+    list.setMode(VirtualList::Mode::Cards);
+    list.scrollTo(0);
+    s.frame(440, 220);
+    auto cardRange = list.visibleRange();
+    check(cardRange.first == 0);
+    check(cardRange.second == 6);
+}
+
+float findCaretX(const gfx::DrawList& list, Color caretColor) {
+    auto expected = UiContext::rgba(caretColor).premultiply().pack();
+    for (const auto& p : list.prims()) {
+        if (p.kind == uint8_t(gfx::PrimKind::RoundedRect) && p.fill_rgba == expected &&
+            std::abs((p.x1 - p.x0) - 1.f) < 0.01f)
+            return p.x0;
+    }
+    return -1.f;
+}
+
+void editRedoKerningAndIme(gfx::FontFace face) {
+    ImeSpyWindow spy;
+    Scene s(face);
+    s.c.window = &spy;
+    auto& line = s.root.emplace<LineEdit>("AV");
+    s.frame(240, 36);
+    s.c.focus(&line);
+    check(spy.imeCalls > 0);
+    line.select(1, 1);
+    spy.imeCalls = 0;
+    s.frame(240, 36);
+    check(spy.imeCalls == 0);
+
+    auto run = gfx::TextLayout::shape("AV", face, 14, 1.0);
+    check(run.carets.size() == 3);
+    float expectedRelX = float(run.carets[1].x_26_6 / 64.0);
+    float paintedCaretX = findCaretX(s.list, s.c.theme.text);
+    check(std::abs(paintedCaretX - (line.bounds.x + 8.f + expectedRelX)) < 0.05f);
+    line.select(0, 0);
+    s.click(line.bounds.x + 8.f + expectedRelX, line.bounds.y + 16.f);
+    check(line.cursor() == 1);
+
+    line.insert("X");
+    check(line.text() == "AXV");
+    s.key(Key::Z, window::ModCtrl);
+    check(line.text() == "AV");
+    s.key(Key::Z, window::ModCtrl | window::ModShift);
+    check(line.text() == "AXV");
+}
+
+void editWordsClicksAndPages(gfx::FontFace face) {
+    Scene s(face);
+    auto& line = s.root.emplace<LineEdit>("one two three");
+    s.frame(300, 36);
+    s.c.focus(&line);
+    s.key(Key::Left, window::ModCtrl);
+    check(line.cursor() == 8);
+    s.key(Key::Left, window::ModCtrl);
+    check(line.cursor() == 4);
+    s.key(Key::Right, window::ModCtrl | window::ModShift);
+    check(line.selectedText() == "two");
+    s.key(Key::Right, window::ModCtrl);
+    check(line.cursor() == 13);
+    s.key(Key::Backspace, window::ModCtrl);
+    check(line.text() == "one two ");
+    s.key(Key::Home);
+    s.key(Key::Delete, window::ModCtrl);
+    check(line.text() == " two ");
+
+    Scene ms(face);
+    std::string doc;
+    for (int i = 0; i < 16; ++i) {
+        if (i) doc += '\n';
+        doc += "word" + std::to_string(i) + " tail";
+    }
+    auto& area = ms.root.emplace<TextEdit>(doc);
+    ms.frame(260, 96);
+    ms.c.focus(&area);
+    check(area.canConsumeScroll(0.f, 10.f));
+    check(!area.canConsumeScroll(0.f, -10.f));
+    ms.send(ScrollEvent{20, 20, 0, 1000});
+    check(!area.canConsumeScroll(0.f, 10.f));
+    check(area.canConsumeScroll(0.f, -10.f));
+
+    ms.key(Key::Home, window::ModCtrl);
+    check(area.cursor() == 0);
+    ms.key(Key::PageDown);
+    check(area.cursor() > 0);
+    size_t mid = area.cursor();
+    ms.key(Key::PageUp);
+    check(area.cursor() < mid);
+    ms.key(Key::End, window::ModCtrl);
+    check(area.cursor() == doc.size());
+
+    ms.key(Key::Home, window::ModCtrl);
+    ms.frame(260, 96);
+    ms.send(PointerButtonEvent{16, 16, MouseButton::Left, true, window::ModNone, 2});
+    ms.send(PointerButtonEvent{16, 16, MouseButton::Left, false, window::ModNone, 2});
+    check(area.selectedText() == "word0");
+    ms.send(PointerButtonEvent{16, 16, MouseButton::Left, true, window::ModNone, 3});
+    ms.send(PointerButtonEvent{16, 16, MouseButton::Left, false, window::ModNone, 3});
+    check(area.selectedText() == "word0 tail");
+}
+
+void editCoalesceReadOnlyPassword(gfx::FontFace face) {
+    HeadlessEventLoop loop;
+    UiContext c(face, themeTokens(), &loop);
+    OverlayStack root;
+    gfx::DrawList list;
+    auto& line = root.emplace<LineEdit>();
+    c.RenderFrame(root, list, 240, 36);
+    c.focus(&line);
+    c.dispatch(root, window::TextInputEvent{"a"});
+    loop.advance(Clock::Time(200));
+    c.dispatch(root, window::TextInputEvent{"b"});
+    loop.advance(Clock::Time(200));
+    c.dispatch(root, window::TextInputEvent{"c"});
+    loop.advance(Clock::Time(600));
+    c.dispatch(root, window::TextInputEvent{"d"});
+    check(line.text() == "abcd");
+    KeyEvent undoKey{Key::Z, 0, true, false, window::ModCtrl, {}};
+    KeyEvent redoKey{Key::Z, 0, true, false, window::ModCtrl | window::ModShift, {}};
+    c.dispatch(root, undoKey);
+    check(line.text() == "abc");
+    c.dispatch(root, undoKey);
+    check(line.text().empty());
+    c.dispatch(root, redoKey);
+    check(line.text() == "abc");
+    c.dispatch(root, redoKey);
+    check(line.text() == "abcd");
+
+    line.clearable = true;
+    line.readOnly = true;
+    c.copy("paste-blocked");
+    c.dispatch(root, window::TextInputEvent{"X"});
+    c.dispatch(root, KeyEvent{Key::Backspace, 0, true, false, 0, {}});
+    c.dispatch(root, KeyEvent{Key::V, 0, true, false, window::ModCtrl, {}});
+    c.dispatch(root, KeyEvent{Key::X, 0, true, false, window::ModCtrl, {}});
+    c.dispatch(root, undoKey);
+    check(line.text() == "abcd");
+    c.dispatch(root, KeyEvent{Key::A, 0, true, false, window::ModCtrl, {}});
+    c.dispatch(root, KeyEvent{Key::C, 0, true, false, window::ModCtrl, {}});
+    check(c.paste() == "abcd");
+
+    line.readOnly = false;
+    line.passwordMode = true;
+    line.setText("Secret");
+    c.copy("unchanged");
+    c.dispatch(root, KeyEvent{Key::A, 0, true, false, window::ModCtrl, {}});
+    c.dispatch(root, KeyEvent{Key::C, 0, true, false, window::ModCtrl, {}});
+    c.dispatch(root, KeyEvent{Key::X, 0, true, false, window::ModCtrl, {}});
+    check(c.paste() == "unchanged");
+    check(line.text() == "Secret");
+    c.RenderFrame(root, list, 240, 36);
+    std::string_view mask = face.glyphId(0x2022) ? "\xe2\x80\xa2" : "*";
+    std::string masked;
+    for (int i = 0; i < 6; ++i) masked.append(mask);
+    auto run = gfx::TextLayout::shape(masked, face, 14, 1.0);
+    float x2 = float(run.carets[2].x_26_6 / 64.0);
+    c.dispatch(root, PointerButtonEvent{line.bounds.x + 8.f + x2, line.bounds.y + 16.f,
+                                        MouseButton::Left, true});
+    c.dispatch(root, PointerButtonEvent{line.bounds.x + 8.f + x2, line.bounds.y + 16.f,
+                                        MouseButton::Left, false});
+    check(line.cursor() == 2);
+}
+
+using FontBytes = std::vector<uint8_t>;
+using FontTable = std::pair<std::string_view, FontBytes>;
+
+void putU16(FontBytes& out, uint16_t v) {
+    out.push_back(uint8_t(v >> 8));
+    out.push_back(uint8_t(v));
+}
+
+void putU32(FontBytes& out, uint32_t v) {
+    putU16(out, uint16_t(v >> 16));
+    putU16(out, uint16_t(v & 0xffff));
+}
+
+void setU16(FontBytes& out, size_t at, uint16_t v) {
+    out[at] = uint8_t(v >> 8);
+    out[at + 1] = uint8_t(v);
+}
+
+void setU32(FontBytes& out, size_t at, uint32_t v) {
+    setU16(out, at, uint16_t(v >> 16));
+    setU16(out, at + 2, uint16_t(v & 0xffff));
+}
+
+FontBytes packSfnt(std::span<const FontTable> tables) {
+    FontBytes out(12 + tables.size() * 16, 0);
+    setU32(out, 0, 0x00010000u);
+    setU16(out, 4, uint16_t(tables.size()));
+    for (size_t i = 0; i < tables.size(); ++i) {
+        size_t rec = 12 + i * 16;
+        std::copy(tables[i].first.begin(), tables[i].first.end(), out.begin() + rec);
+        setU32(out, rec + 8, uint32_t(out.size()));
+        setU32(out, rec + 12, uint32_t(tables[i].second.size()));
+        out.insert(out.end(), tables[i].second.begin(), tables[i].second.end());
+        while (out.size() % 4) out.push_back(0);
+    }
+    return out;
+}
+
+FontBytes makeCmap12(std::span<const char32_t> codepoints) {
+    FontBytes out;
+    for (uint16_t w : {uint16_t(0), uint16_t(1), uint16_t(3), uint16_t(10)}) putU16(out, w);
+    putU32(out, 12);
+    putU16(out, 12);
+    putU16(out, 0);
+    putU32(out, uint32_t(16 + codepoints.size() * 12));
+    putU32(out, 0);
+    putU32(out, uint32_t(codepoints.size()));
+    for (char32_t cp : codepoints) {
+        putU32(out, uint32_t(cp));
+        putU32(out, uint32_t(cp));
+        putU32(out, 1);
+    }
+    return out;
+}
+
+FontBytes makeNameTable(std::span<const std::pair<uint16_t, std::string_view>> entries) {
+    FontBytes out;
+    putU16(out, 0);
+    putU16(out, uint16_t(entries.size()));
+    putU16(out, uint16_t(6 + entries.size() * 12));
+    FontBytes strings;
+    for (auto [id, text] : entries) {
+        uint16_t offset = uint16_t(strings.size());
+        uint16_t length = uint16_t(text.size() * 2);
+        for (uint16_t w : {uint16_t(3), uint16_t(1), uint16_t(0x0409), id, length, offset}) putU16(out, w);
+        for (char ch : text) putU16(strings, uint8_t(ch));
+    }
+    out.insert(out.end(), strings.begin(), strings.end());
+    return out;
+}
+
+struct SynthSpec {
+    std::vector<char32_t> codepoints;
+    uint16_t weight{400};
+    bool italic{};
+    bool useTypoMetrics{};
+    int16_t typoAsc{900};
+    int16_t typoDesc{-250};
+    int16_t typoGap{50};
+    uint16_t advance{1000};
+    std::vector<std::pair<uint16_t, std::string_view>> names{};
+};
+
+struct MappedGlyph {
+    char32_t cp{};
+    uint16_t glyphId{};
+};
+
+struct KernPairSpec {
+    uint16_t left{};
+    uint16_t right{};
+    int16_t value{};
+};
+
+FontBytes makeMappedCmap12(std::span<const MappedGlyph> entries) {
+    FontBytes out;
+    for (uint16_t w : {uint16_t(0), uint16_t(1), uint16_t(3), uint16_t(10)}) putU16(out, w);
+    putU32(out, 12);
+    putU16(out, 12);
+    putU16(out, 0);
+    putU32(out, uint32_t(16 + entries.size() * 12));
+    putU32(out, 0);
+    putU32(out, uint32_t(entries.size()));
+    for (const auto& e : entries) {
+        putU32(out, uint32_t(e.cp));
+        putU32(out, uint32_t(e.cp));
+        putU32(out, e.glyphId);
+    }
+    return out;
+}
+
+FontBytes makeKernPair(KernPairSpec spec) {
+    FontBytes out;
+    for (uint16_t w : {uint16_t(0), uint16_t(1), uint16_t(0), uint16_t(20), uint16_t(1),
+                       uint16_t(1), uint16_t(6), uint16_t(0), uint16_t(0),
+                       spec.left, spec.right, static_cast<uint16_t>(spec.value)})
+        putU16(out, w);
+    return out;
+}
+
+FontBytes makeSimpleGlyf() {
+    FontBytes glyf;
+    for (int w : {1, 0, 0, 500, 500, 3, 0}) putU16(glyf, uint16_t(w));
+    for (uint8_t b : {0x31, 0x21, 0x11, 0x21}) glyf.push_back(b);
+    for (int w : {500, -500, 500}) putU16(glyf, uint16_t(w));
+    return glyf;
+}
+
+FontBytes makeOs2Table(const SynthSpec& spec) {
+    FontBytes os2(74, 0);
+    setU16(os2, 0, 4);
+    setU16(os2, 4, spec.weight);
+    uint16_t sel = (spec.italic ? 1u : 0u) | (spec.useTypoMetrics ? 0x0080u : 0u);
+    setU16(os2, 62, sel);
+    setU16(os2, 68, uint16_t(spec.typoAsc));
+    setU16(os2, 70, uint16_t(spec.typoDesc));
+    setU16(os2, 72, uint16_t(spec.typoGap));
+    return os2;
+}
+
+gfx::FontFace makeSynthFace(const SynthSpec& spec) {
+    FontBytes head(54, 0), hhea(36, 0), maxp, hmtx, loca;
+    setU32(head, 12, 0x5f0f3cf5u);
+    setU16(head, 18, 1000);
+    setU16(head, 44, spec.italic ? 2 : 0);
+    setU16(hhea, 4, 800);
+    setU16(hhea, 6, uint16_t(-200));
+    setU16(hhea, 34, 2);
+    putU32(maxp, 0x00010000u);
+    putU16(maxp, 2);
+    for (uint16_t w : {uint16_t(600), uint16_t(0), spec.advance, uint16_t(0)}) putU16(hmtx, w);
+    auto glyf = makeSimpleGlyf();
+    for (uint16_t w : {uint16_t(0), uint16_t(0), uint16_t(glyf.size() / 2)}) putU16(loca, w);
+    std::vector<FontTable> tables{
+        {"head", head}, {"hhea", hhea}, {"maxp", maxp}, {"hmtx", hmtx},
+        {"cmap", makeCmap12(spec.codepoints)}, {"loca", loca}, {"glyf", glyf}, {"OS/2", makeOs2Table(spec)},
+    };
+    if (!spec.names.empty()) tables.emplace_back("name", makeNameTable(spec.names));
+    auto loaded = gfx::FontFace::load(packSfnt(tables));
+    check(loaded.has_value());
+    return std::move(*loaded);
+}
+
+gfx::FontFace makeMappedSynthFace(std::span<const MappedGlyph> entries, uint16_t glyphCount,
+                                  uint16_t advance = 1000,
+                                  std::optional<KernPairSpec> kern = std::nullopt) {
+    FontBytes head(54, 0), hhea(36, 0), maxp, hmtx, loca, glyf;
+    setU32(head, 12, 0x5f0f3cf5u);
+    setU16(head, 18, 1000);
+    setU16(hhea, 4, 800);
+    setU16(hhea, 6, uint16_t(-200));
+    setU16(hhea, 34, 2);
+    putU32(maxp, 0x00010000u);
+    putU16(maxp, glyphCount);
+    for (uint16_t w : {uint16_t(600), uint16_t(0), advance, uint16_t(0)}) putU16(hmtx, w);
+    for (uint16_t i = 2; i < glyphCount; ++i) putU16(hmtx, 0);
+    auto rect = makeSimpleGlyf();
+    uint16_t half = static_cast<uint16_t>(rect.size() / 2);
+    uint16_t pos = 0;
+    for (uint16_t i = 0; i < glyphCount; ++i) {
+        putU16(loca, pos);
+        if (i == 0) continue;
+        bool mapped = std::any_of(entries.begin(), entries.end(),
+                                  [i](const MappedGlyph& e) { return e.glyphId == i; });
+        if (mapped) {
+            glyf.insert(glyf.end(), rect.begin(), rect.end());
+            pos = static_cast<uint16_t>(pos + half);
+        }
+    }
+    putU16(loca, pos);
+    std::vector<FontTable> tables{
+        {"head", head}, {"hhea", hhea}, {"maxp", maxp}, {"hmtx", hmtx},
+        {"cmap", makeMappedCmap12(entries)}, {"loca", loca}, {"glyf", glyf},
+    };
+    if (kern) tables.emplace_back("kern", makeKernPair(*kern));
+    auto loaded = gfx::FontFace::load(packSfnt(tables));
+    check(loaded.has_value());
+    return std::move(*loaded);
+}
+
+void fontCollectionAndMetadata(gfx::FontFace primary) {
+    check(primary.glyphId(0x4E00) == 0);
+    auto metaFace = makeSynthFace({
+        {0x4E00, 0x4E01, 0x4E02}, 400, false, true, 920, -240, 80, 1000,
+        {{1, "Legacy Family"}, {2, "Regular"}, {16, "Typo Family"}, {17, "Light"}},
+    });
+    check(metaFace.names().family == "Typo Family");
+    check(metaFace.names().subfamily == "Light");
+    check(metaFace.metrics().ascent == 920);
+    check(metaFace.metrics().descent == -240);
+    check(metaFace.metrics().line_gap == 80);
+
+    auto boldFace = makeSynthFace({{U'A', U'B'}, 700, false});
+    auto italicFace = makeSynthFace({{U'A', U'B'}, 400, true});
+    gfx::FontCollection col(primary);
+    auto idCjk = col.addFace(metaFace);
+    auto idBold = col.addFace(boldFace);
+    auto idItalic = col.addFace(italicFace);
+    check(idCjk == 1 && idBold == 2 && idItalic == 3 && col.faceCount() == 4);
+    check(col.hasGlyph(0x4E00) && !col.hasGlyph(0x4E99));
+    check(col.resolve(U'A', 400, false) == 0);
+    check(col.resolve(U'A', 650, false) == idBold);
+    check(col.resolve(U'A', 700, true) == idItalic);
+    check(col.resolve(0x4E00, 400, false) == idCjk);
+    check(col.face(999).names().family == primary.names().family);
+
+    auto run = gfx::TextLayout::shape("A\xe4\xb8\x80" "B", col, 16, 1.0);
+    check(run.glyphs.size() == 3);
+    check(run.glyphs[0].face_id == 0 && run.glyphs[1].face_id == idCjk && run.glyphs[2].face_id == 0);
+    check(run.glyphs[1].glyph_id != 0);
+
+    Scene s(primary);
+    s.c.addFallbackFont(metaFace);
+    auto& label = s.root.emplace<Label>("Hello \xe4\xb8\x80\xe4\xb8\x81!");
+    s.frame(320, 60);
+    check(s.c.glyphs.missingGlyphs == 0);
+    check(!label.textTruncated);
+}
+
+size_t linearHitTest(const gfx::ShapedRun& run, double x) {
+    if (run.carets.empty()) return 0;
+    size_t bestByte = run.carets.front().byte;
+    double bestDist = std::abs(x - run.carets.front().x_26_6 / 64.0);
+    for (const auto& c : run.carets) {
+        double d = std::abs(x - c.x_26_6 / 64.0);
+        if (d <= bestDist) {
+            bestByte = c.byte;
+            bestDist = d;
+        }
+    }
+    return bestByte;
+}
+
+void hitTestBinarySearch(gfx::FontFace face) {
+    auto shortRun = gfx::TextLayout::shape("AVe\xcc\x81x", face, 16, 1.0);
+    check(shortRun.hitTest(-50.0) == 0);
+    check(shortRun.hitTest(shortRun.width() + 50.0) == 6);
+    check(shortRun.hitTest(std::numeric_limits<double>::infinity()) == 6);
+    check(shortRun.hitTest(-std::numeric_limits<double>::infinity()) == 0);
+    check(shortRun.hitTest(std::numeric_limits<double>::quiet_NaN()) == 0);
+    for (size_t i = 0; i + 1 < shortRun.carets.size(); ++i) {
+        double a = shortRun.carets[i].x_26_6 / 64.0;
+        double b = shortRun.carets[i + 1].x_26_6 / 64.0;
+        double mid = (a + b) * 0.5;
+        check(shortRun.hitTest(a) == linearHitTest(shortRun, a));
+        check(shortRun.hitTest(mid) == linearHitTest(shortRun, mid));
+        check(shortRun.hitTest(mid - 0.01) == linearHitTest(shortRun, mid - 0.01));
+    }
+
+    std::string longText;
+    for (int i = 0; i < 40; ++i) longText += "The quick brown fox ";
+    auto longRun = gfx::TextLayout::shape(longText, face, 14, 1.0);
+    for (double x = -5.0; x <= longRun.width() + 5.0; x += 7.3) {
+        check(longRun.hitTest(x) == linearHitTest(longRun, x));
+    }
+
+    check(shortRun.monotonic_carets);
+    gfx::ShapedRun nonMono{{}, {{0, 0}, {1, 640}, {2, 320}, {3, 960}}, 960};
+    check(!nonMono.monotonic_carets);
+    check(nonMono.hitTest(10.0) == 1);
+    check(nonMono.hitTest(5.0) == 2);
+    check(nonMono.hitTest(0.0) == 0);
+    check(nonMono.hitTest(15.0) == 3);
+}
+
+void paragraphWrapAndHitTest(gfx::FontFace face) {
+    auto multiWord = gfx::TextLayout::wrap("alpha beta gamma delta", face, 14, 80.0, 1.0);
+    check(multiWord.lines.size() >= 2);
+    for (const auto& line : multiWord.lines) check(line.run.width() <= 80.5);
+
+    auto hardBreak = gfx::TextLayout::wrap("first\nsecond\r\nthird", face, 14, 500.0, 1.0);
+    check(hardBreak.lines.size() == 3);
+    check(hardBreak.lines[0].beginByte == 0 && hardBreak.lines[0].endByte == 5);
+    check(hardBreak.lines[1].beginByte == 6 && hardBreak.lines[1].endByte == 12);
+    check(hardBreak.lines[2].beginByte == 14 && hardBreak.lines[2].endByte == 19);
+    check(hardBreak.hitTest(0.0, 2.0) == 0);
+    check(hardBreak.hitTest(0.0, hardBreak.lineHeight + 2.0) == 6);
+    check(hardBreak.hitTest(500.0, hardBreak.lineHeight * 2.0 + 2.0) == 19);
+
+    auto autoW = gfx::TextLayout::measure("auto-", face, 14, 1.0).width;
+    auto hyphenWrap = gfx::TextLayout::wrap("auto-run", face, 14, autoW + 2.0, 1.0);
+    check(hyphenWrap.lines.size() == 2);
+    check(hyphenWrap.lines[0].endByte == 5 && hyphenWrap.lines[1].beginByte == 5);
+
+    auto softFit = gfx::TextLayout::wrap("auto\xc2\xad" "run", face, 14, 300.0, 1.0);
+    check(softFit.lines.size() == 1);
+    auto softWrap = gfx::TextLayout::wrap("auto\xc2\xad" "run", face, 14, autoW + 2.0, 1.0);
+    check(softWrap.lines.size() == 2);
+    check(softWrap.lines[0].run.glyphs.back().glyph_id == face.glyphId(U'-'));
+
+    auto cjkFace = makeSynthFace({{0x4E00, 0x4E01, 0x4E02, 0x4E03}, 400, false, false, 900, -250, 50, 1000, {}});
+    gfx::FontCollection col(face);
+    col.addFace(cjkFace);
+    auto cjkWrap = gfx::TextLayout::wrap("\xe4\xb8\x80\xe4\xb8\x81\xe4\xb8\x82\xe4\xb8\x83", col, 14, 30.0, 1.0);
+    check(cjkWrap.lines.size() == 2);
+    check(cjkWrap.lines[0].endByte == 6 && cjkWrap.lines[1].beginByte == 6);
+
+    auto emergency = gfx::TextLayout::wrap("supercalifragilistic", face, 14, 35.0, 1.0);
+    check(emergency.lines.size() >= 3);
+    check(emergency.lines.back().endByte == 20);
+}
+
+void labelWordWrapRender(gfx::FontFace face) {
+    Scene s(face);
+    auto cjkFace = makeSynthFace({{0x4E00, 0x4E01}, 400, false, false, 900, -250, 50, 1000, {}});
+    s.c.addFallbackFont(cjkFace);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 6, 8);
+    auto& single = col.emplace<Label>("One two three four five six seven eight");
+    auto& wrapped = col.emplace<Label>("One two three four five six seven eight \xe4\xb8\x80\xe4\xb8\x81");
+    wrapped.wordWrap = true;
+    s.frame(140, 260);
+    check(!single.wordWrap);
+    check(single.bounds.height <= 24.f);
+    check(wrapped.bounds.height > single.bounds.height * 1.4f);
+    check(!wrapped.textTruncated);
+    check(s.c.glyphs.missingGlyphs == 0);
+
+    wrapped.preferred.height = 16.f;
+    s.frame(140, 260);
+    check(wrapped.textTruncated);
+}
+
+void asciiHighGlyphAndCrossFaceKerning(gfx::FontFace) {
+    const std::array<MappedGlyph, 2> highAscii{{{U'A', 200}, {U'V', 201}}};
+    auto highFace = makeMappedSynthFace(highAscii, 205, 1000, KernPairSpec{200, 201, -150});
+    check(highFace.glyphId(U'A') == 200);
+    check(highFace.glyphId(U'V') == 201);
+    check(highFace.kerning(200, 201) == -150);
+    check(highFace.pairAdjustment(200, 201).first_advance == -150);
+    check(highFace.kerning(201, 200) == 0);
+    double wAV = gfx::TextLayout::measure("AV", highFace, 20, 1.0).width;
+    double wSep = gfx::TextLayout::measure("A", highFace, 20, 1.0).width +
+                  gfx::TextLayout::measure("V", highFace, 20, 1.0).width;
+    check(wAV < wSep);
+
+    const std::array<MappedGlyph, 3> kernMap{{{U'A', 1}, {U'B', 3}, {U'V', 2}}};
+    auto kernPrimary = makeMappedSynthFace(kernMap, 4, 1000, KernPairSpec{1, 2, -300});
+    const std::array<MappedGlyph, 2> fbMap{{{0x2026, 1}, {0x4E00, 2}}};
+    auto fbFace = makeMappedSynthFace(fbMap, 3, 500, KernPairSpec{1, 2, -300});
+    check(fbFace.kerning(1, 2) == -300);
+    gfx::FontCollection col(kernPrimary);
+    col.addFace(fbFace);
+
+    auto crossRun = gfx::TextLayout::shape("A\xe4\xb8\x80", col, 20, 1.0);
+    check(crossRun.glyphs.size() == 2);
+    check(crossRun.glyphs[0].face_id == 0);
+    check(crossRun.glyphs[1].face_id == 1);
+    check(crossRun.glyphs[1].glyph_id == 2);
+    check(crossRun.glyphs[0].advance_26_6 ==
+          gfx::TextLayout::shape("A", kernPrimary, 20, 1.0).glyphs[0].advance_26_6);
+
+    auto revCrossRun = gfx::TextLayout::shape("\xe2\x80\xa6V", col, 20, 1.0);
+    check(revCrossRun.glyphs.size() == 2);
+    check(revCrossRun.glyphs[0].face_id == 1);
+    check(revCrossRun.glyphs[1].face_id == 0);
+    check(revCrossRun.glyphs[0].advance_26_6 ==
+          gfx::TextLayout::shape("\xe2\x80\xa6", fbFace, 20, 1.0).glyphs[0].advance_26_6);
+
+    auto ellTight = gfx::TextLayout::ellipsize("AVB", col, 20, 27.0, 1.0);
+    check(ellTight == "\xe2\x80\xa6");
+    check(gfx::TextLayout::measure(ellTight, col, 20, 1.0).width <= 27.0);
+    auto ellFit = gfx::TextLayout::ellipsize("AVB", col, 20, 30.0, 1.0);
+    check(ellFit == "A\xe2\x80\xa6");
+    check(gfx::TextLayout::measure(ellFit, col, 20, 1.0).width <= 30.0);
+}
+
+void clusterFallbackCacheAndGlyphPrims(gfx::FontFace primary) {
+    const std::array<MappedGlyph, 1> baseOnly{{{U'e', 1}}};
+    const std::array<MappedGlyph, 2> baseAndMark{{{U'e', 1}, {0x0301, 2}}};
+    auto baseFace = makeMappedSynthFace(baseOnly, 2, 1000);
+    auto markFace = makeMappedSynthFace(baseAndMark, 3, 1000);
+    gfx::FontCollection markCol(baseFace);
+    markCol.addFace(markFace);
+    auto markRun = gfx::TextLayout::shape("e\xcc\x81", markCol, 16, 1.0);
+    check(markRun.glyphs.size() == 2);
+    check(markRun.glyphs[0].face_id == 1);
+    check(markRun.glyphs[1].face_id == 1);
+
+    auto cjkFace = makeSynthFace({{0x4E00, 0x4E01}, 400, false, false, 900, -250, 50, 1000, {}});
+    Scene s(primary);
+    s.root.emplace<Label>("\xe4\xb8\x80\xe4\xb8\x81");
+    s.frame(200, 60);
+    check(s.c.glyphs.missingGlyphs >= 2);
+    s.c.glyphs.missingGlyphs = 0;
+    s.c.addFallbackFont(cjkFace);
+    s.frame(200, 60);
+    check(s.c.glyphs.missingGlyphs == 0);
+    size_t glyphMasks = 0;
+    for (const auto& prim : s.list.prims()) {
+        if (prim.kind == static_cast<uint8_t>(gfx::PrimKind::GlyphMask)) ++glyphMasks;
+    }
+    check(glyphMasks == 2);
+}
+
+void wrapRegressions(gfx::FontFace face) {
+    auto shRaw = gfx::TextLayout::shape("\xc2\xad", face, 20, 1.0);
+    check(shRaw.glyphs.size() == 1);
+    check(shRaw.glyphs[0].glyph_id == face.glyphId(0x00ad));
+    auto softKern = gfx::TextLayout::wrap("T\xc2\xad" "AA", face, 32, 29.0, 1.0);
+    check(softKern.lines.size() >= 2);
+    check(softKern.lines[0].endByte == 3);
+    check(softKern.lines[0].run.glyphs.size() == 2);
+    check(softKern.lines[0].run.glyphs[1].glyph_id == face.glyphId(U'-'));
+    check(softKern.lines[0].run.width() <= 29.0);
+
+    double aW = gfx::TextLayout::measure("A", face, 14, 1.0).width;
+    auto trailing = gfx::TextLayout::wrap("A     ", face, 14, aW, 1.0);
+    check(trailing.lines.size() == 1);
+    check(trailing.width <= aW + 1e-6);
+    check(trailing.lines[0].run.width() <= aW + 1e-6);
+
+    std::string huge(20000, 'a');
+    auto hugeWrap = gfx::TextLayout::wrap(huge, face, 14, 120.0, 1.0);
+    check(hugeWrap.lines.size() > 100);
+    check(hugeWrap.lines.front().beginByte == 0);
+    check(hugeWrap.lines.back().endByte == huge.size());
+    check(hugeWrap.width <= 120.5);
+    for (size_t i = 1; i < hugeWrap.lines.size(); ++i) {
+        check(hugeWrap.lines[i].beginByte == hugeWrap.lines[i - 1].endByte);
+    }
+}
+
+void labelWrapSanitizeAndTrailing(gfx::FontFace face) {
+    check(face.glyphId(0x2713) == 0);
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4, 4);
+    auto& plain = col.emplace<Label>("Done \xe2\x9c\x93");
+    auto& wrapped = col.emplace<Label>("Done \xe2\x9c\x93 wrapped check");
+    wrapped.wordWrap = true;
+    s.frame(140, 180);
+    check(!plain.textTruncated);
+    check(!wrapped.textTruncated);
+    check(s.c.glyphs.missingGlyphs == 0);
+    auto sanitizedWrap = s.c.wrapText("\xe2\x9c\x93", 14, 100.f);
+    check(sanitizedWrap.lines.size() == 1);
+    check(sanitizedWrap.lines[0].run.glyphs.size() == 1);
+    check(sanitizedWrap.lines[0].run.glyphs[0].glyph_id == face.glyphId(U'*'));
+
+    Scene s2(face);
+    auto& trail = s2.root.emplace<Label>("A     ");
+    trail.wordWrap = true;
+    float aW = std::ceil(float(gfx::TextLayout::measure("A", face, 14, 1.0).width));
+    s2.frame(aW, 60);
+    check(!trail.textTruncated);
+    check(s2.c.glyphs.missingGlyphs == 0);
+}
+
+void wrapSoftHyphenLinear(gfx::FontFace face) {
+    std::string softRun;
+    softRun.reserve(40001);
+    for (int i = 0; i < 20000; ++i) softRun.append("\xc2\xad");
+    softRun.push_back('A');
+    auto start = std::chrono::steady_clock::now();
+    auto wrapped = gfx::TextLayout::wrap(softRun, face, 14, 4.0, 1.0);
+    auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+            .count();
+    check(elapsedMs < 2000);
+    check(wrapped.lines.size() == 1);
+    check(wrapped.lines[0].beginByte == 0);
+    check(wrapped.lines[0].endByte == softRun.size());
+    check(wrapped.lines[0].run.glyphs.size() == 1);
+    check(wrapped.lines[0].run.glyphs[0].glyph_id == face.glyphId(U'A'));
+
+    softRun.push_back('B');
+    auto two = gfx::TextLayout::wrap(softRun, face, 14, 4.0, 1.0);
+    check(two.lines.size() == 2);
+    check(two.lines[0].run.glyphs.size() == 1 && two.lines[0].run.glyphs[0].glyph_id == face.glyphId(U'A'));
+    check(two.lines[1].run.glyphs.size() == 1 && two.lines[1].run.glyphs[0].glyph_id == face.glyphId(U'B'));
+}
+
+void labelWrapMaxWidthClamp(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 0, 0);
+    auto& label = col.emplace<Label>("AAAAAAAAAAAA");
+    label.wordWrap = true;
+    label.preferred.width = 200.f;
+    label.maxSize.width = 50.f;
+    s.frame(200, 200);
+    auto expected = s.c.wrapText("AAAAAAAAAAAA", label.fontSize, 50.f);
+    check(expected.lines.size() >= 2);
+    check(label.bounds.width == 50.f);
+    check(label.bounds.height >= float(expected.height));
+    check(!label.textTruncated);
+}
+
+void directGlyphFallbackInvalidatesCache(gfx::FontFace primary) {
+    check(primary.glyphId(0x4E00) == 0);
+    auto cjkFace = makeSynthFace({{0x4E00}, 400, false, false, 900, -250, 50, 1200, {}});
+    Scene s(primary);
+    s.root.emplace<Label>("\xe4\xb8\x80");
+    auto rev0 = s.c.glyphs.fonts.revision();
+    check(rev0 > 0);
+    float wBefore = s.c.width("\xe4\xb8\x80", 14);
+    (void)wBefore;
+    s.frame(200, 60);
+    check(s.c.glyphs.missingGlyphs >= 1);
+
+    s.c.glyphs.missingGlyphs = 0;
+    s.c.glyphs.addFallback(cjkFace);
+    check(s.c.glyphs.fonts.revision() > rev0);
+    float wAfter = s.c.width("\xe4\xb8\x80", 14);
+    check(std::abs(wAfter - 16.8f) < 0.25f);
+    s.frame(200, 60);
+    check(s.c.glyphs.missingGlyphs == 0);
+    size_t glyphMasks = 0;
+    for (const auto& prim : s.list.prims()) {
+        if (prim.kind == static_cast<uint8_t>(gfx::PrimKind::GlyphMask)) ++glyphMasks;
+    }
+    check(glyphMasks == 1);
+}
+
+void fontCollectionMutationsAndReplacement(gfx::FontFace primary) {
+    check(primary.glyphId(0x4E00) == 0);
+    auto cjkNarrow = makeSynthFace({{0x4E00}, 400, false, false, 900, -250, 50, 700, {}});
+    auto cjkWide = makeSynthFace({{0x4E00}, 400, false, false, 900, -250, 50, 1400, {}});
+
+    gfx::FontCollection c1(primary);
+    gfx::FontCollection c2(c1);
+    check(c2.revision() != c1.revision());
+    gfx::FontCollection c3(std::move(c2));
+    check(c3.revision() != c1.revision());
+    auto revBeforeMoveAssign = c1.revision();
+    c1 = std::move(c3);
+    check(c1.revision() != revBeforeMoveAssign);
+
+    Scene s(primary);
+    auto rev0 = s.c.glyphs.fonts.revision();
+    std::uint16_t narrowId = s.c.glyphs.fonts.addFallback(cjkNarrow);
+    check(narrowId == 1);
+    check(s.c.glyphs.fonts.faceCount() == 2);
+    check(s.c.glyphs.fonts.revision() > rev0);
+
+    auto& label = s.root.emplace<Label>("\xe4\xb8\x80\xe4\xb8\x80\xe4\xb8\x80");
+    check(std::abs(s.c.width("\xe4\xb8\x80", 14) - 9.8f) < 0.25f);
+    s.frame(24, 60);
+    check(label.textTruncated);
+    check(s.c.ellipsizeMisses >= 1);
+    check(s.c.glyphs.missingGlyphs == 0);
+    check(s.c.glyphs.rasterizations >= 1);
+
+    auto revBeforeClear = s.c.glyphs.fonts.revision();
+    s.c.glyphs.fonts.clearFallbacks();
+    check(s.c.glyphs.fonts.faceCount() == 1);
+    check(s.c.glyphs.fonts.revision() > revBeforeClear);
+    check(!s.c.glyphs.fonts.hasGlyph(0x4E00));
+    s.frame(200, 60);
+    check(s.c.glyphs.missingGlyphs >= 1);
+
+    s.c.glyphs.missingGlyphs = 0;
+    auto rastBeforeWide = s.c.glyphs.rasterizations;
+    std::uint16_t wideId = s.c.glyphs.fonts.addFallback(cjkWide);
+    check(wideId == 1);
+    check(s.c.glyphs.fonts.faceCount() == 2);
+    check(std::abs(s.c.width("\xe4\xb8\x80", 14) - 19.6f) < 0.25f);
+    s.frame(40, 60);
+    check(s.c.glyphs.missingGlyphs == 0);
+    check(s.c.glyphs.rasterizations > rastBeforeWide);
+    check(label.textTruncated);
+    s.frame(24, 60);
+    check(label.textTruncated);
+
+    gfx::FontCollection replacement(primary);
+    replacement.addFallback(cjkNarrow);
+    auto revBeforeAssign = s.c.glyphs.fonts.revision();
+    auto shapeBeforeAssign = s.c.shapeMisses;
+    auto ellBeforeAssign = s.c.ellipsizeMisses;
+    auto rastBeforeAssign = s.c.glyphs.rasterizations;
+    s.c.glyphs.fonts = replacement;
+    check(s.c.glyphs.fonts.revision() > revBeforeAssign);
+    check(std::abs(s.c.width("\xe4\xb8\x80", 14) - 9.8f) < 0.25f);
+    check(s.c.shapeMisses > shapeBeforeAssign);
+    s.frame(24, 60);
+    check(s.c.ellipsizeMisses > ellBeforeAssign);
+    check(s.c.glyphs.rasterizations > rastBeforeAssign);
+    check(s.c.glyphs.missingGlyphs == 0);
+    s.frame(35, 60);
+    check(!label.textTruncated);
+}
+
+void labelWrapAvailWidthClamp(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 0, 0);
+    auto& label = col.emplace<Label>("AAAAAAAAAAAA");
+    label.wordWrap = true;
+    label.preferred.width = 200.f;
+    label.maxSize.width = 150.f;
+    s.frame(50, 200);
+    auto expected = s.c.wrapText("AAAAAAAAAAAA", label.fontSize, 50.f);
+    check(expected.lines.size() >= 2);
+    check(label.bounds.width == 50.f);
+    check(label.bounds.height >= float(expected.height));
+    check(!label.textTruncated);
+
+    auto unbounded = label.measure(std::numeric_limits<float>::infinity(), 200.f);
+    auto expectedUnbounded = s.c.wrapText("AAAAAAAAAAAA", label.fontSize, 150.f);
+    check(unbounded.height >= float(expectedUnbounded.height));
+}
+
+void wrapMixedInvisiblePrefixEmergency(gfx::FontFace face) {
+    constexpr size_t repeats = 5000;
+    std::string text;
+    text.reserve(repeats * 6);
+    for (size_t i = 0; i < repeats; ++i) text.append("\xc2\xad\xe2\x80\x8c" "A");
+    auto start = std::chrono::steady_clock::now();
+    auto wrapped = gfx::TextLayout::wrap(text, face, 14, 4.0, 1.0);
+    auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
+            .count();
+    check(elapsedMs < 2000);
+    check(wrapped.lines.size() == repeats);
+    check(wrapped.lines.front().beginByte == 0);
+    check(wrapped.lines.back().endByte == text.size());
+    const uint16_t glyphA = face.glyphId(U'A');
+    size_t prevEnd = 0;
+    for (const auto& line : wrapped.lines) {
+        check(line.beginByte == prevEnd);
+        check(line.run.glyphs.size() == 1);
+        check(line.run.glyphs[0].glyph_id == glyphA);
+        prevEnd = line.endByte;
+    }
+
+    auto multiInvis = gfx::TextLayout::wrap("\xc2\xad\xe2\x80\x8c\xe2\x80\x8d" "A", face, 14, 4.0, 1.0);
+    check(multiInvis.lines.size() == 1);
+    check(multiInvis.lines[0].run.glyphs.size() == 1);
+    check(multiInvis.lines[0].run.glyphs[0].glyph_id == glyphA);
+
+    auto cjkFace = makeSynthFace({{0x4E00}, 400, false, false, 900, -250, 50, 1000, {}});
+    gfx::FontCollection col(face);
+    col.addFallback(cjkFace);
+    auto cjkInvis = gfx::TextLayout::wrap("\xc2\xad\xe2\x80\x8c\xe4\xb8\x80", col, 14, 4.0, 1.0);
+    check(cjkInvis.lines.size() == 1);
+    check(cjkInvis.lines[0].run.glyphs.size() == 1);
+}
+
+template <class T> bool sameSpanBytes(std::span<const T> a, std::span<const T> b) {
+    return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size_bytes()) == 0);
+}
+
+bool sameDrawListBytes(const gfx::DrawList& a, const gfx::DrawList& b) {
+    return sameSpanBytes(a.prims(), b.prims()) && sameSpanBytes(a.clips(), b.clips()) &&
+           sameSpanBytes(a.clipParents(), b.clipParents());
+}
+
+std::size_t countGlyphMasks(const gfx::DrawList& list) {
+    std::size_t count = 0;
+    for (const auto& prim : list.prims()) {
+        if (prim.kind == static_cast<std::uint8_t>(gfx::PrimKind::GlyphMask)) ++count;
+    }
+    return count;
+}
+
+gfx::DrawList forceRebuildList(UiContext& c, FlexBox& root, float w, float h, float scale = 1.f) {
+    auto& marker = root.emplace<Widget>();
+    marker.visible = false;
+    gfx::DrawList forced;
+    c.RenderFrame(root, forced, w, h, scale);
+    root.take(marker);
+    return forced;
+}
+
+template <class Mutate>
+void assertMutationMatchesRebuild(UiContext& c, FlexBox& root, float w, float h, float scale,
+                                  Mutate&& mutate, bool expectDiff = true) {
+    gfx::DrawList baseline;
+    c.RenderFrame(root, baseline, w, h, scale);
+    const auto hitsBefore = c.retainedHits;
+    mutate();
+    gfx::DrawList after;
+    c.RenderFrame(root, after, w, h, scale);
+    check(c.retainedHits == hitsBefore);
+    auto forced = forceRebuildList(c, root, w, h, scale);
+    check(sameDrawListBytes(after, forced));
+    if (expectDiff) check(!sameDrawListBytes(baseline, after));
+}
+
+template <class Mutate>
+void assertRetainedInvalidatedBy(UiContext& c, FlexBox& root, float w, float h, float scale,
+                                 Mutate&& mutate, bool expectDiff = true) {
+    gfx::DrawList baseline;
+    c.RenderFrame(root, baseline, w, h, scale);
+    gfx::DrawList warm;
+    c.RenderFrame(root, warm, w, h, scale);
+    const auto hitsAfterWarm = c.retainedHits;
+    check(hitsAfterWarm >= 1);
+    mutate();
+    gfx::DrawList after;
+    c.RenderFrame(root, after, w, h, scale);
+    check(c.retainedHits == hitsAfterWarm);
+    auto forced = forceRebuildList(c, root, w, h, scale);
+    check(sameDrawListBytes(after, forced));
+    if (expectDiff) check(!sameDrawListBytes(baseline, after));
+}
+
+struct RetainedFixture {
+    UiContext c;
+    FlexBox root{Direction::Column, 4.f, 4.f};
+    FlexBox* row{};
+    Label* label{};
+    Button* button{};
+
+    explicit RetainedFixture(gfx::FontFace face) : c(std::move(face)) {
+        root.semanticId = "ret/root";
+        row = &root.emplace<FlexBox>(Direction::Row, 6.f, 0.f);
+        row->semanticId = "ret/row";
+        row->preferred.height = 80.f;
+        label = &row->emplace<Label>("Item Alpha");
+        label->semanticId = "ret/lbl";
+        button = &row->emplace<Button>("Action");
+        button->semanticId = "ret/btn";
+    }
+};
+
+void transparentGlyphWarmsAtlasBeforePin() {
+    auto synth = makeSynthFace({{U'A', U'B'}, 400, false, false, 900, -250, 50, 1000, {}});
+    UiContext c(synth);
+    c.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 1);
+    c.theme.textSecondary = Color{255, 255, 255, 0};
+
+    FlexBox root(Direction::Column, 4.f, 4.f);
+    auto& small = root.emplace<Label>("A", 16.f, false);
+    small.preferred = {40.f, 32.f};
+    auto& large = root.emplace<Label>("B", 2400.f, true);
+    large.preferred = {2440.f, 64.f};
+
+    gfx::DrawList transparentList;
+    c.RenderFrame(root, transparentList, 2460.f, 160.f, 1.f);
+    check(c.glyphs.allocationFailures == 0);
+    check(c.glyphs.atlas.pageCount() == 1);
+    check(c.glyphs.atlas.pageSize(0) == gfx::SkylineAtlas::maxSize);
+    check(countGlyphMasks(transparentList) == 1);
+
+    auto saved = c.glyphs.atlas;
+    c.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8);
+    gfx::DrawList scratchList;
+    Painter scratchPainter(scratchList);
+    for (int i = 0; i < 127; ++i) {
+        const float px = 17.f + float(i) * 0.25f;
+        auto run = gfx::TextLayout::shape("A", c.glyphs.fonts, px, 1.0);
+        c.glyphs.draw(scratchPainter, run, 0.f, 40.f, px, themeTokens().text);
+    }
+    check(c.glyphs.allocationFailures == 0);
+
+    c.glyphs.atlas = saved;
+    check(c.glyphs.atlas.pinPageForRead(0, 1));
+    const auto rastBeforeOpaque = c.glyphs.rasterizations;
+    c.theme.textSecondary = themeTokens().textSecondary;
+
+    gfx::DrawList opaqueList;
+    c.RenderFrame(root, opaqueList, 2460.f, 160.f, 1.f);
+    check(c.glyphs.allocationFailures == 0);
+    check(c.glyphs.rasterizations == rastBeforeOpaque);
+    check(countGlyphMasks(opaqueList) == 2);
+}
+
+void glyphAtlasFlatTableAndFallback(gfx::FontFace face) {
+    auto fb1 = makeSynthFace({{0x4E00, 0x4E01, 0x4E02, 0x4E03}, 400, false, false, 900, -250, 50, 1000, {}});
+    auto fb2 = makeSynthFace({{0x4E10, 0x4E11, 0x4E12, 0x4E13}, 400, false, false, 900, -250, 50, 1000, {}});
+    GlyphAtlasCache cache(face);
+    cache.addFallback(fb1);
+    cache.addFallback(fb2);
+    std::string text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()"
+                       "\xe4\xb8\x80\xe4\xb8\x81\xe4\xb8\x82\xe4\xb8\x83"
+                       "\xe4\xb8\x90\xe4\xb8\x91\xe4\xb8\x92\xe4\xb8\x93";
+    auto run14 = gfx::TextLayout::shape(text, cache.fonts, 14.0, 1.0);
+    auto run18 = gfx::TextLayout::shape(text, cache.fonts, 18.0, 1.0);
+    gfx::DrawList first;
+    Painter p1(first);
+    cache.draw(p1, run14, 4.25f, 20.f, 14.f, themeTokens().text);
+    cache.draw(p1, run18, 4.50f, 44.f, 18.f, themeTokens().text);
+    check(cache.missingGlyphs == 0);
+    check(cache.rasterizations > 130);
+    auto beforeWarm = cache.rasterizations;
+    gfx::DrawList second;
+    Painter p2(second);
+    cache.draw(p2, run14, 4.25f, 20.f, 14.f, themeTokens().text);
+    cache.draw(p2, run18, 4.50f, 44.f, 18.f, themeTokens().text);
+    check(cache.rasterizations == beforeWarm);
+    check(sameDrawListBytes(first, second));
+    transparentGlyphWarmsAtlasBeforePin();
+}
+
+void retainedWarmReplayAndFlexScratch(gfx::FontFace face) {
+    RetainedFixture f(face);
+    auto& elided = f.root.emplace<Label>(
+        "A very long retained label that must ellipsize inside a narrow viewport box");
+    elided.semanticId = "ret/elided";
+    elided.allowElide = true;
+    auto& hidden = f.root.emplace<Label>("Hidden");
+    hidden.visible = false;
+    auto& hiddenBox = f.root.emplace<FlexBox>(Direction::Column, 0.f, 0.f);
+    auto& hiddenChild = hiddenBox.emplace<Label>("HiddenChild");
+    auto& clipped = f.root.emplace<Label>("Clipped");
+    clipped.maxSize.height = 0.f;
+    gfx::DrawList primed;
+    f.c.RenderFrame(f.root, primed, 180.f, 160.f, 1.f);
+    check(!hiddenChild.clippedBounds.empty());
+    hiddenBox.visible = false;
+    gfx::DrawList first;
+    f.c.RenderFrame(f.root, first, 180.f, 160.f, 1.f);
+    check(f.c.retainedHits == 0);
+    check(elided.textTruncated);
+    check(hiddenChild.visible && !hiddenChild.clippedBounds.empty());
+    check(clipped.clippedBounds.empty());
+    elided.textTruncated = false;
+    hidden.textTruncated = true;
+    hiddenChild.textTruncated = true;
+    clipped.textTruncated = true;
+    const auto rev = f.c.layoutRevision;
+    f.c.shapeMisses = 0;
+    f.c.ellipsizeMisses = 0;
+    f.c.glyphs.rasterizations = 0;
+    gfx::DrawList warm;
+    f.c.RenderFrame(f.root, warm, 180.f, 160.f, 1.f);
+    check(f.c.retainedHits == 1);
+    check(sameDrawListBytes(first, warm));
+    check(elided.textTruncated);
+    check(hidden.textTruncated);
+    check(hiddenChild.textTruncated);
+    check(clipped.textTruncated);
+    check(f.c.layoutRevision == rev);
+    check(f.c.shapeMisses == 0);
+    check(f.c.ellipsizeMisses == 0);
+    check(f.c.glyphs.rasterizations == 0);
+
+    FlexBox detached(Direction::Column, 4.f, 2.f);
+    auto& inner = detached.emplace<FlexBox>(Direction::Row, 6.f, 0.f);
+    inner.wrap = true;
+    auto& a = inner.emplace<Widget>();
+    auto& b = inner.emplace<Widget>();
+    a.preferred = {60.f, 20.f};
+    b.preferred = {60.f, 20.f};
+    b.flexGrow = 1.f;
+    auto measured = detached.measure(90.f, 100.f);
+    check(measured.width >= 64.f && measured.height >= 48.f);
+    detached.arrange({0.f, 0.f, 90.f, 100.f});
+    check(b.bounds.y > a.bounds.y);
+}
+
+void retainedLayoutFieldMutations(gfx::FontFace face) {
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] { f.label->visible = false; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->preferred = {180.f, 44.f}; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->minSize = {210.f, 52.f}; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->maxSize = {48.f, 22.f}; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] { f.button->flexGrow = 1.f; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 100.f, 180.f, 1.f,
+                                     [&] { f.button->flexShrink = 0.f; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] { f.row->gap = 28.f; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] { f.root.padding = 20.f; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.root.insets = {14.f, 10.f, 18.f, 6.f}; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.row->direction = Direction::Column; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.row->align = Align::Center; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.row->justify = Justify::End; });
+    }
+    {
+        RetainedFixture f(face);
+        f.label->flexShrink = 0.f;
+        f.button->flexShrink = 0.f;
+        assertMutationMatchesRebuild(f.c, f.root, 110.f, 180.f, 1.f, [&] { f.row->wrap = true; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->semanticId = "ret/btn/mutated"; });
+    }
+}
+
+void retainedPaintAndStateMutations(gfx::FontFace face) {
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.label->accessibleName = "Beta Updated"; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] { f.button->hovered = true; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->states.pressed = true; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->states.enabled = false; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->states.focused = true; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->states.selected = true; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->variant = ButtonVariant::Danger; });
+    }
+    {
+        RetainedFixture f(face);
+        f.button->preferred.width = 220.f;
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.button->centered = false; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] { f.label->fontSize = 22.f; });
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] { f.label->secondary = true; });
+    }
+    {
+        RetainedFixture f(face);
+        f.label->accessibleName = "One two three four five six seven eight";
+        f.label->preferred.width = 90.f;
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] { f.label->wordWrap = true; });
+    }
+}
+
+void retainedContextAtlasAndSubclassSoundness(gfx::FontFace face) {
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { f.c.theme = themeTokens(Theme::Midnight); });
+    }
+    {
+        RetainedFixture f(face);
+        gfx::DrawList baseline;
+        f.c.RenderFrame(f.root, baseline, 360.f, 180.f, 1.f);
+        gfx::DrawList scaled;
+        f.c.RenderFrame(f.root, scaled, 360.f, 180.f, 2.f);
+        auto forced = forceRebuildList(f.c, f.root, 360.f, 180.f, 2.f);
+        check(sameDrawListBytes(scaled, forced));
+        check(!sameDrawListBytes(baseline, scaled));
+    }
+    {
+        RetainedFixture f(face);
+        auto cjkFace = makeSynthFace({{0x4E00}, 400, false, false, 900, -250, 50, 1000, {}});
+        f.label->accessibleName = "\xe4\xb8\x80";
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] {
+            f.c.glyphs.missingGlyphs = 0;
+            f.c.glyphs.fonts.addFallback(cjkFace);
+        });
+        check(f.c.glyphs.missingGlyphs == 0);
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(
+            f.c, f.root, 360.f, 180.f, 1.f,
+            [&] {
+                f.c.glyphs.rasterizations = 0;
+                f.c.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8);
+            },
+            false);
+        check(f.c.glyphs.rasterizations > 0);
+    }
+    {
+        RetainedFixture f(face);
+        assertMutationMatchesRebuild(
+            f.c, f.root, 360.f, 180.f, 1.f,
+            [&] { f.c.sprites.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::RGBA8); }, false);
+    }
+    {
+        RetainedFixture f(face);
+        auto& tool = f.row->emplace<ToolButton>("+", "Add item");
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f, [&] {
+            tool.setMask("plus", gfx::MaskImage{4, 4, std::vector<std::uint8_t>(16, 255)});
+        });
+        assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
+                                     [&] { tool.states.checked = true; });
+    }
+    {
+        RetainedFixture f(face);
+        f.button->tooltip = "Action tip";
+        gfx::DrawList baseline;
+        f.c.RenderFrame(f.root, baseline, 360.f, 180.f, 1.f);
+        auto b = f.button->bounds;
+        f.c.dispatch(f.root, PointerMoveEvent{b.x + 4.f, b.y + 4.f});
+        gfx::DrawList withTip;
+        f.c.RenderFrame(f.root, withTip, 360.f, 180.f, 1.f);
+        auto forced = forceRebuildList(f.c, f.root, 360.f, 180.f, 1.f);
+        check(sameDrawListBytes(withTip, forced));
+        check(!sameDrawListBytes(baseline, withTip));
+    }
+}
+
+void retainedAtlasExhaustionAndMissingGlyphReplay(gfx::FontFace face) {
+    {
+        RetainedFixture f(face);
+        f.c.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 1);
+        auto seed = f.c.glyphs.atlas.allocate(4, 4);
+        check(seed.has_value());
+        check(f.c.glyphs.atlas.pinPage(0, 1));
+        gfx::DrawList exhausted;
+        f.c.RenderFrame(f.root, exhausted, 360.f, 180.f, 1.f);
+        check(f.c.glyphs.allocationFailures > 0);
+        check(countGlyphMasks(exhausted) == 0);
+        check(f.c.retainedHits == 0);
+        const auto failuresAfterExhausted = f.c.glyphs.allocationFailures;
+
+        f.c.glyphs.atlas.releaseFrameFence(1);
+        gfx::DrawList recovered;
+        f.c.RenderFrame(f.root, recovered, 360.f, 180.f, 1.f);
+        check(f.c.retainedHits == 0);
+        check(f.c.glyphs.allocationFailures == failuresAfterExhausted);
+        check(countGlyphMasks(recovered) > 0);
+        check(!sameDrawListBytes(exhausted, recovered));
+
+        gfx::DrawList warm;
+        f.c.RenderFrame(f.root, warm, 360.f, 180.f, 1.f);
+        check(f.c.retainedHits == 1);
+        check(sameDrawListBytes(recovered, warm));
+        auto forced = forceRebuildList(f.c, f.root, 360.f, 180.f, 1.f);
+        check(sameDrawListBytes(recovered, forced));
+    }
+    {
+        check(face.glyphId(0xE000) == 0);
+        RetainedFixture f(face);
+        f.label->accessibleName = "Missing \xee\x80\x80\xee\x80\x80";
+        f.c.glyphs.missingGlyphs = 0;
+        gfx::DrawList first;
+        f.c.RenderFrame(f.root, first, 360.f, 180.f, 1.f);
+        const auto delta = f.c.glyphs.missingGlyphs;
+        check(delta == 2);
+        check(f.c.retainedHits == 0);
+
+        gfx::DrawList warm;
+        f.c.RenderFrame(f.root, warm, 360.f, 180.f, 1.f);
+        check(f.c.retainedHits == 1);
+        check(f.c.glyphs.missingGlyphs == delta * 2);
+        check(sameDrawListBytes(first, warm));
+    }
+}
+
+void retainedFocusBlurAndSameAtlasInvalidation(gfx::FontFace face) {
+    struct FocusOutMutator : Widget {
+        Button* target{};
+        float nextWidth{};
+        int blurCount{};
+        void onFocus(bool gained) override {
+            if (!gained && target) {
+                ++blurCount;
+                target->preferred.width = nextWidth;
+            }
+        }
+    };
+    {
+        RetainedFixture f(face);
+        gfx::DrawList initial;
+        f.c.RenderFrame(f.root, initial, 420.f, 180.f, 1.f);
+        check(f.button->bounds.width < 200.f);
+        FocusOutMutator outside;
+        outside.states.focusable = true;
+        outside.target = f.button;
+        outside.nextWidth = 220.f;
+        f.c.focus(&outside);
+        check(f.c.focused() == &outside);
+
+        const auto hitsBeforeBlur = f.c.retainedHits;
+        gfx::DrawList blurFrame;
+        f.c.RenderFrame(f.root, blurFrame, 420.f, 180.f, 1.f);
+        check(outside.blurCount == 1);
+        check(f.c.focused() == nullptr);
+        check(f.c.retainedHits == hitsBeforeBlur);
+        check(f.button->preferred.width == 220.f);
+
+        gfx::DrawList nextFrame;
+        f.c.RenderFrame(f.root, nextFrame, 420.f, 180.f, 1.f);
+        check(f.c.retainedHits == hitsBeforeBlur);
+        check(f.button->bounds.width == 220.f);
+        check(!sameDrawListBytes(blurFrame, nextFrame));
+
+        gfx::DrawList warm;
+        f.c.RenderFrame(f.root, warm, 420.f, 180.f, 1.f);
+        check(f.c.retainedHits == hitsBeforeBlur + 1);
+        check(sameDrawListBytes(nextFrame, warm));
+        auto forced = forceRebuildList(f.c, f.root, 420.f, 180.f, 1.f);
+        check(sameDrawListBytes(nextFrame, forced));
+    }
+    {
+        RetainedFixture f(face);
+        const auto atlasId = f.c.glyphs.atlas.identity();
+        assertRetainedInvalidatedBy(
+            f.c, f.root, 360.f, 180.f, 1.f,
+            [&] {
+                const auto serialBefore = f.c.glyphs.atlas.pageMutationSerial(0);
+                const auto epochBefore = f.c.glyphs.atlas.pageEpoch(0);
+                auto region = f.c.glyphs.atlas.allocate(4, 4);
+                check(region.has_value());
+                std::vector<std::uint8_t> pixels(16, 255);
+                check(f.c.glyphs.atlas.write(*region, pixels));
+                check(f.c.glyphs.atlas.identity() == atlasId);
+                check(f.c.glyphs.atlas.pageMutationSerial(0) != serialBefore);
+                check(f.c.glyphs.atlas.pageEpoch(0) == epochBefore);
+            },
+            false);
+    }
+    {
+        RetainedFixture f(face);
+        f.c.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 1);
+        const auto atlasId = f.c.glyphs.atlas.identity();
+        assertRetainedInvalidatedBy(
+            f.c, f.root, 360.f, 180.f, 1.f,
+            [&] {
+                const auto epochBefore = f.c.glyphs.atlas.pageEpoch(0);
+                auto evict = f.c.glyphs.atlas.allocate(2044, 2044);
+                check(evict.has_value());
+                check(f.c.glyphs.atlas.identity() == atlasId);
+                check(f.c.glyphs.atlas.pageEpoch(0) != epochBefore);
+                f.c.glyphs.rasterizations = 0;
+            },
+            false);
+        check(f.c.glyphs.rasterizations > 0);
+    }
+    {
+        RetainedFixture f(face);
+        assertRetainedInvalidatedBy(
+            f.c, f.root, 360.f, 180.f, 1.f,
+            [&] {
+                const auto genBefore = f.c.glyphs.glyphMapGeneration();
+                f.c.glyphs.rasterizations = 0;
+                f.c.glyphs.invalidateGlyphMap();
+                check(f.c.glyphs.glyphMapGeneration() == genBefore + 1);
+            },
+            false);
+        check(f.c.glyphs.rasterizations > 0);
+    }
+    {
+        UiContext c(face);
+        c.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 1);
+        FlexBox root(Direction::Column, 0.f, 0.f);
+        auto& label = root.emplace<Label>("A", 16.f, false);
+
+        gfx::DrawList baseline;
+        c.RenderFrame(root, baseline, 120.f, 60.f, 1.f);
+        check(countGlyphMasks(baseline) == 1);
+        check(c.glyphs.atlas.pageCount() == 1);
+        const auto atlasId = c.glyphs.atlas.identity();
+        const auto epochBefore = c.glyphs.atlas.pageEpoch(0);
+        const auto serialBefore = c.glyphs.atlas.pageMutationSerial(0);
+
+        gfx::DrawList warm;
+        c.RenderFrame(root, warm, 120.f, 60.f, 1.f);
+        check(c.retainedHits == 1);
+        check(sameDrawListBytes(baseline, warm));
+
+        auto savedAtlas = std::move(c.glyphs.atlas);
+        c.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 1);
+        gfx::DrawList scratch;
+        Painter scratchPainter(scratch);
+        auto run = gfx::TextLayout::shape("A", c.glyphs.fonts, label.fontSize, 1.0);
+        c.glyphs.draw(scratchPainter, run, label.bounds.x, 20.f, label.fontSize, themeTokens().text);
+        check(countGlyphMasks(scratch) == 1);
+
+        c.glyphs.atlas = std::move(savedAtlas);
+        check(c.glyphs.atlas.identity() == atlasId);
+        check(c.glyphs.atlas.pageEpoch(0) == epochBefore);
+        check(c.glyphs.atlas.pageMutationSerial(0) == serialBefore);
+        check(c.glyphs.atlas.pinPage(0, 1));
+
+        const auto hitsBefore = c.retainedHits;
+        gfx::DrawList after;
+        c.RenderFrame(root, after, 120.f, 60.f, 1.f);
+        check(c.retainedHits == hitsBefore);
+        check(countGlyphMasks(after) == 0);
+        auto forced = forceRebuildList(c, root, 120.f, 60.f, 1.f);
+        check(sameDrawListBytes(after, forced));
+        check(!sameDrawListBytes(baseline, after));
+    }
+}
+
+void retainedAuxiliaryFieldMutations(gfx::FontFace face) {
+    {
+        RetainedFixture f(face);
+        assertRetainedInvalidatedBy(
+            f.c, f.root, 360.f, 180.f, 1.f, [&] { f.label->value = "42"; }, false);
+    }
+    {
+        RetainedFixture f(face);
+        assertRetainedInvalidatedBy(
+            f.c, f.root, 360.f, 180.f, 1.f, [&] { f.button->tooltip = "Action tip"; }, false);
+    }
+    {
+        RetainedFixture f(face);
+        assertRetainedInvalidatedBy(
+            f.c, f.root, 360.f, 180.f, 1.f, [&] { f.label->allowElide = true; }, false);
+    }
+    {
+        RetainedFixture f(face);
+        assertRetainedInvalidatedBy(
+            f.c, f.root, 360.f, 180.f, 1.f, [&] { f.button->states.checked = true; }, false);
+    }
+    {
+        RetainedFixture f(face);
+        assertRetainedInvalidatedBy(
+            f.c, f.root, 360.f, 180.f, 1.f, [&] { f.button->states.expanded = true; }, false);
+    }
+}
+
+void verifyRenderedMatchesForced(UiContext& c, FlexBox& root, const gfx::DrawList& actual,
+                                 unsigned width, unsigned height) {
+    gfx::SoftwareBackend actualSw;
+    check(actualSw.resize(width, height));
+    actualSw.render(actual, c.glyphs.atlas, c.sprites.atlas, UiContext::rgba(c.theme.window));
+
+    auto forcedList = forceRebuildList(c, root, float(width), float(height), 1.f);
+    gfx::SoftwareBackend forcedSw;
+    check(forcedSw.resize(width, height));
+    forcedSw.render(forcedList, c.glyphs.atlas, c.sprites.atlas, UiContext::rgba(c.theme.window));
+
+    check(sameDrawListBytes(actual, forcedList));
+    check(actualSw.frameDigest() == forcedSw.frameDigest());
+    check(sameSpanBytes(actualSw.pixels(), forcedSw.pixels()));
+}
+
+void retainedMidFrameTwoPageSameFrameEviction() {
+    auto synth = makeSynthFace({{U'A', U'B'}, 400, false, false, 900, -250, 50, 1000, {}});
+    UiContext c(synth);
+    c.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 2);
+    auto prealloc = c.glyphs.atlas.allocate(16, 16);
+    check(prealloc.has_value());
+    check(prealloc->page == 0);
+    check(c.glyphs.atlas.pageCount() == 1);
+    check(c.glyphs.atlas.pinPage(0, 1));
+    const auto page0EpochBefore = c.glyphs.atlas.pageEpoch(0);
+    const auto evictionsBefore = c.glyphs.pageEvictions;
+
+    FlexBox root(Direction::Column, 4.f, 4.f);
+    auto& first = root.emplace<Label>("A");
+    first.fontSize = 2400.f;
+    first.preferred = {2440.f, 64.f};
+    auto& second = root.emplace<Label>("B");
+    second.fontSize = 1800.f;
+    second.preferred = {1840.f, 64.f};
+
+    constexpr unsigned kW = 2460u;
+    constexpr unsigned kH = 160u;
+    gfx::DrawList evictedList;
+    c.RenderFrame(root, evictedList, float(kW), float(kH), 1.f);
+    check(c.glyphs.atlas.pageCount() == 2);
+    check(c.glyphs.atlas.pageEpoch(0) == page0EpochBefore);
+    check(c.glyphs.pageEvictions > evictionsBefore);
+    check(c.glyphs.allocationFailures == 0);
+    check(countGlyphMasks(evictedList) == 2);
+    check(c.retainedHits == 0);
+
+    c.glyphs.atlas.releaseFrameFence(1);
+    const auto evictionsAfterFrame1 = c.glyphs.pageEvictions;
+
+    gfx::DrawList rebuiltList;
+    c.RenderFrame(root, rebuiltList, float(kW), float(kH), 1.f);
+    check(c.retainedHits == 0);
+    check(c.glyphs.pageEvictions == evictionsAfterFrame1);
+    check(c.glyphs.atlas.pageEpoch(0) == page0EpochBefore);
+    check(countGlyphMasks(rebuiltList) == 2);
+    check(!sameDrawListBytes(evictedList, rebuiltList));
+
+    gfx::DrawList warmList;
+    c.RenderFrame(root, warmList, float(kW), float(kH), 1.f);
+    check(c.retainedHits == 1);
+    check(sameDrawListBytes(rebuiltList, warmList));
+
+    verifyRenderedMatchesForced(c, root, rebuiltList, kW, kH);
+}
+
+void retainedMidFrameAtlasEviction(gfx::FontFace) {
+    auto synth = makeSynthFace({{U'A', U'B'}, 400, false, false, 900, -250, 50, 1000, {}});
+    UiContext c(synth);
+    c.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 1);
+    auto prealloc = c.glyphs.atlas.allocate(2046, 2014);
+    check(prealloc.has_value());
+    const auto epochBefore = c.glyphs.atlas.pageEpoch(0);
+
+    FlexBox root(Direction::Column, 4.f, 4.f);
+    auto& small = root.emplace<Label>("A");
+    small.fontSize = 16.f;
+    auto& large = root.emplace<Label>("B");
+    large.fontSize = 80.f;
+
+    gfx::DrawList evictedList;
+    c.RenderFrame(root, evictedList, 320.f, 180.f, 1.f);
+    check(c.glyphs.atlas.pageEpoch(0) != epochBefore);
+    check(c.retainedHits == 0);
+    const auto epochAfterEvict = c.glyphs.atlas.pageEpoch(0);
+
+    gfx::DrawList rebuiltList;
+    c.RenderFrame(root, rebuiltList, 320.f, 180.f, 1.f);
+    check(c.retainedHits == 0);
+    check(c.glyphs.atlas.pageEpoch(0) == epochAfterEvict);
+    check(!sameDrawListBytes(evictedList, rebuiltList));
+
+    gfx::DrawList warmList;
+    c.RenderFrame(root, warmList, 320.f, 180.f, 1.f);
+    check(c.retainedHits == 1);
+    check(sameDrawListBytes(rebuiltList, warmList));
+
+    verifyRenderedMatchesForced(c, root, rebuiltList, 320u, 180u);
+    retainedMidFrameTwoPageSameFrameEviction();
+}
+
+void retainedBudgetBoundaries(gfx::FontFace face) {
+    constexpr std::size_t kStringBudget = 2u * 1024u * 1024u;
+    {
+        UiContext c(face);
+        FlexBox root(Direction::Column, 0.f, 0.f);
+        for (int i = 0; i < 8191; ++i) {
+            root.emplace<Label>("").visible = false;
+        }
+        gfx::DrawList first, second;
+        c.RenderFrame(root, first, 200.f, 100.f, 1.f);
+        c.RenderFrame(root, second, 200.f, 100.f, 1.f);
+        check(c.retainedHits == 1);
+        check(sameDrawListBytes(first, second));
+
+        root.emplace<Label>("").visible = false;
+        gfx::DrawList overFirst, overSecond;
+        c.RenderFrame(root, overFirst, 200.f, 100.f, 1.f);
+        c.RenderFrame(root, overSecond, 200.f, 100.f, 1.f);
+        check(c.retainedHits == 1);
+    }
+    {
+        UiContext c(face);
+        FlexBox root(Direction::Column, 0.f, 0.f);
+        auto& huge = root.emplace<Label>("");
+        huge.visible = false;
+        huge.tooltip.assign(kStringBudget, 'x');
+        gfx::DrawList exactFirst, exactSecond;
+        c.RenderFrame(root, exactFirst, 200.f, 100.f, 1.f);
+        c.RenderFrame(root, exactSecond, 200.f, 100.f, 1.f);
+        check(c.retainedHits == 1);
+        check(sameDrawListBytes(exactFirst, exactSecond));
+
+        huge.tooltip.push_back('y');
+        gfx::DrawList overFirst, overSecond;
+        c.RenderFrame(root, overFirst, 200.f, 100.f, 1.f);
+        c.RenderFrame(root, overSecond, 200.f, 100.f, 1.f);
+        check(c.retainedHits == 1);
+
+        huge.tooltip = "ok";
+        gfx::DrawList third, fourth;
+        c.RenderFrame(root, third, 200.f, 100.f, 1.f);
+        c.RenderFrame(root, fourth, 200.f, 100.f, 1.f);
+        check(c.retainedHits == 2);
+    }
+    {
+        UiContext c(face);
+        FlexBox root(Direction::Column, 0.f, 0.f);
+        auto& a = root.emplace<Label>("");
+        a.visible = false;
+        a.tooltip.assign(kStringBudget / 2u, 'a');
+        auto& b = root.emplace<Label>("");
+        b.visible = false;
+        b.value.assign(kStringBudget / 2u, 'b');
+
+        gfx::DrawList exactFirst, exactSecond;
+        c.RenderFrame(root, exactFirst, 200.f, 100.f, 1.f);
+        c.RenderFrame(root, exactSecond, 200.f, 100.f, 1.f);
+        check(c.retainedHits == 1);
+        check(sameDrawListBytes(exactFirst, exactSecond));
+
+        auto& extra = root.emplace<Label>("");
+        extra.visible = false;
+        extra.semanticId = "z";
+        gfx::DrawList overFirst, overSecond;
+        c.RenderFrame(root, overFirst, 200.f, 100.f, 1.f);
+        c.RenderFrame(root, overSecond, 200.f, 100.f, 1.f);
+        check(c.retainedHits == 1);
+
+        extra.semanticId.clear();
+        gfx::DrawList recoveredFirst, recoveredSecond;
+        c.RenderFrame(root, recoveredFirst, 200.f, 100.f, 1.f);
+        c.RenderFrame(root, recoveredSecond, 200.f, 100.f, 1.f);
+        check(c.retainedHits == 2);
+    }
+}
+
+void retainedNoPrematureFocusScopeAndBudget(gfx::FontFace face) {
+    struct ArrangedFocusRoot : Widget {
+        bool arranged{};
+        bool sawFocusScope{};
+        bool prematureFocusScope{};
+        void arrange(RectF b) override {
+            arranged = true;
+            Widget::arrange(b);
+        }
+        Widget* focusScope() override {
+            sawFocusScope = true;
+            if (!arranged) prematureFocusScope = true;
+            check(arranged);
+            return this;
+        }
+    };
+    {
+        RetainedFixture f(face);
+        gfx::DrawList first;
+        f.c.RenderFrame(f.root, first, 360.f, 180.f, 1.f);
+        f.c.focus(f.button);
+        check(f.c.focused() == f.button);
+        gfx::DrawList focusedFrame;
+        f.c.RenderFrame(f.root, focusedFrame, 360.f, 180.f, 1.f);
+        gfx::DrawList warm;
+        f.c.RenderFrame(f.root, warm, 360.f, 180.f, 1.f);
+        check(f.c.retainedHits == 1);
+
+        ArrangedFocusRoot customRoot;
+        gfx::DrawList customFrame;
+        f.c.RenderFrame(customRoot, customFrame, 360.f, 180.f, 1.f);
+        check(customRoot.arranged);
+        check(customRoot.sawFocusScope);
+        check(!customRoot.prematureFocusScope);
+        check(f.c.focused() == nullptr);
+        check(f.c.retainedHits == 1);
+    }
+    retainedBudgetBoundaries(std::move(face));
+}
+
+void retainedEllipsizeWidthBitsAndTextCacheGeneration(gfx::FontFace) {
+    auto synth = makeSynthFace({{U'A', 0x2026}, 400, false, false, 900, -250, 50, 1000, {}});
+    UiContext c(synth);
+    FlexBox root(Direction::Column, 0.f, 0.f);
+    auto& label = root.emplace<Label>("AAA", 16.f, false);
+    label.semanticId = "ret/ellipsize";
+
+    gfx::DrawList narrow;
+    c.RenderFrame(root, narrow, 15.9375f, 40.f, 1.f);
+    check(label.textTruncated);
+    check(countGlyphMasks(narrow) == 0);
+
+    gfx::DrawList exact;
+    c.RenderFrame(root, exact, 16.0f, 40.f, 1.f);
+    check(label.textTruncated);
+    check(countGlyphMasks(exact) == 1);
+    check(!sameDrawListBytes(narrow, exact));
+
+    gfx::DrawList warm;
+    c.RenderFrame(root, warm, 16.0f, 40.f, 1.f);
+    check(c.retainedHits == 1);
+    check(sameDrawListBytes(exact, warm));
+
+    const auto hitsBefore = c.retainedHits;
+    c.scale = 2.f;
+    check(c.width("A", 16.f) > 0.f);
+    c.scale = 1.f;
+
+    gfx::DrawList afterToggle;
+    c.RenderFrame(root, afterToggle, 16.0f, 40.f, 1.f);
+    check(c.retainedHits == hitsBefore);
+    check(countGlyphMasks(afterToggle) == 1);
+
+    gfx::DrawList warmAfterToggle;
+    c.RenderFrame(root, warmAfterToggle, 16.0f, 40.f, 1.f);
+    check(c.retainedHits == hitsBefore + 1);
+    check(sameDrawListBytes(afterToggle, warmAfterToggle));
+
+    auto forced = forceRebuildList(c, root, 16.0f, 40.f, 1.f);
+    check(sameDrawListBytes(afterToggle, forced));
+    check(sameDrawListBytes(exact, afterToggle));
+}
 } // namespace
 
 int main() {
@@ -715,7 +2830,23 @@ int main() {
         for (auto test : {flex, gridAndStack, focusAndLifetime, choices, edit, multiline, scroll, listModes,
                           drag, overlays, kit, render, tooltipRegressions, overlayAndSaveBar, buttonFeedback,
                           selectionContrast, segmentFeedback, clearableEdit, railFeedback, listFeedback,
-                          listMetrics, noMissingGlyphTofu})
+                          listMetrics, noMissingGlyphTofu, reversedDestruction, saveBarAccessors,
+                          steadyStateCaches, layoutConstraintsAndInsets, gridAndOverlayCaching,
+                          animatorStepInvariance, animatorSpringAndLifecycle, scrollHorizontalAndKeys,
+                          virtualListRangeAndOverlay, editRedoKerningAndIme, editWordsClicksAndPages,
+                          editCoalesceReadOnlyPassword, fontCollectionAndMetadata, hitTestBinarySearch,
+                          paragraphWrapAndHitTest, labelWordWrapRender, asciiHighGlyphAndCrossFaceKerning,
+                          clusterFallbackCacheAndGlyphPrims, wrapRegressions,
+                          labelWrapSanitizeAndTrailing, wrapSoftHyphenLinear, labelWrapMaxWidthClamp,
+                          directGlyphFallbackInvalidatesCache, fontCollectionMutationsAndReplacement,
+                          labelWrapAvailWidthClamp, wrapMixedInvisiblePrefixEmergency,
+                          glyphAtlasFlatTableAndFallback, retainedWarmReplayAndFlexScratch,
+                          retainedLayoutFieldMutations, retainedPaintAndStateMutations,
+                          retainedContextAtlasAndSubclassSoundness,
+                          retainedAtlasExhaustionAndMissingGlyphReplay,
+                          retainedFocusBlurAndSameAtlasInvalidation, retainedAuxiliaryFieldMutations,
+                          retainedMidFrameAtlasEviction, retainedNoPrematureFocusScopeAndBudget,
+                          retainedEllipsizeWidthBitsAndTextCacheGeneration})
             test(*face);
     } catch (const std::exception& e) {
         std::cerr << "test_ui failed at " << e.what() << '\n';

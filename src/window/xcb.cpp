@@ -1,20 +1,33 @@
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #define NUSKI_WINDOW_BASE_ONLY
 #include "headless.cpp"
+#include "platform_logic.h"
+#include "xkb_helper.h"
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <dlfcn.h>
+#include <memory>
+#include <optional>
+#include <poll.h>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace nuski::window {
-KeyEvent evdevKey(std::uint32_t, bool, std::uint8_t);
 namespace {
 using Byte = std::uint8_t;
 using Word = std::uint16_t;
 using Id = std::uint32_t;
 using Coord = std::int16_t;
 
-// Core XCB ABI. No xcb-util or Xlib dependency.
+// Core XCB ABI. No xcb-util, libxkbcommon-x11, or Xlib dependency.
 struct Connection;
 struct Setup;
 struct Screen {
@@ -26,6 +39,19 @@ struct Screen {
 struct Iterator { Screen* screen; int remaining, index; };
 struct Cookie { unsigned sequence; };
 struct AtomReply { Byte response, pad; Word sequence; Id length, atom; };
+struct GetPropertyReply {
+    Byte response, format;
+    Word sequence;
+    Id length, type, bytesAfter, valueLen;
+    Byte pad[12];
+};
+struct SelectionOwnerReply { Byte response, pad; Word sequence; Id length, owner; };
+struct TranslateCoordsReply {
+    Byte response, sameScreen;
+    Word sequence;
+    Id length, child;
+    Coord dstX, dstY;
+};
 struct Event {
     Byte type, detail;
     Word sequence;
@@ -40,12 +66,39 @@ struct Configure {
     Coord x, y;
     Word width, height;
 };
+struct PropertyNotify {
+    Byte type, pad;
+    Word sequence;
+    Id window, atom, time;
+    Byte state;
+};
+struct SelectionClear {
+    Byte type, pad;
+    Word sequence;
+    Id time, owner, selection;
+};
+struct SelectionRequest {
+    Byte type, pad;
+    Word sequence;
+    Id time, owner, requestor, selection, target, property;
+};
+struct SelectionNotify {
+    Byte type, pad;
+    Word sequence;
+    Id time, requestor, selection, target, property;
+    Byte pad2[8]{};
+};
 struct ClientMessage {
     Byte type, format;
     Word sequence;
     Id window, atom, data[5];
 };
-static_assert(sizeof(Screen) == 40 && offsetof(Event, state) == 28 && sizeof(ClientMessage) == 32);
+
+static_assert(sizeof(Screen) == 40 && offsetof(Event, state) == 28);
+static_assert(sizeof(ClientMessage) == 32 && sizeof(SelectionNotify) == 32);
+static_assert(sizeof(GetPropertyReply) == 32 && offsetof(PropertyNotify, state) == 16);
+static_assert(offsetof(SelectionClear, selection) == 12 && offsetof(SelectionRequest, property) == 24);
+static_assert(offsetof(SelectionOwnerReply, owner) == 8 && offsetof(TranslateCoordsReply, dstY) == 14);
 
 struct Api {
     void* lib{};
@@ -59,53 +112,256 @@ struct Api {
     Id (*generate)(Connection*){};
     Cookie (*create)(Connection*, Byte, Id, Id, Coord, Coord, Word, Word, Word, Word, Id, Id, const void*){};
     Cookie (*gc)(Connection*, Id, Id, Id, const void*){};
+    Cookie (*destroy)(Connection*, Id){};
+    Cookie (*freeGc)(Connection*, Id){};
     Cookie (*map)(Connection*, Id){};
     Cookie (*unmap)(Connection*, Id){};
     Cookie (*property)(Connection*, Byte, Id, Id, Id, Byte, Id, const void*){};
+    Cookie (*getProperty)(Connection*, Byte, Id, Id, Id, Id, Id){};
+    GetPropertyReply* (*getPropertyReply)(Connection*, Cookie, void**){};
+    void* (*getPropertyValue)(const GetPropertyReply*){};
+    int (*getPropertyLength)(const GetPropertyReply*){};
+    Cookie (*deleteProperty)(Connection*, Id, Id){};
+    Cookie (*changeAttributes)(Connection*, Id, Id, const void*){};
+    Cookie (*sendEvent)(Connection*, Byte, Id, Id, const char*){};
+    Cookie (*setSelectionOwner)(Connection*, Id, Id, Id){};
+    Cookie (*getSelectionOwner)(Connection*, Id){};
+    SelectionOwnerReply* (*getSelectionOwnerReply)(Connection*, Cookie, void**){};
+    Cookie (*convertSelection)(Connection*, Id, Id, Id, Id, Id){};
+    Cookie (*openFont)(Connection*, Id, Word, const char*){};
+    Cookie (*closeFont)(Connection*, Id){};
+    Cookie (*createGlyphCursor)(Connection*, Id, Id, Id, Word, Word, Word, Word, Word, Word, Word, Word){};
+    Cookie (*freeCursor)(Connection*, Id){};
+    Cookie (*translateCoords)(Connection*, Id, Id, Coord, Coord){};
+    TranslateCoordsReply* (*translateCoordsReply)(Connection*, Cookie, void**){};
     Cookie (*intern)(Connection*, Byte, Word, const char*){};
     AtomReply* (*reply)(Connection*, Cookie, void**){};
     Cookie (*put)(Connection*, Byte, Id, Id, Word, Word, Coord, Coord, Byte, Byte, Id, const Byte*){};
     void* (*poll)(Connection*){};
     void* (*check)(Connection*, Cookie){};
     int (*flush)(Connection*){};
+    Id (*maxRequestLength)(Connection*){};
 
     ~Api() { if (lib) dlclose(lib); }
     bool init() {
         lib = dlopen("libxcb.so.1", RTLD_NOW | RTLD_LOCAL);
-        if (!lib) return false;
-        struct Entry { const char* name; void* address; };
-        const Entry symbols[] = {
-            {"xcb_connect",&connect}, {"xcb_disconnect",&disconnect},
-            {"xcb_connection_has_error",&error}, {"xcb_get_file_descriptor",&fd},
-            {"xcb_get_setup",&setup}, {"xcb_setup_roots_iterator",&roots},
-            {"xcb_screen_next",&next}, {"xcb_generate_id",&generate},
-            {"xcb_create_window_checked",&create}, {"xcb_create_gc_checked",&gc},
-            {"xcb_map_window",&map}, {"xcb_unmap_window",&unmap},
-            {"xcb_change_property",&property}, {"xcb_intern_atom",&intern},
-            {"xcb_intern_atom_reply",&reply}, {"xcb_put_image",&put},
-            {"xcb_poll_for_event",&poll}, {"xcb_request_check",&check}, {"xcb_flush",&flush}};
-        for (auto [name, slot] : symbols) {
-            auto symbol = dlsym(lib, name);
-            if (!symbol) return false;
-            std::memcpy(slot, &symbol, sizeof symbol);
+        if (!detail::loadDlSymbols(lib, {
+                {"xcb_connect", &connect}, {"xcb_disconnect", &disconnect},
+                {"xcb_connection_has_error", &error}, {"xcb_get_file_descriptor", &fd},
+                {"xcb_get_setup", &setup}, {"xcb_setup_roots_iterator", &roots},
+                {"xcb_screen_next", &next}, {"xcb_generate_id", &generate},
+                {"xcb_create_window_checked", &create}, {"xcb_create_gc_checked", &gc},
+                {"xcb_destroy_window", &destroy}, {"xcb_free_gc", &freeGc},
+                {"xcb_map_window", &map}, {"xcb_unmap_window", &unmap},
+                {"xcb_change_property", &property}, {"xcb_get_property", &getProperty},
+                {"xcb_get_property_reply", &getPropertyReply},
+                {"xcb_get_property_value", &getPropertyValue},
+                {"xcb_get_property_value_length", &getPropertyLength},
+                {"xcb_delete_property", &deleteProperty},
+                {"xcb_change_window_attributes", &changeAttributes},
+                {"xcb_send_event", &sendEvent},
+                {"xcb_set_selection_owner", &setSelectionOwner},
+                {"xcb_get_selection_owner", &getSelectionOwner},
+                {"xcb_get_selection_owner_reply", &getSelectionOwnerReply},
+                {"xcb_convert_selection", &convertSelection},
+                {"xcb_open_font", &openFont}, {"xcb_close_font", &closeFont},
+                {"xcb_create_glyph_cursor", &createGlyphCursor}, {"xcb_free_cursor", &freeCursor},
+                {"xcb_translate_coordinates", &translateCoords},
+                {"xcb_translate_coordinates_reply", &translateCoordsReply},
+                {"xcb_intern_atom", &intern}, {"xcb_intern_atom_reply", &reply},
+                {"xcb_put_image", &put}, {"xcb_poll_for_event", &poll},
+                {"xcb_request_check", &check}, {"xcb_flush", &flush},
+            })) {
+            return false;
+        }
+        if (void* sym = dlsym(lib, "xcb_get_maximum_request_length")) {
+            std::memcpy(&maxRequestLength, &sym, sizeof maxRequestLength);
         }
         return true;
     }
 };
 
-class XcbWindow final : public detail::HeadlessWindow {
+struct Atoms {
+    Id protocols{}, deletion{}, titleAtom{}, utf8{};
+    Id xkbRulesNames{}, resourceManager{};
+    Id clipboard{}, targets{}, incr{}, timestampProp{};
+    Id wmState{}, wmChangeState{}, netWmState{};
+    Id netWmMaxVert{}, netWmMaxHorz{}, netWmFullscreen{}, netWmHidden{};
+    Id xdndAware{}, xdndEnter{}, xdndPosition{}, xdndStatus{};
+    Id xdndLeave{}, xdndDrop{}, xdndFinished{}, xdndTypeList{};
+    Id xdndSelection{}, xdndActionCopy{}, uriList{};
+    std::array<Id, 8> xdndProps{};
+};
+
+class XcbWindow;
+
+struct XcbDisplay : WeakAnchor {
+    EventLoop& loop;
     Api api;
     Connection* conn{};
+    Screen* selected{};
+    std::string serverKey_;
     EventLoop::FdWatchId watch{};
-    Id id{}, gc{}, protocols{}, deletion{}, titleAtom{}, utf8{};
-    Byte depth{};
+    std::unordered_map<Id, XcbWindow*> windows;
+    bool scheduled{};
+    std::deque<void*> deferred;
+#if defined(__linux__)
+    detail::LinuxThemeWatcher themeWatcher_;
+    void themeChanged(const SystemThemeInfo& info);
+#endif
 
-    Id atom(const char* name) {
-        auto reply = api.reply(conn, api.intern(conn, 0, Word(std::strlen(name)), name), nullptr);
-        if (!reply) return 0;
-        auto value = reply->atom;
-        std::free(reply);
+    explicit XcbDisplay(EventLoop& owner) : loop(owner) {}
+    ~XcbDisplay() {
+        detachLifetime();
+#if defined(__linux__)
+        themeWatcher_.stop();
+#endif
+        if (watch) loop.removeFdWatch(watch);
+        for (auto* event : deferred) std::free(event);
+        if (conn) api.disconnect(conn);
+    }
+    static std::string currentDisplayName() {
+        const char* env = std::getenv("DISPLAY");
+        return env ? std::string(env) : std::string{};
+    }
+    Screen* selectScreen(int screenIndex, Id& serverRoot) const {
+        auto roots = api.roots(api.setup(conn));
+        if (!roots.remaining || !roots.screen) return nullptr;
+        serverRoot = roots.screen->root;
+        while (roots.remaining && screenIndex-- > 0) api.next(&roots);
+        return roots.remaining ? roots.screen : nullptr;
+    }
+    bool init() {
+        int screen = 0;
+        if (!api.init()) return false;
+        const std::string displayName = currentDisplayName();
+        conn = api.connect(displayName.empty() ? nullptr : displayName.c_str(), &screen);
+        if (!conn || api.error(conn)) return false;
+        Id serverRoot = 0u;
+        selected = selectScreen(screen, serverRoot);
+        if (!selected) return false;
+        serverKey_ = detail::makeX11ServerKey(displayName, serverRoot);
+        watch = loop.addFdWatch(api.fd(conn), true, [this] { drain(); });
+#if defined(__linux__)
+        themeWatcher_.start(loop, [this](const SystemThemeInfo& info) { themeChanged(info); });
+#endif
+        return watch != 0;
+    }
+
+    void scheduleDrain() {
+        if (scheduled) return;
+        scheduled = loop.post(WeakRef<XcbDisplay>(*this), [](XcbDisplay& display) {
+            display.scheduled = false;
+            display.drain();
+        });
+    }
+    void* nextEvent() {
+        if (deferred.empty()) return api.poll(conn);
+        auto* data = deferred.front();
+        deferred.pop_front();
+        return data;
+    }
+    // Core X11 events place the destination at byte 4, 8 or 12.
+    static Id destination(void* data, int type) {
+        if (type >= 2 && type <= 8) return static_cast<Event*>(data)->window;
+        if (type == 22) return static_cast<Configure*>(data)->window;
+        if (type == 29) return static_cast<SelectionClear*>(data)->owner;
+        if (type == 30) return static_cast<SelectionRequest*>(data)->owner;
+        if (type == 31) return static_cast<SelectionNotify*>(data)->requestor;
+        Id target;
+        std::memcpy(&target, static_cast<Byte*>(data) + 4, sizeof target);
+        return target;
+    }
+    void route(void* data);
+    void drain();
+};
+
+class XcbWindow final : public detail::HeadlessWindow {
+    friend struct XcbDisplay;
+    std::shared_ptr<XcbDisplay> session;
+    Api& api;
+    Connection* conn;
+    Id owner{};
+    Coord originX{}, originY{};
+    MultiClickTracker clicks_;
+    detail::XkbHelper xkb_;
+    detail::XdndStateMachine xdnd_;
+    detail::IncrBuffer xdndIncr_;
+    mutable detail::OutgoingIncrManager outgoingIncr_;
+    mutable detail::ClipPropertyPool clipPool_;
+    std::shared_ptr<detail::LocalClipboardRegistry> clipboardRegistry_{
+        detail::LocalClipboardRegistry::shared()};
+    Atoms atoms_{};
+    Id id{}, gc{}, root_{}, cursorFont_{};
+    std::string serverKey_;
+    std::array<Id, 7> cursors_{};
+    Byte depth{};
+    bool ownsClipboard_{false}, clipboardOwnerTimeUnknown_{false};
+    bool icccmIconic_{false}, ewmhHidden_{false};
+    Id clipboardOwnerTime_{0u};
+    float baseScale_{1.0f};
+    float dropX_{}, dropY_{};
+    mutable EventLoop::TimerId incrPruneTimer_{0};
+    mutable Id lastServerTime_{0};
+
+    struct DrainGuard {
+        const XcbWindow* window;
+        ~DrainGuard() {
+            if (window) window->session->scheduleDrain();
+        }
+    };
+
+    Id atom(const char* name) const {
+        auto* r = api.reply(conn, api.intern(conn, 0, Word(std::strlen(name)), name), nullptr);
+        if (!r) return 0;
+        const auto value = r->atom;
+        std::free(r);
         return value;
+    }
+    void initAtoms() {
+        struct Entry { const char* name; Id Atoms::*slot; };
+        static constexpr Entry table[] = {
+            {"WM_PROTOCOLS", &Atoms::protocols},
+            {"WM_DELETE_WINDOW", &Atoms::deletion},
+            {"_NET_WM_NAME", &Atoms::titleAtom},
+            {"UTF8_STRING", &Atoms::utf8},
+            {"_XKB_RULES_NAMES", &Atoms::xkbRulesNames},
+            {"RESOURCE_MANAGER", &Atoms::resourceManager},
+            {"CLIPBOARD", &Atoms::clipboard},
+            {"TARGETS", &Atoms::targets},
+            {"INCR", &Atoms::incr},
+            {"NUSKI_TIMESTAMP", &Atoms::timestampProp},
+            {"WM_STATE", &Atoms::wmState},
+            {"WM_CHANGE_STATE", &Atoms::wmChangeState},
+            {"_NET_WM_STATE", &Atoms::netWmState},
+            {"_NET_WM_STATE_MAXIMIZED_VERT", &Atoms::netWmMaxVert},
+            {"_NET_WM_STATE_MAXIMIZED_HORZ", &Atoms::netWmMaxHorz},
+            {"_NET_WM_STATE_FULLSCREEN", &Atoms::netWmFullscreen},
+            {"_NET_WM_STATE_HIDDEN", &Atoms::netWmHidden},
+            {"XdndAware", &Atoms::xdndAware},
+            {"XdndEnter", &Atoms::xdndEnter},
+            {"XdndPosition", &Atoms::xdndPosition},
+            {"XdndStatus", &Atoms::xdndStatus},
+            {"XdndLeave", &Atoms::xdndLeave},
+            {"XdndDrop", &Atoms::xdndDrop},
+            {"XdndFinished", &Atoms::xdndFinished},
+            {"XdndTypeList", &Atoms::xdndTypeList},
+            {"XdndSelection", &Atoms::xdndSelection},
+            {"XdndActionCopy", &Atoms::xdndActionCopy},
+            {"text/uri-list", &Atoms::uriList},
+        };
+        for (const auto& entry : table) atoms_.*entry.slot = atom(entry.name);
+        for (std::size_t i = 0; i < 8u; ++i) {
+            const std::string name = "NUSKI_CLIP_" + std::to_string(i);
+            clipPool_.addSlot(atom(name.c_str()));
+        }
+        static constexpr const char* kXdndPropNames[8] = {
+            "NUSKI_XDND_0", "NUSKI_XDND_1", "NUSKI_XDND_2", "NUSKI_XDND_3",
+            "NUSKI_XDND_4", "NUSKI_XDND_5", "NUSKI_XDND_6", "NUSKI_XDND_7",
+        };
+        for (std::size_t i = 0; i < atoms_.xdndProps.size(); ++i) {
+            atoms_.xdndProps[i] = atom(kXdndPropNames[i]);
+        }
     }
     bool checked(Cookie cookie) {
         void* error = api.check(conn, cookie);
@@ -113,29 +369,178 @@ class XcbWindow final : public detail::HeadlessWindow {
         std::free(error);
         return false;
     }
-    bool create(Screen& screen) {
-        id = api.generate(conn);
-        gc = api.generate(conn);
+    static std::int64_t nowMs() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    std::size_t outgoingChunkSize() const noexcept {
+        std::size_t maxReqBytes = 65536u;
+        if (conn && api.maxRequestLength) {
+            const Id words = api.maxRequestLength(conn);
+            if (words > 0) maxReqBytes = std::size_t(words) * 4u;
+        }
+        return std::min<std::size_t>(std::max<std::size_t>(maxReqBytes / 4u, 4096u), 65536u);
+    }
+    void deleteProperty(Id win, Id prop) const {
+        if (!conn || !win || !prop) return;
+        api.deleteProperty(conn, win, prop);
+        api.flush(conn);
+    }
+    static bool isPropertyOversized(const GetPropertyReply& r, int len) noexcept {
+        return r.bytesAfter > 0 || len < 0 || std::size_t(len) > detail::kMaxTransferBytes;
+    }
+    std::optional<std::string> extractPropertyBytes(const GetPropertyReply& r,
+                                                    Id win, Id prop, bool del) const {
+        const int len = api.getPropertyLength(&r);
+        if (isPropertyOversized(r, len)) {
+            if (del && r.bytesAfter > 0) deleteProperty(win, prop);
+            return std::nullopt;
+        }
+        if (len == 0) return std::string{};
+        return std::string(static_cast<const char*>(api.getPropertyValue(&r)), std::size_t(len));
+    }
+    std::optional<std::string> readProperty(Id win, Id prop, Id reqType, bool del,
+                                            Id& actualType) const {
+        actualType = 0;
+        if (!conn || !win || !prop) return std::nullopt;
+        constexpr Id maxWords = static_cast<Id>((detail::kMaxTransferBytes / 4u) + 1u);
+        auto* r = api.getPropertyReply(
+            conn, api.getProperty(conn, del ? 1 : 0, win, prop, reqType, 0, maxWords), nullptr);
+        if (!r) return std::nullopt;
+        actualType = r->type;
+        auto out = extractPropertyBytes(*r, win, prop, del);
+        std::free(r);
+        return out;
+    }
+    std::vector<Id> readPropertyAtoms(Id win, Id prop, Id reqType) const {
+        Id actualType{};
+        const auto bytes = readProperty(win, prop, reqType, false, actualType);
+        if (!bytes) return {};
+        std::vector<Id> values(bytes->size() / sizeof(Id));
+        if (!values.empty()) std::memcpy(values.data(), bytes->data(), values.size() * sizeof(Id));
+        return values;
+    }
+    void sendClientMessage(Id dest, Id targetWin, Id atomId, Id eventMask,
+                           const std::array<Id, 5>& data) {
+        if (!conn || !dest || !atomId) return;
+        ClientMessage msg{};
+        msg.type = 33;
+        msg.format = 32;
+        msg.window = targetWin;
+        msg.atom = atomId;
+        for (std::size_t i = 0; i < 5; ++i) msg.data[i] = data[i];
+        api.sendEvent(conn, 0, dest, eventMask, reinterpret_cast<const char*>(&msg));
+        api.flush(conn);
+    }
+    void loadXkbKeymap() {
+        Id type{};
+        const auto raw = readProperty(root_, atoms_.xkbRulesNames, 31u, false, type);
+        if (!raw) return;
+        const auto names = detail::parseXkbRulesNames(*raw);
+        xkb_.keymapFromNames(names[0].c_str(), names[1].c_str(), names[2].c_str(),
+                             names[3].c_str(), names[4].c_str());
+    }
+    std::optional<float> queryRootDpiScale() const {
+        if (!conn || !root_) return std::nullopt;
+        const Id resAtom = atoms_.resourceManager ? atoms_.resourceManager : atom("RESOURCE_MANAGER");
+        if (!resAtom) return std::nullopt;
+        Id type{};
+        const auto raw = readProperty(root_, resAtom, 31u, false, type);
+        if (!raw || type == 0u) return std::nullopt;
+        return detail::parseXftDpi(*raw);
+    }
+    void refreshDpiScale() {
+        const float target = queryRootDpiScale().value_or(baseScale_);
+        if (std::abs(target - scale()) <= 1e-4f) return;
+        injectEvent(ResizeEvent{detail::pixels(physicalWidth(), 1.f / target),
+                                detail::pixels(physicalHeight(), 1.f / target),
+                                physicalWidth(), physicalHeight(), target});
+        requestFrame();
+    }
+    void initCursorFont() {
+        cursorFont_ = api.generate(conn);
+        api.openFont(conn, cursorFont_, 6, "cursor");
+    }
+    void freeCursors() {
+        if (!conn) return;
+        for (Id& cid : cursors_) {
+            if (cid) api.freeCursor(conn, std::exchange(cid, 0));
+        }
+        if (cursorFont_) api.closeFont(conn, std::exchange(cursorFont_, 0));
+    }
+    static bool validDimension(unsigned w, unsigned h) noexcept {
+        return w > 0 && h > 0 && w <= 32767 && h <= 32767;
+    }
+    bool positionPopup(const PopupConfig& config) {
+        auto* reply = api.translateCoordsReply(conn, api.translateCoords(conn, owner, root_, 0, 0), nullptr);
+        if (!reply) return false;
+        const int x = reply->dstX, y = reply->dstY;
+        std::free(reply);
+        const auto& screen = *session->selected;
+        popupRect_ = detail::placePopup(config, {-x / scale(), -y / scale(),
+                                                screen.width / scale(), screen.height / scale()});
+        originX = Coord(std::clamp(std::round(x + popupRect_->x * scale()), -32768.f, 32767.f));
+        originY = Coord(std::clamp(std::round(y + popupRect_->y * scale()), -32768.f, 32767.f));
+        return true;
+    }
+    bool create(Screen& screen, const PopupConfig* popup) {
+        root_ = screen.root;
         depth = screen.depth;
         if (depth != 24 && depth != 32) return false;
-        constexpr Id events = 0xf | (1 << 5) | (1 << 6) | (1 << 15) | (1 << 17) | (1 << 21);
-        if (!checked(api.create(conn, depth, id, screen.root, 0, 0, physicalWidth(), physicalHeight(),
-                                0, 1, screen.visual, 1 << 11, &events))) return false;
-        return checked(api.gc(conn, gc, id, 0, nullptr));
+        baseScale_ = detail::validScale(config_.scale);
+        const float initialScale = queryRootDpiScale().value_or(baseScale_);
+        const unsigned physW = detail::pixels(config_.width, initialScale);
+        const unsigned physH = detail::pixels(config_.height, initialScale);
+        if (!validDimension(physW, physH)) return false;
+        resize({config_.width, config_.height, physW, physH, initialScale});
+        constexpr Id events = 0xf | (1 << 5) | (1 << 6) | (1 << 15) | (1 << 17) | (1 << 21) | (1 << 22);
+        if (popup && !positionPopup(*popup)) return false;
+        constexpr Id overrideRedirect = 1u << 9; // XCB_CW_OVERRIDE_REDIRECT
+        constexpr Id eventMask = 1u << 11;
+        const Id values[]{1, events};
+        const Id mask = popup ? overrideRedirect | eventMask : eventMask;
+        const Id xid = api.generate(conn);
+        if (!checked(api.create(conn, depth, xid, screen.root, originX, originY, Word(physW), Word(physH),
+                                0, 1, screen.visual, mask, popup ? values : &events))) return false;
+        id = xid;
+        constexpr Id rootEvents = 1u << 22;
+        api.changeAttributes(conn, root_, eventMask, &rootEvents);
+        const Id context = api.generate(conn);
+        if (!checked(api.gc(conn, context, id, 0, nullptr))) return false;
+        gc = context;
+        return true;
     }
     static Byte modifiers(Word state) {
         return Byte((state & 1) | ((state & 12) >> 1) | ((state & 64) >> 3));
     }
+    void pointerScroll(float x, float y, Byte detail, Byte mods) {
+        if (detail > 7) return;
+        const float delta = detail % 2 ? 48.f : -48.f;
+        injectEvent(ScrollEvent{x, y, detail >= 6 ? delta : 0, detail < 6 ? delta : 0, mods});
+    }
     void pointer(const Event& e, int type) {
-        float x = e.x / scale(), y = e.y / scale();
-        auto mods = modifiers(e.state);
-        if (type == 6) return injectEvent(PointerMoveEvent{x,y,mods});
+        const float x = e.x / scale(), y = e.y / scale();
+        const auto mods = modifiers(e.state);
+        if (type == 6) return injectEvent(PointerMoveEvent{x, y, mods});
         constexpr MouseButton buttons[]{MouseButton::None, MouseButton::Left,
                                         MouseButton::Middle, MouseButton::Right};
-        if (e.detail < 4) return injectEvent(PointerButtonEvent{x,y,buttons[e.detail],type == 4,mods});
-        if (type != 4 || e.detail > 7) return;
-        float delta = e.detail % 2 ? 48.f : -48.f;
-        injectEvent(ScrollEvent{x,y,e.detail >= 6 ? delta : 0,e.detail < 6 ? delta : 0,mods});
+        if (e.detail < 4) {
+            const bool down = type == 4;
+            const std::uint8_t count =
+                down ? clicks_.recordPress(buttons[e.detail], x, y, loop_->now().count()) : std::uint8_t{1};
+            return injectEvent(PointerButtonEvent{x, y, buttons[e.detail], down, mods, count});
+        }
+        if (type == 4) pointerScroll(x, y, e.detail, mods);
+    }
+    void handleKey(const Event& e, bool down) {
+        const Id locked = e.state & 0x12u;
+        const Id depressed = (e.state & 0xffu) & ~locked;
+        const Id group = (e.state >> 13) & 0x3u;
+        xkb_.updateStateMask(depressed, 0, locked, 0, 0, group);
+        if (!xkb_.hasState()) xkb_.mods = modifiers(e.state);
+        const Id code = e.detail >= 8 ? Id(e.detail - 8) : 0u;
+        injectEvent(xkb_.key(code, down));
     }
     void configure(const Configure& e) {
         if (e.width == physicalWidth() && e.height == physicalHeight()) return;
@@ -143,97 +548,872 @@ class XcbWindow final : public detail::HeadlessWindow {
                                 e.width, e.height, scale()});
         requestFrame();
     }
+    void updateWindowStateFromEwmh() {
+        const auto list = readPropertyAtoms(id, atoms_.netWmState, 4u);
+        bool maxV = false, maxH = false, full = false, hidden = false;
+        for (Id a : list) {
+            if (a == atoms_.netWmMaxVert) maxV = true;
+            else if (a == atoms_.netWmMaxHorz) maxH = true;
+            else if (a == atoms_.netWmFullscreen) full = true;
+            else if (a == atoms_.netWmHidden) hidden = true;
+        }
+        ewmhHidden_ = hidden;
+        emitWindowState({ewmhHidden_ || icccmIconic_, maxV && maxH, full});
+    }
+    void readWmState() {
+        const auto words = readPropertyAtoms(id, atoms_.wmState, 0u);
+        icccmIconic_ = !words.empty() && words[0] == 3u;
+        updateWindowStateFromEwmh();
+    }
+    void handleXdndIncrChunk(Id propAtom) {
+        Id type{};
+        const auto chunk = readProperty(id, propAtom, 0u, true, type);
+        if (!chunk) {
+            xdnd_.markIncrQuarantined(propAtom);
+            xdndIncr_.reset();
+            abortXdndDrop();
+            return;
+        }
+        if (type == 0u) return;
+        const auto status = xdndIncr_.append(*chunk);
+        if (status == detail::IncrBuffer::ChunkStatus::Complete) {
+            completeXdndDrop(xdndIncr_.take());
+        } else if (status == detail::IncrBuffer::ChunkStatus::Overflow) {
+            xdnd_.markIncrQuarantined(propAtom);
+            xdndIncr_.reset();
+            abortXdndDrop();
+        }
+    }
+    Id selectionOwner(Id selection) const {
+        if (!conn || !selection) return 0u;
+        DrainGuard guard{this};
+        auto* reply = api.getSelectionOwnerReply(
+            conn, api.getSelectionOwner(conn, selection), nullptr);
+        const Id owner = reply ? reply->owner : 0u;
+        std::free(reply);
+        return owner;
+    }
+    void setRequestorEventMask(Id requestor, Id mask) const {
+        if (!conn || !requestor || session->windows.contains(requestor) || requestor == root_) return;
+        api.changeAttributes(conn, requestor, 1u << 11, &mask);
+    }
+    void subscribeRequestor(Id requestor) const {
+        setRequestorEventMask(requestor, 1u << 22);
+    }
+    void unsubscribeRequestor(Id requestor) const {
+        setRequestorEventMask(requestor, 0u);
+        if (conn) api.flush(conn);
+    }
+    void cancelOutgoingIncrPrune() const {
+        if (incrPruneTimer_ && loop_) loop_->cancelTimer(std::exchange(incrPruneTimer_, 0));
+    }
+    void cancelOutgoingIncr(Id requestor, Id prop) const {
+        if (!requestor || !prop) return;
+        if (outgoingIncr_.cancel(requestor, prop)) setRequestorEventMask(requestor, 0u);
+        if (outgoingIncr_.activeCount() == 0) cancelOutgoingIncrPrune();
+    }
+    void pruneOutgoingIncr(std::int64_t now) const {
+        for (Id req : outgoingIncr_.expire(now)) unsubscribeRequestor(req);
+        if (outgoingIncr_.activeCount() == 0) cancelOutgoingIncrPrune();
+    }
+    void scheduleOutgoingIncrPrune(std::int64_t now) const {
+        if (!loop_ || incrPruneTimer_ != 0) return;
+        const std::int64_t delayMs = outgoingIncr_.nextExpiryDelayMs(now);
+        if (delayMs <= 0) return;
+        auto selfRef = WeakRef<XcbWindow>(*this, *const_cast<XcbWindow*>(this));
+        incrPruneTimer_ = loop_->addTimer(int(delayMs), false, [selfRef] {
+            selfRef.invoke([](XcbWindow& self) {
+                self.incrPruneTimer_ = 0;
+                const std::int64_t t = nowMs();
+                self.pruneOutgoingIncr(t);
+                self.scheduleOutgoingIncrPrune(t);
+            });
+        });
+    }
+    bool handleOutgoingIncrDelete(Id win, Id prop) const {
+        const std::int64_t now = nowMs();
+        pruneOutgoingIncr(now);
+        const auto chunk = outgoingIncr_.nextChunk(win, prop, now);
+        if (!chunk) return false;
+        const char empty = 0;
+        const void* ptr = chunk->data.empty() ? static_cast<const void*>(&empty)
+                                              : static_cast<const void*>(chunk->data.data());
+        api.property(conn, 0, win, prop, chunk->target, 8, Id(chunk->data.size()), ptr);
+        if (chunk->unsubscribeRequestor) setRequestorEventMask(win, 0u);
+        api.flush(conn);
+        if (outgoingIncr_.activeCount() == 0) cancelOutgoingIncrPrune();
+        return true;
+    }
+    void rootPropertyNotify(Id propAtom) {
+        if (propAtom == atoms_.resourceManager) refreshDpiScale();
+        else if (propAtom == atoms_.xkbRulesNames) loadXkbKeymap();
+    }
+    void handleXdndPropertyNotify(Id propAtom) {
+        if (xdnd_.matchesDropProperty(propAtom)) {
+            if (xdndIncr_.active()) handleXdndIncrChunk(propAtom);
+            return;
+        }
+        if (xdnd_.isDropPropertyIncrQuarantined(propAtom)) {
+            drainQuarantinedXdndIncrProperty(propAtom);
+            return;
+        }
+        if (xdnd_.shouldDeleteStaleDropProperty(propAtom)) deleteWindowProperty(propAtom);
+    }
+    void windowPropertyNotify(const PropertyNotify& e) {
+        if (!e.atom || e.atom == atoms_.timestampProp) return;
+        if (e.atom == atoms_.netWmState) updateWindowStateFromEwmh();
+        else if (e.atom == atoms_.wmState) readWmState();
+        else if (e.state == 0 && xdnd_.isDropProperty(e.atom)) handleXdndPropertyNotify(e.atom);
+        else if (e.state == 0 && clipPool_.contains(e.atom)) handleClipPropertyNotify(e.atom);
+    }
+    void propertyNotify(const PropertyNotify& e) {
+        if (e.state == 1 && handleOutgoingIncrDelete(e.window, e.atom)) return;
+        if (e.window == root_) return rootPropertyNotify(e.atom);
+        if (e.window == id) windowPropertyNotify(e);
+    }
+    void selectionClear(const SelectionClear& e) {
+        if (e.selection != atoms_.clipboard) return;
+        if (detail::isTimestampBefore(e.time, clipboardOwnerTime_)) return;
+        if (selectionOwner(atoms_.clipboard) == id) return;
+        ownsClipboard_ = false;
+        clipboardOwnerTime_ = 0u;
+        clipboardOwnerTimeUnknown_ = false;
+        clipboardRegistry_->erase(serverKey_, id);
+    }
+    void startOutgoingIncr(const SelectionRequest& e, Id prop, std::string_view payload,
+                           std::size_t chunkBytes, SelectionNotify& reply) const {
+        const std::int64_t now = nowMs();
+        pruneOutgoingIncr(now);
+        const bool alreadySubscribed = outgoingIncr_.requestorActiveCount(e.requestor) > 0;
+        if (!atoms_.incr ||
+            !outgoingIncr_.begin(e.requestor, prop, e.target, payload, chunkBytes, now)) {
+            return;
+        }
+        if (!alreadySubscribed) subscribeRequestor(e.requestor);
+        scheduleOutgoingIncrPrune(now);
+        const Id totalSize = Id(payload.size());
+        api.property(conn, 0, e.requestor, prop, atoms_.incr, 32, 1, &totalSize);
+        reply.property = prop;
+    }
+    void fulfillClipboardText(const SelectionRequest& e, Id prop, SelectionNotify& reply) const {
+        std::string converted;
+        std::string_view payload = clipboard_;
+        if (e.target == 31u) {
+            if (clipboard_.size() > detail::kMaxTransferBytes * 2u) return;
+            auto latin1 = detail::utf8ToLatin1(clipboard_);
+            if (!latin1) return;
+            converted = std::move(*latin1);
+            payload = converted;
+        }
+        if (payload.size() > detail::kMaxTransferBytes) return;
+        const std::size_t chunkBytes = outgoingChunkSize();
+        if (payload.size() <= chunkBytes) {
+            const char empty = 0;
+            const void* ptr = payload.empty() ? static_cast<const void*>(&empty)
+                                              : static_cast<const void*>(payload.data());
+            api.property(conn, 0, e.requestor, prop, e.target, 8, Id(payload.size()), ptr);
+            reply.property = prop;
+            return;
+        }
+        startOutgoingIncr(e, prop, payload, chunkBytes, reply);
+    }
+    bool canServeLatin1Clipboard() const {
+        if (clipboard_.size() > 2u * detail::kMaxTransferBytes) return false;
+        const auto latin1 = detail::utf8ToLatin1(clipboard_);
+        return latin1 && latin1->size() <= detail::kMaxTransferBytes;
+    }
+    void fulfillClipboardTargets(Id requestor, Id prop, SelectionNotify& reply) const {
+        std::array<Id, 3> supported{};
+        Id count = 0u;
+        supported[count++] = atoms_.targets;
+        if (atoms_.utf8 && clipboard_.size() <= detail::kMaxTransferBytes) {
+            supported[count++] = atoms_.utf8;
+        }
+        if (canServeLatin1Clipboard()) supported[count++] = 31u;
+        api.property(conn, 0, requestor, prop, 4u, 32, count, supported.data());
+        reply.property = prop;
+    }
+    void fulfillClipboardRequest(const SelectionRequest& e, Id prop,
+                                 SelectionNotify& reply) const {
+        if (atoms_.targets && e.target == atoms_.targets) {
+            fulfillClipboardTargets(e.requestor, prop, reply);
+        } else if ((atoms_.utf8 && e.target == atoms_.utf8) || e.target == 31u) {
+            fulfillClipboardText(e, prop, reply);
+        }
+    }
+    void selectionRequest(const SelectionRequest& e) const {
+        SelectionNotify reply{};
+        reply.type = 31;
+        reply.time = e.time;
+        reply.requestor = e.requestor;
+        reply.selection = e.selection;
+        reply.target = e.target;
+        const Id prop = e.property ? e.property : e.target;
+        if (prop) {
+            cancelOutgoingIncr(e.requestor, prop);
+            if (e.selection == atoms_.clipboard && ownsClipboard_ &&
+                detail::isClipboardRequestTimeValid(e.time, clipboardOwnerTime_,
+                                                    clipboardOwnerTimeUnknown_)) {
+                fulfillClipboardRequest(e, prop, reply);
+            }
+        }
+        api.sendEvent(conn, 0, e.requestor, 0, reinterpret_cast<const char*>(&reply));
+        api.flush(conn);
+    }
+    void sendXdndStatus(const detail::XdndStatusReply& rep) {
+        const Id flags = rep.accepted ? 3u : 0u;
+        sendClientMessage(rep.sourceWindow, rep.sourceWindow, atoms_.xdndStatus, 0,
+                          {id, flags, 0u, 0u, rep.action});
+    }
+    void sendXdndFinished(const detail::XdndFinishedReply& rep) {
+        sendClientMessage(rep.sourceWindow, rep.sourceWindow, atoms_.xdndFinished, 0,
+                          {id, rep.accepted ? 1u : 0u, rep.action, 0u, 0u});
+    }
+    void updateDropCoords() {
+        auto* r = api.translateCoordsReply(
+            conn, api.translateCoords(conn, root_, id, xdnd_.rootX(), xdnd_.rootY()), nullptr);
+        if (!r) return;
+        dropX_ = r->dstX / scale();
+        dropY_ = r->dstY / scale();
+        std::free(r);
+    }
+    void abortXdndDrop() {
+        if (const auto fin = xdnd_.onSelectionComplete(false)) sendXdndFinished(*fin);
+    }
+    void completeXdndDrop(std::string_view payload) {
+        if (!xdnd_.awaitingSelection()) return;
+        auto paths = detail::parseUriList(payload);
+        const bool ok = !paths.empty();
+        const auto fin = xdnd_.onSelectionComplete(ok);
+        if (!fin) return;
+        sendXdndFinished(*fin);
+        if (ok) injectPlatformEvent(FileDropEvent{dropX_, dropY_, std::move(paths)});
+    }
+    bool isXdndSelectionNotify(const SelectionNotify& e) const noexcept {
+        return e.requestor == id && atoms_.xdndSelection != 0u &&
+               e.selection == atoms_.xdndSelection &&
+               atoms_.uriList != 0u && e.target == atoms_.uriList;
+    }
+    void resolveQuarantinedXdndNotify(const SelectionNotify& e) {
+        if (!isXdndSelectionNotify(e)) return;
+        if (!xdnd_.matchesQuarantinedDropNotify(e.property, e.time)) return;
+        const Id actualType = propertyType(e.property);
+        if (xdnd_.quarantineDropIfIncr(e.property, e.time, isIncrType(actualType))) {
+            deleteWindowProperty(e.property);
+            return;
+        }
+        if (xdnd_.resolveStaleDropProperty(e.property, e.time)) {
+            deleteWindowProperty(e.property);
+        }
+    }
+    void handleStaleXdndNotify(const SelectionNotify& e) {
+        if (e.property == 0u) {
+            xdnd_.resolveStaleDropProperty(0u, e.time);
+            return;
+        }
+        if (xdnd_.matchesDropProperty(e.property)) return;
+        if (xdnd_.isDropPropertyIncrQuarantined(e.property)) return;
+        if (xdnd_.isDropPropertyQuarantined(e.property)) {
+            resolveQuarantinedXdndNotify(e);
+            return;
+        }
+        if (xdnd_.shouldDeleteStaleDropProperty(e.property)) {
+            deleteWindowProperty(e.property);
+        }
+    }
+    void selectionNotify(const SelectionNotify& e) {
+        if (consumeStaleClipboardNotify(e)) return;
+        if (!isXdndSelectionNotify(e)) return;
+        if (!xdnd_.matchesSelectionNotify(e.property, e.time)) {
+            handleStaleXdndNotify(e);
+            return;
+        }
+        if (e.property == 0) return abortXdndDrop();
+        Id type{};
+        const auto bytes = readProperty(id, e.property, 0u, true, type);
+        if (!bytes || type == 0u) {
+            if (isIncrType(type)) xdnd_.markIncrQuarantined(e.property);
+            return abortXdndDrop();
+        }
+        if (isIncrType(type)) {
+            xdnd_.beginActiveIncr();
+            xdndIncr_.begin();
+            return;
+        }
+        completeXdndDrop(*bytes);
+    }
+    void handleXdndEnter(const std::array<Id, 5>& data) {
+        xdndIncr_.reset();
+        const auto res = xdnd_.onEnter(data);
+        if (res.supersededFinished) sendXdndFinished(*res.supersededFinished);
+        if (res.needTypeList) {
+            const auto types = readPropertyAtoms(res.sourceWindow, atoms_.xdndTypeList, 4u);
+            xdnd_.setTypeList(types);
+        }
+    }
+    bool acquireXdndDropTimestamp(const std::array<Id, 5>& data, Id& outTs) {
+        outTs = 0u;
+        if (!xdnd_.needsDropTimestamp(data)) return true;
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        outTs = fetchServerTimestamp(deadline);
+        if (outTs != 0u) return true;
+        xdndIncr_.reset();
+        if (const auto fin = xdnd_.abortActiveSession(data[0])) sendXdndFinished(*fin);
+        return false;
+    }
+    void handleXdndDrop(const std::array<Id, 5>& data) {
+        if (xdnd_.awaitingSelection()) return;
+        Id fallbackTs = 0u;
+        if (!acquireXdndDropTimestamp(data, fallbackTs)) return;
+        const auto action = xdnd_.onDrop(data, fallbackTs);
+        if (!action) return;
+        if (action->immediateFinished) return sendXdndFinished(*action->immediateFinished);
+        if (!action->convertSelection) return;
+        if (!action->propertyAtom) return abortXdndDrop();
+        updateDropCoords();
+        xdndIncr_.reset();
+        api.deleteProperty(conn, id, action->propertyAtom);
+        api.convertSelection(conn, id, atoms_.xdndSelection, action->targetAtom,
+                             action->propertyAtom, action->timestamp);
+        api.flush(conn);
+    }
+    void handleXdndPosition(const std::array<Id, 5>& data) {
+        if (const auto rep = xdnd_.onPosition(data)) sendXdndStatus(*rep);
+    }
+    void handleXdndLeave(Id sourceWindow) {
+        if (!xdnd_.onLeave(sourceWindow)) return;
+        xdndIncr_.reset();
+    }
     void client(const ClientMessage& e) {
-        if (e.format == 32 && e.atom == protocols && e.data[0] == deletion) close();
+        if (e.format != 32) return;
+        const std::array<Id, 5> data{e.data[0], e.data[1], e.data[2], e.data[3], e.data[4]};
+        if (e.atom == atoms_.protocols && data[0] == atoms_.deletion) return close();
+        if (e.atom == atoms_.xdndEnter) return handleXdndEnter(data);
+        if (e.atom == atoms_.xdndPosition) return handleXdndPosition(data);
+        if (e.atom == atoms_.xdndLeave) return handleXdndLeave(data[0]);
+        if (e.atom == atoms_.xdndDrop) handleXdndDrop(data);
     }
     void input(const Event& e, int type) {
-        if (type == 2 || type == 3) injectEvent(evdevKey(e.detail - 8, type == 2, modifiers(e.state)));
+        if (type == 2 || type == 3) handleKey(e, type == 2);
         else if (type >= 4 && type <= 6) pointer(e, type);
-        else if (type == 8) injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers(e.state)});
-        else if (type == 9 || type == 10) injectEvent(FocusEvent{type == 9});
+        else if (type == 8) {
+            injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers(e.state)});
+            injectPlatformEvent(PointerLeaveEvent{});
+        } else if (type == 9 || type == 10) {
+            if (type == 10) xkb_.resetCompose();
+            injectEvent(FocusEvent{type == 9});
+        }
+    }
+    void processMisc(void* data, int type) {
+        if (type == 28) propertyNotify(*static_cast<PropertyNotify*>(data));
+        else if (type == 29) selectionClear(*static_cast<SelectionClear*>(data));
+        else if (type == 30) selectionRequest(*static_cast<SelectionRequest*>(data));
+        else if (type == 31) selectionNotify(*static_cast<SelectionNotify*>(data));
+        else if (type == 33) client(*static_cast<ClientMessage*>(data));
+        else if (type == 34) loadXkbKeymap();
     }
     void process(void* data) {
-        int type = *static_cast<Byte*>(data) & 127;
+        const int type = *static_cast<Byte*>(data) & 127;
         if (type <= 10) input(*static_cast<Event*>(data), type);
         else if (type == 12) requestFrame();
         else if (type == 22) configure(*static_cast<Configure*>(data));
-        else if (type == 33) client(*static_cast<ClientMessage*>(data));
+        else processMisc(data, type);
     }
-    void drain() {
-        while (auto* data = api.poll(conn)) {
-            process(data);
-            std::free(data);
-        }
-        if (api.error(conn)) {
-            loop_->removeFdWatch(std::exchange(watch, 0));
-            close();
+    int waitFdReadable(std::chrono::steady_clock::time_point deadline, short& revents) const {
+        revents = 0;
+        if (api.error(conn)) return 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return 0;
+        const auto remainMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        pollfd p{api.fd(conn), POLLIN, 0};
+        const int ready = ::poll(&p, 1, int(std::max<long long>(1, remainMs)));
+        revents = p.revents;
+        return ready;
+    }
+    void* waitForNextEvent(std::chrono::steady_clock::time_point deadline) const {
+        for (;;) {
+            if (auto* ev = api.poll(conn)) return ev;
+            short revents = 0;
+            const int ready = waitFdReadable(deadline, revents);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready <= 0) return nullptr;
+            if (auto* ev = api.poll(conn)) return ev;
+            if ((revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return nullptr;
         }
     }
-    bool connect() {
-        int screen = 0;
-        if (!api.init()) return false;
-        conn = api.connect(nullptr, &screen);
-        if (!conn || api.error(conn)) return false;
-        auto roots = api.roots(api.setup(conn));
-        while (roots.remaining && screen-- > 0) api.next(&roots);
-        return roots.remaining && create(*roots.screen);
+    bool isTargetPropertyNotify(const void* raw, Id prop) const {
+        if ((*static_cast<const Byte*>(raw) & 127) != 28) return false;
+        const auto& ev = *static_cast<const PropertyNotify*>(raw);
+        return ev.window == id && ev.atom == prop && ev.state == 0;
+    }
+    Id acquireClipProperty(Id reqTime, Id target) const {
+        return clipPool_.acquire(
+            [this](std::size_t index) {
+                const std::string name = "NUSKI_CLIP_" + std::to_string(index);
+                return atom(name.c_str());
+            },
+            reqTime, target);
+    }
+    void deleteWindowProperty(Id propAtom) const {
+        deleteProperty(id, propAtom);
+    }
+    bool isIncrType(Id actualType) const noexcept {
+        return atoms_.incr != 0u && actualType == atoms_.incr;
+    }
+    Id propertyType(Id propAtom) const {
+        if (!conn || !id || !propAtom) return 0u;
+        auto* r = api.getPropertyReply(
+            conn, api.getProperty(conn, 0, id, propAtom, 0u, 0, 0), nullptr);
+        if (!r) return 0u;
+        const Id type = r->type;
+        std::free(r);
+        return type;
+    }
+    bool drainIncrChunkAndCheckTerminator(Id propAtom, Id& actualType) const {
+        actualType = 0u;
+        auto* r = api.getPropertyReply(
+            conn, api.getProperty(conn, 1, id, propAtom, 0u, 0, 0), nullptr);
+        if (!r) return false;
+        actualType = r->type;
+        const bool empty = r->bytesAfter == 0u && api.getPropertyLength(r) == 0;
+        const bool needsDelete = actualType != 0u && r->bytesAfter > 0u;
+        std::free(r);
+        if (needsDelete) deleteWindowProperty(propAtom);
+        return actualType != 0u && empty;
+    }
+    void drainQuarantinedIncrProperty(Id propAtom) const {
+        Id actualType = 0u;
+        const bool empty = drainIncrChunkAndCheckTerminator(propAtom, actualType);
+        clipPool_.resolveIncrTerminator(propAtom, actualType, empty);
+    }
+    void drainQuarantinedXdndIncrProperty(Id propAtom) {
+        Id actualType = 0u;
+        const bool empty = drainIncrChunkAndCheckTerminator(propAtom, actualType);
+        xdnd_.resolveDropIncrTerminator(propAtom, actualType, empty);
+    }
+    void handleClipPropertyNotify(Id propAtom) const {
+        if (clipPool_.isIncrQuarantined(propAtom)) {
+            drainQuarantinedIncrProperty(propAtom);
+        }
+    }
+    bool isUniqueServerTimestamp(Id ts) const noexcept {
+        return ts != 0u && ts != lastServerTime_ && ts != xdnd_.pendingDropTimestamp() &&
+               !xdnd_.hasQuarantinedTimestamp(ts) && !clipPool_.hasReqTime(ts);
+    }
+    detail::TimestampNotifyAction classifyTimestampWaitEvent(const void* raw,
+                                                             Id requestSeq) const noexcept {
+        if ((*static_cast<const Byte*>(raw) & 127) != 28) {
+            return detail::TimestampNotifyAction::NotTimestamp;
+        }
+        const auto& ev = *static_cast<const PropertyNotify*>(raw);
+        return detail::classifyTimestampPropertyNotify(
+            ev.window, ev.atom, ev.state, ev.sequence, id, atoms_.timestampProp, requestSeq);
+    }
+    std::optional<Id> fetchTimestampOnce(std::chrono::steady_clock::time_point deadline) const {
+        const char empty = 0;
+        const Cookie cookie = api.property(conn, 2, id, atoms_.timestampProp, 4u, 8, 0, &empty);
+        api.flush(conn);
+        while (std::chrono::steady_clock::now() < deadline) {
+            void* raw = waitForNextEvent(deadline);
+            if (!raw) break;
+            const auto action = classifyTimestampWaitEvent(raw, Id(cookie.sequence));
+            if (action == detail::TimestampNotifyAction::NotTimestamp) {
+                handleOtherClipboardWaitEvent(raw);
+                continue;
+            }
+            const Id ts = static_cast<const PropertyNotify*>(raw)->time;
+            std::free(raw);
+            if (action == detail::TimestampNotifyAction::Accept) return ts;
+        }
+        return std::nullopt;
+    }
+    Id fetchServerTimestamp(std::chrono::steady_clock::time_point deadline) const {
+        if (!conn || !atoms_.timestampProp) return 0u;
+        DrainGuard guard{this};
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto ts = fetchTimestampOnce(deadline);
+            if (!ts) return 0u;
+            if (isUniqueServerTimestamp(*ts)) {
+                lastServerTime_ = *ts;
+                return *ts;
+            }
+            ::poll(nullptr, 0, 1);
+        }
+        return 0u;
+    }
+    bool resolveUnresolvedClipboardProperty(const SelectionNotify& ev) const {
+        if (!clipPool_.matchesUnresolvedNotify(ev.property, ev.time, ev.target)) return true;
+        const Id actualType = propertyType(ev.property);
+        if (clipPool_.quarantineIfUnresolvedIncr(ev.property, isIncrType(actualType))) {
+            deleteWindowProperty(ev.property);
+            return true;
+        }
+        if (clipPool_.resolveStale(ev.property, ev.time, ev.target)) {
+            deleteWindowProperty(ev.property);
+        }
+        return true;
+    }
+    bool consumeStaleClipboardNotify(const SelectionNotify& ev) const {
+        if (ev.requestor != id || !atoms_.clipboard || ev.selection != atoms_.clipboard) {
+            return false;
+        }
+        if (ev.property == 0u) {
+            clipPool_.resolveStale(0u, ev.time, ev.target);
+            return true;
+        }
+        if (clipPool_.isActive(ev.property) || clipPool_.isIncrQuarantined(ev.property)) {
+            return true;
+        }
+        if (clipPool_.isUnresolved(ev.property)) return resolveUnresolvedClipboardProperty(ev);
+        if (clipPool_.contains(ev.property)) deleteWindowProperty(ev.property);
+        return true;
+    }
+    bool isClipboardSelectionNotify(const void* raw, Id reqProp) const {
+        if ((*static_cast<const Byte*>(raw) & 127) != 31) return false;
+        const auto& ev = *static_cast<const SelectionNotify*>(raw);
+        return ev.requestor == id && atoms_.clipboard != 0u &&
+               ev.selection == atoms_.clipboard &&
+               clipPool_.matchesActive(reqProp, ev.property, ev.time, ev.target);
+    }
+    bool handleSelfWaitPropertyNotify(const PropertyNotify& ev) const {
+        if (ev.state == 1) return handleOutgoingIncrDelete(ev.window, ev.atom);
+        if (ev.state != 0) return false;
+        if (atoms_.timestampProp && ev.atom == atoms_.timestampProp) return true;
+        if (clipPool_.isIncrQuarantined(ev.atom)) {
+            drainQuarantinedIncrProperty(ev.atom);
+            return true;
+        }
+        return false;
+    }
+    bool handleWaitPropertyNotify(const PropertyNotify& ev) const {
+        switch (detail::classifyWaitPropertyNotify(ev.window, ev.state, id, root_)) {
+            case detail::WaitPropertyAction::ForeignDelete:
+                return handleOutgoingIncrDelete(ev.window, ev.atom);
+            case detail::WaitPropertyAction::ForeignIgnore:
+                return true;
+            case detail::WaitPropertyAction::Defer:
+                return false;
+            case detail::WaitPropertyAction::SelfWindow:
+                return handleSelfWaitPropertyNotify(ev);
+        }
+        return false;
+    }
+    bool handleClipboardWaitEvent(void* raw) const {
+        const int type = *static_cast<Byte*>(raw) & 127;
+        if (type == 30) {
+            if (static_cast<SelectionRequest*>(raw)->owner != id) return false;
+            selectionRequest(*static_cast<SelectionRequest*>(raw));
+            return true;
+        }
+        if (type == 31) return consumeStaleClipboardNotify(*static_cast<SelectionNotify*>(raw));
+        if (type == 28) {
+            auto& e = *static_cast<PropertyNotify*>(raw);
+            if (e.window != id && session->windows.contains(e.window)) return false;
+            return handleWaitPropertyNotify(e);
+        }
+        return false;
+    }
+    void handleOtherClipboardWaitEvent(void* raw) const {
+        if (handleClipboardWaitEvent(raw)) std::free(raw);
+        else session->deferred.push_back(raw);
+    }
+    std::string readClipboardIncr(Id prop, std::chrono::steady_clock::time_point deadline,
+                                  bool& completed) const {
+        completed = false;
+        detail::IncrBuffer incr;
+        incr.begin();
+        while (std::chrono::steady_clock::now() < deadline) {
+            void* raw = waitForNextEvent(deadline);
+            if (!raw) break;
+            if (!isTargetPropertyNotify(raw, prop)) {
+                handleOtherClipboardWaitEvent(raw);
+                continue;
+            }
+            std::free(raw);
+            Id actualType{};
+            const auto chunk = readProperty(id, prop, 0u, true, actualType);
+            if (!chunk) return {};
+            if (actualType == 0u) continue;
+            const auto status = incr.append(*chunk);
+            if (status == detail::IncrBuffer::ChunkStatus::Complete) {
+                completed = true;
+                return incr.take();
+            }
+            if (status == detail::IncrBuffer::ChunkStatus::Overflow) return {};
+        }
+        return {};
+    }
+    std::string finishClipboardNotify(const SelectionNotify& ev, Id target, Id reqProp,
+                                      std::chrono::steady_clock::time_point deadline,
+                                      bool& converted) const {
+        if (ev.property == 0) {
+            clipPool_.markFree(reqProp);
+            return {};
+        }
+        converted = true;
+        Id actualType{};
+        const auto bytes = readProperty(id, ev.property, 0u, true, actualType);
+        std::string payload;
+        bool releaseSlot = true;
+        if (bytes && isIncrType(actualType)) {
+            bool incrCompleted = false;
+            payload = readClipboardIncr(ev.property, deadline, incrCompleted);
+            releaseSlot = incrCompleted;
+        } else if (isIncrType(actualType)) {
+            releaseSlot = false;
+        } else if (bytes) {
+            payload = *bytes;
+        }
+        if (releaseSlot) clipPool_.markFree(reqProp);
+        else clipPool_.markIncrQuarantined(reqProp);
+        return target == 31u ? detail::latin1ToUtf8(payload) : payload;
+    }
+    std::string requestClipboardTarget(Id target, std::chrono::steady_clock::time_point deadline,
+                                       bool& converted) const {
+        converted = false;
+        const Id reqTime = fetchServerTimestamp(deadline);
+        if (!reqTime) return {};
+        const Id reqProp = acquireClipProperty(reqTime, target);
+        if (!reqProp) return {};
+        api.deleteProperty(conn, id, reqProp);
+        api.convertSelection(conn, id, atoms_.clipboard, target, reqProp, reqTime);
+        api.flush(conn);
+        while (std::chrono::steady_clock::now() < deadline) {
+            void* raw = waitForNextEvent(deadline);
+            if (!raw) break;
+            if (!isClipboardSelectionNotify(raw, reqProp)) {
+                handleOtherClipboardWaitEvent(raw);
+                continue;
+            }
+            const auto ev = *static_cast<SelectionNotify*>(raw);
+            std::free(raw);
+            return finishClipboardNotify(ev, target, reqProp, deadline, converted);
+        }
+        clipPool_.markUnresolved(reqProp);
+        return {};
     }
 public:
-    XcbWindow(const WindowConfig& c, EventLoop& loop) : HeadlessWindow(c, &loop) {}
-    ~XcbWindow() override {
-        detachLifetime();
-        if (watch) loop_->removeFdWatch(watch);
-        if (conn) api.disconnect(conn);
+    XcbWindow(const WindowConfig& c, EventLoop& loop, std::shared_ptr<XcbDisplay> display)
+        : HeadlessWindow(c, &loop), session(std::move(display)), api(session->api),
+          conn(session->conn), serverKey_(session->serverKey_) {}
+    std::unique_ptr<HeadlessWindow> makePopup(const WindowConfig& c, const PopupConfig& config,
+                                              EventLoop& loop) const override {
+        auto child = std::make_unique<XcbWindow>(c, loop, session);
+        child->owner = id;
+        if (!child->init(&config)) return {};
+        return child;
     }
-    bool init() {
-        if (!physicalWidth() || !physicalHeight() || physicalWidth() > 32767 || physicalHeight() > 32767)
-            return false;
-        if (!connect()) return false;
-        protocols = atom("WM_PROTOCOLS");
-        deletion = atom("WM_DELETE_WINDOW");
-        titleAtom = atom("_NET_WM_NAME");
-        utf8 = atom("UTF8_STRING");
-        if (!protocols || !deletion) return false;
-        api.property(conn, 0, id, protocols, 4, 32, 1, &deletion);
+    ~XcbWindow() override {
+        dismissChildren();
+        detachLifetime();
+        cancelOutgoingIncrPrune();
+        clipboardRegistry_->erase(serverKey_, id);
+        session->windows.erase(id);
+        freeCursors();
+        if (gc) api.freeGc(conn, gc);
+        if (id) api.destroy(conn, id);
+        api.flush(conn);
+    }
+    bool validInitialSize() const noexcept {
+        return validDimension(physicalWidth(), physicalHeight());
+    }
+    void setupWindowProperties() {
+        // Predefined ICCCM atoms WM_TRANSIENT_FOR (68) and WINDOW (33).
+        if (owner) api.property(conn, 0, id, 68, 33, 32, 1, &owner);
+        api.property(conn, 0, id, atoms_.protocols, 4, 32, 1, &atoms_.deletion);
+        if (atoms_.xdndAware) {
+            const Id version = 5u;
+            api.property(conn, 0, id, atoms_.xdndAware, 4, 32, 1, &version);
+        }
+        xdnd_.setAtoms({atoms_.uriList, atoms_.xdndActionCopy, atoms_.xdndProps});
+        initCursorFont();
+        loadXkbKeymap();
+        refreshDpiScale();
         setTitle(config_.title);
+    }
+    bool init(const PopupConfig* popup = nullptr) {
+        if (!validInitialSize() || !create(*session->selected, popup)) return false;
+        initAtoms();
+        if (!atoms_.protocols || !atoms_.deletion) return false;
+        setupWindowProperties();
         attach(SurfaceKind::Xcb, conn, nullptr, id);
-        watch = loop_->addFdWatch(api.fd(conn), true, [this] { drain(); });
+        session->windows.emplace(id, this);
         if (config_.visible) show();
-        drain();
+        session->drain();
         return !isClosed();
     }
     void setTitle(std::string_view title) override {
         HeadlessWindow::setTitle(title);
-        api.property(conn, 0, id, 39, 31, 8, config_.title.size(), config_.title.data());
-        api.property(conn, 0, id, titleAtom, utf8, 8, config_.title.size(), config_.title.data());
+        api.property(conn, 0, id, 39, 31, 8, Id(config_.title.size()), config_.title.data());
+        api.property(conn, 0, id, atoms_.titleAtom, atoms_.utf8, 8,
+                     Id(config_.title.size()), config_.title.data());
         api.flush(conn);
+    }
+    void setCursor(CursorShape shape) override {
+        HeadlessWindow::setCursor(shape);
+        constexpr Word glyphs[7]{68, 60, 152, 58, 52, 108, 116};
+        const auto index = std::size_t(shape);
+        if (!conn || !cursorFont_ || index >= cursors_.size()) return;
+        if (!cursors_[index]) {
+            cursors_[index] = api.generate(conn);
+            const Word glyph = glyphs[index];
+            api.createGlyphCursor(conn, cursors_[index], cursorFont_, cursorFont_,
+                                  glyph, Word(glyph + 1), 0, 0, 0, 0xffff, 0xffff, 0xffff);
+        }
+        api.changeAttributes(conn, id, 1u << 14, &cursors_[index]);
+        api.flush(conn);
+    }
+    void minimize() override {
+        if (isClosed()) return;
+        sendClientMessage(root_, id, atoms_.wmChangeState, (1u << 20) | (1u << 19), {3u, 0u, 0u, 0u, 0u});
+    }
+    void setMaximized(bool maximized) override {
+        if (isClosed()) return;
+        sendClientMessage(root_, id, atoms_.netWmState, (1u << 20) | (1u << 19),
+                          {maximized ? 1u : 0u, atoms_.netWmMaxVert, atoms_.netWmMaxHorz, 1u, 0u});
+    }
+    void setFullscreen(bool fullscreen) override {
+        if (isClosed()) return;
+        sendClientMessage(root_, id, atoms_.netWmState, (1u << 20) | (1u << 19),
+                          {fullscreen ? 1u : 0u, atoms_.netWmFullscreen, 0u, 1u, 0u});
+    }
+    void setClipboardText(std::string_view text) override {
+        if (!conn || !atoms_.clipboard) {
+            HeadlessWindow::setClipboardText(text);
+            return;
+        }
+        DrainGuard guard{this};
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        const Id ts = fetchServerTimestamp(deadline);
+        api.setSelectionOwner(conn, id, atoms_.clipboard, ts);
+        api.flush(conn);
+        if (selectionOwner(atoms_.clipboard) != id) {
+            ownsClipboard_ = false;
+            clipboardOwnerTime_ = 0u;
+            clipboardOwnerTimeUnknown_ = false;
+            clipboardRegistry_->erase(serverKey_, id);
+            return;
+        }
+        HeadlessWindow::setClipboardText(text);
+        ownsClipboard_ = true;
+        clipboardOwnerTime_ = ts;
+        clipboardOwnerTimeUnknown_ = (ts == 0u);
+        clipboardRegistry_->set(serverKey_, id, clipboard_);
+    }
+    std::string clipboardText() const override {
+        if (!conn || !atoms_.clipboard) return clipboard_;
+        DrainGuard guard{this};
+        const Id owner = selectionOwner(atoms_.clipboard);
+        if (owner == 0) return {};
+        if (owner == id) return clipboard_;
+        if (auto local = clipboardRegistry_->find(serverKey_, owner)) {
+            return *local;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        bool converted = false;
+        auto text = requestClipboardTarget(atoms_.utf8, deadline, converted);
+        if (!converted && std::chrono::steady_clock::now() < deadline) {
+            text = requestClipboardTarget(31u, deadline, converted);
+        }
+        return text;
     }
     void show() override {
         if (isClosed()) return;
+        config_.visible = true;
         api.map(conn, id);
         api.flush(conn);
-        HeadlessWindow::show();
+        requestFrame();
     }
     void hide() override {
         HeadlessWindow::hide();
         api.unmap(conn, id);
         api.flush(conn);
     }
-    bool commitSoftwarePixels(std::span<const Byte> bytes, unsigned w, unsigned h) override {
-        if (!validFrame(bytes, w, h) || w > 32767 || h > 32767) return false;
+    void putBand(std::span<const Byte> bytes, unsigned w, unsigned y0, unsigned y1) {
         // Leave room for the PutImage header within the core request limit.
-        unsigned stride = w * 4, rows = (65535 * 4 - 24) / stride;
-        for (unsigned y = 0; y < h; y += rows) {
-            unsigned count = std::min(rows, h - y);
-            api.put(conn, 2, id, gc, w, count, 0, y, 0, depth, count * stride, bytes.data() + y * stride);
+        const unsigned stride = w * 4;
+        const unsigned rows = std::max(1u, (65535 * 4 - 24) / stride);
+        for (unsigned y = y0; y < y1; y += rows) {
+            const unsigned count = std::min(rows, y1 - y);
+            api.put(conn, 2, id, gc, Word(w), Word(count), 0, Coord(y), 0, depth,
+                    count * stride, bytes.data() + std::size_t(y) * stride);
         }
+    }
+    void putMergedBands(std::span<const Byte> bytes, unsigned w,
+                        std::vector<std::pair<unsigned, unsigned>>& bands) {
+        std::sort(bands.begin(), bands.end());
+        unsigned y0 = bands[0].first, y1 = bands[0].second;
+        for (std::size_t i = 1; i < bands.size(); ++i) {
+            if (bands[i].first <= y1) {
+                y1 = std::max(y1, bands[i].second);
+            } else {
+                putBand(bytes, w, y0, y1);
+                y0 = bands[i].first;
+                y1 = bands[i].second;
+            }
+        }
+        putBand(bytes, w, y0, y1);
+    }
+    bool commitSoftwarePixels(std::span<const Byte> bytes, unsigned w, unsigned h) override {
+        return commitSoftwarePixels(bytes, w, h, {});
+    }
+    bool commitSoftwarePixels(std::span<const Byte> bytes, unsigned w, unsigned h,
+                              std::span<const gfx::RectF> damage) override {
+        if (!validFrame(bytes, w, h) || w > 32767 || h > 32767) return false;
+        if (damage.empty()) {
+            putBand(bytes, w, 0, h);
+            return api.flush(conn) > 0;
+        }
+        std::vector<std::pair<unsigned, unsigned>> bands;
+        bands.reserve(damage.size());
+        for (const auto& rect : damage) {
+            const auto r = detail::clampDamage(rect, w, h);
+            if (!r.empty()) bands.emplace_back(r.y, r.y + r.height);
+        }
+        if (bands.empty()) return true;
+        putMergedBands(bytes, w, bands);
         return api.flush(conn) > 0;
     }
 };
+
+#if defined(__linux__)
+void XcbDisplay::themeChanged(const SystemThemeInfo& info) {
+    ThemeChangedEvent event{info.dark, detail::paletteFromThemeInfo(info)};
+    for (auto& entry : windows) entry.second->injectPlatformEvent(event);
+}
+#endif
+
+void XcbDisplay::route(void* data) {
+    const int type = *static_cast<Byte*>(data) & 127;
+    if (!type) return;
+    const Id target = destination(data, type);
+    // Mapping changes are global. Property deletes can belong to an INCR
+    // transfer whose requestor is a different client.
+    if (type == 34 || (type == 28 && (target == selected->root ||
+                                      static_cast<PropertyNotify*>(data)->state == 1))) {
+        for (auto& entry : windows) entry.second->process(data);
+        return;
+    }
+    if (auto it = windows.find(target); it != windows.end()) it->second->process(data);
+}
+
+void XcbDisplay::drain() {
+    while (void* data = nextEvent()) {
+        route(data);
+        std::free(data);
+    }
+    if (!api.error(conn)) return;
+    if (watch) loop.removeFdWatch(std::exchange(watch, 0));
+    for (auto& entry : windows) entry.second->close();
+}
 } // namespace
 
 std::unique_ptr<Window> createXcb(const WindowConfig& config, EventLoop& loop) {
-    auto window = std::make_unique<XcbWindow>(config, loop);
+    auto display = detail::sessionFor<XcbDisplay>(loop);
+    if (!display) return {};
+    auto window = std::make_unique<XcbWindow>(config, loop, std::move(display));
     if (window->init()) return window;
     return {};
 }

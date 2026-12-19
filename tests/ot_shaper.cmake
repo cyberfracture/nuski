@@ -1,0 +1,3 @@
+add_executable(test_ot_shaper tests/test_ot_shaper.cpp)
+target_link_libraries(test_ot_shaper PRIVATE nuski_gfx nuski_warnings)
+add_test(NAME test_ot_shaper COMMAND test_ot_shaper)

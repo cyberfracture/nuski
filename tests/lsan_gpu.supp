@@ -1,0 +1,6 @@
+# Mesa Vulkan ICD process-lifetime allocations.
+leak:libvulkan_radeon.so
+leak:libvulkan_intel.so
+leak:libvulkan_lvp.so
+# The Vulkan loader can unload the ICD before LSan symbolizes its frames.
+leak:<unknown module>

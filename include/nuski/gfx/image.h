@@ -37,6 +37,7 @@ struct PathStroke {
 std::optional<Image> decodePng(std::span<const std::uint8_t> png);
 std::vector<std::uint8_t> encodePng(const Image& image);
 std::optional<Image> rasterizeSvg(std::string_view svg, unsigned width, unsigned height);
+std::optional<MaskImage> rasterizeSvgMask(std::string_view svg, unsigned width, unsigned height);
 
 // Coordinates are viewport pixels. A zero stroke width rasterizes the fill.
 std::optional<MaskImage> rasterizePathMask(std::span<const PathContour> path,

@@ -7,6 +7,7 @@ public:
     explicit Label(std::string text = {}, float size = 14, bool secondary = false);
     float fontSize;
     bool secondary;
+    bool wordWrap{false};
     SizeF measure(float, float) override;
     void paint(Painter&, UiContext&) override;
 };

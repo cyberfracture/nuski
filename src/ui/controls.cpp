@@ -1,16 +1,66 @@
 #include <nuski/ui/overlays.h>
 
 namespace nuski::ui {
+namespace {
+void paintWrappedLabel(Painter& p, UiContext& c, RectF bounds, std::string_view text,
+                       float fontSize, Color color, bool& truncated) {
+    auto b = c.physical(bounds);
+    if (b.empty()) {
+        truncated = !text.empty();
+        return;
+    }
+    auto layout = c.wrapText(text, fontSize, bounds.width);
+    truncated = layout.width > double(b.width) + 0.5 || layout.height > double(b.height) + 0.5;
+    if (truncated) p.pushClip(b);
+    double y = b.y;
+    for (const auto& line : layout.lines) {
+        if (y >= double(b.bottom())) break;
+        c.glyphs.draw(p, line.run, b.x, float(y + line.ascent), fontSize * c.scale, color);
+        y += line.ascent + line.descent + std::max(0.0, line.lineGap);
+    }
+    if (truncated) p.popClip();
+}
+float clampWrapWidth(float value, float low, float high) {
+    float lo = low > 0.f ? low : 0.f;
+    float hi = high >= lo ? high : lo;
+    return std::min(hi, std::max(lo, value));
+}
+
+float labelWrapWidth(float availW, float preferredW, float minW, float maxW) {
+    float base = 0.f;
+    if (availW > 0.f && std::isfinite(availW)) base = availW;
+    if (preferredW > 0.f && std::isfinite(preferredW))
+        base = base > 0.f ? std::min(preferredW, base) : preferredW;
+    if (!(base > 0.f)) return 0.f;
+    return clampWrapWidth(base, minW, maxW);
+}
+} // namespace
+
 Label::Label(std::string text, float size, bool secondary)
     : Widget(SemanticRole::Label, std::move(text)), fontSize(size), secondary(secondary) {
 }
 
-SizeF Label::measure(float, float) {
-    return sized({textWidth(accessibleName, fontSize), fontSize + 8});
+SizeF Label::measure(float availW, float) {
+    float maxW = wordWrap ? labelWrapWidth(availW, preferred.width, minSize.width, maxSize.width) : 0.f;
+    if (!(maxW > 0.f && std::isfinite(maxW)))
+        return sized({textWidth(accessibleName, fontSize), fontSize + 8});
+    if (auto* c = contextPtr()) {
+        auto layout = c->wrapText(accessibleName, fontSize, maxW);
+        float w = std::ceil(float(layout.width / c->scale));
+        float h = std::max(fontSize + 8.f, std::ceil(float(layout.height / c->scale)));
+        return sized({w, h});
+    }
+    float w = textWidth(accessibleName, fontSize);
+    float lines = std::max(1.f, std::ceil(w / maxW));
+    return sized({std::min(maxW, w), lines * (fontSize + 8.f)});
 }
 void Label::paint(Painter& p, UiContext& c) {
-    textTruncated =
-        c.text(p, bounds, accessibleName, secondary ? c.theme.textSecondary : c.theme.text, fontSize);
+    Color color = secondary ? c.theme.textSecondary : c.theme.text;
+    if (wordWrap) {
+        paintWrappedLabel(p, c, bounds, accessibleName, fontSize, color, textTruncated);
+        return;
+    }
+    textTruncated = c.text(p, bounds, accessibleName, color, fontSize);
 }
 
 Button::Button(std::string caption, ButtonVariant variant)

@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -16,7 +18,7 @@ using Path = fs::path;
 
 constexpr uint32_t max_entries = 65536;
 constexpr uint32_t max_string = 16384;
-constexpr std::string_view cache_magic = "NUSKIFT1";
+constexpr std::string_view cache_magic = "NUSKIFT2";
 
 Path environment(const char* name) {
     auto value = std::getenv(name);
@@ -351,7 +353,298 @@ std::optional<SystemFont> selectDefaultFrom(std::span<const SystemFont> fonts, s
     });
 }
 
+struct UnicodeRangeBit {
+    char32_t first;
+    char32_t last;
+    int bit;
+};
+
+int unicodeRangeBit(char32_t cp) {
+    constexpr std::array<UnicodeRangeBit, 22> table{{
+        {0x0000, 0x007f, 0},  {0x0080, 0x00ff, 1},  {0x0100, 0x017f, 2},  {0x0180, 0x024f, 3},
+        {0x0300, 0x036f, 6},  {0x0370, 0x03ff, 7},  {0x0400, 0x04ff, 9},  {0x0590, 0x05ff, 11},
+        {0x0600, 0x06ff, 13}, {0x0900, 0x097f, 15}, {0x0e00, 0x0e7f, 24}, {0x2000, 0x206f, 31},
+        {0x2190, 0x21ff, 37}, {0x2200, 0x22ff, 38}, {0x25a0, 0x25ff, 45}, {0x2600, 0x26ff, 46},
+        {0x2700, 0x27bf, 47}, {0x3000, 0x303f, 48}, {0x3040, 0x309f, 49}, {0x30a0, 0x30ff, 50},
+        {0x4e00, 0x9fff, 59}, {0xac00, 0xd7af, 56},
+    }};
+    for (const auto& entry : table) {
+        if (cp >= entry.first && cp <= entry.last) return entry.bit;
+    }
+    return -1;
+}
+
+bool hasRangeHint(const FontNames& names, char32_t cp) {
+    int bit = unicodeRangeBit(cp);
+    if (bit < 0) return false;
+    return (names.unicode_ranges[size_t(bit) / 32] & (1u << (bit % 32))) != 0;
+}
+
+bool hasAnyRangeBits(const FontNames& names) {
+    return (names.unicode_ranges[0] | names.unicode_ranges[1] |
+            names.unicode_ranges[2] | names.unicode_ranges[3]) != 0;
+}
+
+bool candidateMayCover(const FontNames& names, char32_t cp) {
+    int bit = unicodeRangeBit(cp);
+    if (bit < 0 || !hasAnyRangeBits(names)) return true;
+    return (names.unicode_ranges[size_t(bit) / 32] & (1u << (bit % 32))) != 0;
+}
+
+bool matchesLazyPass(const FontNames& names, char32_t cp, bool hintedPass) {
+    bool hinted = hasRangeHint(names, cp);
+    return hintedPass ? hinted : (!hinted && candidateMayCover(names, cp));
+}
+
+bool samePrimaryStyle(const FontNames& a, const FontNames& b) {
+    return !a.family.empty() && folded(fromBytes(a.family)) == folded(fromBytes(b.family)) &&
+           a.weight == b.weight && a.italic == b.italic;
+}
+
+bool alreadyAdded(std::span<const SystemFont> list, const SystemFont& candidate) {
+    for (const auto& item : list) {
+        if (item.path == candidate.path && item.face_index == candidate.face_index) return true;
+    }
+    return false;
+}
+
+void appendUniqueFallback(std::vector<SystemFont>& out, const SystemFont& font, const FontNames& primary) {
+    if (out.size() >= 32 || samePrimaryStyle(font.names, primary) || alreadyAdded(out, font)) return;
+    out.push_back(font);
+}
+
+void addRankedFamilies(std::vector<SystemFont>& out, std::span<const SystemFont> fonts,
+                       std::span<const std::string_view> families, const FontNames& primary) {
+    for (auto family : families) {
+        if (auto* match = selectFamily(fonts, family)) appendUniqueFallback(out, *match, primary);
+    }
+}
+
+bool isBetterRangeFont(int bits, const SystemFont& cand, int bestBits, const SystemFont* best) {
+    if (!best) return true;
+    return bits > bestBits || (bits == bestBits && styleScore(cand) < styleScore(*best));
+}
+
+const SystemFont* bestByRangeMask(std::span<const SystemFont> fonts, std::span<const SystemFont> chosen,
+                                  const FontNames& primary, uint32_t word1Mask) {
+    const SystemFont* best = nullptr;
+    int bestBits = 0;
+    for (const auto& font : fonts) {
+        int bits = std::popcount(font.names.unicode_ranges[1] & word1Mask);
+        if (bits == 0 || samePrimaryStyle(font.names, primary) || alreadyAdded(chosen, font)) continue;
+        if (isBetterRangeFont(bits, font, bestBits, best)) {
+            best = &font;
+            bestBits = bits;
+        }
+    }
+    return best;
+}
+
+int matchPenalty(const FontNames& names, uint16_t weight, bool italic) {
+    int italicCost = (names.italic != italic) ? 10000 : 0;
+    return italicCost + std::abs(int(names.weight) - int(weight));
+}
+
+bool isBetterFace(int penalty, uint32_t index, int bestPenalty, uint32_t bestId, bool found) {
+    if (!found) return true;
+    return penalty < bestPenalty || (penalty == bestPenalty && index < bestId);
+}
+
+bool tryCandidateFace(const std::vector<FontFace>& faces, uint32_t index, char32_t cp,
+                      uint16_t weight, bool italic, uint32_t& bestId, int& bestPenalty, bool& found) {
+    int penalty = matchPenalty(faces[index].names(), weight, italic);
+    if (!isBetterFace(penalty, index, bestPenalty, bestId, found)) return false;
+    if (faces[index].glyphId(cp) == 0) return false;
+    bestId = index;
+    bestPenalty = penalty;
+    found = true;
+    return penalty == 0 && index == 0;
+}
+
+std::optional<uint32_t> findLoadedFace(const std::vector<FontFace>& faces, char32_t cp,
+                                       uint16_t weight, bool italic) {
+    uint32_t bestId = 0;
+    int bestPenalty = std::numeric_limits<int>::max();
+    bool found = false;
+    for (uint32_t i = 0; i < faces.size(); ++i) {
+        if (!hasRangeHint(faces[i].names(), cp)) continue;
+        if (tryCandidateFace(faces, i, cp, weight, italic, bestId, bestPenalty, found)) return bestId;
+    }
+    for (uint32_t i = 0; i < faces.size(); ++i) {
+        if (hasRangeHint(faces[i].names(), cp)) continue;
+        if (tryCandidateFace(faces, i, cp, weight, italic, bestId, bestPenalty, found)) return bestId;
+    }
+    return found ? std::optional<uint32_t>(bestId) : std::nullopt;
+}
+
+std::uint64_t nextFontCollectionRevision() noexcept {
+    static std::atomic<std::uint64_t> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 } // namespace
+
+FontCollection::FontCollection(FontFace primary) : revision_(nextFontCollectionRevision()) {
+    faces_.push_back(std::move(primary));
+}
+
+FontCollection::FontCollection(const FontCollection& other)
+    : faces_(other.faces_),
+      revision_(nextFontCollectionRevision()),
+      fallback_candidates_(other.fallback_candidates_),
+      tried_candidates_(other.tried_candidates_),
+      missing_cache_(other.missing_cache_),
+      system_fallbacks_enabled_(other.system_fallbacks_enabled_),
+      system_fallbacks_discovered_(other.system_fallbacks_discovered_) {}
+
+FontCollection::FontCollection(FontCollection&& other) noexcept
+    : faces_(std::move(other.faces_)),
+      revision_(nextFontCollectionRevision()),
+      fallback_candidates_(std::move(other.fallback_candidates_)),
+      tried_candidates_(std::move(other.tried_candidates_)),
+      missing_cache_(std::move(other.missing_cache_)),
+      system_fallbacks_enabled_(other.system_fallbacks_enabled_),
+      system_fallbacks_discovered_(other.system_fallbacks_discovered_) {}
+
+FontCollection& FontCollection::operator=(const FontCollection& other) {
+    if (this != &other) {
+        faces_ = other.faces_;
+        fallback_candidates_ = other.fallback_candidates_;
+        tried_candidates_ = other.tried_candidates_;
+        missing_cache_ = other.missing_cache_;
+        system_fallbacks_enabled_ = other.system_fallbacks_enabled_;
+        system_fallbacks_discovered_ = other.system_fallbacks_discovered_;
+    }
+    revision_ = nextFontCollectionRevision();
+    return *this;
+}
+
+FontCollection& FontCollection::operator=(FontCollection&& other) noexcept {
+    if (this != &other) {
+        faces_ = std::move(other.faces_);
+        fallback_candidates_ = std::move(other.fallback_candidates_);
+        tried_candidates_ = std::move(other.tried_candidates_);
+        missing_cache_ = std::move(other.missing_cache_);
+        system_fallbacks_enabled_ = other.system_fallbacks_enabled_;
+        system_fallbacks_discovered_ = other.system_fallbacks_discovered_;
+    }
+    revision_ = nextFontCollectionRevision();
+    return *this;
+}
+
+std::uint32_t FontCollection::addFace(FontFace face) {
+    if (faces_.size() >= std::numeric_limits<std::uint16_t>::max())
+        throw std::length_error("FontCollection face limit exceeded");
+    auto id = static_cast<std::uint32_t>(faces_.size());
+    faces_.push_back(std::move(face));
+    missing_cache_.clear();
+    revision_ = nextFontCollectionRevision();
+    return id;
+}
+
+std::uint16_t FontCollection::addFallback(FontFace face) {
+    return static_cast<std::uint16_t>(addFace(std::move(face)));
+}
+
+void FontCollection::clearFallbacks() {
+    if (faces_.size() > 1) faces_.erase(faces_.begin() + 1, faces_.end());
+    fallback_candidates_.clear();
+    tried_candidates_.clear();
+    missing_cache_.clear();
+    system_fallbacks_enabled_ = false;
+    system_fallbacks_discovered_ = false;
+    revision_ = nextFontCollectionRevision();
+}
+
+void FontCollection::setFallbackCandidates(std::vector<SystemFont> candidates) {
+    fallback_candidates_ = std::move(candidates);
+    tried_candidates_.assign(fallback_candidates_.size(), 0);
+    missing_cache_.clear();
+}
+
+void FontCollection::enableSystemFallbacks() {
+    system_fallbacks_enabled_ = true;
+    system_fallbacks_discovered_ = false;
+    missing_cache_.clear();
+}
+
+void FontCollection::ensureSystemFallbacks() const {
+    if (!system_fallbacks_enabled_ || system_fallbacks_discovered_) return;
+    system_fallbacks_discovered_ = true;
+    for (auto& cand : defaultFallbackFonts(faces_[0])) {
+        if (!alreadyAdded(fallback_candidates_, cand)) {
+            fallback_candidates_.push_back(std::move(cand));
+            tried_candidates_.push_back(0);
+        }
+    }
+}
+
+bool FontCollection::isMissingCached(char32_t cp) const noexcept {
+    return std::binary_search(missing_cache_.begin(), missing_cache_.end(), cp);
+}
+
+void FontCollection::cacheMissing(char32_t cp) const {
+    if (missing_cache_.size() >= 65536) return;
+    auto it = std::lower_bound(missing_cache_.begin(), missing_cache_.end(), cp);
+    if (it == missing_cache_.end() || *it != cp) missing_cache_.insert(it, cp);
+}
+
+std::optional<std::uint32_t> FontCollection::tryLazyCandidates(char32_t cp, bool hintedPass) const {
+    for (size_t i = 0; i < fallback_candidates_.size(); ++i) {
+        if (tried_candidates_[i]) continue;
+        const auto& cand = fallback_candidates_[i];
+        if (!matchesLazyPass(cand.names, cp, hintedPass)) continue;
+        tried_candidates_[i] = 1;
+        auto loaded = FontFace::loadFile(cand.path, cand.face_index);
+        if (!loaded || faces_.size() >= std::numeric_limits<std::uint16_t>::max()) continue;
+        auto id = static_cast<std::uint32_t>(faces_.size());
+        faces_.push_back(std::move(*loaded));
+        revision_ = nextFontCollectionRevision();
+        if (faces_[id].glyphId(cp) != 0) return id;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint32_t> FontCollection::resolveLazy(char32_t cp) const {
+    if (isMissingCached(cp)) return std::nullopt;
+    ensureSystemFallbacks();
+    if (auto id = tryLazyCandidates(cp, true)) return id;
+    if (auto id = tryLazyCandidates(cp, false)) return id;
+    cacheMissing(cp);
+    return std::nullopt;
+}
+
+const FontFace& FontCollection::primary() const noexcept {
+    return faces_[0];
+}
+
+const FontFace& FontCollection::face(std::uint32_t faceId) const noexcept {
+    return faceId < faces_.size() ? faces_[faceId] : faces_[0];
+}
+
+std::size_t FontCollection::faceCount() const noexcept {
+    return faces_.size();
+}
+
+std::uint64_t FontCollection::revision() const noexcept {
+    return revision_;
+}
+
+bool FontCollection::hasGlyph(char32_t cp) const {
+    for (const auto& f : faces_) {
+        if (hasRangeHint(f.names(), cp) && f.glyphId(cp) != 0) return true;
+    }
+    for (const auto& f : faces_) {
+        if (!hasRangeHint(f.names(), cp) && f.glyphId(cp) != 0) return true;
+    }
+    return resolveLazy(cp).has_value();
+}
+
+std::uint32_t FontCollection::resolve(char32_t cp, std::uint16_t weight, bool italic) const {
+    if (auto id = findLoadedFace(faces_, cp, weight, italic)) return *id;
+    if (auto lazyId = resolveLazy(cp)) return *lazyId;
+    return 0;
+}
 
 std::vector<SystemFont> discoverSystemFonts() {
     auto items = catalog();
@@ -369,6 +662,44 @@ std::optional<SystemFont> defaultSystemFont() {
     auto fonts = discoverSystemFonts();
     if (fonts.empty()) return std::nullopt;
     return selectDefaultFrom(fonts, preferred);
+}
+
+std::vector<SystemFont> defaultFallbackFonts(const FontFace& primary) {
+    auto fonts = discoverSystemFonts();
+    if (fonts.empty()) return {};
+    std::vector<SystemFont> out;
+#if defined(_WIN32)
+    constexpr std::array<std::string_view, 13> families{
+        "Segoe UI", "Arial", "Tahoma",
+        "Segoe UI Symbol", "Cambria Math", "Segoe UI Emoji",
+        "Yu Gothic UI", "Yu Gothic", "Meiryo", "Microsoft YaHei", "Malgun Gothic", "SimSun", "MS Gothic",
+    };
+#elif defined(__APPLE__)
+    constexpr std::array<std::string_view, 13> families{
+        "Helvetica Neue", "Arial Unicode MS", "SF Pro", "Lucida Grande",
+        "Apple Symbols", "STIX Two Math", "STIXGeneral", "Symbol",
+        "Hiragino Sans", "PingFang SC", "PingFang TC", "Apple SD Gothic Neo", "Songti SC",
+    };
+#else
+    constexpr std::array<std::string_view, 18> families{
+        "Noto Sans", "DejaVu Sans", "Liberation Sans", "Ubuntu", "FreeSans",
+        "Noto Sans Symbols 2", "Noto Sans Symbols", "Noto Sans Math", "STIX Two Math", "Symbola",
+        "Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK TC", "Noto Sans CJK KR",
+        "Source Han Sans SC", "Source Han Sans JP", "WenQuanYi Zen Hei", "Droid Sans Fallback",
+    };
+#endif
+    const auto& primaryNames = primary.names();
+    addRankedFamilies(out, fonts, families, primaryNames);
+    constexpr std::array<uint32_t, 3> categoryMasks{
+        (1u << 16) | (1u << 17) | (1u << 18) | (1u << 24) | (1u << 27),
+        (1u << 5) | (1u << 13) | (1u << 14) | (1u << 15),
+        (1u << 6),
+    };
+    for (auto mask : categoryMasks) {
+        if (auto* extra = bestByRangeMask(fonts, out, primaryNames, mask))
+            appendUniqueFallback(out, *extra, primaryNames);
+    }
+    return out;
 }
 
 } // namespace nuski::gfx

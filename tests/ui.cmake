@@ -3,3 +3,15 @@ target_link_libraries(test_ui PRIVATE nuski_ui nuski_gfx nuski_core nuski_warnin
 target_compile_definitions(test_ui PRIVATE
   NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_ui COMMAND test_ui)
+
+add_executable(test_desktop_controls tests/test_desktop_controls.cpp)
+target_link_libraries(test_desktop_controls PRIVATE Nuski::agent Nuski::ui Nuski::gfx Nuski::core nuski_warnings)
+target_compile_definitions(test_desktop_controls PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_desktop_controls COMMAND test_desktop_controls)
+
+add_executable(test_data_chrome tests/test_data_chrome.cpp)
+target_link_libraries(test_data_chrome PRIVATE Nuski::agent Nuski::ui Nuski::gfx Nuski::core nuski_warnings)
+target_compile_definitions(test_data_chrome PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_data_chrome COMMAND test_data_chrome)

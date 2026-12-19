@@ -18,10 +18,17 @@ enum class RendererPolicy : std::uint8_t {
     HybridAuto,     // SW Frame-0 commit (~3 ms) + seamless upgrade to GPU on demand
 };
 
+enum class PresentStatus : std::uint8_t {
+    Ok = 0,
+    FrameUnsupported,
+    Failed,
+};
+
 struct PresentResult {
     bool ok = false;
     bool usedGpu = false;
     std::uint64_t frameDigest = 0; // Populated by software/readback backends
+    PresentStatus status = ok ? PresentStatus::Ok : PresentStatus::Failed;
 };
 
 class Presenter {

@@ -1,11 +1,17 @@
 #include <nuski/agent/agent_bridge.h>
 #include <nuski/core/fs.h>
+#include <nuski/ui/data_views.h>
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/virtual_list.h>
 
+#include <algorithm>
+#include <bit>
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <istream>
 #include <ostream>
+#include <streambuf>
 
 namespace nuski::agent {
 namespace {
@@ -42,6 +48,18 @@ View stringParam(const Object& params, const char* name, View fallback = {}) {
     return *text;
 }
 
+Integer intParam(const Object& params, const char* name, Integer minVal, Integer maxVal, Integer fallback) {
+    if (!params.contains(name)) return fallback;
+    auto* v = field(params, name).getIf<Integer>();
+    if (!v || *v < minVal || *v > maxVal) throw invalid;
+    return *v;
+}
+
+Integer requiredIntParam(const Object& params, const char* name, Integer minVal, Integer maxVal) {
+    if (!params.contains(name)) throw invalid;
+    return intParam(params, name, minVal, maxVal, minVal);
+}
+
 float number(const Json& value) {
     double n;
     if (auto* i = value.getIf<Integer>()) n = double(*i);
@@ -65,8 +83,41 @@ View roleName(SemanticRole role) {
     static constexpr View roles[]{"Window", "Panel", "Label", "Button", "Toggle", "CheckBox",
                                   "Radio", "Segmented", "ComboBox", "TextInput", "TextArea",
                                   "List", "ListItem", "ScrollArea", "Menu", "MenuItem",
-                                  "Dialog", "NavItem"};
+                                  "Dialog", "NavItem", "Slider", "ProgressBar", "TabList",
+                                  "Tab", "Splitter", "Image", "Alert", "Table", "TableRow",
+                                  "TableCell", "Tree", "TreeItem", "MenuBar", "ToolBar",
+                                  "StatusBar", "SpinBox", "Breadcrumb", "RichText"};
+    static_assert(std::size(roles) == static_cast<size_t>(SemanticRole::RichText) + 1);
     return roles[static_cast<size_t>(role)];
+}
+
+View a11yKindName(A11yUpdateKind kind) {
+    static constexpr View kinds[]{"Created",      "Removed",       "NameChanged",  "ValueChanged",
+                                  "StateChanged", "BoundsChanged", "FocusChanged", "Announcement"};
+    static_assert(std::size(kinds) == static_cast<size_t>(A11yUpdateKind::Announcement) + 1);
+    return kinds[static_cast<size_t>(kind)];
+}
+
+Theme parseTheme(View name) {
+    static constexpr View names[]{"System", "Midnight", "Graphite", "Nord", "SolarizedDark",
+                                  "Daylight", "Paper", "Sage", "Amber"};
+    static_assert(std::size(names) == static_cast<size_t>(Theme::Amber) + 1);
+    auto wanted = lower(name);
+    for (size_t i = 0; i < std::size(names); ++i)
+        if (lower(names[i]) == wanted) return Theme(i);
+    throw invalid;
+}
+
+MouseButton parseButton(const Object& params) {
+    auto name = lower(stringParam(params, "button", "left"));
+    if (name == "left") return MouseButton::Left;
+    if (name == "right") return MouseButton::Right;
+    if (name == "middle") return MouseButton::Middle;
+    throw invalid;
+}
+
+std::uint8_t parseMods(const Object& params) {
+    return static_cast<std::uint8_t>(intParam(params, "mods", 0, 15, 0));
 }
 
 Object bounds(RectF b) {
@@ -90,9 +141,9 @@ struct Node {
 };
 
 void listItems(VirtualList& list, const std::string& parent, std::vector<Node>& nodes) {
-    for (size_t i = 0; i < list.items().size(); ++i) {
+    auto [lo, hi] = list.visibleRange();
+    for (size_t i = lo; i < hi; ++i) {
         auto box = list.itemBounds(i);
-        if (box.y >= list.clippedBounds.bottom()) break;
         auto clip = box.intersected(list.clippedBounds);
         if (clip.empty()) continue;
         auto state = list.states;
@@ -105,7 +156,7 @@ void listItems(VirtualList& list, const std::string& parent, std::vector<Node>& 
 }
 
 void collect(Widget& w, const std::string& parent, size_t index, std::vector<Node>& nodes) {
-    if (!w.visible) return;
+    if (!w.visible || w.isDevToolsOverlay) return;
     auto id = w.semanticId.empty() ? parent + "/@" + std::to_string(index) : w.semanticId;
     nodes.push_back({&w, id, parent, w.role, w.accessibleName, w.value, w.states,
                      w.bounds, w.clippedBounds, w.textTruncated});
@@ -118,6 +169,118 @@ std::vector<Node> tree(Widget& root) {
     std::vector<Node> nodes;
     collect(root, {}, 0, nodes);
     return nodes;
+}
+
+struct StateHash {
+    std::uint64_t value{14695981039346656037ull};
+
+    void mixByte(std::uint8_t b) {
+        value ^= b;
+        value *= 1099511628211ull;
+    }
+    void mixU64(std::uint64_t v) {
+        for (int i = 0; i < 8; ++i) mixByte(static_cast<std::uint8_t>(v >> (i * 8)));
+    }
+    void mixFloat(float f) {
+        mixU64(std::bit_cast<std::uint32_t>(f == 0.f ? 0.f : f));
+    }
+    void mixRect(RectF r) {
+        mixFloat(r.x);
+        mixFloat(r.y);
+        mixFloat(r.width);
+        mixFloat(r.height);
+    }
+    void mixString(View s) {
+        mixU64(s.size());
+        for (unsigned char c : s) mixByte(c);
+    }
+    void mixStates(SemanticStates s, bool enabled, bool visible, bool truncated) {
+        unsigned bits = (unsigned(enabled) << 0) | (unsigned(s.focusable) << 1) |
+                        (unsigned(s.focused) << 2) | (unsigned(s.checked) << 3) |
+                        (unsigned(s.selected) << 4) | (unsigned(s.expanded) << 5) |
+                        (unsigned(s.pressed) << 6) | (unsigned(visible) << 7) |
+                        (unsigned(truncated) << 8);
+        mixU64(bits);
+    }
+};
+
+void hashVirtualList(const VirtualList& list, StateHash& h) {
+    h.mixByte(0xfcu);
+    auto [lo, hi] = list.visibleRange();
+    for (size_t i = lo; i < hi; ++i) {
+        auto box = list.itemBounds(i);
+        auto clip = box.intersected(list.clippedBounds);
+        if (clip.empty()) continue;
+        auto state = list.states;
+        state.selected = list.currentIndex() == i;
+        state.focused &= state.selected;
+        const auto& item = list.items()[i];
+        h.mixU64(i);
+        h.mixString(item.key);
+        h.mixString(item.title);
+        h.mixStates(state, list.interactive(), true, false);
+        h.mixRect(box);
+        h.mixRect(clip);
+    }
+    h.mixByte(0xfdu);
+}
+
+void hashDataView(const Widget& w, StateHash& h) {
+    if (auto* table = dynamic_cast<const TableView*>(&w)) {
+        h.mixU64(table->modelRevision());
+        h.mixFloat(table->scrollX());
+        h.mixFloat(table->scrollY());
+        h.mixU64(table->selectedRow());
+        h.mixU64(table->sortColumn());
+        h.mixU64(static_cast<std::uint64_t>(table->sortOrder()));
+        h.mixU64(table->columns().size());
+        for (const auto& col : table->columns()) {
+            h.mixString(col.key);
+            h.mixFloat(col.width);
+        }
+    } else if (auto* tree = dynamic_cast<const TreeView*>(&w)) {
+        h.mixU64(tree->modelRevision());
+        h.mixFloat(tree->scrollY());
+        h.mixString(tree->selectedId());
+        h.mixU64(tree->visibleRowCount());
+    }
+}
+
+void hashWidget(const Widget& w, size_t index, StateHash& h) {
+    if (!w.visible || w.isDevToolsOverlay) return;
+    h.mixByte(0xfeu);
+    h.mixU64(index);
+    h.mixString(w.semanticId);
+    h.mixU64(static_cast<std::uint64_t>(w.role));
+    h.mixString(w.accessibleName);
+    h.mixString(w.value);
+    h.mixStates(w.states, w.interactive(), !w.clippedBounds.empty(), w.textTruncated);
+    h.mixRect(w.bounds);
+    h.mixRect(w.clippedBounds);
+    if (auto* scroll = dynamic_cast<const ScrollArea*>(&w)) h.mixFloat(scroll->offset());
+    if (auto* edit = dynamic_cast<const LineEdit*>(&w)) {
+        h.mixU64(edit->anchor());
+        h.mixU64(edit->cursor());
+    }
+    if (auto* list = dynamic_cast<const VirtualList*>(&w)) hashVirtualList(*list, h);
+    hashDataView(w, h);
+    size_t childIndex = 0;
+    for (const auto& child : w.children()) hashWidget(*child, childIndex++, h);
+    h.mixByte(0xffu);
+}
+
+std::uint64_t computeStateHash(const Widget& root, const UiContext& context, unsigned width,
+                               unsigned height, float scale) {
+    StateHash h;
+    h.mixU64(width);
+    h.mixU64(height);
+    h.mixFloat(scale);
+    h.mixU64(context.theme.window.rgba8());
+    h.mixU64(context.theme.text.rgba8());
+    h.mixU64(context.theme.accent.rgba8());
+    h.mixU64(context.focused() ? 1u : 0u);
+    hashWidget(root, 0, h);
+    return h.value;
 }
 
 bool sensitive(View text) {
@@ -142,13 +305,26 @@ Object describe(const Node& n, bool redact) {
                   {"clippedBounds", bounds(n.clip)}, {"textTruncated", n.truncated}};
     if (auto* scroll = dynamic_cast<ScrollArea*>(n.widget)) result["scrollOffset"] = scroll->offset();
     // A selection changes the effect of the next edit even when layout and
-    // text are unchanged. Include it in the revision hash without exposing
-    // byte offsets (and thus possible text lengths) to redacted clients.
+    // text are unchanged. Include it without exposing byte offsets to redacted clients.
     if (auto* edit = dynamic_cast<LineEdit*>(n.widget); edit && !redact) {
         result["anchor"] = Integer(edit->anchor());
         result["cursor"] = Integer(edit->cursor());
     }
     return result;
+}
+
+Object describeA11yUpdate(const A11yUpdate& u, bool redact) {
+    View value = redact && !u.value.empty() ? View("[redacted]") : View(u.value);
+    View name = (!u.value.empty() && u.name == u.value) ? value : safe(u.name, redact);
+    return {{"kind", a11yKindName(u.kind)},
+            {"semanticId", safe(u.semanticId, redact)},
+            {"role", roleName(u.role)},
+            {"name", name},
+            {"value", value},
+            {"states", states(u.states, !u.clippedBounds.empty())},
+            {"bounds", bounds(u.bounds)},
+            {"clippedBounds", bounds(u.clippedBounds)},
+            {"polite", u.polite}};
 }
 
 bool matches(const Object& node, const Object& params) {
@@ -168,6 +344,32 @@ Array query(Widget& root, const Object& params, bool redact) {
         if (params.empty() || matches(item, params)) results.emplace_back(std::move(item));
     }
     return results;
+}
+
+bool validStateName(View name) {
+    static constexpr View names[]{"enabled", "focusable", "focused", "checked",
+                                  "selected", "expanded", "pressed", "visible"};
+    return std::find(std::begin(names), std::end(names), name) != std::end(names);
+}
+
+Array queryState(Widget& root, const Object& selector, View stateName, bool redact) {
+    auto nodes = query(root, selector, redact);
+    if (stateName.empty()) return nodes;
+    Array filtered;
+    std::string key(stateName);
+    for (auto& item : nodes) {
+        auto* obj = item.getIf<Object>();
+        auto* st = obj ? field(*obj, "states").getIf<Object>() : nullptr;
+        if (st && field(*st, key.c_str()) == Json(true)) filtered.emplace_back(std::move(item));
+    }
+    return filtered;
+}
+
+const Object& selectorParams(const Object& params) {
+    if (!params.contains("selector")) return params;
+    auto* nested = field(params, "selector").getIf<Object>();
+    if (!nested) throw invalid;
+    return *nested;
 }
 
 struct Target {
@@ -229,22 +431,49 @@ window::InputEvent keyboard(View method, const Object& params) {
     KeyEvent event;
     event.key = keyCode(stringParam(params, "key"));
     event.pressed = true;
-    if (params.contains("mods")) {
-        auto* mods = field(params, "mods").getIf<Integer>();
-        if (!mods || *mods < 0 || *mods > 15) throw invalid;
-        event.mods = std::uint8_t(*mods);
-    }
+    event.mods = parseMods(params);
     return event;
 }
 
-bool pointer(Widget& root, UiContext& c, Target t, View method, const Object& params) {
-    bool drag = method == "input.drag";
-    float x = drag ? number(field(params, "toX")) : t.x;
-    float y = drag ? number(field(params, "toY")) : t.y;
-    if (!c.dispatch(root, PointerButtonEvent{t.x, t.y, MouseButton::Left, true})) return false;
-    if (drag) c.dispatch(root, PointerMoveEvent{x, y});
-    c.dispatch(root, PointerButtonEvent{x, y, MouseButton::Left, false});
+bool click(Widget& root, UiContext& c, Target t, const Object& params) {
+    auto btn = parseButton(params);
+    auto count = static_cast<std::uint8_t>(intParam(params, "clickCount", 1, 3, 1));
+    auto mods = parseMods(params);
+    if (!c.dispatch(root, PointerButtonEvent{t.x, t.y, btn, true, mods, count})) return false;
+    c.dispatch(root, PointerButtonEvent{t.x, t.y, btn, false, mods, count});
     return true;
+}
+
+bool drag(Widget& root, UiContext& c, Target t, const Object& params) {
+    float toX = number(field(params, "toX"));
+    float toY = number(field(params, "toY"));
+    auto steps = static_cast<int>(intParam(params, "steps", 1, 64, 1));
+    auto btn = parseButton(params);
+    auto mods = parseMods(params);
+    if (!c.dispatch(root, PointerButtonEvent{t.x, t.y, btn, true, mods, 1})) return false;
+    for (int s = 1; s <= steps; ++s) {
+        float frac = float(s) / float(steps);
+        float mx = s == steps ? toX : t.x + (toX - t.x) * frac;
+        float my = s == steps ? toY : t.y + (toY - t.y) * frac;
+        c.dispatch(root, PointerMoveEvent{mx, my, mods});
+    }
+    c.dispatch(root, PointerButtonEvent{toX, toY, btn, false, mods, 1});
+    return true;
+}
+
+void hover(Widget& root, UiContext& c, const Object& params) {
+    View id = stringParam(params, "id", stringParam(params, "semanticId"));
+    auto mods = parseMods(params);
+    float x{}, y{};
+    if (id.empty()) {
+        x = number(field(params, "x"));
+        y = number(field(params, "y"));
+    } else {
+        auto t = actionable(root, params, "input.hover");
+        x = t.x;
+        y = t.y;
+    }
+    c.dispatch(root, PointerMoveEvent{x, y, mods});
 }
 
 bool invoke(Widget& root, UiContext& c, Target t, const Object& params) {
@@ -254,31 +483,40 @@ bool invoke(Widget& root, UiContext& c, Target t, const Object& params) {
         return c.focused() == t.widget;
     }
     if (action != "click" && action != "activate" && action != "press") throw invalid;
-    return pointer(root, c, t, "input.click", params);
+    return click(root, c, t, params);
+}
+
+bool dispatchKeyboard(Widget& root, UiContext& c, Target t, View method, const Object& params) {
+    auto event = keyboard(method, params);
+    c.focus(t.widget);
+    if (c.focused() != t.widget) throw unavailable;
+    return c.dispatch(root, event);
 }
 
 void act(Widget& root, UiContext& c, View method, const Object& params) {
+    if (method == "input.hover") {
+        hover(root, c, params);
+        return;
+    }
     auto t = actionable(root, params, method);
-    bool used;
-    if (method == "input.type" || method == "input.key") {
-        auto event = keyboard(method, params);
-        c.focus(t.widget);
-        if (c.focused() != t.widget) throw unavailable;
-        used = c.dispatch(root, event);
-    } else if (method == "node.invoke") {
+    bool used{};
+    if (method == "input.type" || method == "input.key")
+        used = dispatchKeyboard(root, c, t, method, params);
+    else if (method == "node.invoke")
         used = invoke(root, c, t, params);
-    } else if (method == "input.scroll") {
+    else if (method == "input.scroll")
         used = c.dispatch(root, ScrollEvent{t.x, t.y, coordinate(params, "deltaX", 0),
                                            number(field(params, "deltaY"))});
-    } else {
-        used = pointer(root, c, t, method, params);
-    }
+    else if (method == "input.drag")
+        used = drag(root, c, t, params);
+    else
+        used = click(root, c, t, params);
     if (!used) throw Failure{-32005, "UNHANDLED"};
 }
 
 bool isAction(View method) {
-    static constexpr View methods[]{"input.click", "input.drag", "input.type", "input.key",
-                                    "input.scroll", "node.invoke"};
+    static constexpr View methods[]{"input.click", "input.drag", "input.hover", "input.type",
+                                    "input.key", "input.scroll", "node.invoke"};
     return std::find(std::begin(methods), std::end(methods), method) != std::end(methods);
 }
 
@@ -293,6 +531,10 @@ std::filesystem::path screenshotPath(const Object& params) {
     auto path = stringParam(params, "path");
     if (path.empty() || path.find('\0') != View::npos) throw invalid;
     return std::filesystem::path(path);
+}
+
+void drainReady(HeadlessEventLoop& loop, int maxPasses = 1024) {
+    for (int i = 0; i < maxPasses && loop.runOnce(); ++i) {}
 }
 
 // Include delayed callbacks (e.g. debounced edits) in a 256 ms virtual idle
@@ -310,23 +552,95 @@ bool drain(HeadlessEventLoop& loop) {
     }
     return false;
 }
+
+enum class LineStatus { Ok, TooLong, Eof };
+
+void discardLine(std::streambuf& sb) {
+    using Traits = std::istream::traits_type;
+    for (int c = sb.sbumpc(); c != Traits::eof() && c != '\n'; c = sb.sbumpc()) {}
+}
+
+LineStatus readBoundedLine(std::istream& input, std::string& out, size_t maxBytes) {
+    out.clear();
+    auto* sb = input.rdbuf();
+    if (!input || !sb) return LineStatus::Eof;
+    using Traits = std::istream::traits_type;
+    for (int c = sb->sbumpc(); c != Traits::eof(); c = sb->sbumpc()) {
+        if (c == '\n') return LineStatus::Ok;
+        if (out.size() >= maxBytes) {
+            discardLine(*sb);
+            out.clear();
+            return LineStatus::TooLong;
+        }
+        out.push_back(static_cast<char>(c));
+    }
+    return out.empty() ? LineStatus::Eof : LineStatus::Ok;
+}
+unsigned physicalDim(unsigned logical, float scale) {
+    double p = std::round(double(logical) * scale);
+    if (!std::isfinite(p) || p < 1 || p > 65535) return 0;
+    return static_cast<unsigned>(p);
+}
+void redactReport(AuditReport& report) {
+    for (auto& issue : report.violations) {
+        if (sensitive(issue.semanticId)) issue.semanticId = "[redacted]";
+        if (sensitive(issue.message)) issue.message = "[redacted]";
+    }
+}
+
+double elapsedUs(std::chrono::steady_clock::time_point start) {
+    using Micros = std::chrono::duration<double, std::micro>;
+    return Micros(std::chrono::steady_clock::now() - start).count();
+}
 } // namespace
 
 AgentBridge::AgentBridge(ui::Widget& root, ui::UiContext& context, unsigned width, unsigned height,
                          bool redactValues)
     : root_(root), context_(context), redact_(redactValues) {
-    if (!pixels_.resize(width, height, gfx::FramebufferFormat::RGBA8))
+    if (!configureViewport(width, height, 1.0f))
         throw std::invalid_argument("Invalid agent viewport");
 }
 
+AgentBridge::~AgentBridge() {
+    if (a11yObserver_) {
+        context_.removeAccessibilityObserver(a11yObserver_.get());
+    }
+}
+
+bool AgentBridge::configureViewport(unsigned width, unsigned height, float scale) {
+    if (!std::isfinite(scale) || scale <= 0.f || scale > 8.f) return false;
+    unsigned pw = physicalDim(width, scale), ph = physicalDim(height, scale);
+    if (width == 0 || height == 0 || !pixels_.resize(pw, ph, gfx::FramebufferFormat::RGBA8)) return false;
+    width_ = width;
+    height_ = height;
+    scale_ = scale;
+    return true;
+}
+
 void AgentBridge::refresh(bool acted) {
-    context_.RenderFrame(root_, frame_, float(pixels_.width()), float(pixels_.height()));
-    // UiContext tracks geometry. Include focus, selection, text and scroll
-    // changes too, even when their values are hidden from the client.
-    auto state = core::sha256(Json(query(root_, {}, false)).serialize());
-    if (acted || lastLayout_ != context_.layoutRevision || state != lastState_) ++revision_;
-    lastState_ = std::move(state);
+    const auto renderStart = std::chrono::steady_clock::now();
+    context_.RenderFrame(root_, frame_, float(width_), float(height_), scale_);
+    const double renderUs = elapsedUs(renderStart);
+    frameStats_.layoutUs = renderUs * 0.5;
+    frameStats_.paintUs = renderUs * 0.5;
+    frameStats_.presentUs = 0.0;
+    frameStats_.primCount = static_cast<std::uint32_t>(frame_.prims().size());
+    frameStats_.retainedHits = context_.retainedHits;
+    frameStats_.dirtyTiles = 0;
+    // UiContext tracks geometry. Include focus, selection, text, scroll,
+    // scale and viewport changes via a zero-allocation streaming FNV-1a hash.
+    auto state = computeStateHash(root_, context_, width_, height_, scale_);
+    if (acted || !hasState_ || lastLayout_ != context_.layoutRevision || state != lastState_) ++revision_;
+    lastState_ = state;
+    hasState_ = true;
     lastLayout_ = context_.layoutRevision;
+}
+
+void AgentBridge::presentFrame() {
+    const auto presentStart = std::chrono::steady_clock::now();
+    pixels_.render(frame_, context_.glyphs.atlas, context_.sprites.atlas);
+    frameStats_.presentUs = elapsedUs(presentStart);
+    frameStats_.dirtyTiles = static_cast<std::uint32_t>(pixels_.damagedRects().size());
 }
 
 bool AgentBridge::settle() {
@@ -337,7 +651,7 @@ bool AgentBridge::settle() {
         if (loop && !drain(*loop)) return false;
         refresh();
         if (loop && loop->runOnce()) continue;
-        pixels_.render(frame_, context_.glyphs.atlas, context_.sprites.atlas);
+        presentFrame();
         return true;
     }
     return false;
@@ -355,39 +669,158 @@ bool AgentBridge::screenshot(const std::filesystem::path& path) {
 }
 
 AuditReport AgentBridge::audit() {
+    const auto missingBefore = context_.glyphs.missingGlyphs;
     refresh();
+    const auto missingAfter = context_.glyphs.missingGlyphs;
+    struct RestoreMissing {
+        std::uint64_t& counter;
+        std::uint64_t value;
+        ~RestoreMissing() { counter = value; }
+    } restore{context_.glyphs.missingGlyphs, missingAfter};
+    context_.glyphs.missingGlyphs = missingAfter - missingBefore;
     auto report = runAudits(root_, context_, frame_);
-    if (redact_) {
-        for (auto& issue : report.violations) {
-            if (sensitive(issue.semanticId)) issue.semanticId = "[redacted]";
-            if (sensitive(issue.message)) issue.message = "[redacted]";
-        }
-    }
+    if (redact_) redactReport(report);
     return report;
 }
 
-Json AgentBridge::execute(View method, const Object& params) {
-    Object result;
-    if (method == "tree.query") {
+AuditReport AgentBridge::auditPassive() const {
+    auto snapshot = context_.semanticSnapshot();
+    const ui::SemanticSnapshot empty{};
+    auto report = agent::auditPassive(frame_, snapshot ? *snapshot : empty,
+                                      pixels_.pixels(), pixels_.width(), pixels_.height(),
+                                      &context_);
+    if (redact_) redactReport(report);
+    return report;
+}
+
+Object AgentBridge::cmdTreeQuery(const Object& params) {
+    refresh();
+    return {{"nodes", query(root_, params, redact_)}};
+}
+
+Object AgentBridge::cmdFrameSettle(const Object&) {
+    if (!settle()) throw Failure{-32006, "NOT_SETTLED"};
+    return {{"frameDigest", std::to_string(frameDigest())}};
+}
+
+Object AgentBridge::cmdFrameScreenshot(const Object& params) {
+    if (!screenshot(screenshotPath(params))) throw Failure{-32007, "SCREENSHOT_FAILED"};
+    return {{"frameDigest", std::to_string(frameDigest())}};
+}
+
+Object AgentBridge::cmdAuditRun(const Object&) {
+    auto report = audit().toJson();
+    return std::move(*report.getIf<Object>());
+}
+
+Object AgentBridge::cmdAuditPassive(const Object&) {
+    auto report = auditPassive().toJson();
+    return std::move(*report.getIf<Object>());
+}
+
+Object AgentBridge::cmdViewConfigure(const Object& params) {
+    auto nextW = static_cast<unsigned>(intParam(params, "width", 1, 16384, Integer(width_)));
+    auto nextH = static_cast<unsigned>(intParam(params, "height", 1, 16384, Integer(height_)));
+    float nextScale = params.contains("scale") ? number(field(params, "scale")) : scale_;
+    std::optional<Theme> nextTheme;
+    if (params.contains("theme")) nextTheme = parseTheme(stringParam(params, "theme"));
+    if (!configureViewport(nextW, nextH, nextScale)) throw invalid;
+    if (nextTheme) context_.theme = themeTokens(*nextTheme);
+    refresh(true);
+    return {{"width", Integer(width_)},
+            {"height", Integer(height_)},
+            {"scale", double(scale_)},
+            {"physicalWidth", Integer(pixels_.width())},
+            {"physicalHeight", Integer(pixels_.height())}};
+}
+
+Object AgentBridge::cmdClockAdvance(const Object& params) {
+    auto ms = requiredIntParam(params, "ms", 0, 86400000);
+    auto* loop = dynamic_cast<HeadlessEventLoop*>(context_.loop);
+    if (!loop) throw unavailable;
+    loop->advance(Clock::Time(ms));
+    drainReady(*loop);
+    refresh();
+    return {{"advancedMs", ms}};
+}
+
+Object AgentBridge::cmdWaitFor(const Object& params) {
+    const auto& selector = selectorParams(params);
+    auto stateName = stringParam(params, "state");
+    if (!stateName.empty() && !validStateName(stateName)) throw invalid;
+    auto timeoutMs = intParam(params, "timeoutMs", 0, 600000, 1000);
+    auto* loop = dynamic_cast<HeadlessEventLoop*>(context_.loop);
+    Integer elapsed = 0;
+    while (true) {
+        if (loop) drainReady(*loop, 64);
         refresh();
-        result["nodes"] = query(root_, params, redact_);
-    } else if (isAction(method)) {
-        refresh();
-        checkRevision(params, revision_);
-        act(root_, context_, method, params);
-        refresh(true);
-    } else if (method == "frame.settle") {
-        if (!settle()) throw Failure{-32006, "NOT_SETTLED"};
-        result["frameDigest"] = std::to_string(frameDigest());
-    } else if (method == "frame.screenshot") {
-        if (!screenshot(screenshotPath(params))) throw Failure{-32007, "SCREENSHOT_FAILED"};
-        result["frameDigest"] = std::to_string(frameDigest());
-    } else if (method == "audit.run") {
-        auto report = audit().toJson();
-        result = std::move(*report.getIf<Object>());
-    } else {
-        throw Failure{-32601, "Method not found"};
+        if (auto found = queryState(root_, selector, stateName, redact_); !found.empty())
+            return {{"matched", true}, {"elapsedMs", elapsed}, {"nodes", std::move(found)}};
+        if (!loop || elapsed >= timeoutMs) throw Failure{-32008, "TIMEOUT"};
+        Integer step = std::min<Integer>(16, timeoutMs - elapsed);
+        loop->advance(Clock::Time(step));
+        elapsed += step;
     }
+}
+
+Object AgentBridge::cmdPerfCounters(const Object&) {
+    refresh();
+    presentFrame();
+    return {{"primCount", Integer(frameStats_.primCount)},
+            {"clipCount", Integer(frame_.clips().size())},
+            {"maskAtlasPages", Integer(context_.glyphs.atlas.pageCount())},
+            {"spriteAtlasPages", Integer(context_.sprites.atlas.pageCount())},
+            {"missingGlyphs", Integer(context_.glyphs.missingGlyphs)},
+            {"retainedHits", Integer(frameStats_.retainedHits)},
+            {"dirtyTiles", Integer(frameStats_.dirtyTiles)},
+            {"layoutUs", frameStats_.layoutUs},
+            {"paintUs", frameStats_.paintUs},
+            {"presentUs", frameStats_.presentUs}};
+}
+
+Object AgentBridge::cmdA11yPollUpdates(const Object&) {
+    if (!a11yObserver_) {
+        a11yObserver_ = std::make_unique<ui::BufferedA11yObserver>();
+        context_.addAccessibilityObserver(a11yObserver_.get());
+    }
+    refresh();
+    const bool overflowed = a11yObserver_->takeOverflowed();
+    Array updates;
+    for (const auto& item : a11yObserver_->drain()) {
+        updates.emplace_back(describeA11yUpdate(item, redact_));
+    }
+    return {{"updates", std::move(updates)}, {"overflowed", overflowed}};
+}
+
+Object AgentBridge::executeAction(View method, const Object& params) {
+    refresh();
+    checkRevision(params, revision_);
+    act(root_, context_, method, params);
+    refresh(true);
+    return {};
+}
+
+Object AgentBridge::executeCommand(View method, const Object& params) {
+    using Handler = Object (AgentBridge::*)(const Object&);
+    static constexpr std::pair<View, Handler> table[]{
+        {"tree.query", &AgentBridge::cmdTreeQuery},
+        {"frame.settle", &AgentBridge::cmdFrameSettle},
+        {"frame.screenshot", &AgentBridge::cmdFrameScreenshot},
+        {"audit.run", &AgentBridge::cmdAuditRun},
+        {"audit.passive", &AgentBridge::cmdAuditPassive},
+        {"view.configure", &AgentBridge::cmdViewConfigure},
+        {"clock.advance", &AgentBridge::cmdClockAdvance},
+        {"wait.for", &AgentBridge::cmdWaitFor},
+        {"perf.counters", &AgentBridge::cmdPerfCounters},
+        {"a11y.pollUpdates", &AgentBridge::cmdA11yPollUpdates},
+    };
+    for (auto [name, fn] : table)
+        if (name == method) return (this->*fn)(params);
+    throw Failure{-32601, "Method not found"};
+}
+
+Json AgentBridge::execute(View method, const Object& params) {
+    Object result = isAction(method) ? executeAction(method, params) : executeCommand(method, params);
     result["layoutRevision"] = revision_;
     result["revision"] = revision_;
     return result;
@@ -442,8 +875,12 @@ std::string AgentBridge::line(View input) {
 
 void AgentBridge::serveStdio(std::istream& input, std::ostream& output) {
     std::string request;
-    while (std::getline(input, request)) {
-        auto response = line(request);
+    while (true) {
+        auto status = readBoundedLine(input, request, core::LocalSocket::maxMessageBytes);
+        if (status == LineStatus::Eof) break;
+        auto response = status == LineStatus::TooLong
+                            ? error(nullptr, {-32600, "Invalid Request"}, revision_).serialize()
+                            : line(request);
         if (!response.empty()) output << response << '\n' << std::flush;
     }
 }

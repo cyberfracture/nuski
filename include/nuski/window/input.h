@@ -1,8 +1,12 @@
 #pragma once
 
+#include <nuski/core/theme.h>
+
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 namespace nuski::window {
 
@@ -123,5 +127,68 @@ using InputEvent = std::variant<
     FocusEvent,
     CloseEvent,
     PaintEvent>;
+
+static_assert(std::variant_size_v<InputEvent> == 10);
+
+struct PointerLeaveEvent {};
+
+struct WindowStateEvent {
+    bool minimized = false;
+    bool maximized = false;
+    bool fullscreen = false;
+};
+
+struct ThemeChangedEvent {
+    bool dark = false;
+    std::optional<nuski::SystemPalette> palette{};
+};
+
+struct FileDropEvent {
+    float x = 0.0f;
+    float y = 0.0f;
+    std::vector<std::string> paths;
+};
+
+using PlatformEvent = std::variant<
+    PointerLeaveEvent,
+    WindowStateEvent,
+    ThemeChangedEvent,
+    FileDropEvent>;
+
+struct MultiClickTracker {
+    static constexpr std::int64_t kMaxIntervalMs = 400;
+    static constexpr float kMaxDistancePx = 4.0f;
+    static constexpr std::uint8_t kMaxCount = 3;
+
+    std::uint8_t recordPress(MouseButton button, float x, float y, std::int64_t timeMs) noexcept {
+        const float dx = x - lastX_;
+        const float dy = y - lastY_;
+        const std::int64_t dt = timeMs - lastTimeMs_;
+        const bool consecutive = hasLast_ && button == lastButton_ &&
+                                 dt >= 0 && dt <= kMaxIntervalMs &&
+                                 (dx * dx + dy * dy) <= kMaxDistancePx * kMaxDistancePx;
+        count_ = consecutive && count_ < kMaxCount ? static_cast<std::uint8_t>(count_ + 1)
+                                                   : std::uint8_t{1};
+        lastButton_ = button;
+        lastX_ = x;
+        lastY_ = y;
+        lastTimeMs_ = timeMs;
+        hasLast_ = true;
+        return count_;
+    }
+
+    void reset() noexcept {
+        hasLast_ = false;
+        count_ = 0;
+    }
+
+private:
+    MouseButton lastButton_ = MouseButton::None;
+    float lastX_ = 0.0f;
+    float lastY_ = 0.0f;
+    std::int64_t lastTimeMs_ = 0;
+    std::uint8_t count_ = 0;
+    bool hasLast_ = false;
+};
 
 } // namespace nuski::window

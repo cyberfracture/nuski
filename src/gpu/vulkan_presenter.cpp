@@ -1,12 +1,23 @@
 #include "nuski/gpu/gpu_presenter.h"
+#include "nuski/core/fs.h"
 #include "vk_abi.h"
 #include "../shaders/ui_sdf_vert.spv.h"
 #include "../shaders/ui_sdf_frag.spv.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <fstream>
 #include <utility>
 
 namespace nuski::gpu {
+#ifdef NUSKI_VULKAN_PARITY_TEST
+static thread_local bool allowCpuIcd{};
+static thread_local std::size_t reloadedCacheBytes{};
+void detail::allowCpuIcdForParity() { allowCpuIcd = true; }
+std::size_t detail::pipelineCacheBytesForParity() { return reloadedCacheBytes; }
+#endif
+
 namespace {
 using namespace vk;
 using window::SurfaceKind;
@@ -71,8 +82,12 @@ struct Context {
         return ignored;
     }
 
-    static int rank(const Properties& props) {
-        if (props.api < api11 || props.deviceType == cpu) return 0;
+    int rank(const Properties& props) const {
+        if (props.api < api11) return 0;
+#ifdef NUSKI_VULKAN_PARITY_TEST
+        if (props.deviceType == cpu && !surface && allowCpuIcd) return 1;
+#endif
+        if (props.deviceType == cpu) return 0;
         if (props.deviceType == integrated) return 3;
         return props.deviceType == discrete ? 2 : 1;
     }
@@ -131,6 +146,104 @@ struct Context {
             return result;
         }
         return 0;
+    }
+};
+
+// The driver blob starts with VkPipelineCacheHeaderVersionOne. Keep our
+// shader key and checksum outside the bytes passed to Vulkan.
+struct PipelineStore {
+    static constexpr std::size_t limit = 16 * 1024 * 1024;
+    struct Header {
+        U size, version, vendor, device;
+        std::byte uuid[16];
+    };
+    static_assert(sizeof(Header) == 32);
+    struct Prefix {
+        H vertex, fragment, checksum;
+    };
+
+    Header expected{};
+    std::filesystem::path path;
+
+    static H shaderDigest(std::span<const U> words) {
+        return detail::digest({reinterpret_cast<const std::uint8_t*>(words.data()), words.size_bytes()});
+    }
+
+    static Prefix key(std::string_view data) {
+        return {shaderDigest(shaders::kUiSdfVertSpv), shaderDigest(shaders::kUiSdfFragSpv),
+                detail::digest({reinterpret_cast<const std::uint8_t*>(data.data()), data.size()})};
+    }
+
+    bool valid(std::string_view data) const {
+        return data.size() >= sizeof(Header) && data.size() <= limit &&
+               std::memcmp(data.data(), &expected, sizeof(expected)) == 0;
+    }
+
+    std::string load(Context& c) try {
+        Properties props{};
+        c.api.GetPhysicalDeviceProperties(c.physical, &props);
+        expected = {sizeof(Header), 1, props.vendor, props.id, {}};
+        // pipelineCacheUUID immediately follows deviceName in VkPhysicalDeviceProperties.
+        std::memcpy(expected.uuid, props.remainder, sizeof(expected.uuid));
+        auto root = core::StandardPaths::cacheDir();
+        if (!root.is_absolute()) return {};
+        path = root / "nuski" / ("vulkan-" + std::to_string(props.vendor) + "-" +
+                                 std::to_string(props.id) + ".bin");
+        if (!std::filesystem::is_regular_file(path)) return {};
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        const std::streamoff size = file.tellg();
+        if (size < std::streamoff(sizeof(Prefix) + sizeof(Header)) ||
+            size > std::streamoff(sizeof(Prefix) + limit)) return {};
+        Prefix prefix{};
+        std::string data(std::size_t(size) - sizeof(prefix), '\0');
+        file.seekg(0);
+        file.read(reinterpret_cast<char*>(&prefix), sizeof(prefix));
+        if (!file.read(data.data(), data.size()) || !valid(data)) return {};
+        const auto wanted = key(data);
+        if (std::memcmp(&wanted, &prefix, sizeof(prefix)) != 0) return {};
+        return data;
+    } catch (const std::exception&) {
+        return {};
+    }
+
+    H create(Context& c) {
+        auto bytes = load(c);
+#ifdef NUSKI_VULKAN_PARITY_TEST
+        reloadedCacheBytes = 0;
+#endif
+        CacheInfo desc;
+        H result{};
+        if (!bytes.empty()) {
+            desc.bytes = bytes.size();
+            desc.data = bytes.data();
+            if (c.api.CreatePipelineCache(c.device, &desc, nullptr, &result) == 0) {
+#ifdef NUSKI_VULKAN_PARITY_TEST
+                reloadedCacheBytes = bytes.size();
+#endif
+                return result;
+            }
+        }
+        CacheInfo empty;
+        check(c.api.CreatePipelineCache(c.device, &empty, nullptr, &result));
+        return result;
+    }
+
+    void save(Context& c, H cache) const noexcept try {
+        if (path.empty()) return;
+        using GetData = I (*)(D, H, std::size_t*, D);
+        auto get = c.api.loader.symbol<GetData>("vkGetPipelineCacheData");
+        std::size_t size{};
+        if (get(c.device, cache, &size, nullptr) || size > limit || size < sizeof(Header)) return;
+        std::string file(sizeof(Prefix) + size, '\0');
+        char* data = file.data() + sizeof(Prefix);
+        if (get(c.device, cache, &size, data) || !valid({data, size})) return;
+        const auto prefix = key({data, size});
+        std::memcpy(file.data(), &prefix, sizeof(prefix));
+        file.resize(sizeof(prefix) + size);
+        std::filesystem::create_directories(path.parent_path());
+        core::AtomicFile::write(path, file);
+    } catch (const std::exception&) {
+        // Cache persistence is optional, including during device teardown.
     }
 };
 
@@ -215,16 +328,23 @@ struct Image {
     }
 };
 
+constexpr U kFramesInFlight = 2;
+
+struct FrameSlot {
+    D cmd{};
+    H fence{};
+    H acquired{};
+    H descriptorSet{};
+    Buffer prims, clips;
+    Buffer maskStaging, spriteStaging;
+    std::vector<Image> retiredImages;
+};
+
 struct Texture {
     Image image;
-    Buffer staging;
-    const gfx::SkylineAtlas* owner{};
-    std::vector<H> epochs;
+    detail::AtlasUploadTracker tracker;
 
-    void destroy(Context& c) {
-        image.destroy(c);
-        staging.destroy(c);
-    }
+    void destroy(Context& c) { image.destroy(c); }
 
     static void copyRows(const detail::AtlasLayout& layout, U page, gfx::AtlasRect rect,
                          std::uint8_t* out) {
@@ -234,14 +354,12 @@ struct Texture {
             std::memcpy(out + row * width, src + row * layout.stride(page), width);
     }
 
-    std::vector<BufferImageCopy> stage(Context& c, const detail::AtlasLayout& layout, bool fresh) {
+    std::vector<BufferImageCopy> stage(Context& c, Buffer& staging,
+                                       const detail::AtlasLayout& layout, bool fresh) {
         std::vector<BufferImageCopy> copies;
         H bytes = 0;
-        epochs.resize(layout.pages);
         for (U i = 0; i < layout.atlas.pageCount(); ++i) {
-            H epoch = layout.atlas.pageEpoch(i);
-            auto r = layout.dirty(i, fresh || owner != &layout.atlas || epochs[i] != epoch);
-            epochs[i] = epoch;
+            auto r = tracker.dirtyForPage(layout, i, fresh);
             if (r.empty()) continue;
             BufferImageCopy copy;
             copy.offset = bytes;
@@ -251,104 +369,250 @@ struct Texture {
             copies.push_back(copy);
             bytes += (H(r.width) * r.height * U(layout.atlas.format()) + 3) & ~H(3);
         }
-        owner = &layout.atlas;
         if (bytes) staging.reserve(c, bytes, 1);
         for (auto& copy : copies) {
-            gfx::AtlasRect r{std::uint16_t(copy.x), std::uint16_t(copy.y % layout.size),
+            gfx::AtlasRect r{std::uint16_t(copy.x), std::uint16_t(U(copy.y) % layout.size),
                              std::uint16_t(copy.extent.width), std::uint16_t(copy.extent.height)};
-            copyRows(layout, copy.y / layout.size, r, staging.bytes + copy.offset);
+            copyRows(layout, U(copy.y) / layout.size, r, staging.bytes + copy.offset);
         }
         return copies;
     }
 
-    void upload(Context& c, D cmd, const detail::AtlasLayout& layout, U format) {
-        bool fresh = image.extent.width != layout.size || image.extent.height != layout.height();
-        if (fresh) {
-            image.destroy(c);
-            image.create(c, {layout.size, layout.height()}, format, 2 | 4); // TRANSFER_DST | SAMPLED
-        }
-        auto copies = stage(c, layout, fresh);
+    bool ensureImage(Context& c, std::vector<Image>& retired, const detail::AtlasLayout& layout,
+                     U format) {
+        if (image.extent.width == layout.size && image.extent.height == layout.height()) return false;
+        if (image.image) retired.push_back(std::exchange(image, {}));
+        image.create(c, {layout.size, layout.height()}, format, 2 | 4); // TRANSFER_DST | SAMPLED
+        return true;
+    }
+
+    void upload(Context& c, D cmd, Buffer& staging, std::vector<Image>& retired,
+                const detail::AtlasLayout& layout, U format) {
+        const bool fresh = ensureImage(c, retired, layout, format);
+        auto copies = stage(c, staging, layout, fresh);
         if (!fresh && copies.empty()) return;
-        image.transition(c, cmd, fresh ? undefined : shaderRead, transferDst,
-                         fresh ? 0 : readShader, writeTransfer, fresh ? top : fragment, transfer);
+        if (fresh) image.transition(c, cmd, undefined, transferDst, 0, writeTransfer, top, transfer);
+        else image.transition(c, cmd, shaderRead, transferDst, readShader, writeTransfer, fragment, transfer);
         if (!copies.empty())
             c.api.CmdCopyBufferToImage(cmd, staging.buffer, image.image, transferDst,
-                                      U(copies.size()), copies.data());
+                                       U(copies.size()), copies.data());
         image.transition(c, cmd, transferDst, shaderRead, writeTransfer, readShader, transfer, fragment);
     }
 };
 
-struct Target {
-    H view{}, framebuffer{}, rendered{};
+struct Damage {
+    struct Box {
+        I left, top, right, bottom;
+
+        bool touches(Box b) const {
+            return left <= b.right && b.left <= right && top <= b.bottom && b.top <= bottom;
+        }
+
+        Rect rect() const { return {left, top, {U(right - left), U(bottom - top)}}; }
+    };
+
+    bool valid{};
+    gfx::Rgba8 clear{};
+    std::vector<gfx::DrawPrim> prims;
+    std::vector<detail::ClipGpu> clips;
+    std::vector<Box> boxes;
+
+    static bool changed(const detail::AtlasUploadTracker& tracker, const gfx::SkylineAtlas& a) {
+        if (tracker.atlasIdentity != a.identity() || tracker.epochs.size() != a.pageCount()) return true;
+        for (U i = 0; i < a.pageCount(); ++i) {
+            if (tracker.epochs[i] != a.pageEpoch(i) || tracker.serials[i] != a.pageMutationSerial(i))
+                return true;
+        }
+        return false;
+    }
+
+    static I bound(float v, U limit) {
+        return I(std::clamp(v, 0.f, float(limit)));
+    }
+
+    void add(const gfx::DrawPrim& p, Extent size) {
+        // Include the one-pixel AA expansion from the vertex shader.
+        if (!(p.x0 < p.x1 && p.y0 < p.y1)) return;
+        Box b{bound(std::floor(p.x0 - 1), size.width), bound(std::floor(p.y0 - 1), size.height),
+              bound(std::ceil(p.x1 + 1), size.width), bound(std::ceil(p.y1 + 1), size.height)};
+        if (b.left >= b.right || b.top >= b.bottom) return;
+        for (std::size_t i = 0; i < boxes.size();) {
+            const auto other = boxes[i];
+            if (!b.touches(other)) {
+                ++i;
+                continue;
+            }
+            b = {std::min(b.left, other.left), std::min(b.top, other.top),
+                 std::max(b.right, other.right), std::max(b.bottom, other.bottom)};
+            boxes[i] = boxes.back();
+            boxes.pop_back();
+            i = 0; // The union can now reach previously disjoint boxes.
+        }
+        boxes.push_back(b);
+    }
+
+    void full(Extent size) {
+        boxes.assign(1, {0, 0, I(size.width), I(size.height)});
+    }
+
+    void collect(const detail::Frame& frame, Extent size, gfx::Rgba8 background,
+                 const Texture& masks, const Texture& sprites) {
+        boxes.clear();
+        if (!valid || clear != background || changed(masks.tracker, frame.masks.atlas) ||
+            changed(sprites.tracker, frame.sprites.atlas)) return full(size);
+        if (clips.size() != frame.clips.size() ||
+            std::memcmp(clips.data(), frame.clips.data(), clips.size() * sizeof(detail::ClipGpu)))
+            return full(size);
+        compare(frame.prims, size);
+    }
+
+    void compare(std::span<const gfx::DrawPrim> next, Extent size) {
+        for (std::size_t i = 0; i < std::max(prims.size(), next.size()); ++i) {
+            if (i < prims.size() && i < next.size() &&
+                !std::memcmp(&prims[i], &next[i], sizeof(gfx::DrawPrim))) continue;
+            if (i < prims.size()) add(prims[i], size);
+            if (i < next.size()) add(next[i], size);
+            // Bound the number of whole-list replays for scattered edits.
+            if (boxes.size() > 16) return full(size);
+        }
+    }
+
+    void commit(detail::Frame& frame, gfx::Rgba8 background) {
+        valid = true;
+        clear = background;
+        prims.swap(frame.prims);
+        clips.swap(frame.clips);
+    }
 };
 
-struct VulkanPresenter final : Presenter, Context {
-    H pool{}, fence{}, acquired{}, chain{}, pass{}, pipeline{}, cache{};
-    H setLayout{}, descriptorPool{}, set{}, layout{}, samplers[2]{}, modules[2]{};
-    D cmd{};
-    Buffer prims, clips, pixels;
+struct Target {
+    H image{}, rendered{}, view{}, framebuffer{};
+};
+
+// Additional Vulkan 1.1 ABI for the backing image.
+constexpr U readColor = 0x80;
+constexpr U bottomOfPipe = 0x2000;
+constexpr U usageTransferDst = 2, usageColorAttachment = 16;
+constexpr U externalSubpass = ~0u;
+struct SubpassDependency {
+    U srcSubpass, dstSubpass, srcStageMask, dstStageMask;
+    U srcAccessMask, dstAccessMask, dependencyFlags;
+};
+static_assert(sizeof(SubpassDependency) == 28);
+
+struct ImageCopy {
+    struct Region {
+        U aspect = 1, mip{}, baseLayer{}, layers = 1;
+        I x{}, y{}, z{};
+    } src, dst;
+    Extent3 extent{};
+};
+struct ClearAttachment {
+    U aspect = 1, index{};
+    float color[4]{};
+};
+struct ClearRect {
+    Rect rect;
+    U baseLayer{}, layers = 1;
+};
+static_assert(sizeof(ImageCopy) == 68 && sizeof(ClearAttachment) == 24 && sizeof(ClearRect) == 24);
+
+struct VulkanPresenter final : detail::GpuBackend, Context {
+    using CopyImage = void (*)(D, H, U, H, U, U, const ImageCopy*);
+    using ClearAttachments = void (*)(D, U, const ClearAttachment*, U, const ClearRect*);
+    CopyImage copyImage = api.loader.symbol<CopyImage>("vkCmdCopyImage");
+    ClearAttachments clearAttachments = api.loader.symbol<ClearAttachments>("vkCmdClearAttachments");
+    Damage damage;
+    PipelineStore store;
+    H pool{}, chain{}, pass{}, pipeline{}, cache{}, framebuffer{};
+    H setLayout{}, descriptorPool{}, layout{}, sampler{}, modules[2]{};
+    FrameSlot slots[kFramesInFlight];
+    U frameIndex{};
+    Buffer pixels;
     Texture masks, sprites;
     Image color;
     Extent extent{}, requested{};
-    U format = rgba8;
+    U format = rgba8, passFormat{};
     std::vector<Target> targets;
-    bool recreate{}, readable{}, failed{};
+    bool direct{}, recreate{}, readable{}, failed{};
 
     std::string_view backendName() const noexcept override { return "Vulkan"; }
     bool isGpu() const noexcept override { return true; }
 
     ~VulkanPresenter() override {
         if (!device) return;
-        api.DeviceWaitIdle(device);
-        destroyTargets();
+        if (api.DeviceWaitIdle(device) == 0 && !failed && pipeline) store.save(*this, cache);
+        flushSlots();
+        destroyTargets(true);
+        for (auto& slot : slots) {
+            api.DestroyFence(device, slot.fence, nullptr);
+            api.DestroySemaphore(device, slot.acquired, nullptr);
+            slot.prims.destroy(*this);
+            slot.clips.destroy(*this);
+            slot.maskStaging.destroy(*this);
+            slot.spriteStaging.destroy(*this);
+        }
         api.DestroyCommandPool(device, pool, nullptr);
-        api.DestroyFence(device, fence, nullptr);
-        api.DestroySemaphore(device, acquired, nullptr);
         api.DestroyDescriptorPool(device, descriptorPool, nullptr);
+        api.DestroyPipeline(device, pipeline, nullptr);
+        api.DestroyRenderPass(device, pass, nullptr);
         api.DestroyPipelineLayout(device, layout, nullptr);
         api.DestroyDescriptorSetLayout(device, setLayout, nullptr);
         api.DestroyPipelineCache(device, cache, nullptr);
         for (H module : modules) api.DestroyShaderModule(device, module, nullptr);
-        for (H sampler : samplers) api.DestroySampler(device, sampler, nullptr);
+        api.DestroySampler(device, sampler, nullptr);
         masks.destroy(*this);
         sprites.destroy(*this);
-        prims.destroy(*this);
-        clips.destroy(*this);
     }
 
-    void destroyTargets() {
+    void retireSlot(FrameSlot& slot) {
+        for (auto& img : slot.retiredImages) img.destroy(*this);
+        slot.retiredImages.clear();
+    }
+
+    void flushSlots() {
+        for (auto& slot : slots) retireSlot(slot);
+    }
+
+    void destroyTargets(bool destroyChain) {
+        damage.valid = false;
+        api.DestroyFramebuffer(device, std::exchange(framebuffer, 0), nullptr);
         for (auto& t : targets) {
             api.DestroyFramebuffer(device, t.framebuffer, nullptr);
+            api.DestroyImageView(device, t.view, nullptr);
             api.DestroySemaphore(device, t.rendered, nullptr);
-            if (surface) api.DestroyImageView(device, t.view, nullptr);
         }
         targets.clear();
-        if (chain) wsi.DestroySwapchainKHR(device, std::exchange(chain, 0), nullptr);
+        if (destroyChain && chain) wsi.DestroySwapchainKHR(device, std::exchange(chain, 0), nullptr);
         color.destroy(*this);
-        pixels.destroy(*this);
-        api.DestroyPipeline(device, std::exchange(pipeline, 0), nullptr);
-        api.DestroyRenderPass(device, std::exchange(pass, 0), nullptr);
+        if (destroyChain) pixels.destroy(*this);
         readable = false;
     }
 
     void createBindings() {
         const Binding bindings[]{{0, storageBuffer, 1, stages, nullptr},
-                                 {1, storageBuffer, 1, fragmentStage, nullptr},
+                                 {1, storageBuffer, 1, stages, nullptr},
                                  {2, combinedSampler, 1, fragmentStage, nullptr},
                                  {3, combinedSampler, 1, fragmentStage, nullptr}};
         SetLayoutInfo desc;
         desc.count = 4;
         desc.bindings = bindings;
         check(api.CreateDescriptorSetLayout(device, &desc, nullptr, &setLayout));
-        const PoolSize sizes[]{{storageBuffer, 2}, {combinedSampler, 2}};
+        const PoolSize sizes[]{{storageBuffer, 2 * kFramesInFlight},
+                               {combinedSampler, 2 * kFramesInFlight}};
         DescriptorPoolInfo poolInfo;
+        poolInfo.maxSets = kFramesInFlight;
         poolInfo.count = 2;
         poolInfo.sizes = sizes;
         check(api.CreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool));
+        H setLayouts[kFramesInFlight]{setLayout, setLayout};
+        H sets[kFramesInFlight]{};
         SetInfo alloc;
         alloc.pool = descriptorPool;
-        alloc.layouts = &setLayout;
-        check(api.AllocateDescriptorSets(device, &alloc, &set));
+        alloc.count = kFramesInFlight;
+        alloc.layouts = setLayouts;
+        check(api.AllocateDescriptorSets(device, &alloc, sets));
+        for (U i = 0; i < kFramesInFlight; ++i) slots[i].descriptorSet = sets[i];
         PushRange range{stages, 0, sizeof(detail::Push)};
         LayoutInfo pipelineLayout;
         pipelineLayout.layouts = &setLayout;
@@ -356,13 +620,14 @@ struct VulkanPresenter final : Presenter, Context {
         check(api.CreatePipelineLayout(device, &pipelineLayout, nullptr, &layout));
     }
 
-    void updateBindings(const detail::Frame& frame) {
-        DescriptorBuffer buffers[]{{prims.buffer, 0, prims.capacity}, {clips.buffer, 0, clips.capacity}};
-        DescriptorImage images[]{{samplers[frame.masks.linear], masks.image.view, shaderRead},
-                                 {samplers[frame.sprites.linear], sprites.image.view, shaderRead}};
+    void updateBindings(const FrameSlot& slot) {
+        DescriptorBuffer buffers[]{{slot.prims.buffer, 0, slot.prims.capacity},
+                                   {slot.clips.buffer, 0, slot.clips.capacity}};
+        DescriptorImage images[]{{sampler, masks.image.view, shaderRead},
+                                 {sampler, sprites.image.view, shaderRead}};
         Write writes[4];
         for (U i = 0; i < 4; ++i) {
-            writes[i].set = set;
+            writes[i].set = slot.descriptorSet;
             writes[i].binding = i;
             writes[i].descriptorType = i < 2 ? storageBuffer : combinedSampler;
             if (i < 2) writes[i].buffers = &buffers[i];
@@ -384,19 +649,21 @@ struct VulkanPresenter final : Presenter, Context {
         CommandPoolInfo desc;
         desc.family = family;
         check(api.CreateCommandPool(device, &desc, nullptr, &pool));
+        D cmds[kFramesInFlight]{};
         CommandInfo alloc;
         alloc.pool = pool;
-        check(api.AllocateCommandBuffers(device, &alloc, &cmd));
-        SimpleInfo sync{8};
-        check(api.CreateFence(device, &sync, nullptr, &fence));
-        if (surface) acquired = semaphore();
-        CacheInfo empty;
-        check(api.CreatePipelineCache(device, &empty, nullptr, &cache));
-        for (U i = 0; i < 2; ++i) {
-            SamplerInfo sampler;
-            sampler.mag = sampler.min = i;
-            check(api.CreateSampler(device, &sampler, nullptr, &samplers[i]));
+        alloc.count = kFramesInFlight;
+        check(api.AllocateCommandBuffers(device, &alloc, cmds));
+        SimpleInfo sync{8, nullptr, fenceSignaled};
+        for (U i = 0; i < kFramesInFlight; ++i) {
+            slots[i].cmd = cmds[i];
+            check(api.CreateFence(device, &sync, nullptr, &slots[i].fence));
+            if (surface) slots[i].acquired = semaphore();
         }
+        cache = store.create(*this);
+        SamplerInfo linearSampler;
+        linearSampler.mag = linearSampler.min = 1;
+        check(api.CreateSampler(device, &linearSampler, nullptr, &sampler));
         modules[0] = shader(shaders::kUiSdfVertSpv);
         modules[1] = shader(shaders::kUiSdfFragSpv);
     }
@@ -413,13 +680,19 @@ struct VulkanPresenter final : Presenter, Context {
     void renderPass() {
         Attachment attachment;
         attachment.format = format;
-        attachment.finalLayout = surface ? presentSrc : colorAttachment;
+        attachment.load = 0; // LOAD the retained pixels outside the cleared scissors.
+        attachment.initial = attachment.finalLayout = colorAttachment;
         Reference ref{0, colorAttachment};
         Subpass subpass;
         subpass.colors = &ref;
+        constexpr SubpassDependency loadDependency{
+            externalSubpass, 0, colorOutput, colorOutput,
+            writeColor, readColor | writeColor, 0};
         RenderPassInfo desc;
         desc.attachments = &attachment;
         desc.subpasses = &subpass;
+        desc.dependencyCount = 1;
+        desc.dependencies = &loadDependency;
         check(api.CreateRenderPass(device, &desc, nullptr, &pass));
     }
 
@@ -431,16 +704,16 @@ struct VulkanPresenter final : Presenter, Context {
         shaderStages[1].module = modules[1];
         VertexInput input;
         Assembly assembly;
-        Viewport port{0, 0, float(extent.width), float(extent.height), 0, 1};
-        Rect scissor{0, 0, extent};
         Viewports ports;
-        ports.ports = &port;
-        ports.scissors = &scissor;
         Raster raster;
         Multisample samples;
         BlendAttachment over;
         Blend blend;
         blend.attachments = &over;
+        const U dynStates[]{dynamicViewport, dynamicScissor};
+        DynamicState dynamic;
+        dynamic.count = 2;
+        dynamic.states = dynStates;
         PipelineInfo desc;
         desc.stages = shaderStages;
         desc.input = &input;
@@ -449,9 +722,19 @@ struct VulkanPresenter final : Presenter, Context {
         desc.raster = &raster;
         desc.samples = &samples;
         desc.blend = &blend;
+        desc.dynamic = &dynamic;
         desc.layout = layout;
         desc.pass = pass;
         check(api.CreateGraphicsPipelines(device, cache, 1, &desc, nullptr, &pipeline));
+    }
+
+    void ensurePipeline() {
+        if (pass && pipeline && passFormat == format) return;
+        api.DestroyPipeline(device, std::exchange(pipeline, 0), nullptr);
+        api.DestroyRenderPass(device, std::exchange(pass, 0), nullptr);
+        renderPass();
+        createPipeline();
+        passFormat = format;
     }
 
     Format chooseFormat() {
@@ -476,7 +759,9 @@ struct VulkanPresenter final : Presenter, Context {
         }
         if (!detail::validSize(extent.width, extent.height)) throw std::runtime_error("invalid extent");
         auto selected = chooseFormat();
+        direct = !(caps.usage & usageTransferDst);
         SwapchainInfo desc;
+        desc.usage = direct ? usageColorAttachment : usageTransferDst;
         desc.surface = surface;
         desc.format = format = selected.format;
         desc.space = selected.space;
@@ -485,72 +770,103 @@ struct VulkanPresenter final : Presenter, Context {
         if (caps.maxImages) desc.count = std::min(desc.count, caps.maxImages);
         desc.transform = caps.currentTransform;
         desc.alpha = caps.composite & -caps.composite;
-        check(wsi.CreateSwapchainKHR(device, &desc, nullptr, &chain));
+        H oldChain = std::exchange(chain, 0);
+        desc.old = oldChain;
+        H newChain{};
+        I rc = wsi.CreateSwapchainKHR(device, &desc, nullptr, &newChain);
+        if (oldChain) wsi.DestroySwapchainKHR(device, oldChain, nullptr);
+        check(rc);
+        chain = newChain;
         U count{};
         check(wsi.GetSwapchainImagesKHR(device, chain, &count, nullptr));
         std::vector<H> images(count);
         check(wsi.GetSwapchainImagesKHR(device, chain, &count, images.data()));
         targets.resize(count);
         for (U i = 0; i < count; ++i) {
-            targets[i].view = Image::makeView(*this, images[i], format);
+            targets[i].image = images[i];
             // Reacquiring this specific image orders reuse after presentation's wait.
             targets[i].rendered = semaphore();
         }
     }
 
+    H makeFramebuffer(H view) {
+        FramebufferInfo desc;
+        desc.pass = pass;
+        desc.views = &view;
+        desc.width = extent.width;
+        desc.height = extent.height;
+        H result{};
+        check(api.CreateFramebuffer(device, &desc, nullptr, &result));
+        return result;
+    }
+
     void rebuild() {
         check(api.DeviceWaitIdle(device));
-        destroyTargets();
+        flushSlots();
+        destroyTargets(false);
         if (surface) swapchain();
         else {
             extent = requested;
-            color.create(*this, extent, rgba8, 16 | 1); // COLOR_ATTACHMENT | TRANSFER_SRC
             pixels.reserve(*this, H(extent.width) * extent.height * 4, 2);
-            targets.push_back({color.view});
         }
-        renderPass();
-        createPipeline();
-        for (auto& t : targets) {
-            FramebufferInfo desc;
-            desc.pass = pass;
-            desc.views = &t.view;
-            desc.width = extent.width;
-            desc.height = extent.height;
-            check(api.CreateFramebuffer(device, &desc, nullptr, &t.framebuffer));
+        ensurePipeline();
+        if (direct) {
+            for (auto& t : targets) {
+                t.view = Image::makeView(*this, t.image, format);
+                t.framebuffer = makeFramebuffer(t.view);
+            }
+        } else {
+            color.create(*this, extent, format, usageColorAttachment | 1); // TRANSFER_SRC
+            framebuffer = makeFramebuffer(color.view);
         }
         recreate = false;
     }
 
+    bool hasTarget() const {
+        return direct ? !targets.empty() : framebuffer != 0;
+    }
+
+    bool sameExtent(U w, U h) const {
+        return !recreate && hasTarget() && requested.width == w && requested.height == h;
+    }
+
     bool resize(U w, U h, float) override {
         if (!detail::validSize(w, h) || failed) return false;
-        if (!recreate && requested.width == w && requested.height == h) return true;
+        if (sameExtent(w, h)) return true;
         requested = {w, h};
         try {
             rebuild();
             return true;
         } catch (const std::exception&) {
+            damage.valid = false;
             failed = true;
             return false;
         }
     }
 
-    U acquire() {
-        if (!surface) return 0;
+    void waitSlot(FrameSlot& slot) {
+        check(api.WaitForFences(device, 1, &slot.fence, 1, ~H(0)));
+        retireSlot(slot);
+    }
+
+    U acquire(FrameSlot& slot) {
         if (recreate) rebuild();
         U index{};
-        I result = wsi.AcquireNextImageKHR(device, chain, ~H(0), acquired, 0, &index);
+        I result = wsi.AcquireNextImageKHR(device, chain, ~H(0), slot.acquired, 0, &index);
         if (result == outOfDate) {
             rebuild();
-            result = wsi.AcquireNextImageKHR(device, chain, ~H(0), acquired, 0, &index);
+            result = wsi.AcquireNextImageKHR(device, chain, ~H(0), slot.acquired, 0, &index);
+        }
+        if (result == outOfDate) {
+            recreate = true;
+            throw detail::FrameUnsupportedError("swapchain out of date");
         }
         recreate = result == suboptimal;
         if (!recreate) check(result);
         return index;
     }
 
-    void copyPixels() {
-        color.transition(*this, cmd, colorAttachment, transferSrc, writeColor, readTransfer,
-                         colorOutput, transfer);
+    void copyPixels(D cmd) {
         BufferImageCopy copy;
         copy.extent = {extent.width, extent.height, 1};
         api.CmdCopyImageToBuffer(cmd, color.image, transferSrc, pixels.buffer, 1, &copy);
@@ -560,44 +876,98 @@ struct VulkanPresenter final : Presenter, Context {
         api.CmdPipelineBarrier(cmd, transfer, host, 0, 1, &barrier, 0, nullptr, 0, nullptr);
     }
 
-    void record(const detail::Frame& frame, U index, gfx::Rgba8 clear) {
-        prims.store(*this, frame.prims);
-        clips.store(*this, frame.clips);
-        BeginInfo begin;
-        check(api.BeginCommandBuffer(cmd, &begin));
-        masks.upload(*this, cmd, frame.masks, r8);
-        sprites.upload(*this, cmd, frame.sprites, rgba8);
-        updateBindings(frame);
-        const auto c = clear.premultiply();
-        float values[]{c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f};
-        PassBegin draw;
-        draw.pass = pass;
-        draw.framebuffer = targets[index].framebuffer;
-        draw.area.extent = extent;
-        draw.clear = values;
-        api.CmdBeginRenderPass(cmd, &draw, 0);
-        api.CmdBindPipeline(cmd, 0, pipeline);
-        api.CmdBindDescriptorSets(cmd, 0, layout, 0, 1, &set, 0, nullptr);
-        auto push = frame.push(extent.width, extent.height);
-        api.CmdPushConstants(cmd, layout, stages, 0, sizeof(push), &push);
-        api.CmdDraw(cmd, 6, U(frame.prims.size()), 0, 0);
-        api.CmdEndRenderPass(cmd);
-        if (!surface) copyPixels();
-        check(api.EndCommandBuffer(cmd));
+    void copyToSurface(D cmd, U index) {
+        Image target;
+        target.image = targets[index].image;
+        target.transition(*this, cmd, undefined, transferDst, 0, writeTransfer, transfer, transfer);
+        ImageCopy copy;
+        copy.extent = {extent.width, extent.height, 1};
+        copyImage(cmd, color.image, transferSrc, target.image, transferDst, 1, &copy);
+        target.transition(*this, cmd, transferDst, presentSrc, writeTransfer, 0, transfer, bottomOfPipe);
     }
 
-    void submit(U index) {
-        SubmitInfo submit;
-        submit.commands = &cmd;
-        if (surface) {
-            submit.waits = submit.signals = 1;
-            submit.wait = &acquired;
-            submit.stage = &colorOutput;
-            submit.signal = &targets[index].rendered;
+    void drawRegions(FrameSlot& slot, const detail::Frame& frame, gfx::Rgba8 clear, H target) {
+        PassBegin draw;
+        draw.pass = pass;
+        draw.framebuffer = target;
+        draw.area.extent = extent;
+        draw.count = 0;
+        api.CmdBeginRenderPass(slot.cmd, &draw, 0);
+        api.CmdBindPipeline(slot.cmd, 0, pipeline);
+        Viewport port{0, 0, float(extent.width), float(extent.height), 0, 1};
+        api.CmdSetViewport(slot.cmd, 0, 1, &port);
+        api.CmdBindDescriptorSets(slot.cmd, 0, layout, 0, 1, &slot.descriptorSet, 0, nullptr);
+        auto push = frame.push(extent.width, extent.height);
+        api.CmdPushConstants(slot.cmd, layout, stages, 0, sizeof(push), &push);
+        const auto c = clear.premultiply();
+        ClearAttachment fill{1, 0, {c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f}};
+        for (auto box : damage.boxes) {
+            ClearRect region{box.rect()};
+            api.CmdSetScissor(slot.cmd, 0, 1, &region.rect);
+            clearAttachments(slot.cmd, 1, &fill, 1, &region);
+            api.CmdDraw(slot.cmd, 6, U(frame.prims.size()), 0, 0);
         }
-        check(api.ResetFences(device, 1, &fence));
-        check(api.QueueSubmit(queue, 1, &submit, fence));
-        check(api.WaitForFences(device, 1, &fence, 1, ~H(0)));
+        api.CmdEndRenderPass(slot.cmd);
+    }
+
+    void drawDirect(FrameSlot& slot, const detail::Frame& frame, gfx::Rgba8 clear, U index) {
+        // An acquired swapchain image need not contain the preceding frame.
+        damage.full(extent);
+        Image target;
+        target.image = targets[index].image;
+        target.transition(*this, slot.cmd, undefined, colorAttachment, 0, readColor | writeColor,
+                          colorOutput, colorOutput);
+        drawRegions(slot, frame, clear, targets[index].framebuffer);
+        target.transition(*this, slot.cmd, colorAttachment, presentSrc, writeColor, 0,
+                          colorOutput, bottomOfPipe);
+    }
+
+    void replay(FrameSlot& slot, const detail::Frame& frame, gfx::Rgba8 clear) {
+        damage.collect(frame, extent, clear, masks, sprites);
+        // The previous frame left the shared backing image ready for transfer reads.
+        if (damage.boxes.empty()) {
+            color.transition(*this, slot.cmd, transferSrc, transferSrc, readTransfer, readTransfer,
+                             transfer, transfer);
+            return;
+        }
+        color.transition(*this, slot.cmd, damage.valid ? transferSrc : undefined, colorAttachment,
+                         damage.valid ? readTransfer : 0, readColor | writeColor,
+                         damage.valid ? transfer : top, colorOutput);
+        drawRegions(slot, frame, clear, framebuffer);
+        color.transition(*this, slot.cmd, colorAttachment, transferSrc, writeColor, readTransfer,
+                         colorOutput, transfer);
+    }
+
+    void record(FrameSlot& slot, const detail::Frame& frame, U index, gfx::Rgba8 clear) {
+        slot.prims.store(*this, frame.prims);
+        slot.clips.store(*this, frame.clips);
+        BeginInfo begin;
+        check(api.BeginCommandBuffer(slot.cmd, &begin));
+        masks.upload(*this, slot.cmd, slot.maskStaging, slot.retiredImages, frame.masks, r8);
+        sprites.upload(*this, slot.cmd, slot.spriteStaging, slot.retiredImages, frame.sprites, rgba8);
+        updateBindings(slot);
+        if (direct) {
+            drawDirect(slot, frame, clear, index);
+        } else {
+            replay(slot, frame, clear);
+            if (surface) copyToSurface(slot.cmd, index);
+            else copyPixels(slot.cmd);
+        }
+        check(api.EndCommandBuffer(slot.cmd));
+    }
+
+    void submit(FrameSlot& slot, U index, bool wait) {
+        SubmitInfo info;
+        info.commands = &slot.cmd;
+        if (surface) {
+            info.waits = info.signals = 1;
+            info.wait = &slot.acquired;
+            info.stage = direct ? &colorOutput : &transfer;
+            info.signal = &targets[index].rendered;
+        }
+        check(api.ResetFences(device, 1, &slot.fence));
+        check(api.QueueSubmit(queue, 1, &info, slot.fence));
+        if (wait) check(api.WaitForFences(device, 1, &slot.fence, 1, ~H(0)));
     }
 
     bool display(U index) {
@@ -611,30 +981,63 @@ struct VulkanPresenter final : Presenter, Context {
         return result != outOfDate;
     }
 
+    PresentResult presentOffscreen(detail::Frame& frame, gfx::Rgba8 clear) {
+        FrameSlot& slot = slots[frameIndex];
+        waitSlot(slot);
+        record(slot, frame, 0, clear);
+        submit(slot, 0, true);
+        retireSlot(slot);
+        frame.uploaded();
+        masks.tracker.markUploaded(frame.masks);
+        sprites.tracker.markUploaded(frame.sprites);
+        frameIndex = (frameIndex + 1) % kFramesInFlight;
+        damage.commit(frame, clear);
+        readable = true;
+        return {true, true, eagerDigest ? readbackDigest() : 0};
+    }
+
+    std::uint64_t readbackDigest() const override {
+        if (!readable || failed) return 0;
+        auto bytes = std::size_t(extent.width) * extent.height * 4;
+        return detail::digest({pixels.bytes, bytes});
+    }
+
+    bool tryPresentSurface(FrameSlot& slot, detail::Frame& frame, gfx::Rgba8 clear) {
+        U index = acquire(slot);
+        record(slot, frame, index, clear);
+        submit(slot, index, false);
+        frame.uploaded();
+        masks.tracker.markUploaded(frame.masks);
+        sprites.tracker.markUploaded(frame.sprites);
+        if (!display(index)) return false;
+        if (!direct) damage.commit(frame, clear);
+        frameIndex = (frameIndex + 1) % kFramesInFlight;
+        return true;
+    }
+
+    PresentResult presentSurface(detail::Frame& frame, gfx::Rgba8 clear) {
+        FrameSlot& slot = slots[frameIndex];
+        waitSlot(slot);
+        if (tryPresentSurface(slot, frame, clear)) return {true, true, 0};
+        if (tryPresentSurface(slot, frame, clear)) return {true, true, 0};
+        check(api.WaitForFences(device, 1, &slot.fence, 1, ~H(0)));
+        retireSlot(slot);
+        return {false, false, 0, PresentStatus::FrameUnsupported};
+    }
+
     PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s,
                           gfx::Rgba8 clear) override {
-        if (failed || targets.empty()) return {};
+        if (failed || !hasTarget()) return {false, false, 0, PresentStatus::Failed};
         try {
             detail::Frame frame(list, m, s);
-            U index = acquire();
-            record(frame, index, clear);
-            submit(index);
-            frame.uploaded();
-            if (surface) {
-                if (!display(index)) {
-                    index = acquire();
-                    record(frame, index, clear);
-                    submit(index);
-                    if (!display(index)) return {};
-                }
-                return {true, true, 0};
-            }
-            readable = true;
-            auto bytes = std::size_t(extent.width) * extent.height * 4;
-            return {true, true, detail::digest({pixels.bytes, bytes})};
+            return surface ? presentSurface(frame, clear) : presentOffscreen(frame, clear);
+        } catch (const detail::FrameUnsupportedError&) {
+            return {false, false, 0, PresentStatus::FrameUnsupported};
         } catch (const std::exception&) {
+            damage.valid = false;
             failed = true;
-            return {};
+            if (device) api.DeviceWaitIdle(device);
+            return {false, false, 0, PresentStatus::Failed};
         }
     }
 
@@ -664,7 +1067,8 @@ GpuInfo queryGpuInfo() {
     }
 }
 
-std::unique_ptr<Presenter> createGpuPresenter(const NativeSurfaceHandle& h, bool offscreen) {
+std::unique_ptr<detail::GpuBackend> detail::makeGpuBackend(const NativeSurfaceHandle& h,
+                                                           bool offscreen) {
     if (!offscreen && !validSurface(h)) return {};
     try {
         auto presenter = std::make_unique<VulkanPresenter>();

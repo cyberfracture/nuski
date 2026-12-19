@@ -57,6 +57,8 @@ public:
     explicit SaveBar(std::string message = "Unsaved changes");
     bool alwaysVisible{};
     FlexBox& actions;
+    Button& discardButton();
+    Button& saveButton();
     void setMessage(std::string message);
     void setDirty(bool dirty);
     Signal<> discardRequested, saveRequested;

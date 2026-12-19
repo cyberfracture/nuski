@@ -4,6 +4,8 @@
 #include <nuski/core/theme.h>
 #include <nuski/gfx/painter.h>
 #include <nuski/window/input.h>
+#include <limits>
+#include <optional>
 
 namespace nuski::ui {
 using gfx::Painter;
@@ -16,6 +18,10 @@ using window::PointerButtonEvent;
 using window::PointerMoveEvent;
 using window::ScrollEvent;
 class UiContext;
+using NodeId = std::uint64_t;
+struct A11yRangeValue;
+struct A11yTextInfo;
+enum class LayoutDirection : std::uint8_t { Inherit, Ltr, Rtl };
 
 enum class SemanticRole {
     Window,
@@ -35,7 +41,25 @@ enum class SemanticRole {
     Menu,
     MenuItem,
     Dialog,
-    NavItem
+    NavItem,
+    Slider,
+    ProgressBar,
+    TabList,
+    Tab,
+    Splitter,
+    Image,
+    Alert,
+    Table,
+    TableRow,
+    TableCell,
+    Tree,
+    TreeItem,
+    MenuBar,
+    ToolBar,
+    StatusBar,
+    SpinBox,
+    Breadcrumb,
+    RichText
 };
 
 struct SemanticStates {
@@ -52,6 +76,14 @@ class Widget : public WeakAnchor {
 public:
     explicit Widget(SemanticRole role = SemanticRole::Panel, std::string name = {});
     virtual ~Widget();
+    NodeId nodeId() const noexcept { return nodeId_; }
+    std::uint32_t virtualOwnerSlot() const;
+    LayoutDirection resolvedDirection() const noexcept;
+    virtual std::string semanticDescription() const { return tooltip; }
+    virtual std::uint32_t semanticActions() const;
+    virtual std::optional<A11yRangeValue> semanticRange() const;
+    virtual std::optional<A11yTextInfo> semanticTextInfo() const;
+    virtual bool isPasswordProtected() const;
     Widget* parent() const { return parent_; }
     const auto& children() const { return children_; }
     Widget& add(std::unique_ptr<Widget> child);
@@ -64,13 +96,38 @@ public:
     bool interactive() const;
     void keep(ScopedConnection connection) { connections_.push_back(std::move(connection)); }
 
+    // Legacy draw-list readers call semanticHash(widget.semanticId). Keep the
+    // binding on the widget so even identical paths can resolve distinct tags.
+    // Copies are just paths and never retain a reference to the source widget.
+    class SemanticId final : public std::string {
+    public:
+        using std::string::operator=;
+        SemanticId(const SemanticId& path) : std::string(path) {}
+        SemanticId& operator=(const SemanticId& path) {
+            std::string::operator=(path);
+            return *this;
+        }
+        friend std::uint32_t semanticHash(const SemanticId& id) { return id.drawTag(); }
+
+    private:
+        friend class Widget;
+        explicit SemanticId(const Widget& owner) : owner_(&owner) {}
+        std::uint32_t drawTag() const;
+        const Widget* owner_{};
+    };
+
     // Supply a stable domain path independent of child order or translated text.
-    std::string semanticId, accessibleName, value, tooltip;
+    SemanticId semanticId{*this};
+    std::string accessibleName, value, tooltip;
     SemanticRole role;
     SemanticStates states;
+    bool isDevToolsOverlay{false};
+    LayoutDirection layoutDirection{LayoutDirection::Inherit};
     bool visible{true}, hovered{}, allowElide{}, textTruncated{};
     float flexGrow{}, flexShrink{1};
     SizeF preferred{};
+    SizeF minSize{};
+    SizeF maxSize{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
     RectF bounds{}, clippedBounds{};
 
     virtual SizeF measure(float availW, float availH);
@@ -83,16 +140,26 @@ public:
     virtual bool onPointer(const PointerButtonEvent&, UiContext&) { return false; }
     virtual bool onMove(const PointerMoveEvent&, UiContext&) { return false; }
     virtual bool onScroll(const ScrollEvent&, UiContext&) { return false; }
+    virtual bool canConsumeScroll(float dx, float dy) const {
+        (void)dx;
+        (void)dy;
+        return false;
+    }
     virtual bool onKey(const KeyEvent&, UiContext&) { return false; }
     virtual bool onText(const window::TextInputEvent&, UiContext&) { return false; }
     virtual bool onPreedit(const window::ImePreeditEvent&, UiContext&) { return false; }
+    virtual bool onFileDrop(const window::FileDropEvent&, UiContext&) { return false; }
     virtual void onCancel() { states.pressed = false; }
     virtual void onFocus(bool) {}
     virtual void onDismiss(UiContext&) {}
     virtual Widget* focusScope() { return this; }
 
 protected:
-    WeakRef<UiContext> context() const { return context_; }
+    // Route legacy row painting through the current frame's ID table.
+    std::uint32_t semanticHash(std::string_view id) const;
+    WeakRef<UiContext> context() const;
+    UiContext* contextPtr() const noexcept { return contextCell_ ? *contextCell_ : nullptr; }
+    std::uint64_t structureVersion() const noexcept { return structureVersion_; }
     void setBounds(RectF box);
     SizeF sized(SizeF natural) const;
     float textWidth(std::string_view text, float size = 14) const;
@@ -102,11 +169,14 @@ protected:
 
 private:
     friend class UiContext;
-    void bind(WeakRef<UiContext> context);
-    WeakRef<UiContext> context_;
+    void bind(std::shared_ptr<UiContext*> contextCell);
+    std::shared_ptr<UiContext*> contextCell_;
+    const NodeId nodeId_;
+    mutable std::uint32_t ownerSlot_{};
     Widget* parent_{};
     std::vector<std::unique_ptr<Widget>> children_;
     std::vector<ScopedConnection> connections_;
+    std::uint64_t structureVersion_{};
     std::uint64_t measureEpoch_{};
     float measureW_{-1}, measureH_{-1};
     SizeF measureResult_{};

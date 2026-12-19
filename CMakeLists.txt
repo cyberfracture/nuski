@@ -70,16 +70,34 @@ set(NUSKI_WINDOW_SOURCES "")
 set(NUSKI_GPU_SOURCES "")
 set(NUSKI_UI_SOURCES "")
 set(NUSKI_AGENT_SOURCES "")
+set(NUSKI_I18N_SOURCES "")
+set(NUSKI_A11Y_SOURCES "")
+set(NUSKI_DOCK_SOURCES "")
+set(NUSKI_CANVAS_SOURCES "")
+set(NUSKI_PDF_SOURCES "")
+set(NUSKI_DEVTOOLS_SOURCES "")
+set(NUSKI_STORE_SOURCES "")
+set(NUSKI_NET_SOURCES "")
 
 foreach(frag
   src/core/runtime.cmake
   src/core/data.cmake
   src/gfx/core.cmake
   src/gfx/font.cmake
+  src/gfx/unicode.cmake
+  src/gfx/ot_shaper.cmake
   src/window/window.cmake
   src/gpu/gpu.cmake
   src/ui/ui.cmake
-  src/agent/agent.cmake)
+  src/agent/agent.cmake
+  src/i18n/i18n.cmake
+  src/a11y/a11y.cmake
+  src/dock/dock.cmake
+  src/canvas/canvas.cmake
+  src/pdf/pdf.cmake
+  src/devtools/devtools.cmake
+  src/store/store.cmake
+  src/net/net.cmake)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${frag}")
     include("${CMAKE_CURRENT_SOURCE_DIR}/${frag}")
   endif()
@@ -180,6 +198,32 @@ if(NUSKI_AGENT_SOURCES)
   target_link_libraries(nuski_agent PUBLIC nuski_ui nuski_gfx)
 endif()
 
+function(nuski_add_optional_module target_name export_name sources_var)
+  if(${sources_var})
+    add_library(${target_name} STATIC ${${sources_var}})
+    add_library(Nuski::${export_name} ALIAS ${target_name})
+    set_target_properties(${target_name} PROPERTIES EXPORT_NAME ${export_name})
+    set(updated_exports ${NUSKI_EXPORT_TARGETS} ${target_name})
+    set(NUSKI_EXPORT_TARGETS ${updated_exports} PARENT_SCOPE)
+    target_include_directories(${target_name} PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+      $<INSTALL_INTERFACE:include>)
+    target_link_libraries(${target_name} PRIVATE $<BUILD_INTERFACE:nuski_warnings>)
+    if(ARGN)
+      target_link_libraries(${target_name} PUBLIC ${ARGN})
+    endif()
+  endif()
+endfunction()
+
+nuski_add_optional_module(nuski_i18n i18n NUSKI_I18N_SOURCES nuski_core)
+nuski_add_optional_module(nuski_a11y a11y NUSKI_A11Y_SOURCES nuski_ui nuski_core)
+nuski_add_optional_module(nuski_dock dock NUSKI_DOCK_SOURCES nuski_ui nuski_window)
+nuski_add_optional_module(nuski_canvas canvas NUSKI_CANVAS_SOURCES nuski_ui nuski_gfx)
+nuski_add_optional_module(nuski_pdf pdf NUSKI_PDF_SOURCES nuski_gfx nuski_core)
+nuski_add_optional_module(nuski_devtools devtools NUSKI_DEVTOOLS_SOURCES nuski_agent nuski_ui)
+nuski_add_optional_module(nuski_store store NUSKI_STORE_SOURCES nuski_core)
+nuski_add_optional_module(nuski_net net NUSKI_NET_SOURCES nuski_core)
+
 if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
   include(GNUInstallDirs)
   include(CMakePackageConfigHelpers)
@@ -214,14 +258,33 @@ if(NUSKI_BUILD_TESTS)
     tests/core_data.cmake
     tests/gfx_core.cmake
     tests/gfx_font.cmake
+    tests/unicode.cmake
+    tests/ot_shaper.cmake
     tests/window.cmake
+    tests/window_manager.cmake
     tests/gpu.cmake
     tests/ui.cmake
-    tests/agent.cmake)
+    tests/semantics.cmake
+    tests/i18n.cmake
+    tests/a11y.cmake
+    tests/dock.cmake
+    tests/layout_spring_dsl.cmake
+    tests/canvas.cmake
+    tests/pdf.cmake
+    tests/devtools.cmake
+    tests/store_net.cmake
+    tests/agent.cmake
+    tests/bench.cmake)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${tfrag}")
       include("${CMAKE_CURRENT_SOURCE_DIR}/${tfrag}")
     endif()
   endforeach()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/minimal_size_probe.cpp" AND TARGET nuski_ui AND TARGET nuski_gpu)
+    add_executable(nuski_minimal tests/minimal_size_probe.cpp)
+    target_link_libraries(nuski_minimal PRIVATE Nuski::ui Nuski::gpu nuski_warnings)
+    target_compile_definitions(nuski_minimal PRIVATE
+      NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+  endif()
 endif()
 
 if(NUSKI_BUILD_GALLERY AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gallery/gallery.cmake")

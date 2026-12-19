@@ -18,6 +18,7 @@ public:
     size_t currentIndex() const { return current_; }
     void select(size_t);
     RectF itemBounds(size_t) const;
+    std::pair<std::size_t, std::size_t> visibleRange() const;
     std::string itemId(size_t) const;
     bool dragging() const { return dragging_; }
     size_t hoveredIndex() const { return hovered ? hoveredIndex_ : none; }

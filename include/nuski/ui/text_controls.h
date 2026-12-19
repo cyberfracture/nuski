@@ -1,6 +1,8 @@
 #pragma once
 #include <nuski/ui/ui_context.h>
 
+#include <utility>
+
 namespace nuski::ui {
 class GapBuffer {
 public:
@@ -24,11 +26,15 @@ public:
     void insert(std::string_view);
     size_t cursor() const { return cursor_; }
     size_t anchor() const { return anchor_; }
+    gfx::CaretAffinity caretAffinity() const noexcept { return affinity_; }
     void select(size_t anchor, size_t cursor);
     std::string selectedText() const;
     const std::string& preedit() const { return preedit_; }
     std::string placeholder;
+    gfx::BidiDirection baseDirection{gfx::BidiDirection::Auto};
     bool clearable{};
+    bool readOnly{false};
+    bool passwordMode{false};
     void setLeadingMask(std::string baseKey, IconMask::Provider provider);
     window::CursorShape cursorShape() const override;
     Signal<> enterPressed, escapePressed;
@@ -41,6 +47,7 @@ public:
     bool onMove(const PointerMoveEvent&, UiContext&) override;
     void onCancel() override;
     bool onScroll(const ScrollEvent&, UiContext&) override;
+    bool canConsumeScroll(float dx, float dy) const override;
     bool onText(const window::TextInputEvent&, UiContext&) override;
     bool onPreedit(const window::ImePreeditEvent&, UiContext&) override;
     void onFocus(bool) override;
@@ -52,29 +59,64 @@ private:
     struct Edit {
         size_t start, anchor, cursor;
         std::string removed, added;
+        Clock::Time time{};
+        bool hasTime{};
+        bool coalesceable{};
     };
     GapBuffer buffer_;
     std::vector<Edit> undo_, redo_;
     size_t anchor_{}, cursor_{}, preeditCursor_{};
+    gfx::CaretAffinity affinity_{gfx::CaretAffinity::Downstream};
     std::string preedit_;
     bool multiline_, reveal_{true};
     IconMask leading_;
-    bool overClear_{}, clearPressed_{};
+    bool overClear_{}, clearPressed_{}, dragSelect_{};
+    float scrollX_{}, scrollY_{};
+
     bool hasClear() const;
     RectF clearBounds() const;
     RectF textBounds() const;
     void paintChrome(Painter&, UiContext&);
-    float scrollX_{}, scrollY_{};
-    void apply(size_t, size_t, std::string_view, size_t, size_t);
-    void erase(bool previous);
-    bool command(Key, UiContext&);
-    bool editKey(const KeyEvent&);
+    void selectWithAffinity(size_t anchor, size_t cursor, gfx::CaretAffinity affinity);
+    void apply(size_t, size_t, std::string_view, size_t, size_t, UiContext* = nullptr);
+    void pushUndo(Edit);
+    void breakCoalesce();
+    bool canCoalesce(size_t start, std::string_view input, UiContext*) const;
+    void insertText(std::string_view, UiContext*);
+    void eraseRange(size_t start, size_t end, size_t oldAnchor, size_t oldCursor, UiContext*);
+    void erase(bool previous, UiContext*);
+    void eraseWord(bool previous, UiContext*);
+    bool command(const KeyEvent&, UiContext&);
+    bool ctrlClipboard(const KeyEvent&, UiContext&);
+    bool ctrlHistory(const KeyEvent&);
+    bool ctrlNavigate(const KeyEvent&);
+    bool ctrlEdit(const KeyEvent&, UiContext&);
+    bool editKey(const KeyEvent&, UiContext&);
+    bool navigate(const KeyEvent&, UiContext&);
+    bool verticalKey(const KeyEvent&, UiContext&);
+    size_t stepVisualHorizontal(int visualDelta, UiContext&, gfx::CaretAffinity&) const;
+    size_t collapseVisualSelection(int visualDelta, UiContext&, gfx::CaretAffinity&) const;
+    void selectAtPointer(const PointerButtonEvent&, UiContext&);
+    int pageLines() const;
+    size_t moveVertical(int lineDelta, UiContext&) const;
+    gfx::ShapedRun shapeLine(std::string_view line, bool withPreedit, size_t relCursor,
+                             UiContext&, size_t& glyphBytes) const;
+    float lineAlignOffset(const gfx::ShapedRun&, float availWidth, float scale) const noexcept;
+    std::pair<size_t, gfx::CaretAffinity> hitLineStop(size_t start, float x, UiContext&) const;
+    std::pair<size_t, gfx::CaretAffinity> hitStop(float x, float y, UiContext&) const;
+    float lineCaretX(size_t start, size_t pos, bool withPreedit, UiContext&,
+                     gfx::CaretAffinity affinity) const;
+    size_t toDisplayOffset(std::string_view line, size_t relByte, size_t glyphBytes) const;
+    size_t fromDisplayOffset(std::string_view line, size_t dispByte, size_t glyphBytes) const;
     void revealCursor(UiContext&, RectF);
-    bool navigate(const KeyEvent&);
-    size_t vertical(bool down, UiContext&) const;
-    size_t hit(float x, float y, UiContext&) const;
+    void syncIme(UiContext*);
     float maxScroll() const;
+    void paintSelection(Painter&, UiContext&, RectF, float lineOriginX, const gfx::ShapedRun&,
+                        size_t start, std::string_view line, size_t glyphBytes);
+    void paintCaret(Painter&, UiContext&, RectF, float lineOriginX, const gfx::ShapedRun&,
+                    size_t relCursor, std::string_view line, size_t glyphBytes);
     void paintLine(Painter&, UiContext&, RectF, size_t, std::string_view);
+    void paintPlaceholder(Painter&, UiContext&, RectF);
 };
 
 class TextEdit : public LineEdit {

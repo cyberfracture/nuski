@@ -1,6 +1,7 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include "nuski/gpu/gpu_presenter.h"
+#include "frame_ring.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -113,13 +114,39 @@ D3D12_TEXTURE_COPY_LOCATION imageLocation(ID3D12Resource* texture) {
     return location;
 }
 
+constexpr UINT kBufferSlots = 2;
+
+struct UploadBuffer {
+    Resource resource;
+    UINT64 capacity{};
+
+    template<class T> ID3D12Resource* store(Hardware& hw, const std::vector<T>& items) {
+        UINT64 bytes = UINT64(items.size()) * sizeof(T);
+        UINT64 needed = std::max<UINT64>(64, bytes);
+        if (!resource || needed > capacity) {
+            resource = hw.buffer(needed);
+            capacity = needed;
+        }
+        if (bytes) {
+            void* data{};
+            D3D12_RANGE empty{};
+            check(resource->Map(0, &empty, &data));
+            std::memcpy(data, items.data(), size_t(bytes));
+            resource->Unmap(0, nullptr);
+        }
+        return resource.Get();
+    }
+};
+
 struct Texture {
     Resource image;
-    const gfx::SkylineAtlas* owner{};
+    detail::AtlasUploadTracker tracker;
     UINT width{}, height{};
 
-    bool ensure(Hardware& hw, const detail::AtlasLayout& layout, DXGI_FORMAT format) {
+    bool ensure(Hardware& hw, const detail::AtlasLayout& layout, DXGI_FORMAT format,
+                std::vector<Resource>& retired) {
         if (image && width == layout.size && height == layout.height()) return false;
+        if (image) retired.push_back(std::move(image));
         width = layout.size;
         height = layout.height();
         image = hw.texture(width, height, format, false);
@@ -127,23 +154,57 @@ struct Texture {
     }
 };
 
-struct D3D12Presenter final : Presenter, Hardware {
+struct D3D12Presenter final : detail::GpuBackend, Hardware {
     ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12CommandAllocator> allocator;
+    FrameRing<kBufferSlots> ring;
+    ComPtr<ID3D12CommandAllocator> allocators[kBufferSlots];
+    HANDLE fenceEvent{};
     ComPtr<ID3D12GraphicsCommandList> cmd;
     ComPtr<ID3D12Fence> fence;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
     ComPtr<ID3D12DescriptorHeap> rtv, srv;
     ComPtr<IDXGISwapChain3> chain;
-    Resource targets[2], readback;
+    Resource targets[kBufferSlots], readback;
     Texture masks, sprites;
-    std::vector<Resource> uploads;
+    UploadBuffer primBuffers[kBufferSlots];
+    UploadBuffer clipBuffers[kBufferSlots];
+    std::vector<Resource> uploads[kBufferSlots], retired[kBufferSlots];
+    UINT rtvStride{}, srvStride{};
     std::vector<std::uint8_t> pixels;
     UINT width{}, height{};
     UINT64 serial{};
     HWND hwnd{};
     bool failed{};
+
+    ~D3D12Presenter() override {
+        if (!fenceEvent) return;
+        try {
+            drainAll();
+        } catch (const std::exception&) {
+            // A removed device can no longer complete queue signals.
+        }
+        CloseHandle(fenceEvent);
+    }
+
+    void waitForFence(UINT64 value) {
+        if (!value) return;
+        if (fence->GetCompletedValue() < value) {
+            check(fence->SetEventOnCompletion(value, fenceEvent));
+            if (WaitForSingleObject(fenceEvent, INFINITE) != WAIT_OBJECT_0)
+                throw std::runtime_error("D3D12 fence wait failed");
+        }
+        if (fence->GetCompletedValue() == UINT64_MAX) throw std::runtime_error("device removed");
+    }
+
+    void drainAll() {
+        // Include any queued Present or execution whose normal signal failed.
+        check(queue->Signal(fence.Get(), ++serial));
+        waitForFence(serial);
+        ring.drainAll();
+        for (auto& resources : uploads) resources.clear();
+        for (auto& resources : retired) resources.clear();
+    }
 
     std::string_view backendName() const noexcept override { return "D3D12"; }
     bool isGpu() const noexcept override { return true; }
@@ -204,17 +265,22 @@ struct D3D12Presenter final : Presenter, Hardware {
         hwnd = window;
         D3D12_COMMAND_QUEUE_DESC q{};
         check(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)));
-        check(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&allocator)));
-        check(device->CreateCommandList(0, q.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&cmd)));
+        for (auto& allocator : allocators)
+            check(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&allocator)));
+        check(device->CreateCommandList(0, q.Type, allocators[0].Get(), nullptr, IID_PPV_ARGS(&cmd)));
         check(cmd->Close());
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+        fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!fenceEvent) throw std::runtime_error("D3D12 fence event creation failed");
         D3D12_DESCRIPTOR_HEAP_DESC heap{};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        heap.NumDescriptors = 1;
+        heap.NumDescriptors = kBufferSlots;
+        rtvStride = device->GetDescriptorHandleIncrementSize(heap.Type);
         check(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&rtv)));
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        heap.NumDescriptors = 2;
+        heap.NumDescriptors = 2 * kBufferSlots;
+        srvStride = device->GetDescriptorHandleIncrementSize(heap.Type);
         check(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv)));
         createPipeline();
     }
@@ -222,7 +288,7 @@ struct D3D12Presenter final : Presenter, Hardware {
     void swapchain() {
         if (chain) {
             for (auto& target : targets) target.Reset();
-            check(chain->ResizeBuffers(2, width, height, bgra, 0));
+            check(chain->ResizeBuffers(kBufferSlots, width, height, bgra, 0));
         } else {
             DXGI_SWAP_CHAIN_DESC1 desc{};
             desc.Width = width;
@@ -230,21 +296,23 @@ struct D3D12Presenter final : Presenter, Hardware {
             desc.Format = bgra;
             desc.SampleDesc.Count = 1;
             desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            desc.BufferCount = 2;
+            desc.BufferCount = kBufferSlots;
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
             ComPtr<IDXGISwapChain1> initial;
             check(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &desc, nullptr, nullptr, &initial));
             check(initial.As(&chain));
         }
-        for (UINT i = 0; i < 2; ++i) check(chain->GetBuffer(i, IID_PPV_ARGS(&targets[i])));
+        for (UINT i = 0; i < kBufferSlots; ++i) check(chain->GetBuffer(i, IID_PPV_ARGS(&targets[i])));
     }
 
     bool resize(UINT w, UINT h, float) override {
         if (failed || !detail::validSize(w, h)) return false;
+        if (targets[0] && width == w && height == h) return true;
         width = w;
         height = h;
         pixels.clear();
         try {
+            drainAll();
             if (hwnd) swapchain();
             else {
                 targets[0] = texture(w, h, rgba, true);
@@ -258,8 +326,9 @@ struct D3D12Presenter final : Presenter, Hardware {
     }
 
     ID3D12Resource* upload(const void* src, UINT bytes, UINT rows, UINT stride, UINT pitch) {
-        uploads.push_back(buffer(UINT64(pitch) * rows));
-        auto* resource = uploads.back().Get();
+        auto& pending = uploads[ring.index()];
+        pending.push_back(buffer(UINT64(pitch) * rows));
+        auto* resource = pending.back().Get();
         void* data{};
         D3D12_RANGE empty{};
         check(resource->Map(0, &empty, &data));
@@ -270,11 +339,11 @@ struct D3D12Presenter final : Presenter, Hardware {
     }
 
     void uploadTexture(Texture& tex, const detail::AtlasLayout& layout, DXGI_FORMAT format, UINT slot) {
-        bool fresh = tex.ensure(*this, layout, format);
+        bool fresh = tex.ensure(*this, layout, format, retired[ring.index()]);
         auto dest = imageLocation(tex.image.Get());
         bool copying = fresh;
         for (UINT i = 0; i < layout.atlas.pageCount(); ++i) {
-            auto r = layout.dirty(i, fresh || tex.owner != &layout.atlas);
+            auto r = tex.tracker.dirtyForPage(layout, i, fresh);
             if (r.empty()) continue;
             if (!copying) transition(cmd.Get(), tex.image.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                      D3D12_RESOURCE_STATE_COPY_DEST);
@@ -286,21 +355,16 @@ struct D3D12Presenter final : Presenter, Hardware {
         }
         if (copying) transition(cmd.Get(), tex.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        tex.owner = &layout.atlas;
         auto view = srv->GetCPUDescriptorHandleForHeapStart();
-        view.ptr += slot * device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        view.ptr += (ring.index() * 2 + slot) * srvStride;
         device->CreateShaderResourceView(tex.image.Get(), nullptr, view);
-    }
-
-    template<class T> void bind(UINT slot, const std::vector<T>& items) {
-        UINT size = UINT(items.size() * sizeof(T));
-        auto* resource = upload(items.data(), size, size ? 1 : 0, size, size);
-        cmd->SetGraphicsRootShaderResourceView(slot, resource->GetGPUVirtualAddress());
     }
 
     void draw(ID3D12Resource* target, const detail::Frame& frame, gfx::Rgba8 clear) {
         transition(cmd.Get(), target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const auto slotIndex = ring.index();
         auto view = rtv->GetCPUDescriptorHandleForHeapStart();
+        view.ptr += slotIndex * rtvStride;
         device->CreateRenderTargetView(target, nullptr, view);
         D3D12_VIEWPORT vp{0, 0, float(width), float(height), 0, 1};
         D3D12_RECT scissor{0, 0, LONG(width), LONG(height)};
@@ -313,16 +377,20 @@ struct D3D12Presenter final : Presenter, Hardware {
         cmd->SetGraphicsRootSignature(root.Get());
         ID3D12DescriptorHeap* heap = srv.Get();
         cmd->SetDescriptorHeaps(1, &heap);
-        bind(0, frame.prims);
-        bind(1, frame.clips);
-        cmd->SetGraphicsRootDescriptorTable(2, srv->GetGPUDescriptorHandleForHeapStart());
+        cmd->SetGraphicsRootShaderResourceView(
+            0, primBuffers[slotIndex].store(*this, frame.prims)->GetGPUVirtualAddress());
+        cmd->SetGraphicsRootShaderResourceView(
+            1, clipBuffers[slotIndex].store(*this, frame.clips)->GetGPUVirtualAddress());
+        auto table = srv->GetGPUDescriptorHandleForHeapStart();
+        table.ptr += slotIndex * 2 * srvStride;
+        cmd->SetGraphicsRootDescriptorTable(2, table);
         auto push = frame.push(width, height);
         cmd->SetGraphicsRoot32BitConstants(3, 4, &push, 0);
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         cmd->DrawInstanced(6, UINT(frame.prims.size()), 0, 0);
     }
 
-    void finish(ID3D12Resource* target) {
+    void finish(ID3D12Resource* target, FrameRing<kBufferSlots>::Submission& submission) {
         auto state = D3D12_RESOURCE_STATE_RENDER_TARGET;
         if (!chain) {
             transition(cmd.Get(), target, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -335,12 +403,14 @@ struct D3D12Presenter final : Presenter, Hardware {
         check(cmd->Close());
         ID3D12CommandList* commands[]{cmd.Get()};
         queue->ExecuteCommandLists(1, commands);
+        const HRESULT presented = chain ? chain->Present(1, 0) : S_OK;
         check(queue->Signal(fence.Get(), ++serial));
-        // A null event blocks until this serial completes, including the texture copies.
-        check(fence->SetEventOnCompletion(serial, nullptr));
-        if (fence->GetCompletedValue() == UINT64_MAX) throw std::runtime_error("device removed");
-        if (chain) check(chain->Present(1, 0));
-        else readPixels();
+        submission.commit(serial);
+        check(presented);
+        if (!hwnd) {
+            waitForFence(serial);
+            readPixels();
+        }
     }
 
     void readPixels() {
@@ -356,23 +426,36 @@ struct D3D12Presenter final : Presenter, Hardware {
 
     PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s,
                           gfx::Rgba8 clear) override {
-        if (failed || !targets[0]) return {};
+        if (failed || !targets[0]) return {false, false, 0, PresentStatus::Failed};
         try {
             detail::Frame frame(list, m, s);
-            uploads.clear();
+            const auto slotIndex = ring.index();
+            waitForFence(ring.fence(slotIndex));
+            auto submission = ring.acquire();
+            uploads[slotIndex].clear();
+            retired[slotIndex].clear();
+            auto& allocator = allocators[slotIndex];
             check(allocator->Reset());
             check(cmd->Reset(allocator.Get(), pipeline.Get()));
             uploadTexture(masks, frame.masks, DXGI_FORMAT_R8_UNORM, 0);
             uploadTexture(sprites, frame.sprites, rgba, 1);
             auto* target = targets[chain ? chain->GetCurrentBackBufferIndex() : 0].Get();
             draw(target, frame, clear);
-            finish(target);
+            finish(target, submission);
             frame.uploaded();
-            return {true, true, chain ? 0 : detail::digest(pixels)};
+            masks.tracker.markUploaded(frame.masks);
+            sprites.tracker.markUploaded(frame.sprites);
+            return {true, true, eagerDigest ? readbackDigest() : 0};
+        } catch (const detail::FrameUnsupportedError&) {
+            return {false, false, 0, PresentStatus::FrameUnsupported};
         } catch (const std::exception&) {
             failed = true;
-            return {};
+            return {false, false, 0, PresentStatus::Failed};
         }
+    }
+
+    std::uint64_t readbackDigest() const override {
+        return failed || pixels.empty() ? 0 : detail::digest(pixels);
     }
 
     bool readbackRgba(std::vector<std::uint8_t>& out, UINT& w, UINT& h) const override {
@@ -393,7 +476,8 @@ GpuInfo queryGpuInfo() {
     }
 }
 
-std::unique_ptr<Presenter> createGpuPresenter(const NativeSurfaceHandle& h, bool offscreen) {
+std::unique_ptr<detail::GpuBackend> detail::makeGpuBackend(const NativeSurfaceHandle& h,
+                                                           bool offscreen) {
     if (!offscreen && (h.kind != window::SurfaceKind::Win32 || !h.surface)) return {};
     try {
         auto gpu = std::make_unique<D3D12Presenter>();

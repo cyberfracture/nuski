@@ -1,0 +1,1078 @@
+#pragma once
+
+#include <nuski/core/event_loop.h>
+#include <nuski/core/theme.h>
+#include <nuski/core/url.h>
+#include <nuski/window/window.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace nuski::window::detail {
+
+inline constexpr std::size_t kMaxUriListBytes = 4u * 1024u * 1024u;
+inline constexpr std::size_t kMaxUriListPaths = 4096u;
+inline constexpr std::size_t kMaxTransferBytes = 4u * 1024u * 1024u;
+
+inline nuski::SystemPalette paletteFromThemeInfo(const SystemThemeInfo& info) noexcept {
+    return nuski::SystemPalette{
+        info.dark,
+        info.windowBg,
+        info.surfaceBg,
+        info.text,
+        info.muted,
+        info.accent,
+    };
+}
+
+inline std::string_view nextLine(std::string_view& rest) noexcept {
+    const auto nl = rest.find('\n');
+    auto line = nl == std::string_view::npos ? rest : rest.substr(0, nl);
+    rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    return line;
+}
+
+inline std::string_view trimAsciiWs(std::string_view text) noexcept {
+    const auto first = text.find_first_not_of(" \t\r");
+    if (first == std::string_view::npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+}
+
+inline char asciiLower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+inline bool asciiEqualIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (asciiLower(a[i]) != asciiLower(b[i])) return false;
+    }
+    return true;
+}
+
+inline bool isLocalFileUrl(const nuski::core::Url& url) noexcept {
+    if (!url.hasAuthority || !asciiEqualIgnoreCase(url.scheme, "file")) return false;
+    return url.host.empty() || asciiEqualIgnoreCase(url.host, "localhost");
+}
+
+inline std::string localPathToUtf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto u8 = path.u8string();
+    return std::string(u8.begin(), u8.end());
+#else
+    return path.string();
+#endif
+}
+
+inline std::optional<std::string> parseSingleFileUri(std::string_view line) {
+    if (line.empty() || line.front() == '#' || line.find('\0') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    auto url = nuski::core::Url::parse(line);
+    if (!url || !isLocalFileUrl(*url)) return std::nullopt;
+    auto local = url->toLocalPath();
+    return local ? std::optional<std::string>(localPathToUtf8(*local)) : std::nullopt;
+}
+
+inline std::vector<std::string> parseUriList(std::string_view payload) {
+    std::vector<std::string> paths;
+    if (payload.empty() || payload.size() > kMaxUriListBytes) return paths;
+    while (!payload.empty() && paths.size() < kMaxUriListPaths) {
+        if (auto parsed = parseSingleFileUri(nextLine(payload))) {
+            paths.push_back(std::move(*parsed));
+        }
+    }
+    return paths;
+}
+
+inline std::optional<float> parsePositiveFloat(std::string_view text) noexcept {
+    if (text.empty()) return std::nullopt;
+    float value = 0.0f;
+    const auto* end = text.data() + text.size();
+    const auto res = std::from_chars(text.data(), end, value);
+    if (res.ec != std::errc{} || res.ptr != end) return std::nullopt;
+    if (!std::isfinite(value) || value <= 0.0f) return std::nullopt;
+    return value;
+}
+
+inline std::optional<float> parseXftDpiLine(std::string_view line) noexcept {
+    const auto colon = line.find(':');
+    if (colon == std::string_view::npos) return std::nullopt;
+    if (trimAsciiWs(line.substr(0, colon)) != "Xft.dpi") return std::nullopt;
+    const auto dpi = parsePositiveFloat(trimAsciiWs(line.substr(colon + 1)));
+    if (!dpi) return std::nullopt;
+    return std::clamp(*dpi, 48.0f, 576.0f) / 96.0f;
+}
+
+inline std::optional<float> parseXftDpi(std::string_view resources) noexcept {
+    std::optional<float> result;
+    while (!resources.empty()) {
+        if (auto scale = parseXftDpiLine(nextLine(resources))) result = scale;
+    }
+    return result;
+}
+
+inline float resolveXftDpiScale(std::string_view resources) noexcept {
+    return parseXftDpi(resources).value_or(1.0f);
+}
+
+class IncrBuffer {
+public:
+    enum class ChunkStatus { More, Complete, Overflow };
+
+    explicit IncrBuffer(std::size_t limit = kMaxTransferBytes) noexcept : limit_(limit) {}
+
+    void reset() noexcept {
+        data_.clear();
+        active_ = false;
+        overflowed_ = false;
+    }
+
+    void begin() noexcept {
+        data_.clear();
+        active_ = true;
+        overflowed_ = false;
+    }
+
+    bool active() const noexcept { return active_; }
+    bool overflowed() const noexcept { return overflowed_; }
+    std::size_t size() const noexcept { return data_.size(); }
+    std::size_t limit() const noexcept { return limit_; }
+
+    ChunkStatus append(std::string_view chunk) {
+        if (!active_) return ChunkStatus::Overflow;
+        if (chunk.empty()) {
+            active_ = false;
+            return overflowed_ ? ChunkStatus::Overflow : ChunkStatus::Complete;
+        }
+        if (overflowed_ || chunk.size() > limit_ - data_.size()) {
+            overflowed_ = true;
+            data_.clear();
+            return ChunkStatus::Overflow;
+        }
+        data_.append(chunk);
+        return ChunkStatus::More;
+    }
+
+    std::string take() {
+        active_ = false;
+        overflowed_ = false;
+        return std::exchange(data_, {});
+    }
+
+private:
+    std::size_t limit_;
+    std::string data_;
+    bool active_{false};
+    bool overflowed_{false};
+};
+
+inline std::optional<std::string> stripSingleDialogResult(std::optional<std::string> output) {
+    if (!output || output->empty()) return std::nullopt;
+    if (output->back() == '\n') {
+        output->pop_back();
+        if (!output->empty() && output->back() == '\r') output->pop_back();
+    }
+    if (output->empty()) return std::nullopt;
+    return output;
+}
+
+inline std::vector<std::string> parseOpenDialogOutput(std::optional<std::string> output,
+                                                      bool multiple) {
+    if (!multiple) {
+        if (auto path = stripSingleDialogResult(std::move(output))) return {std::move(*path)};
+        return {};
+    }
+    std::vector<std::string> paths;
+    if (!output) return paths;
+    std::string_view rest(*output);
+    while (!rest.empty()) {
+        const auto nl = rest.find('\n');
+        auto line = nl == std::string_view::npos ? rest : rest.substr(0, nl);
+        rest = nl == std::string_view::npos ? std::string_view{} : rest.substr(nl + 1);
+        if (!line.empty()) paths.emplace_back(line);
+    }
+    return paths;
+}
+
+inline std::string latin1ToUtf8(std::string_view latin1) {
+    std::string out;
+    out.reserve(latin1.size());
+    for (unsigned char ch : latin1) {
+        if (ch < 0x80u) {
+            out.push_back(static_cast<char>(ch));
+        } else {
+            out.push_back(static_cast<char>(0xC0u | (ch >> 6)));
+            out.push_back(static_cast<char>(0x80u | (ch & 0x3Fu)));
+        }
+    }
+    return out;
+}
+
+inline std::optional<std::string> utf8ToLatin1(std::string_view utf8) {
+    std::string out;
+    out.reserve(utf8.size());
+    for (std::size_t i = 0; i < utf8.size(); ++i) {
+        const auto b0 = static_cast<std::uint8_t>(utf8[i]);
+        if (b0 < 0x80u) {
+            out.push_back(static_cast<char>(b0));
+            continue;
+        }
+        if ((b0 != 0xC2u && b0 != 0xC3u) || i + 1 >= utf8.size()) return std::nullopt;
+        const auto b1 = static_cast<std::uint8_t>(utf8[++i]);
+        if ((b1 & 0xC0u) != 0x80u) return std::nullopt;
+        out.push_back(static_cast<char>(((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu)));
+    }
+    return out;
+}
+
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+inline bool createNonBlockingReadPipe(int fds[2]) noexcept {
+    if (pipe2(fds, O_CLOEXEC) != 0) return false;
+    const int flags = fcntl(fds[0], F_GETFL, 0);
+    if (flags < 0 || fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) != 0) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        fds[0] = fds[1] = -1;
+        return false;
+    }
+    return true;
+}
+#endif
+
+enum class WaitPropertyAction : std::uint8_t {
+    ForeignDelete,
+    ForeignIgnore,
+    Defer,
+    SelfWindow,
+};
+
+inline WaitPropertyAction classifyWaitPropertyNotify(std::uint32_t evWin,
+                                                     std::uint8_t evState,
+                                                     std::uint32_t selfWin,
+                                                     std::uint32_t rootWin) noexcept {
+    if (evWin != 0u && evWin == selfWin) return WaitPropertyAction::SelfWindow;
+    if (evWin != 0u && evWin == rootWin) return WaitPropertyAction::Defer;
+    return evState == 1u ? WaitPropertyAction::ForeignDelete
+                         : WaitPropertyAction::ForeignIgnore;
+}
+
+inline bool isTimestampBefore(std::uint32_t candidate, std::uint32_t reference) noexcept {
+    return candidate != 0u && reference != 0u &&
+           static_cast<std::int32_t>(candidate - reference) < 0;
+}
+
+inline bool isClipboardRequestTimeValid(std::uint32_t requestTime,
+                                        std::uint32_t ownerTime,
+                                        bool ownerTimeUnknown) noexcept {
+    if (ownerTimeUnknown) return requestTime == 0u;
+    return !isTimestampBefore(requestTime, ownerTime);
+}
+
+inline bool isSequenceAtLeast(std::uint16_t eventSeq, std::uint32_t requestSeq) noexcept {
+    const auto diff = static_cast<std::uint16_t>(eventSeq - static_cast<std::uint16_t>(requestSeq));
+    return static_cast<std::int16_t>(diff) >= 0;
+}
+
+enum class TimestampNotifyAction : std::uint8_t {
+    Accept,
+    DiscardStale,
+    NotTimestamp,
+};
+
+inline TimestampNotifyAction classifyTimestampPropertyNotify(std::uint32_t evWin,
+                                                             std::uint32_t evAtom,
+                                                             std::uint8_t evState,
+                                                             std::uint16_t evSeq,
+                                                             std::uint32_t selfWin,
+                                                             std::uint32_t timestampAtom,
+                                                             std::uint32_t requestSeq) noexcept {
+    if (timestampAtom == 0u || evWin != selfWin || evAtom != timestampAtom) {
+        return TimestampNotifyAction::NotTimestamp;
+    }
+    if (evState != 0u || !isSequenceAtLeast(evSeq, requestSeq)) {
+        return TimestampNotifyAction::DiscardStale;
+    }
+    return TimestampNotifyAction::Accept;
+}
+
+inline bool isAsciiDigits(std::string_view text) noexcept {
+    if (text.empty()) return false;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+inline std::string_view normalizeX11Display(std::string_view displayName) noexcept {
+    const auto colon = displayName.rfind(':');
+    if (colon == std::string_view::npos) return displayName;
+    const auto afterColon = displayName.substr(colon + 1u);
+    const auto dot = afterColon.find('.');
+    if (dot == std::string_view::npos) return displayName;
+    if (!isAsciiDigits(afterColon.substr(0u, dot)) ||
+        !isAsciiDigits(afterColon.substr(dot + 1u))) {
+        return displayName;
+    }
+    return displayName.substr(0u, colon + 1u + dot);
+}
+
+inline std::string makeX11ServerKey(std::string_view displayName, std::uint32_t rootWindow) {
+    const auto normalized = normalizeX11Display(displayName);
+    std::string key;
+    key.reserve(normalized.size() + 12u);
+    key.append(normalized);
+    key.push_back('#');
+    key.append(std::to_string(rootWindow));
+    return key;
+}
+
+class LocalClipboardRegistry {
+public:
+    using Key = std::pair<std::string, std::uint32_t>;
+
+    static std::shared_ptr<LocalClipboardRegistry> shared() {
+        static auto reg = std::make_shared<LocalClipboardRegistry>();
+        return reg;
+    }
+
+    void set(std::string_view serverKey, std::uint32_t win, std::string text) {
+        if (win == 0u) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_[Key{std::string(serverKey), win}] = std::move(text);
+    }
+
+    void erase(std::string_view serverKey, std::uint32_t win) {
+        if (win == 0u) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_.erase(Key{std::string(serverKey), win});
+    }
+
+    std::optional<std::string> find(std::string_view serverKey, std::uint32_t win) const {
+        if (win == 0u) return std::nullopt;
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = entries_.find(Key{std::string(serverKey), win});
+        if (it == entries_.end()) return std::nullopt;
+        return it->second;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::map<Key, std::string> entries_;
+};
+
+struct OutgoingIncrChunk {
+    std::uint32_t target{};
+    std::string data;
+    bool finished{false};
+    bool unsubscribeRequestor{false};
+};
+
+class OutgoingIncrManager {
+public:
+    static constexpr std::size_t kMaxConcurrent = 8u;
+    static constexpr std::int64_t kExpiryMs = 5000;
+
+    explicit OutgoingIncrManager(std::size_t maxPayloadBytes = kMaxTransferBytes) noexcept
+        : maxPayloadBytes_(maxPayloadBytes) {}
+
+    std::size_t activeCount() const noexcept { return transfers_.size(); }
+
+    std::size_t requestorActiveCount(std::uint32_t requestor) const noexcept {
+        return std::size_t(std::count_if(transfers_.begin(), transfers_.end(),
+                                         [requestor](const Transfer& t) noexcept {
+                                             return t.requestor == requestor;
+                                         }));
+    }
+
+    std::int64_t nextExpiryDelayMs(std::int64_t nowMs) const noexcept {
+        if (transfers_.empty()) return 0;
+        std::int64_t minRemain = kExpiryMs;
+        for (const auto& t : transfers_) {
+            const std::int64_t age = std::max<std::int64_t>(0, nowMs - t.lastActivityMs);
+            minRemain = std::min(minRemain, std::max<std::int64_t>(1, kExpiryMs - age));
+        }
+        return minRemain;
+    }
+
+    void clear() noexcept { transfers_.clear(); }
+
+    bool cancel(std::uint32_t requestor, std::uint32_t property) noexcept {
+        const auto it = findTransfer(requestor, property);
+        if (it == transfers_.end()) return false;
+        transfers_.erase(it);
+        return requestorActiveCount(requestor) == 0u;
+    }
+
+    std::vector<std::uint32_t> expire(std::int64_t nowMs) {
+        std::vector<std::uint32_t> candidates;
+        std::erase_if(transfers_, [&](const Transfer& t) {
+            if (nowMs - t.lastActivityMs < kExpiryMs) return false;
+            candidates.push_back(t.requestor);
+            return true;
+        });
+        std::vector<std::uint32_t> unsubscribed;
+        for (std::uint32_t req : candidates) {
+            if (requestorActiveCount(req) == 0 &&
+                std::find(unsubscribed.begin(), unsubscribed.end(), req) == unsubscribed.end()) {
+                unsubscribed.push_back(req);
+            }
+        }
+        return unsubscribed;
+    }
+
+    bool begin(std::uint32_t requestor, std::uint32_t property, std::uint32_t target,
+               std::string_view payload, std::size_t chunkSize, std::int64_t nowMs) {
+        if (!validBegin(requestor, property, payload, chunkSize)) return false;
+        const auto it = findTransfer(requestor, property);
+        if (it == transfers_.end() && transfers_.size() >= kMaxConcurrent) return false;
+        Transfer next{requestor, property, target, std::string(payload), 0u, chunkSize, nowMs};
+        if (it != transfers_.end()) *it = std::move(next);
+        else transfers_.push_back(std::move(next));
+        return true;
+    }
+
+    std::optional<OutgoingIncrChunk> nextChunk(std::uint32_t requestor, std::uint32_t property,
+                                               std::int64_t nowMs) {
+        const auto it = findTransfer(requestor, property);
+        if (it == transfers_.end()) return std::nullopt;
+        if (it->offset >= it->payload.size()) {
+            const std::uint32_t target = it->target;
+            transfers_.erase(it);
+            return OutgoingIncrChunk{target, {}, true, requestorActiveCount(requestor) == 0};
+        }
+        const std::size_t count = std::min(it->chunkSize, it->payload.size() - it->offset);
+        OutgoingIncrChunk chunk{it->target, it->payload.substr(it->offset, count), false, false};
+        it->offset += count;
+        it->lastActivityMs = nowMs;
+        return chunk;
+    }
+
+private:
+    struct Transfer {
+        std::uint32_t requestor{};
+        std::uint32_t property{};
+        std::uint32_t target{};
+        std::string payload;
+        std::size_t offset{};
+        std::size_t chunkSize{};
+        std::int64_t lastActivityMs{};
+    };
+
+    bool validBegin(std::uint32_t requestor, std::uint32_t property,
+                    std::string_view payload, std::size_t chunkSize) const noexcept {
+        return requestor != 0 && property != 0 && chunkSize > 0 &&
+               !payload.empty() && payload.size() <= maxPayloadBytes_;
+    }
+
+    std::vector<Transfer>::iterator findTransfer(std::uint32_t requestor,
+                                                 std::uint32_t property) noexcept {
+        return std::find_if(transfers_.begin(), transfers_.end(),
+                            [requestor, property](const Transfer& t) noexcept {
+                                return t.requestor == requestor && t.property == property;
+                            });
+    }
+
+    std::size_t maxPayloadBytes_;
+    std::vector<Transfer> transfers_;
+};
+
+class ClipPropertyPool {
+public:
+    static constexpr std::size_t kMaxSlots = 64u;
+    enum class State : std::uint8_t { Free, Active, Unresolved };
+
+    void addSlot(std::uint32_t atom) noexcept {
+        if (atom == 0 || count_ >= kMaxSlots || find(atom) != nullptr) return;
+        slots_[count_++] = Slot{atom, State::Free, 0u, 0u, false};
+    }
+
+    std::size_t size() const noexcept { return count_; }
+
+    bool contains(std::uint32_t atom) const noexcept { return find(atom) != nullptr; }
+
+    bool isActive(std::uint32_t atom) const noexcept {
+        const Slot* slot = find(atom);
+        return slot != nullptr && slot->state == State::Active;
+    }
+
+    bool isUnresolved(std::uint32_t atom) const noexcept {
+        const Slot* slot = find(atom);
+        return slot != nullptr && slot->state == State::Unresolved;
+    }
+
+    bool isIncrQuarantined(std::uint32_t atom) const noexcept {
+        const Slot* slot = find(atom);
+        return slot != nullptr && slot->state == State::Unresolved && slot->incrQuarantined;
+    }
+
+    bool hasReqTime(std::uint32_t reqTime) const noexcept {
+        if (reqTime == 0u) return false;
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (slots_[i].state != State::Free && slots_[i].reqTime == reqTime) return true;
+        }
+        return false;
+    }
+
+    template<class InternFn>
+    std::uint32_t acquire(InternFn&& internFn, std::uint32_t reqTime = 0u,
+                          std::uint32_t target = 0u) {
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (slots_[i].state == State::Free) {
+                slots_[i] = Slot{slots_[i].atom, State::Active, reqTime, target, false};
+                return slots_[i].atom;
+            }
+        }
+        if (count_ >= kMaxSlots) return 0u;
+        const std::uint32_t fresh = internFn(count_);
+        if (fresh == 0 || find(fresh) != nullptr) return 0u;
+        slots_[count_++] = Slot{fresh, State::Active, reqTime, target, false};
+        return fresh;
+    }
+
+    void markFree(std::uint32_t atom) noexcept {
+        if (Slot* slot = find(atom)) resetSlot(*slot);
+    }
+
+    void markUnresolved(std::uint32_t atom) noexcept {
+        if (Slot* slot = find(atom)) {
+            slot->state = State::Unresolved;
+            slot->incrQuarantined = false;
+        }
+    }
+
+    void markIncrQuarantined(std::uint32_t atom) noexcept {
+        if (Slot* slot = find(atom)) {
+            slot->state = State::Unresolved;
+            slot->reqTime = 0u;
+            slot->target = 0u;
+            slot->incrQuarantined = true;
+        }
+    }
+
+    bool matchesActive(std::uint32_t atom, std::uint32_t property,
+                       std::uint32_t time, std::uint32_t target) const noexcept {
+        const Slot* slot = find(atom);
+        if (!slot || slot->state != State::Active) return false;
+        if (slot->target != target || slot->reqTime != time) return false;
+        return property == 0u || property == slot->atom;
+    }
+
+    bool matchesUnresolvedNotify(std::uint32_t property, std::uint32_t time,
+                                 std::uint32_t target) const noexcept {
+        return findMatchingUnresolved(property, time, target) != nullptr;
+    }
+
+    bool resolveStale(std::uint32_t property, std::uint32_t time = 0u,
+                      std::uint32_t target = 0u) noexcept {
+        Slot* slot = findMatchingUnresolved(property, time, target);
+        if (!slot) return false;
+        resetSlot(*slot);
+        return true;
+    }
+
+    bool quarantineIfUnresolvedIncr(std::uint32_t atom, bool isIncr) noexcept {
+        Slot* slot = find(atom);
+        if (!slot || slot->state != State::Unresolved || slot->incrQuarantined || !isIncr) {
+            return false;
+        }
+        markIncrQuarantined(atom);
+        return true;
+    }
+
+    bool resolveIncrQuarantined(std::uint32_t atom) noexcept {
+        Slot* slot = find(atom);
+        if (!slot || slot->state != State::Unresolved || !slot->incrQuarantined) return false;
+        resetSlot(*slot);
+        return true;
+    }
+
+    bool resolveIncrTerminator(std::uint32_t atom, std::uint32_t actualType,
+                               bool empty) noexcept {
+        if (actualType == 0u || !empty) return false;
+        return resolveIncrQuarantined(atom);
+    }
+
+private:
+    struct Slot {
+        std::uint32_t atom{};
+        State state{State::Free};
+        std::uint32_t reqTime{};
+        std::uint32_t target{};
+        bool incrQuarantined{false};
+    };
+
+    static void resetSlot(Slot& slot) noexcept {
+        slot.state = State::Free;
+        slot.reqTime = 0u;
+        slot.target = 0u;
+        slot.incrQuarantined = false;
+    }
+
+    static bool slotMatchesUnresolved(const Slot& s, std::uint32_t property,
+                                      std::uint32_t time, std::uint32_t target) noexcept {
+        if (s.state != State::Unresolved || s.incrQuarantined) return false;
+        if (s.reqTime != time || s.target != target) return false;
+        return property == 0u ? (time != 0u) : (s.atom == property);
+    }
+
+    Slot* findMatchingUnresolved(std::uint32_t property, std::uint32_t time,
+                                 std::uint32_t target) noexcept {
+        if (property != 0u) {
+            Slot* slot = find(property);
+            return (slot && slotMatchesUnresolved(*slot, property, time, target)) ? slot : nullptr;
+        }
+        if (time == 0u) return nullptr;
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (slotMatchesUnresolved(slots_[i], 0u, time, target)) return &slots_[i];
+        }
+        return nullptr;
+    }
+
+    const Slot* findMatchingUnresolved(std::uint32_t property, std::uint32_t time,
+                                       std::uint32_t target) const noexcept {
+        if (property != 0u) {
+            const Slot* slot = find(property);
+            return (slot && slotMatchesUnresolved(*slot, property, time, target)) ? slot : nullptr;
+        }
+        if (time == 0u) return nullptr;
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (slotMatchesUnresolved(slots_[i], 0u, time, target)) return &slots_[i];
+        }
+        return nullptr;
+    }
+
+    Slot* find(std::uint32_t atom) noexcept {
+        if (atom == 0) return nullptr;
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (slots_[i].atom == atom) return &slots_[i];
+        }
+        return nullptr;
+    }
+
+    const Slot* find(std::uint32_t atom) const noexcept {
+        if (atom == 0) return nullptr;
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (slots_[i].atom == atom) return &slots_[i];
+        }
+        return nullptr;
+    }
+
+    std::array<Slot, kMaxSlots> slots_{};
+    std::size_t count_{0};
+};
+
+struct XdndAtoms {
+    std::uint32_t uriList{};
+    std::uint32_t actionCopy{};
+    std::array<std::uint32_t, 8> dropProps{};
+};
+
+struct XdndStatusReply {
+    std::uint32_t sourceWindow{};
+    bool accepted{false};
+    std::uint32_t action{};
+};
+
+struct XdndFinishedReply {
+    std::uint32_t sourceWindow{};
+    bool accepted{false};
+    std::uint32_t action{};
+};
+
+struct XdndEnterResult {
+    bool needTypeList{false};
+    std::uint32_t sourceWindow{};
+    bool hasUriList{false};
+    std::optional<XdndFinishedReply> supersededFinished{};
+};
+
+struct XdndDropAction {
+    bool convertSelection{false};
+    std::uint32_t sourceWindow{};
+    std::uint32_t targetAtom{};
+    std::uint32_t propertyAtom{};
+    std::uint32_t timestamp{};
+    std::uint64_t generation{};
+    std::optional<XdndFinishedReply> immediateFinished;
+};
+
+class XdndStateMachine {
+public:
+    explicit XdndStateMachine(XdndAtoms atoms = {}) noexcept { setAtoms(atoms); }
+
+    void setAtoms(XdndAtoms atoms) noexcept {
+        atoms_ = atoms;
+        for (std::size_t i = 0; i < dropSlots_.size(); ++i) {
+            dropSlots_[i] = DropSlot{atoms_.dropProps[i], false, false, 0u};
+        }
+        nextDropSlot_ = 0u;
+        hasQuarantinedZeroTimestamp_ = false;
+    }
+
+    void reset() noexcept {
+        sourceWindow_ = 0;
+        version_ = 0;
+        lastTimestamp_ = 0;
+        pendingDropTimestamp_ = 0;
+        pendingDropProperty_ = 0;
+        activeGeneration_ = 0;
+        rootX_ = 0;
+        rootY_ = 0;
+        active_ = false;
+        hasUriList_ = false;
+        accepted_ = false;
+        awaitingSelection_ = false;
+        activeIncr_ = false;
+    }
+
+    bool active() const noexcept { return active_; }
+    bool hasUriList() const noexcept { return hasUriList_; }
+    bool accepted() const noexcept { return accepted_; }
+    bool awaitingSelection() const noexcept { return awaitingSelection_; }
+    bool isActiveIncr() const noexcept { return activeIncr_; }
+    void beginActiveIncr() noexcept {
+        if (awaitingSelection_) activeIncr_ = true;
+    }
+    bool hasQuarantinedZeroTimestamp() const noexcept { return hasQuarantinedZeroTimestamp_; }
+    std::uint32_t sourceWindow() const noexcept { return sourceWindow_; }
+    std::uint32_t version() const noexcept { return version_; }
+    std::uint32_t pendingDropProperty() const noexcept { return pendingDropProperty_; }
+    std::uint32_t pendingDropTimestamp() const noexcept { return pendingDropTimestamp_; }
+    std::uint64_t activeGeneration() const noexcept { return activeGeneration_; }
+    std::int16_t rootX() const noexcept { return rootX_; }
+    std::int16_t rootY() const noexcept { return rootY_; }
+
+    bool isDropProperty(std::uint32_t prop) const noexcept {
+        return prop != 0u && findSlot(prop) != nullptr;
+    }
+
+    bool shouldDeleteStaleDropProperty(std::uint32_t prop) const noexcept {
+        const DropSlot* slot = findSlot(prop);
+        return slot != nullptr && prop != pendingDropProperty_ && !slot->quarantined;
+    }
+
+    bool isDropPropertyQuarantined(std::uint32_t prop) const noexcept {
+        const DropSlot* slot = findSlot(prop);
+        return slot != nullptr && slot->quarantined;
+    }
+
+    bool isDropPropertyIncrQuarantined(std::uint32_t prop) const noexcept {
+        const DropSlot* slot = findSlot(prop);
+        return slot != nullptr && slot->quarantined && slot->incrQuarantined;
+    }
+
+    bool hasQuarantinedTimestamp(std::uint32_t ts) const noexcept {
+        if (ts == 0u) return false;
+        for (const auto& slot : dropSlots_) {
+            if (slot.quarantined && slot.reqTimestamp == ts) return true;
+        }
+        return false;
+    }
+
+    bool matchesQuarantinedDropNotify(std::uint32_t prop,
+                                      std::uint32_t timestamp) const noexcept {
+        if (prop == 0u || prop == pendingDropProperty_) return false;
+        const DropSlot* slot = findSlot(prop);
+        return slot != nullptr && slot->quarantined && !slot->incrQuarantined &&
+               slot->reqTimestamp == timestamp;
+    }
+
+    void markIncrQuarantined(std::uint32_t prop) noexcept {
+        if (DropSlot* slot = findSlot(prop)) {
+            if (awaitingSelection_ && prop == pendingDropProperty_) {
+                slot->reqTimestamp = pendingDropTimestamp_;
+            }
+            slot->quarantined = true;
+            slot->incrQuarantined = true;
+        }
+    }
+
+    bool quarantineDropIfIncr(std::uint32_t prop, std::uint32_t timestamp,
+                              bool isIncr) noexcept {
+        if (!isIncr || !matchesQuarantinedDropNotify(prop, timestamp)) return false;
+        markIncrQuarantined(prop);
+        return true;
+    }
+
+    bool resolveStaleDropProperty(std::uint32_t prop, std::uint32_t timestamp) noexcept {
+        if (prop == 0u) return resolveStaleDropRejection(timestamp);
+        if (!matchesQuarantinedDropNotify(prop, timestamp)) return false;
+        resetSlot(*findSlot(prop));
+        return true;
+    }
+
+    bool resolveDropIncrTerminator(std::uint32_t prop, std::uint32_t actualType,
+                                   bool empty) noexcept {
+        if (actualType == 0u || !empty) return false;
+        DropSlot* slot = findSlot(prop);
+        if (!slot || !slot->quarantined || !slot->incrQuarantined) return false;
+        resetSlot(*slot);
+        return true;
+    }
+
+    bool matchesDropProperty(std::uint32_t prop) const noexcept {
+        return awaitingSelection_ && prop != 0 && prop == pendingDropProperty_;
+    }
+
+    bool matchesSelectionNotify(std::uint32_t prop, std::uint32_t timestamp) const noexcept {
+        if (!awaitingSelection_ || activeIncr_ || timestamp != pendingDropTimestamp_) return false;
+        if (prop == 0u) return !(timestamp == 0u && hasQuarantinedZeroTimestamp_);
+        return pendingDropProperty_ != 0u && prop == pendingDropProperty_;
+    }
+
+    bool needsDropTimestamp(std::uint32_t ts) const noexcept {
+        return ts == 0u || hasQuarantinedTimestamp(ts);
+    }
+
+    bool needsDropTimestamp(const std::array<std::uint32_t, 5>& data) const noexcept {
+        if (!active_ || awaitingSelection_ || data[0] != sourceWindow_ || !hasUriList_) {
+            return false;
+        }
+        const std::uint32_t ts = version_ >= 1 ? data[2] : lastTimestamp_;
+        return ts == 0u || collidesWithPendingOrQuarantined(ts);
+    }
+
+    std::optional<XdndFinishedReply> abortActiveSession(std::uint32_t src) noexcept {
+        if (!active_ || src != sourceWindow_) return std::nullopt;
+        quarantinePendingDrop();
+        reset();
+        return XdndFinishedReply{src, false, 0u};
+    }
+
+    XdndEnterResult onEnter(const std::array<std::uint32_t, 5>& data) noexcept {
+        std::optional<XdndFinishedReply> superseded;
+        if (awaitingSelection_ && sourceWindow_ != 0u) {
+            superseded = XdndFinishedReply{sourceWindow_, false, 0u};
+        }
+        quarantinePendingDrop();
+        reset();
+        sourceWindow_ = data[0];
+        version_ = (data[1] >> 24) & 0xffu;
+        active_ = sourceWindow_ != 0;
+        if (!active_) return {false, 0u, false, superseded};
+        if ((data[1] & 1u) != 0) {
+            return {true, sourceWindow_, false, superseded};
+        }
+        const std::array<std::uint32_t, 3> inlineTypes{data[2], data[3], data[4]};
+        hasUriList_ = containsAtom(inlineTypes, atoms_.uriList);
+        return {false, sourceWindow_, hasUriList_, superseded};
+    }
+
+    bool setTypeList(std::span<const std::uint32_t> types) noexcept {
+        if (!active_) return false;
+        hasUriList_ = containsAtom(types, atoms_.uriList);
+        return hasUriList_;
+    }
+
+    std::optional<XdndStatusReply> onPosition(const std::array<std::uint32_t, 5>& data) noexcept {
+        if (!active_ || data[0] != sourceWindow_) return std::nullopt;
+        rootX_ = static_cast<std::int16_t>((data[2] >> 16) & 0xffffu);
+        rootY_ = static_cast<std::int16_t>(data[2] & 0xffffu);
+        lastTimestamp_ = data[3];
+        accepted_ = hasUriList_;
+        return XdndStatusReply{sourceWindow_, accepted_, accepted_ ? atoms_.actionCopy : 0u};
+    }
+
+    bool onLeave(std::uint32_t sourceWindow) noexcept {
+        if (!active_ || sourceWindow != sourceWindow_) return false;
+        quarantinePendingDrop();
+        reset();
+        return true;
+    }
+
+    std::optional<XdndDropAction> onDrop(const std::array<std::uint32_t, 5>& data,
+                                         std::uint32_t fallbackTimestamp = 0u) noexcept {
+        const std::uint32_t src = data[0];
+        if (!active_ || awaitingSelection_ || src != sourceWindow_) return std::nullopt;
+        if (!hasUriList_) {
+            reset();
+            return XdndDropAction{false, src, 0u, 0u, 0u, 0u, XdndFinishedReply{src, false, 0u}};
+        }
+        const std::uint32_t ts = resolveDropTimestamp(data, fallbackTimestamp);
+        if (collidesWithPendingOrQuarantined(ts)) return std::nullopt;
+        const std::uint32_t prop = allocateDropProperty();
+        awaitingSelection_ = true;
+        activeIncr_ = false;
+        pendingDropTimestamp_ = ts;
+        pendingDropProperty_ = prop;
+        activeGeneration_ = dropGeneration_;
+        return XdndDropAction{true, sourceWindow_, atoms_.uriList, prop, ts, activeGeneration_,
+                              std::nullopt};
+    }
+
+    std::optional<XdndFinishedReply> onSelectionComplete(bool succeeded) noexcept {
+        if (!awaitingSelection_) return std::nullopt;
+        const std::uint32_t src = sourceWindow_;
+        const std::uint32_t action = succeeded ? atoms_.actionCopy : 0u;
+        reset();
+        return XdndFinishedReply{src, succeeded, action};
+    }
+
+private:
+    struct DropSlot {
+        std::uint32_t atom{};
+        bool quarantined{false};
+        bool incrQuarantined{false};
+        std::uint32_t reqTimestamp{};
+    };
+
+    static bool containsAtom(std::span<const std::uint32_t> list, std::uint32_t target) noexcept {
+        if (target == 0) return false;
+        return std::find(list.begin(), list.end(), target) != list.end();
+    }
+
+    static void resetSlot(DropSlot& slot) noexcept {
+        slot.quarantined = false;
+        slot.incrQuarantined = false;
+        slot.reqTimestamp = 0u;
+    }
+
+    bool collidesWithPendingOrQuarantined(std::uint32_t ts) const noexcept {
+        if (ts == 0u) return false;
+        return hasQuarantinedTimestamp(ts) || (awaitingSelection_ && pendingDropTimestamp_ == ts);
+    }
+
+    std::uint32_t resolveDropTimestamp(const std::array<std::uint32_t, 5>& data,
+                                       std::uint32_t fallbackTimestamp) const noexcept {
+        const std::uint32_t rawTs = version_ >= 1 ? data[2] : lastTimestamp_;
+        if (fallbackTimestamp != 0u && (rawTs == 0u || collidesWithPendingOrQuarantined(rawTs))) {
+            return fallbackTimestamp;
+        }
+        return rawTs;
+    }
+
+    DropSlot* findSlot(std::uint32_t prop) noexcept {
+        if (prop == 0u) return nullptr;
+        for (auto& slot : dropSlots_) {
+            if (slot.atom == prop) return &slot;
+        }
+        return nullptr;
+    }
+
+    const DropSlot* findSlot(std::uint32_t prop) const noexcept {
+        if (prop == 0u) return nullptr;
+        for (const auto& slot : dropSlots_) {
+            if (slot.atom == prop) return &slot;
+        }
+        return nullptr;
+    }
+
+    bool resolveStaleDropRejection(std::uint32_t timestamp) noexcept {
+        if (timestamp == 0u) return false;
+        for (auto& slot : dropSlots_) {
+            if (slot.quarantined && !slot.incrQuarantined && slot.reqTimestamp == timestamp) {
+                resetSlot(slot);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void quarantinePendingDrop() noexcept {
+        if (!awaitingSelection_) return;
+        if (pendingDropTimestamp_ == 0u) hasQuarantinedZeroTimestamp_ = true;
+        if (DropSlot* slot = findSlot(pendingDropProperty_)) {
+            slot->quarantined = true;
+            slot->incrQuarantined = activeIncr_;
+            slot->reqTimestamp = pendingDropTimestamp_;
+        }
+    }
+
+    std::uint32_t allocateDropProperty() noexcept {
+        const std::size_t n = dropSlots_.size();
+        const std::size_t start = nextDropSlot_ % n;
+        for (std::size_t offset = 0; offset < n; ++offset) {
+            const std::size_t idx = (start + offset) % n;
+            if (!dropSlots_[idx].quarantined) {
+                nextDropSlot_ = (idx + 1u) % n;
+                ++dropGeneration_;
+                return dropSlots_[idx].atom;
+            }
+        }
+        return 0u;
+    }
+
+    XdndAtoms atoms_{};
+    std::array<DropSlot, 8> dropSlots_{};
+    std::size_t nextDropSlot_{0};
+    std::uint64_t dropGeneration_{0};
+    std::uint32_t sourceWindow_{};
+    std::uint32_t version_{};
+    std::uint32_t lastTimestamp_{};
+    std::uint32_t pendingDropTimestamp_{};
+    std::uint32_t pendingDropProperty_{};
+    std::uint64_t activeGeneration_{};
+    std::int16_t rootX_{};
+    std::int16_t rootY_{};
+    bool active_{false};
+    bool hasUriList_{false};
+    bool accepted_{false};
+    bool awaitingSelection_{false};
+    bool activeIncr_{false};
+    bool hasQuarantinedZeroTimestamp_{false};
+};
+
+#if defined(__linux__)
+class LinuxThemeWatcher {
+public:
+    using Callback = std::function<void(const SystemThemeInfo&)>;
+    using QueryFn = std::function<SystemThemeInfo()>;
+
+    LinuxThemeWatcher() = default;
+    ~LinuxThemeWatcher();
+    LinuxThemeWatcher(const LinuxThemeWatcher&) = delete;
+    LinuxThemeWatcher& operator=(const LinuxThemeWatcher&) = delete;
+
+    // Watches configDir (or $XDG_CONFIG_HOME / ~/.config if empty) for kdeglobals
+    // and configDir/dconf for user changes via Linux inotify.
+    bool start(EventLoop& loop, Callback callback, std::string configDir = {},
+               QueryFn queryFn = {});
+    void stop();
+    bool active() const noexcept { return inotifyFd_ >= 0; }
+    bool watchingDconf() const noexcept { return dconfWd_ >= 0; }
+
+private:
+    bool attachDconfWatch();
+    void detachDconfWatch(bool alreadyIgnored);
+    bool handleDconfWatchInvalidated(std::uint32_t mask);
+    void handleReadable();
+    bool scanInotifyBuffer(const char* buffer, std::size_t len);
+    bool matchesWatchedFile(int wd, std::uint32_t mask, std::string_view name);
+    void refreshTheme();
+    SystemThemeInfo queryWatchedTheme() const;
+
+    EventLoop* loop_{};
+    EventLoop::FdWatchId watchId_{};
+    int inotifyFd_{-1};
+    int configWd_{-1};
+    int dconfWd_{-1};
+    std::string configDir_;
+    bool customDir_{false};
+    Callback callback_;
+    QueryFn queryFn_;
+    SystemThemeInfo lastInfo_{};
+    bool hasLast_{false};
+};
+#endif
+
+} // namespace nuski::window::detail

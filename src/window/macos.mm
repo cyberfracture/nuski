@@ -3,11 +3,27 @@
 #include "headless.cpp"
 
 #import <AppKit/AppKit.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <QuartzCore/CAMetalLayer.h>
+
+#include <memory>
+#include <mutex>
+#include <utility>
+
+namespace nuski::window {
+void readCocoaTheme(SystemThemeInfo& info);
+namespace detail {
+class CocoaWindow;
+}
+} // namespace nuski::window
 
 using namespace nuski::window;
 
 namespace {
+constexpr short kWakeEventSubtype = 0x4E53;
+constexpr NSInteger kWakeEventMagic = 0x4E55534B;
+constexpr std::size_t kMaxDropPaths = 4096u;
+
 NSString* cocoaString(std::string_view value) {
     NSString* s = [[NSString alloc] initWithBytes:value.data() length:value.size() encoding:NSUTF8StringEncoding];
     return s ? s : @"";
@@ -46,23 +62,359 @@ Key keyName(NSEvent* event) {
     return characterKey(event.charactersIgnoringModifiers.lowercaseString);
 }
 
-void pumpEvents() {
+bool isWakeEvent(NSEvent* event) {
+    return event.type == NSEventTypeApplicationDefined &&
+           event.subtype == kWakeEventSubtype &&
+           event.data1 == kWakeEventMagic;
+}
+
+void postWakeEvent() {
+    if (!NSApp) return;
+    NSEvent* event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                        location:NSZeroPoint
+                                   modifierFlags:0
+                                       timestamp:0
+                                    windowNumber:0
+                                         context:nil
+                                         subtype:kWakeEventSubtype
+                                           data1:kWakeEventMagic
+                                           data2:0];
+    if (event) [NSApp postEvent:event atStart:NO];
+}
+
+void dispatchCocoaEvent(NSEvent* event) {
+    if (event && !isWakeEvent(event)) [NSApp sendEvent:event];
+}
+
+struct CocoaWakeState {
+    std::mutex mutex;
+    CFRunLoopRef runLoop{};
+    CFRunLoopSourceRef source{};
+    nuski::WakeCoalescer coalescer;
+    bool closed{false};
+
+    CocoaWakeState() {
+        runLoop = CFRunLoopGetMain();
+        if (!runLoop) return;
+        CFRetain(runLoop);
+        CFRunLoopSourceContext ctx{};
+        ctx.version = 0;
+        ctx.info = this;
+        ctx.perform = &performWake;
+        source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx);
+        if (source) CFRunLoopAddSource(runLoop, source, kCFRunLoopCommonModes);
+    }
+    ~CocoaWakeState() { close(); }
+    CocoaWakeState(const CocoaWakeState&) = delete;
+    CocoaWakeState& operator=(const CocoaWakeState&) = delete;
+
+    static void performWake(void*) {
+        @autoreleasepool {
+            postWakeEvent();
+        }
+    }
+
+    void wake() noexcept {
+        if (!coalescer.request()) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (closed || !source || !runLoop) return;
+        CFRunLoopSourceSignal(source);
+        CFRunLoopWakeUp(runLoop);
+    }
+
+    void close() noexcept {
+        CFRunLoopRef rl{};
+        CFRunLoopSourceRef src{};
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) return;
+            closed = true;
+            rl = std::exchange(runLoop, nullptr);
+            src = std::exchange(source, nullptr);
+        }
+        if (src) {
+            if (rl) CFRunLoopRemoveSource(rl, src, kCFRunLoopCommonModes);
+            CFRunLoopSourceInvalidate(src);
+            CFRelease(src);
+        }
+        if (rl) CFRelease(rl);
+    }
+};
+
+void drainEvents() {
+    while (NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast]
+                                                  inMode:NSDefaultRunLoopMode dequeue:YES])
+        dispatchCocoaEvent(event);
+}
+
+void cocoaWaitHook(CocoaWakeState& state, int timeoutMs, std::function<bool()> hasPending) {
     @autoreleasepool {
-        while (NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast]
-                                                      inMode:NSDefaultRunLoopMode dequeue:YES])
-            [NSApp sendEvent:event];
+        drainEvents();
+        state.coalescer.consume();
+        if (!hasPending() && timeoutMs != 0) {
+            NSDate* limit = timeoutMs < 0
+                ? [NSDate distantFuture]
+                : [NSDate dateWithTimeIntervalSinceNow:double(timeoutMs) / 1000.0];
+            if (NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:limit
+                                                       inMode:NSDefaultRunLoopMode dequeue:YES]) {
+                dispatchCocoaEvent(event);
+                drainEvents();
+            }
+        }
+        state.coalescer.consume();
         [NSApp updateWindows];
     }
 }
+
+struct CocoaSession {
+    nuski::EventLoop& loop;
+    std::shared_ptr<CocoaWakeState> wake = std::make_shared<CocoaWakeState>();
+
+    explicit CocoaSession(nuski::EventLoop& owner) : loop(owner) {}
+    bool init() {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        if (!NSApp.isRunning) [NSApp finishLaunching];
+        loop.setWaitHook(
+            [state = wake](int timeoutMs, std::function<bool()> hasPending) {
+                cocoaWaitHook(*state, timeoutMs, std::move(hasPending));
+            },
+            [state = wake] { state->wake(); });
+        return true;
+    }
+    ~CocoaSession() {
+        loop.setWaitHook({}, {});
+        wake->close();
+    }
+};
+
+std::vector<std::string> droppedFilePaths(NSPasteboard* pasteboard) {
+    if (!pasteboard) return {};
+    NSDictionary* opts = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
+    NSArray* items = [pasteboard readObjectsForClasses:@[[NSURL class]] options:opts];
+    std::vector<std::string> paths;
+    for (NSURL* url in items) {
+        if (paths.size() >= kMaxDropPaths) break;
+        if ([url isKindOfClass:[NSURL class]] && url.isFileURL && url.path.length) {
+            paths.push_back(stringBytes(url.path));
+        }
+    }
+    return paths;
+}
+
+std::string_view cocoaExtension(std::string_view ext) {
+    if (ext.starts_with("*.")) ext.remove_prefix(2);
+    else if (ext.starts_with('.')) ext.remove_prefix(1);
+    if (ext.empty() || ext.find('*') != std::string_view::npos) return {};
+    return ext;
+}
+
+void applyCocoaFilters(NSSavePanel* panel, const std::vector<FileFilter>& filters) {
+    if (filters.empty()) return;
+    NSMutableArray<NSString*>* types = [NSMutableArray array];
+    for (const auto& filter : filters) {
+        for (const auto& ext : filter.extensions) {
+            const auto clean = cocoaExtension(ext);
+            if (clean.empty()) {
+                if (ext.find('*') != std::string_view::npos) return;
+                continue;
+            }
+            [types addObject:cocoaString(clean)];
+        }
+    }
+    if (!types.count) return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    panel.allowedFileTypes = types;
+#pragma clang diagnostic pop
+}
+
+void configureSavePanel(NSSavePanel* panel, const FileDialogOptions& options,
+                        bool withDefaultName, bool withFilters) {
+    if (!options.title.empty()) panel.title = cocoaString(options.title);
+    if (!options.initialDir.empty()) {
+        panel.directoryURL = [NSURL fileURLWithPath:cocoaString(options.initialDir) isDirectory:YES];
+    }
+    if (withDefaultName && !options.defaultName.empty()) {
+        panel.nameFieldStringValue = cocoaString(options.defaultName);
+    }
+    if (withFilters) applyCocoaFilters(panel, options.filters);
+}
+
+void useColor(Color& target, NSColor* color) {
+    NSColor* rgb = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    if (!rgb) return;
+    auto byte = [](CGFloat c) { return std::uint8_t(std::round(std::clamp(double(c),0.,1.) * 255)); };
+    target = {byte(rgb.redComponent),byte(rgb.greenComponent),byte(rgb.blueComponent),255};
+}
 } // namespace
 
-@interface NuskiView : NSView <NSTextInputClient, NSWindowDelegate>
-@property(nonatomic, assign) nuski::window::Window* owner;
+@interface NuskiView : NSView <NSTextInputClient, NSWindowDelegate, NSDraggingDestination>
+@property(nonatomic, assign) nuski::window::detail::CocoaWindow* owner;
 @property(nonatomic, strong) CAMetalLayer* metal;
+@property(nonatomic, strong) NSTrackingArea* tracking;
 @property(nonatomic, copy) NSString* marked;
 @property(nonatomic) NSRange selection;
 @property(nonatomic) NSRect caret;
+- (void)updateSize;
 @end
+
+namespace nuski::window::detail {
+class CocoaWindow final : public HeadlessWindow {
+    NSWindow* window{};
+    NuskiView* view{};
+    std::shared_ptr<CocoaSession> session_;
+    bool minimized_{};
+    bool fullscreen_{};
+
+public:
+    CocoaWindow(const WindowConfig& config, EventLoop& loop) : HeadlessWindow(config, &loop) {}
+    ~CocoaWindow() override {
+        dismissChildren();
+        detachLifetime();
+        view.owner = nullptr;
+        window.delegate = nil;
+        [window.parentWindow removeChildWindow:window];
+        [window close];
+    }
+    std::unique_ptr<HeadlessWindow> makePopup(const WindowConfig& c, const PopupConfig& config,
+                                              EventLoop& loop) const override {
+        @autoreleasepool {
+            auto child = std::make_unique<CocoaWindow>(c, loop);
+            if (!child->init(window, &config)) return {};
+            return child;
+        }
+    }
+    void positionPanel(NSWindow* parent, const PopupConfig& config) {
+        NSView* contentView = parent.contentView;
+        NSRect bounds = [contentView convertRect:contentView.bounds toView:nil];
+        NSRect content = [parent convertRectToScreen:bounds];
+        NSScreen* screen = parent.screen ? parent.screen : NSScreen.mainScreen;
+        NSRect area = screen.visibleFrame;
+        popupRect_ = placePopup(config, {float(NSMinX(area) - NSMinX(content)),
+                                         float(NSMaxY(content) - NSMaxY(area)),
+                                         float(NSWidth(area)), float(NSHeight(area))});
+        [window setFrameTopLeftPoint:NSMakePoint(NSMinX(content) + popupRect_->x,
+                                                 NSMaxY(content) - popupRect_->y)];
+        [parent addChildWindow:window ordered:NSWindowAbove];
+    }
+    bool init(NSWindow* parent = nil, const PopupConfig* popup = nullptr) {
+        session_ = sessionFor<CocoaSession>(*loop_);
+        NSWindowStyleMask style = config_.decorated ?
+            NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable :
+            NSWindowStyleMaskBorderless;
+        if (config_.resizable) style |= NSWindowStyleMaskResizable;
+        NSRect bounds = NSMakeRect(0,0,logicalWidth(),logicalHeight());
+        if (parent) {
+            window = [[NSPanel alloc] initWithContentRect:bounds styleMask:NSWindowStyleMaskBorderless
+                                                  backing:NSBackingStoreBuffered defer:NO];
+        } else {
+            window = [[NSWindow alloc] initWithContentRect:bounds styleMask:style
+                                                   backing:NSBackingStoreBuffered defer:NO];
+        }
+        if (!window) return false;
+        window.releasedWhenClosed = NO;
+        window.contentMinSize = NSMakeSize(config_.minWidth,config_.minHeight);
+        window.acceptsMouseMovedEvents = YES;
+        window.title = cocoaString(config_.title);
+        view = [[NuskiView alloc] initWithFrame:bounds];
+        view.owner = this;
+        view.wantsLayer = YES;
+        view.metal = [CAMetalLayer layer];
+        view.metal.opaque = NO;
+        [view.layer addSublayer:view.metal];
+        [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+        window.contentView = view;
+        window.delegate = view;
+        [window makeFirstResponder:view];
+        if (parent) positionPanel(parent, *popup);
+        else [window center];
+        [view updateSize];
+        attach(SurfaceKind::Cocoa, nullptr, (__bridge void*)view.metal);
+        if (config_.visible) show();
+        return true;
+    }
+    void notifyMiniaturized(bool minimized) {
+        minimized_ = minimized;
+        const bool maximized = !minimized_ && !fullscreen_ && window && window.isZoomed != NO;
+        emitWindowState({minimized_, maximized, fullscreen_});
+    }
+    void notifyFullscreen(bool fullscreen) {
+        fullscreen_ = fullscreen;
+        const bool maximized = !minimized_ && !fullscreen_ && window && window.isZoomed != NO;
+        emitWindowState({minimized_, maximized, fullscreen_});
+    }
+    void show() override {
+        if (isClosed()) return;
+        if (popupRect_) [window orderFront:nil];
+        else [window makeKeyAndOrderFront:nil];
+        HeadlessWindow::show();
+    }
+    void hide() override {
+        HeadlessWindow::hide();
+        if (isClosed()) [window.parentWindow removeChildWindow:window];
+        [window orderOut:nil];
+    }
+    void minimize() override {
+        if (isClosed() || !window) return;
+        [window miniaturize:nil];
+    }
+    void setMaximized(bool maximized) override {
+        if (isClosed() || !window) return;
+        const bool zoomed = window.isZoomed != NO;
+        if (maximized != zoomed) [window zoom:nil];
+        HeadlessWindow::setMaximized(maximized);
+    }
+    void setFullscreen(bool fullscreen) override {
+        if (isClosed() || !window) return;
+        const bool active = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        if (fullscreen != active) [window toggleFullScreen:nil];
+    }
+    void activate(std::string_view) override {
+        [NSApp activateIgnoringOtherApps:YES];
+        show();
+    }
+    void setTitle(std::string_view value) override { window.title = cocoaString(value); }
+    void setCursor(CursorShape shape) override {
+        NSCursor* cursors[]{NSCursor.arrowCursor,NSCursor.pointingHandCursor,NSCursor.IBeamCursor,
+            NSCursor.openHandCursor,NSCursor.closedHandCursor,NSCursor.resizeLeftRightCursor,
+            NSCursor.resizeUpDownCursor};
+        if (unsigned(shape) < std::size(cursors)) [cursors[unsigned(shape)] set];
+    }
+    void setImeCursorRect(gfx::RectF r) override {
+        view.caret = NSMakeRect(r.x,r.y,r.width,r.height);
+        [view.inputContext invalidateCharacterCoordinates];
+    }
+    void setClipboardText(std::string_view value) override {
+        auto board = [NSPasteboard generalPasteboard];
+        [board clearContents];
+        [board setString:cocoaString(value) forType:NSPasteboardTypeString];
+    }
+    std::string clipboardText() const override {
+        return stringBytes([[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]);
+    }
+    bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsigned w, unsigned h) override {
+        if (!validFrame(bytes, w, h)) return false;
+        NSData* copy = [NSData dataWithBytes:bytes.data() length:bytes.size()];
+        auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)copy);
+        auto space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        auto image = CGImageCreate(w,h,8,32,w * 4,space,
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,provider,nullptr,false,
+            kCGRenderingIntentDefault);
+        view.layer.contents = (__bridge id)image;
+        CGColorSpaceRelease(space);
+        CGDataProviderRelease(provider);
+        if (!image) return false;
+        CGImageRelease(image);
+        return true;
+    }
+    bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsigned w, unsigned h,
+                              std::span<const gfx::RectF> damage) override {
+        (void)damage;
+        return commitSoftwarePixels(bytes, w, h);
+    }
+};
+} // namespace nuski::window::detail
 
 @implementation NuskiView
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -76,6 +428,18 @@ void pumpEvents() {
 }
 - (void)windowDidResignKey:(NSNotification*)notification {
     if (_owner) _owner->injectEvent(FocusEvent{false});
+}
+- (void)windowDidMiniaturize:(NSNotification*)notification {
+    if (_owner) _owner->notifyMiniaturized(true);
+}
+- (void)windowDidDeminiaturize:(NSNotification*)notification {
+    if (_owner) _owner->notifyMiniaturized(false);
+}
+- (void)windowDidEnterFullScreen:(NSNotification*)notification {
+    if (_owner) _owner->notifyFullscreen(true);
+}
+- (void)windowDidExitFullScreen:(NSNotification*)notification {
+    if (_owner) _owner->notifyFullscreen(false);
 }
 - (void)updateSize {
     if (!_owner) return;
@@ -92,6 +456,44 @@ void pumpEvents() {
 }
 - (void)windowDidResize:(NSNotification*)notification { [self updateSize]; }
 - (void)windowDidChangeBackingProperties:(NSNotification*)notification { [self updateSize]; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_tracking) [self removeTrackingArea:_tracking];
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways |
+                                 NSTrackingInVisibleRect;
+    _tracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:opts owner:self userInfo:nil];
+    [self addTrackingArea:_tracking];
+}
+- (void)mouseExited:(NSEvent*)event {
+    if (!_owner) return;
+    _owner->injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers(event)});
+    _owner->injectPlatformEvent(PointerLeaveEvent{});
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    if (!_owner) return;
+    SystemThemeInfo info;
+    readCocoaTheme(info);
+    _owner->injectPlatformEvent(ThemeChangedEvent{
+        info.dark,
+        SystemPalette{info.dark, info.windowBg, info.surfaceBg, info.text, info.muted, info.accent},
+    });
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    NSPasteboard* board = [sender draggingPasteboard];
+    NSDictionary* opts = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
+    return [board canReadObjectForClasses:@[[NSURL class]] options:opts]
+        ? NSDragOperationCopy
+        : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    if (!_owner) return NO;
+    auto paths = droppedFilePaths([sender draggingPasteboard]);
+    if (paths.empty()) return NO;
+    NSPoint p = [self convertPoint:[sender draggingLocation] fromView:nil];
+    _owner->injectPlatformEvent(FileDropEvent{float(p.x), float(p.y), std::move(paths)});
+    return YES;
+}
 
 - (void)mouseMoved:(NSEvent*)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
@@ -165,113 +567,9 @@ void pumpEvents() {
 @end
 
 namespace nuski::window {
-namespace {
-class CocoaWindow final : public detail::HeadlessWindow {
-    NSWindow* window{};
-    NuskiView* view{};
-    EventLoop::TimerId pump{};
-
-public:
-    CocoaWindow(const WindowConfig& config, EventLoop& loop) : HeadlessWindow(config, &loop) {}
-    ~CocoaWindow() override {
-        detachLifetime();
-        if (pump) loop_->cancelTimer(pump);
-        view.owner = nullptr;
-        window.delegate = nil;
-        [window close];
-    }
-    bool init() {
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        if (!NSApp.isRunning) [NSApp finishLaunching];
-        NSWindowStyleMask style = config_.decorated ?
-            NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable :
-            NSWindowStyleMaskBorderless;
-        if (config_.resizable) style |= NSWindowStyleMaskResizable;
-        NSRect bounds = NSMakeRect(0,0,logicalWidth(),logicalHeight());
-        window = [[NSWindow alloc] initWithContentRect:bounds styleMask:style
-                                              backing:NSBackingStoreBuffered defer:NO];
-        if (!window) return false;
-        window.releasedWhenClosed = NO;
-        window.contentMinSize = NSMakeSize(config_.minWidth,config_.minHeight);
-        window.acceptsMouseMovedEvents = YES;
-        window.title = cocoaString(config_.title);
-        view = [[NuskiView alloc] initWithFrame:bounds];
-        view.owner = this;
-        view.wantsLayer = YES;
-        view.metal = [CAMetalLayer layer];
-        view.metal.opaque = NO;
-        [view.layer addSublayer:view.metal];
-        window.contentView = view;
-        window.delegate = view;
-        [window makeFirstResponder:view];
-        [window center];
-        [view updateSize];
-        attach(SurfaceKind::Cocoa, nullptr, (__bridge void*)view.metal);
-        pump = loop_->addTimer(10, true, pumpEvents);
-        if (config_.visible) show();
-        return true;
-    }
-    void show() override {
-        if (isClosed()) return;
-        [window makeKeyAndOrderFront:nil];
-        HeadlessWindow::show();
-    }
-    void hide() override {
-        HeadlessWindow::hide();
-        [window orderOut:nil];
-    }
-    void activate(std::string_view) override {
-        [NSApp activateIgnoringOtherApps:YES];
-        show();
-    }
-    void setTitle(std::string_view value) override { window.title = cocoaString(value); }
-    void setCursor(CursorShape shape) override {
-        NSCursor* cursors[]{NSCursor.arrowCursor,NSCursor.pointingHandCursor,NSCursor.IBeamCursor,
-            NSCursor.openHandCursor,NSCursor.closedHandCursor,NSCursor.resizeLeftRightCursor,
-            NSCursor.resizeUpDownCursor};
-        if (unsigned(shape) < std::size(cursors)) [cursors[unsigned(shape)] set];
-    }
-    void setImeCursorRect(gfx::RectF r) override {
-        view.caret = NSMakeRect(r.x,r.y,r.width,r.height);
-        [view.inputContext invalidateCharacterCoordinates];
-    }
-    void setClipboardText(std::string_view value) override {
-        auto board = [NSPasteboard generalPasteboard];
-        [board clearContents];
-        [board setString:cocoaString(value) forType:NSPasteboardTypeString];
-    }
-    std::string clipboardText() const override {
-        return stringBytes([[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]);
-    }
-    bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsigned w, unsigned h) override {
-        if (!validFrame(bytes, w, h)) return false;
-        NSData* copy = [NSData dataWithBytes:bytes.data() length:bytes.size()];
-        auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)copy);
-        auto space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        auto image = CGImageCreate(w,h,8,32,w * 4,space,
-            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,provider,nullptr,false,
-            kCGRenderingIntentDefault);
-        view.layer.contents = (__bridge id)image;
-        CGColorSpaceRelease(space);
-        CGDataProviderRelease(provider);
-        if (!image) return false;
-        CGImageRelease(image);
-        return true;
-    }
-};
-
-void useColor(Color& target, NSColor* color) {
-    NSColor* rgb = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
-    if (!rgb) return;
-    auto byte = [](CGFloat c) { return std::uint8_t(std::round(std::clamp(double(c),0.,1.) * 255)); };
-    target = {byte(rgb.redComponent),byte(rgb.greenComponent),byte(rgb.blueComponent),255};
-}
-} // namespace
-
 std::unique_ptr<Window> Window::createNative(const WindowConfig& config, EventLoop& loop) {
     @autoreleasepool {
-        auto window = std::make_unique<CocoaWindow>(config, loop);
+        auto window = std::make_unique<detail::CocoaWindow>(config, loop);
         if (window->init()) return window;
         return {};
     }
@@ -295,15 +593,45 @@ std::vector<std::string> openFileDialog(const Window*, const FileDialogOptions& 
     @autoreleasepool {
         [NSApplication sharedApplication];
         NSOpenPanel* panel = [NSOpenPanel openPanel];
-        panel.title = cocoaString(options.title);
-        panel.allowsMultipleSelection = options.multiple;
-        if (!options.initialDir.empty())
-            panel.directoryURL = [NSURL fileURLWithPath:cocoaString(options.initialDir) isDirectory:YES];
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = options.multiple ? YES : NO;
+        configureSavePanel(panel, options, false, true);
         std::vector<std::string> paths;
         if ([panel runModal] == NSModalResponseOK) {
-            for (NSURL* url in panel.URLs) paths.push_back(stringBytes(url.path));
+            for (NSURL* url in panel.URLs) {
+                if (url.path.length) paths.push_back(stringBytes(url.path));
+            }
         }
         return paths;
+    }
+}
+
+std::optional<std::string> saveFileDialog(const Window*, const FileDialogOptions& options) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSSavePanel* panel = [NSSavePanel savePanel];
+        configureSavePanel(panel, options, true, true);
+        if ([panel runModal] != NSModalResponseOK) return std::nullopt;
+        NSURL* url = panel.URL;
+        if (!url || !url.path.length) return std::nullopt;
+        return stringBytes(url.path);
+    }
+}
+
+std::optional<std::string> selectFolderDialog(const Window*, const FileDialogOptions& options) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSOpenPanel* panel = [NSOpenPanel openPanel];
+        panel.canChooseDirectories = YES;
+        panel.canChooseFiles = NO;
+        panel.canCreateDirectories = YES;
+        panel.allowsMultipleSelection = NO;
+        configureSavePanel(panel, options, false, false);
+        if ([panel runModal] != NSModalResponseOK) return std::nullopt;
+        NSURL* url = panel.URL;
+        if (!url || !url.path.length) return std::nullopt;
+        return stringBytes(url.path);
     }
 }
 } // namespace nuski::window

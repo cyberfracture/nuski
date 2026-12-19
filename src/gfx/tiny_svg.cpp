@@ -1,4 +1,4 @@
-#include "nuski/gfx/image.h"
+#include "nuski/gfx/painter.h"
 
 #include <array>
 #include <charconv>
@@ -55,6 +55,7 @@ std::optional<Matrix> Matrix::inverse() const {
 struct Edge {
     double x, y, end, slope;
     int winding;
+    unsigned group;
 
     double at(double t) const { return x + (t - y) * slope; }
 };
@@ -63,6 +64,8 @@ class Edges {
 public:
     bool add(std::span<const Vec2> points, Matrix transform);
     std::vector<Edge> list;
+    std::array<bool, 65> evenOdd{};
+    unsigned group{};
 };
 
 bool Edges::add(std::span<const Vec2> points, Matrix transform) {
@@ -77,7 +80,7 @@ bool Edges::add(std::span<const Vec2> points, Matrix transform) {
             const auto low = rising ? prev : next;
             const auto high = rising ? next : prev;
             list.push_back({low.x, low.y, high.y, (double(high.x) - low.x) / (double(high.y) - low.y),
-                            rising ? 1 : -1});
+                            rising ? 1 : -1, group});
         }
         prev = next;
     }
@@ -97,15 +100,19 @@ struct Budget {
 struct Surface {
     unsigned width, height;
     Budget& budget;
+    const Edges& geometry;
     std::vector<double> row;
     std::vector<const Edge*> active, ordered;
     std::vector<double> cuts;
     std::size_t next{};
 
-    Surface(unsigned w, unsigned h, Budget& limit) : width(w), height(h), budget(limit), row(w) {}
+    Surface(unsigned w, unsigned h, Budget& limit, const Edges& edges)
+        : width(w), height(h), budget(limit), geometry(edges), row(w) {}
     bool scanRow(std::span<const Edge> edges, unsigned y);
     bool collectCuts(double y);
+    bool crossings(double y);
     bool addBand(double low, double high);
+    bool integrate(double low, double high);
     bool addSpan(const Edge& left, const Edge& right, double low, double high);
 };
 
@@ -117,18 +124,37 @@ void edgeCrossing(const Edge& a, const Edge& b, double low, double high, std::ve
     if (d0 * d1 < 0) cuts.push_back(low + (high - low) * (d0 / (d0 - d1)));
 }
 
+// A densely sampled area chart can span thousands of disjoint edges
+// per row. Test only pairs whose horizontal intervals actually overlap.
+bool Surface::crossings(double y) {
+    auto left = [y](const Edge* edge) {
+        return edge->at(edge->slope < 0 ? std::min(edge->end, y + 1) : std::max(edge->y, y));
+    };
+    if (active.size() > 12) std::ranges::sort(active, {}, left);
+    for (std::size_t i = 0; i < active.size(); ++i) {
+        const auto& a = *active[i];
+        const auto right = a.at(a.slope < 0 ? std::max(a.y, y) : std::min(a.end, y + 1));
+        for (std::size_t j = i + 1; j < active.size(); ++j) {
+            if (active.size() > 12 && left(active[j]) > right) break;
+            if (!budget.spend(1)) return false;
+            edgeCrossing(a, *active[j], y, y + 1, cuts);
+        }
+        if (cuts.size() > 65536) return false;
+    }
+    return true;
+}
+
 bool Surface::collectCuts(double y) {
     const double end = y + 1;
     cuts.assign({y, end});
-    if (!budget.spend(active.size() * (active.size() + 1ull) / 2)) return false;
-    for (std::size_t i = 0; i < active.size(); ++i) {
-        const auto& a = *active[i];
-        if (a.y > y) cuts.push_back(a.y);
-        if (a.end < end) cuts.push_back(a.end);
-        for (std::size_t j = 0; j < i; ++j) edgeCrossing(a, *active[j], y, end, cuts);
-        if (cuts.size() > 65536) return false;
+    if (!budget.spend(active.size())) return false;
+    for (auto* edge : active) {
+        if (edge->y > y) cuts.push_back(edge->y);
+        if (edge->end < end) cuts.push_back(edge->end);
     }
+    if (!crossings(y)) return false;
     std::sort(cuts.begin(), cuts.end());
+    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
     return true;
 }
 
@@ -165,13 +191,22 @@ bool Surface::addBand(double low, double high) {
         return a->at(middle) < b->at(middle);
     });
 
-    // Edges cannot cross inside a band. Integrate the intervals with nonzero winding.
-    int winding = 0;
+    return integrate(low, high);
+}
+
+bool Surface::integrate(double low, double high) {
+    // Integrate only intervals inside the shape and every clip. Including
+    // clip edges in the same sweep avoids multiplying partial coverages.
+    std::array<int, 65> winding{};
+    unsigned missing = geometry.group + 1;
     const Edge* left = nullptr;
     for (const auto* edge : ordered) {
-        if (winding == 0) left = edge;
-        winding += edge->winding;
-        if (winding == 0 && !addSpan(*left, *edge, low, high)) return false;
+        auto& w = winding[edge->group];
+        if (!w) --missing;
+        w = geometry.evenOdd[edge->group] ? (w ^ 1) : w + edge->winding;
+        if (!w) ++missing;
+        if (left && !addSpan(*left, *edge, low, high)) return false;
+        left = missing ? nullptr : edge;
     }
     return true;
 }
@@ -202,7 +237,7 @@ bool rasterize(Edges& edges, unsigned width, unsigned height, Budget& budget, Wr
     if (edges.list.empty()) return true;
     if (!budget.spend(std::size_t(width) * height)) return false;
     std::sort(edges.list.begin(), edges.list.end(), [](const Edge& a, const Edge& b) { return a.y < b.y; });
-    Surface surface(width, height, budget);
+    Surface surface(width, height, budget, edges);
     for (unsigned y = 0; y < height; ++y) {
         if (!surface.scanRow(edges.list, y)) return false;
         write(y, surface.row);
@@ -331,6 +366,102 @@ bool buildEdges(Edges& edges, std::span<const PathContour> path, Matrix transfor
         }
     }
     return true;
+}
+
+double dashCycle(std::span<const float> pattern) {
+    double cycle = 0;
+    for (float v : pattern) {
+        if (!(v >= 0 && v <= maxCoordinate)) return 0;
+        cycle += v;
+    }
+    return pattern.size() % 2 ? cycle * 2 : cycle;
+}
+
+struct DashCursor {
+    std::span<const float> pattern;
+    std::size_t index{};
+    double remaining{};
+    bool on{true}, newRun{true};
+
+    void advance() {
+        index = (index + 1) % pattern.size();
+        remaining = pattern[index];
+        on = !on;
+    }
+
+    bool start(float offset) {
+        const double cycle = dashCycle(pattern);
+        if (!cycle || !std::isfinite(offset)) return false;
+        double phase = std::fmod(offset, cycle);
+        if (phase < 0) phase += cycle;
+        if (phase >= cycle) phase = 0;
+        remaining = pattern.front();
+        while (phase > 0 && phase >= remaining) {
+            phase -= remaining;
+            advance();
+        }
+        remaining -= phase;
+        return true;
+    }
+
+    bool segment(Vec2 a, Vec2 b, std::vector<PathContour>& out, std::size_t& budget) {
+        const auto delta = b - a;
+        const double distance = length(delta);
+        double pos = 0;
+        while (pos < distance) {
+            if (!budget) return false;
+            --budget;
+            const double step = std::min(distance - pos, remaining);
+            if (on) {
+                if (newRun) out.emplace_back();
+                newRun = false;
+                auto& points = out.back().points;
+                if (points.empty()) points.push_back(a + delta * float(pos / distance));
+                points.push_back(pos + step >= distance ? b : a + delta * float((pos + step) / distance));
+            }
+            pos += step;
+            remaining -= step;
+            if (remaining == 0) {
+                if (on) newRun = true;
+                advance();
+            }
+        }
+        return true;
+    }
+};
+
+bool dashContour(const PathContour& contour, DashCursor cursor, std::vector<PathContour>& out,
+                 std::size_t& budget) {
+    auto& points = contour.points;
+    if (points.empty()) return true;
+    const auto first = out.size();
+    for (std::size_t i = 1; i < points.size() + contour.closed; ++i) {
+        if (!cursor.segment(points[i - 1], points[i % points.size()], out, budget)) return false;
+    }
+    if (out.size() == first) return true;
+    if (!contour.closed || !samePoint(out[first].points.front(), out.back().points.back())) return true;
+    if (first + 1 == out.size()) {
+        out[first].closed = true;
+        return true;
+    }
+    auto& tail = out.back().points;
+    auto& head = out[first].points;
+    tail.insert(tail.end(), head.begin() + 1, head.end());
+    head = std::move(tail);
+    out.pop_back();
+    return true;
+}
+
+bool strokeEdges(Edges& edges, std::span<const PathContour> path, Matrix m, PathStroke pen,
+                 std::span<const float> dashes, float offset) {
+    DashCursor initial{dashes};
+    if (pen.width == 0 || dashes.empty() || !initial.start(offset)) return buildEdges(edges, path, m, pen);
+    std::vector<PathContour> runs;
+    std::size_t budget = maxPoints;
+    for (const auto& contour : path) {
+        if (!dashContour(contour, initial, runs, budget)) return false;
+    }
+    return buildEdges(edges, runs, m, pen);
 }
 
 bool blank(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
@@ -831,7 +962,27 @@ LineCap readCap(std::string_view value, LineCap fallback) {
     return fallback;
 }
 
+std::vector<float> dashList(std::string_view text) {
+    Reader reader{text};
+    std::vector<float> list;
+    float v;
+    while (reader.number(v)) {
+        if (v < 0 || list.size() >= 256) return {};
+        list.push_back(v);
+    }
+    return list;
+}
+
+struct ClipRef {
+    std::string_view id;
+    Matrix matrix;
+};
+
 struct Style {
+    std::vector<float> dashes;
+    std::vector<ClipRef> clips;
+    float dashOffset{};
+    bool evenOdd{}, clipOdd{};
     Paint fill{{0, 0, 0, 255}, {}, false}, stroke{};
     Rgba8 color{0, 0, 0, 255};
     PathStroke pen{1, LineJoin::Miter, LineCap::Butt, 4};
@@ -841,6 +992,10 @@ struct Style {
 };
 
 void Style::update(const Tag& tag) {
+    if (auto rule = tag.property("fill-rule"); !rule.empty()) evenOdd = rule == "evenodd";
+    if (auto rule = tag.property("clip-rule"); !rule.empty()) clipOdd = rule == "evenodd";
+    if (auto d = tag.property("stroke-dasharray"); !d.empty()) dashes = dashList(d);
+    dashOffset = scalar(tag.property("stroke-dashoffset"), dashOffset);
     fill = readPaint(tag.property("fill"), fill);
     stroke = readPaint(tag.property("stroke"), stroke);
     if (auto parsed = parseColor(tag.property("color"))) color = *parsed;
@@ -918,10 +1073,7 @@ bool shapeTag(std::string_view name) {
     return std::find(std::begin(names), std::end(names), name) != std::end(names);
 }
 
-struct Stop {
-    float offset;
-    Rgba8 color;
-};
+using Stop = GradientStop;
 
 struct GradientLength {
     float value{};
@@ -935,13 +1087,13 @@ GradientLength gradientLength(std::string_view value, float fallback) {
     return {scalar(value, fallback), trim(value).ends_with('%')};
 }
 
-enum class Spread { Pad, Reflect, Repeat };
+using Spread = SpreadMode;
 
 struct Gradient {
     std::string_view id;
     GradientLength x1, y1, x2, y2;
     Matrix transform;
-    bool userSpace{};
+    bool userSpace{}, radial{};
     Spread spread{};
     std::vector<Stop> stops;
 
@@ -955,6 +1107,12 @@ bool Gradient::read(const Tag& tag) {
     y1 = gradientLength(tag.get("y1"), 0);
     x2 = gradientLength(tag.get("x2"), 1);
     y2 = gradientLength(tag.get("y2"), 0);
+    radial = tag.name == "radialGradient";
+    if (radial) {
+        x1 = gradientLength(tag.get("cx"), 0.5f);
+        y1 = gradientLength(tag.get("cy"), 0.5f);
+        x2 = gradientLength(tag.get("r"), 0.5f);
+    }
     userSpace = tag.get("gradientUnits") == "userSpaceOnUse";
     if (tag.get("spreadMethod") == "reflect") spread = Spread::Reflect;
     if (tag.get("spreadMethod") == "repeat") spread = Spread::Repeat;
@@ -1018,6 +1176,7 @@ struct Frame {
     Matrix transform;
     std::optional<std::size_t> gradient;
     bool hidden{};
+    std::string_view clipId;
 
     bool update(const Tag& element);
 };
@@ -1028,10 +1187,14 @@ bool Frame::update(const Tag& element) {
     hidden = hidden || element.property("display") == "none";
     Matrix local;
     if (!parseTransform(element.get("transform"), local)) return false;
+    if (tag == "clipPath") transform = {};
     transform = transform * local;
+    auto ref = readPaint(element.property("clip-path"), {}).gradient;
+    if (!ref.empty()) style.clips.push_back({ref, transform});
     return validPoint({transform.x, transform.y}) && transform.scale() <= maxCoordinate;
 }
 
+struct Brush;
 struct Svg {
     unsigned width, height;
     RectF view;
@@ -1039,6 +1202,8 @@ struct Svg {
     std::size_t pointsRemaining = maxPoints * 2;
     std::vector<Frame> stack;
     std::vector<Shape> shapes;
+    std::vector<std::pair<std::string_view, Shape>> clips;
+    std::vector<std::string_view> declaredClipIds;
     std::vector<Gradient> gradients;
 
     Svg(unsigned w, unsigned h) : width(w), height(h) {}
@@ -1046,10 +1211,13 @@ struct Svg {
     bool markup(Reader& input);
     bool element(const Tag& tag);
     bool close(std::string_view name);
+    bool declareClip(const Tag& tag, Frame& frame);
     bool enter(const Tag& tag, Frame& frame);
     bool openRoot(const Tag& tag, Frame& frame);
     bool shape(const Tag& tag, const Frame& frame);
     bool paint(Image& image) const;
+    bool paintShape(Image&, Budget&, const Shape&, Brush, float, PathStroke) const;
+    bool clipEdges(Edges&, const Style&, Budget&) const;
 };
 
 bool Svg::openRoot(const Tag& tag, Frame& frame) {
@@ -1067,12 +1235,29 @@ bool Svg::shape(const Tag& tag, const Frame& frame) {
     PathBuilder builder{shape.path, 0.12f / std::max(frame.transform.scale(), 0.001f), capacity};
     if (!geometry(builder, tag)) return false;
     pointsRemaining -= capacity - builder.remaining;
-    if (!shape.path.empty()) shapes.push_back(std::move(shape));
+    if (!frame.clipId.empty()) {
+        if (clips.size() >= 256) return false;
+        clips.emplace_back(frame.clipId, std::move(shape));
+    } else if (!shape.path.empty())
+        shapes.push_back(std::move(shape));
+    return true;
+}
+
+bool containerTag(std::string_view name) { return name == "svg" || name == "g" || name == "a"; }
+
+bool Svg::declareClip(const Tag& tag, Frame& frame) {
+    frame.clipId = tag.get("id");
+    frame.hidden = frame.clipId.empty();
+    if (frame.clipId.empty()) return true;
+    if (std::ranges::find(declaredClipIds, frame.clipId) != declaredClipIds.end()) return true;
+    if (declaredClipIds.size() >= 256) return false;
+    declaredClipIds.push_back(frame.clipId);
     return true;
 }
 
 bool Svg::enter(const Tag& tag, Frame& frame) {
-    if (tag.name == "linearGradient") {
+    if (tag.name == "clipPath") return declareClip(tag, frame);
+    if (tag.name == "linearGradient" || tag.name == "radialGradient") {
         if (gradients.size() == 256) return false;
         frame.gradient = gradients.size();
         frame.hidden = true;
@@ -1081,7 +1266,7 @@ bool Svg::enter(const Tag& tag, Frame& frame) {
     if (tag.name == "stop" && frame.gradient) return gradients[*frame.gradient].addStop(tag, frame.style.color);
     if (frame.hidden) return true;
     if (shapeTag(tag.name)) return shape(tag, frame);
-    frame.hidden = tag.name != "svg" && tag.name != "g" && tag.name != "a";
+    frame.hidden = !containerTag(tag.name);
     return true;
 }
 
@@ -1149,7 +1334,8 @@ struct Brush {
 
     Rgba8 at(Vec2 point) const {
         if (!gradient) return color;
-        const auto t = dot(inverse.map(point) - start, axis);
+        const auto delta = inverse.map(point) - start;
+        const auto t = gradient->radial ? length(delta) * axis.x : dot(delta, axis);
         return sampleStops(gradient->stops, spreadOffset(t, gradient->spread));
     }
 };
@@ -1161,6 +1347,11 @@ Brush gradientBrush(const Gradient& gradient, Matrix transform, RectF bounds, Re
         end = {gradient.x2.inUserSpace(view.x, view.width), gradient.y2.inUserSpace(view.y, view.height)};
     } else {
         transform = transform * Matrix{bounds.width, 0, 0, bounds.height, bounds.x, bounds.y};
+    }
+    if (gradient.radial) {
+        const float diagonal = std::hypot(view.width, view.height) / std::sqrt(2.f);
+        float radius = gradient.userSpace ? gradient.x2.inUserSpace(0, diagonal) : gradient.x2.value;
+        end = start + Vec2{std::max(0.f, radius), 0};
     }
     const auto delta = end - start;
     const float squared = dot(delta, delta);
@@ -1200,10 +1391,29 @@ void paintRow(Image& image, unsigned y, std::span<const double> row, const Brush
     }
 }
 
-bool paintShape(Image& image, Budget& budget, const Shape& shape, Brush brush, float alpha, PathStroke stroke) {
+bool Svg::clipEdges(Edges& edges, const Style& style, Budget& budget) const {
+    for (const auto& ref : style.clips) {
+        if (std::ranges::find(declaredClipIds, ref.id) == declaredClipIds.end()) continue;
+        if (++edges.group >= edges.evenOdd.size()) return false;
+        for (const auto& [id, clip] : clips) {
+            if (id != ref.id) continue;
+            edges.evenOdd[edges.group] = clip.style.clipOdd;
+            const auto before = edges.list.size();
+            if (!buildEdges(edges, clip.path, ref.matrix * clip.transform, {})) return false;
+            if (!budget.spend(edges.list.size() - before)) return false;
+        }
+    }
+    return true;
+}
+
+bool Svg::paintShape(Image& image, Budget& budget, const Shape& shape, Brush brush, float alpha,
+                     PathStroke stroke) const {
     if (alpha <= 0 || (!brush.gradient && brush.color.a == 0)) return true;
     Edges edges;
-    if (!buildEdges(edges, shape.path, shape.transform, stroke)) return false;
+    edges.evenOdd[0] = stroke.width == 0 && shape.style.evenOdd;
+    if (!strokeEdges(edges, shape.path, shape.transform, stroke, shape.style.dashes, shape.style.dashOffset))
+        return false;
+    if (!clipEdges(edges, shape.style, budget)) return false;
     return rasterize(edges, image.width, image.height, budget, [&](unsigned y, std::span<const double> row) {
         paintRow(image, y, row, brush, alpha);
     });
@@ -1233,7 +1443,99 @@ void straighten(Image& image) {
     }
 }
 
+bool appendVerb(PathBuilder& builder, PathVerb verb, std::span<const Vec2> p) {
+    const auto from = builder.current;
+    if (verb == PathVerb::Move) return builder.move(p[0]);
+    if (verb == PathVerb::Close) return builder.close();
+    if (builder.path.empty() || builder.path.back().closed) {
+        if (!builder.move(from)) return false;
+    }
+    if (verb == PathVerb::Line) return builder.add(p[0]);
+    if (verb == PathVerb::Quad) {
+        return builder.cubic({from, from + (p[0] - from) * (2.f / 3), p[1] + (p[0] - p[1]) * (2.f / 3), p[1]});
+    }
+    return builder.cubic({from, p[0], p[1], p[2]});
+}
+
+bool flatten(const VectorPathData& data, PathBuilder& builder) {
+    std::span<const Vec2> points = data.points;
+    constexpr unsigned arity[] = {1, 1, 2, 3, 0};
+    for (auto verb : data.verbs) {
+        const auto index = unsigned(verb);
+        if (index >= std::size(arity) || points.size() < arity[index]) return false;
+        if (!appendVerb(builder, verb, points)) return false;
+        points = points.subspan(arity[index]);
+    }
+    return points.empty();
+}
+
+Matrix localMatrix(const VectorCommand& cmd, RectF tile) {
+    auto t = cmd.transform;
+    return {t.a, t.b, t.c, t.d, t.e - tile.x, t.f - tile.y};
+}
+
+bool commandEdges(Edges& edges, const VectorCommand& cmd, RectF tile) {
+    const auto matrix = localMatrix(cmd, tile);
+    if (!(matrix.scale() <= maxCoordinate)) return false;
+    std::vector<PathContour> path;
+    PathBuilder builder{path, 0.1f / std::max(matrix.scale(), 0.001f)};
+    if (!flatten(cmd.path, builder)) return false;
+    PathStroke pen;
+    const auto& style = cmd.stroke;
+    if (cmd.kind == VectorCmdKind::StrokePath) {
+        if (!(style.width > 0 && style.width <= maxCoordinate)) return false;
+        pen = {style.width, style.join, style.cap, style.miterLimit};
+    }
+    edges.evenOdd[edges.group] = cmd.fillRule == FillRule::EvenOdd;
+    return strokeEdges(edges, path, matrix, pen, style.dashes, style.dashOffset);
+}
+
+Rgba8 samplePaint(const VectorPaint& paint, Vec2 p) {
+    const Vec2 delta{p.x - paint.x0, p.y - paint.y0};
+    const Vec2 axis{paint.x1 - paint.x0, paint.y1 - paint.y0};
+    float t = 1;
+    if (paint.kind == PaintKind::LinearGradient) {
+        const float squared = dot(axis, axis);
+        if (squared > 0) t = dot(delta, axis) / squared;
+    } else if (paint.r1 != paint.r0) {
+        t = (length(delta) - paint.r0) / (paint.r1 - paint.r0);
+    }
+    return sampleStops(paint.stops, spreadOffset(t, paint.spread));
+}
+
+bool tileGeometry(Edges& edges, const VectorCommand& cmd, std::span<const VectorCommand> clips, RectF tile) {
+    if (clips.size() >= edges.evenOdd.size() || !commandEdges(edges, cmd, tile)) return false;
+    for (const auto& clip : clips) {
+        ++edges.group;
+        if (!commandEdges(edges, clip, tile)) return false;
+    }
+    return true;
+}
+
 } // namespace
+
+bool detail::vectorTile(const VectorCommand& cmd, std::span<const VectorCommand> clips, RectF tile,
+                        std::vector<std::uint8_t>& pixels) {
+    Edges edges;
+    if (!tileGeometry(edges, cmd, clips, tile)) return false;
+    const auto inverse = localMatrix(cmd, tile).inverse();
+    if (!inverse || tile.empty() || tile.width > 256 || tile.height > 256) return false;
+    const auto w = unsigned(tile.width), h = unsigned(tile.height);
+    const bool solid = cmd.paint.kind == PaintKind::Solid;
+    pixels.assign(w * h * (solid ? 1 : 4), 0);
+    Budget budget;
+    return rasterize(edges, w, h, budget, [&](unsigned y, std::span<const double> row) {
+        for (unsigned x = 0; x < w; ++x) {
+            const auto coverage = coverageByte(row[x]);
+            if (!coverage) continue;
+            if (solid)
+                pixels[y * w + x] = coverage;
+            else
+                composite(pixels.data() + 4 * (y * w + x),
+                          samplePaint(cmd.paint, inverse->map({x + 0.5f, y + 0.5f})), coverage);
+        }
+    });
+}
 
 std::optional<MaskImage> rasterizePathMask(std::span<const PathContour> path,
                                           unsigned width, unsigned height, PathStroke stroke) {
@@ -1258,6 +1560,15 @@ std::optional<Image> rasterizeSvg(std::string_view input, unsigned width, unsign
     if (!svg.paint(image)) return {};
     straighten(image);
     return image;
+}
+
+std::optional<MaskImage> rasterizeSvgMask(std::string_view input, unsigned width, unsigned height) {
+    auto rgba = rasterizeSvg(input, width, height);
+    if (!rgba) return {};
+    const std::size_t count = std::size_t(rgba->width) * rgba->height;
+    MaskImage mask{rgba->width, rgba->height, std::vector<std::uint8_t>(count)};
+    for (std::size_t i = 0; i < count; ++i) mask.pixels[i] = rgba->pixels[i * 4 + 3];
+    return mask;
 }
 
 } // namespace nuski::gfx

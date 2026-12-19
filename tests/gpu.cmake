@@ -4,6 +4,11 @@ add_test(NAME test_gpu_hybrid COMMAND test_gpu_parity --hybrid)
 add_test(NAME test_gpu_parity COMMAND test_gpu_parity)
 set_tests_properties(test_gpu_parity PROPERTIES SKIP_RETURN_CODE 77)
 if(UNIX AND NOT APPLE)
-  # Mesa ICDs retain process-global allocations after the Vulkan loader closes.
-  set_tests_properties(test_gpu_parity PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
+  target_compile_definitions(nuski_gpu PRIVATE NUSKI_VULKAN_PARITY_TEST)
+  target_compile_definitions(test_gpu_parity PRIVATE NUSKI_VULKAN_PARITY_TEST)
+  # Keep driver frames symbolizable for the module-specific LSan suppressions.
+  set_property(TEST test_gpu_parity PROPERTY ENVIRONMENT
+    "VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1"
+    "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_gpu.supp"
+    "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/gpu-test-cache")
 endif()

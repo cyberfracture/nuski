@@ -5,15 +5,18 @@
 #include <windows.h>
 #include <dwmapi.h>
 #elif !defined(__APPLE__)
-#include <cerrno>
+#include "platform_logic.h"
+#include <nuski/core/process.h>
+
 #include <charconv>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
-#include <spawn.h>
-#include <sstream>
-#include <sys/wait.h>
+#include <utility>
+#if defined(__linux__)
+#include <sys/inotify.h>
 #include <unistd.h>
-extern char** environ;
+#endif
 #endif
 
 namespace nuski::window {
@@ -49,21 +52,26 @@ void parseFont(SystemThemeInfo& info, std::string_view value) {
     if (parseNumber(field(value), size) && size > 0 && size <= 200) info.uiFontSizePt = size;
 }
 
-void parseColor(Color& target, std::string_view value) {
+bool parseColor(Color& target, std::string_view value) {
     Color color;
     for (auto channel : {&color.r, &color.g, &color.b}) {
-        if (!parseNumber(field(value), *channel)) return;
+        if (!parseNumber(field(value), *channel)) return false;
     }
-    if (!value.empty() && !parseNumber(field(value), color.a)) return;
-    if (value.empty()) target = color;
+    if (!value.empty() && !parseNumber(field(value), color.a)) return false;
+    if (!value.empty()) return false;
+    target = color;
+    return true;
 }
 
-void setting(SystemThemeInfo& info, std::string_view group, std::string_view line) {
+bool setting(SystemThemeInfo& info, std::string_view group, std::string_view line) {
     auto split = line.find('=');
-    if (split == line.npos) return;
+    if (split == line.npos) return false;
     auto key = trim(line.substr(0, split));
     auto value = trim(line.substr(split + 1));
-    if (group == "[General]" && key == "font") return parseFont(info, value);
+    if (group == "[General]" && key == "font") {
+        parseFont(info, value);
+        return false;
+    }
     struct Entry { std::string_view group, key; Color SystemThemeInfo::*member; };
     static constexpr Entry entries[] = {
         {"[Colors:Window]", "BackgroundNormal", &SystemThemeInfo::windowBg},
@@ -77,92 +85,329 @@ void setting(SystemThemeInfo& info, std::string_view group, std::string_view lin
         {"[Colors:View]", "DecorationFocus", &SystemThemeInfo::accent},
         {"[General]", "AccentColor", &SystemThemeInfo::accent}};
     for (auto& entry : entries) {
-        if (entry.group == group && entry.key == key) parseColor(info.*entry.member, value);
+        if (entry.group == group && entry.key == key) return parseColor(info.*entry.member, value);
     }
+    return false;
 }
 
-void readKde(SystemThemeInfo& info) {
+std::string defaultConfigDir() {
     auto* config = std::getenv("XDG_CONFIG_HOME");
     auto* home = std::getenv("HOME");
-    std::string root;
-    if (config && *config == '/') root = config;
-    else if (home && *home) root = std::string(home) + "/.config";
-    else return;
+    if (config && *config == '/') return config;
+    if (home && *home) return std::string(home) + "/.config";
+    return {};
+}
+
+bool readKdeFrom(const std::string& root, SystemThemeInfo& info) {
+    if (root.empty()) return false;
     std::ifstream file(root + "/kdeglobals");
+    if (!file.is_open()) return false;
     std::string line, group;
+    bool hasColor = false;
     while (std::getline(file, line)) {
         auto s = trim(line);
         if (s.starts_with('[')) group = s;
-        else setting(info, group, s);
+        else if (setting(info, group, s)) hasColor = true;
     }
-    info.dark = relativeLuminance(info.windowBg) < 0.18;
+    if (hasColor) info.dark = relativeLuminance(info.windowBg) < 0.18;
+    return hasColor;
 }
 
-std::string readOutput(int fd) {
-    std::string output;
-    char buffer[4096];
-    for (;;) {
-        auto n = read(fd, buffer, sizeof buffer);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        output.append(buffer, n);
-    }
-    return output;
+void applyThemePalette(SystemThemeInfo& info, Theme theme, bool dark) {
+    const auto tokens = themeTokens(theme);
+    info.dark = dark;
+    info.windowBg = tokens.window;
+    info.surfaceBg = tokens.surface;
+    info.text = tokens.text;
+    info.muted = tokens.textMuted;
+    info.accent = tokens.accent;
 }
 
-std::optional<std::string> runDialog(std::vector<std::string> args) {
-    std::vector<char*> argv;
-    for (auto& arg : args) argv.push_back(arg.data());
-    argv.push_back(nullptr);
-    int fds[2];
-    if (pipe(fds) != 0) return std::nullopt;
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) {
-        close(fds[0]);
-        close(fds[1]);
-        return std::nullopt;
-    }
-    posix_spawn_file_actions_addclose(&actions, fds[0]);
-    posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
-    if (fds[1] != STDOUT_FILENO) posix_spawn_file_actions_addclose(&actions, fds[1]);
-    pid_t pid{};
-    int failure = posix_spawnp(&pid, argv.front(), &actions, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
-    close(fds[1]);
-    auto output = readOutput(fds[0]);
-    close(fds[0]);
-    if (failure) return std::nullopt;
-    int status{};
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return std::string{};
-    }
-    return status == 0 ? output : std::string{};
+bool isKdeDesktop() {
+    const char* desktop = std::getenv("XDG_CURRENT_DESKTOP");
+    if (!desktop) return false;
+    return std::string_view(desktop).find("KDE") != std::string_view::npos;
 }
+
+std::optional<bool> queryGnomeDarkPreference() {
+    nuski::core::ProcessSpec spec;
+    spec.executable = "gsettings";
+    spec.arguments = {"get", "org.gnome.desktop.interface", "color-scheme"};
+    spec.timeoutMs = 300;
+    auto output = nuski::core::Process::exec(spec);
+    if (!output || output->timedOut || output->exitCode != 0) return std::nullopt;
+    if (output->stdoutData.find("prefer-dark") != std::string::npos) return true;
+    if (output->stdoutData.find("prefer-light") != std::string::npos) return false;
+    return std::nullopt;
+}
+
+SystemThemeInfo queryLinuxTheme(const std::string& root, bool allowGnome) {
+    SystemThemeInfo info;
+    applyThemePalette(info, Theme::Daylight, false);
+    const bool hasKde = readKdeFrom(root, info);
+    if (!allowGnome || (hasKde && isKdeDesktop())) return info;
+    if (const auto gnomeDark = queryGnomeDarkPreference()) {
+        applyThemePalette(info, *gnomeDark ? Theme::Midnight : Theme::Daylight, *gnomeDark);
+    }
+    return info;
+}
+
+std::string formatGlob(std::string_view ext) {
+    if (ext.empty()) return {};
+    if (ext.find('*') != std::string_view::npos) return std::string(ext);
+    if (ext.front() == '.') return "*" + std::string(ext);
+    return "*." + std::string(ext);
+}
+
+std::string joinPatterns(const std::vector<std::string>& extensions) {
+    std::string joined;
+    for (const auto& ext : extensions) {
+        auto glob = formatGlob(ext);
+        if (glob.empty()) continue;
+        if (!joined.empty()) joined.push_back(' ');
+        joined += glob;
+    }
+    return joined;
+}
+
+void appendZenityFilters(std::vector<std::string>& args, const std::vector<FileFilter>& filters) {
+    for (const auto& filter : filters) {
+        const auto patterns = joinPatterns(filter.extensions);
+        if (patterns.empty()) continue;
+        const std::string spec = filter.name.empty() ? patterns : (filter.name + " | " + patterns);
+        args.push_back("--file-filter=" + spec);
+    }
+}
+
+std::string formatKdialogFilters(const std::vector<FileFilter>& filters) {
+    std::string combined;
+    for (const auto& filter : filters) {
+        const auto patterns = joinPatterns(filter.extensions);
+        if (patterns.empty()) continue;
+        if (!combined.empty()) combined.push_back('\n');
+        combined += filter.name.empty() ? patterns : (filter.name + " (" + patterns + ")");
+    }
+    return combined;
+}
+
+std::string buildStartPath(const FileDialogOptions& opts, bool trailingSlash) {
+    if (!opts.initialDir.empty() && !opts.defaultName.empty()) {
+        const bool hasSlash = opts.initialDir.back() == '/';
+        return opts.initialDir + (hasSlash ? "" : "/") + opts.defaultName;
+    }
+    if (!opts.initialDir.empty()) {
+        const bool needSlash = trailingSlash && opts.initialDir.back() != '/';
+        return needSlash ? (opts.initialDir + "/") : opts.initialDir;
+    }
+    return opts.defaultName;
+}
+
+std::optional<std::string> runDialog(std::string executable, std::vector<std::string> args) {
+    nuski::core::ProcessSpec spec;
+    spec.executable = std::move(executable);
+    spec.arguments = std::move(args);
+    auto output = nuski::core::Process::exec(spec);
+    if (!output) return std::nullopt;
+    if (output->timedOut || output->exitCode != 0) return std::string{};
+    return std::move(output->stdoutData);
+}
+
+#if defined(__linux__)
+constexpr std::uint32_t kThemeWatchMask =
+    IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM;
+constexpr std::uint32_t kDconfWatchMask =
+    kThemeWatchMask | IN_DELETE_SELF | IN_MOVE_SELF;
+
+bool sameThemeColors(const SystemThemeInfo& a, const SystemThemeInfo& b) noexcept {
+    return a.windowBg == b.windowBg && a.surfaceBg == b.surfaceBg &&
+           a.text == b.text && a.muted == b.muted && a.accent == b.accent;
+}
+
+bool sameThemeInfo(const SystemThemeInfo& a, const SystemThemeInfo& b) noexcept {
+    return a.dark == b.dark && sameThemeColors(a, b) &&
+           a.uiFontFamily == b.uiFontFamily && a.uiFontSizePt == b.uiFontSizePt;
+}
+#endif
 } // namespace
 
 std::vector<std::string> openFileDialog(const Window*, const FileDialogOptions& opts) {
-    std::vector<std::string> args{"zenity","--file-selection","--title=" + opts.title};
-    if (!opts.initialDir.empty()) args.push_back("--filename=" + opts.initialDir + "/");
-    if (opts.multiple) args.insert(args.end(), {"--multiple","--separator=\n"});
-    auto output = runDialog(std::move(args));
+    std::vector<std::string> args{"--file-selection", "--title=" + opts.title};
+    const auto zenityPath = buildStartPath(opts, true);
+    if (!zenityPath.empty()) args.push_back("--filename=" + zenityPath);
+    if (opts.multiple) args.insert(args.end(), {"--multiple", "--separator=\n"});
+    appendZenityFilters(args, opts.filters);
+    auto output = runDialog("zenity", std::move(args));
     if (!output) {
-        args = {"kdialog","--title",opts.title};
-        if (opts.multiple) args.insert(args.end(), {"--multiple","--separate-output"});
-        args.insert(args.end(), {"--getopenfilename",opts.initialDir});
-        output = runDialog(std::move(args));
+        args = {"--title", opts.title};
+        if (opts.multiple) args.insert(args.end(), {"--multiple", "--separate-output"});
+        args.insert(args.end(), {"--getopenfilename", buildStartPath(opts, false)});
+        if (const auto filter = formatKdialogFilters(opts.filters); !filter.empty()) {
+            args.push_back(filter);
+        }
+        output = runDialog("kdialog", std::move(args));
     }
-    std::vector<std::string> paths;
-    std::istringstream lines(output.value_or(""));
-    for (std::string path; std::getline(lines, path);)
-        if (!path.empty()) paths.push_back(path);
-    return paths;
+    return detail::parseOpenDialogOutput(std::move(output), opts.multiple);
 }
+
+std::optional<std::string> saveFileDialog(const Window*, const FileDialogOptions& opts) {
+    std::vector<std::string> args{
+        "--file-selection", "--save", "--confirm-overwrite", "--title=" + opts.title};
+    const auto startPath = buildStartPath(opts, true);
+    if (!startPath.empty()) args.push_back("--filename=" + startPath);
+    appendZenityFilters(args, opts.filters);
+    auto output = runDialog("zenity", std::move(args));
+    if (!output) {
+        args = {"--title", opts.title, "--getsavefilename", buildStartPath(opts, false)};
+        if (const auto filter = formatKdialogFilters(opts.filters); !filter.empty()) {
+            args.push_back(filter);
+        }
+        output = runDialog("kdialog", std::move(args));
+    }
+    return detail::stripSingleDialogResult(std::move(output));
+}
+
+std::optional<std::string> selectFolderDialog(const Window*, const FileDialogOptions& opts) {
+    std::vector<std::string> args{"--file-selection", "--directory", "--title=" + opts.title};
+    if (!opts.initialDir.empty()) {
+        const bool hasSlash = opts.initialDir.back() == '/';
+        args.push_back("--filename=" + opts.initialDir + (hasSlash ? "" : "/"));
+    }
+    auto output = runDialog("zenity", std::move(args));
+    if (!output) {
+        args = {"--title", opts.title, "--getexistingdirectory", opts.initialDir};
+        output = runDialog("kdialog", std::move(args));
+    }
+    return detail::stripSingleDialogResult(std::move(output));
+}
+
+#if defined(__linux__)
+namespace detail {
+
+LinuxThemeWatcher::~LinuxThemeWatcher() {
+    stop();
+}
+
+bool LinuxThemeWatcher::attachDconfWatch() {
+    if (inotifyFd_ < 0 || dconfWd_ >= 0) return dconfWd_ >= 0;
+    const std::string dconfDir = configDir_ + "/dconf";
+    dconfWd_ = inotify_add_watch(inotifyFd_, dconfDir.c_str(), kDconfWatchMask);
+    return dconfWd_ >= 0;
+}
+
+void LinuxThemeWatcher::detachDconfWatch(bool alreadyIgnored) {
+    if (dconfWd_ < 0) return;
+    const int oldWd = std::exchange(dconfWd_, -1);
+    if (!alreadyIgnored && inotifyFd_ >= 0) {
+        inotify_rm_watch(inotifyFd_, oldWd);
+    }
+}
+
+bool LinuxThemeWatcher::handleDconfWatchInvalidated(std::uint32_t mask) {
+    detachDconfWatch((mask & IN_IGNORED) != 0);
+    attachDconfWatch();
+    return true;
+}
+
+bool LinuxThemeWatcher::start(EventLoop& loop, Callback callback, std::string configDir,
+                              QueryFn queryFn) {
+    stop();
+    customDir_ = !configDir.empty();
+    configDir_ = customDir_ ? std::move(configDir) : defaultConfigDir();
+    if (configDir_.empty()) return false;
+    inotifyFd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (inotifyFd_ < 0) return false;
+    configWd_ = inotify_add_watch(inotifyFd_, configDir_.c_str(), kThemeWatchMask);
+    attachDconfWatch();
+    if (configWd_ < 0 && dconfWd_ < 0) {
+        stop();
+        return false;
+    }
+    loop_ = &loop;
+    callback_ = std::move(callback);
+    queryFn_ = std::move(queryFn);
+    lastInfo_ = queryWatchedTheme();
+    hasLast_ = true;
+    watchId_ = loop_->addFdWatch(inotifyFd_, true, [this] { handleReadable(); });
+    return watchId_ != 0;
+}
+
+void LinuxThemeWatcher::stop() {
+    if (watchId_ && loop_) loop_->removeFdWatch(std::exchange(watchId_, 0));
+    if (inotifyFd_ >= 0) ::close(std::exchange(inotifyFd_, -1));
+    configWd_ = -1;
+    dconfWd_ = -1;
+    loop_ = nullptr;
+    callback_ = {};
+    queryFn_ = {};
+    hasLast_ = false;
+    customDir_ = false;
+}
+
+bool LinuxThemeWatcher::matchesWatchedFile(int wd, std::uint32_t mask, std::string_view name) {
+    if (wd == configWd_ && name == "kdeglobals") return true;
+    if (wd == dconfWd_ && name == "user") return true;
+    if (wd == configWd_ && name == "dconf" && (mask & (IN_CREATE | IN_MOVED_TO)) != 0) {
+        attachDconfWatch();
+        return true;
+    }
+    return false;
+}
+
+bool LinuxThemeWatcher::scanInotifyBuffer(const char* buffer, std::size_t len) {
+    bool changed = false;
+    std::size_t offset = 0;
+    while (offset + sizeof(inotify_event) <= len) {
+        inotify_event ev{};
+        std::memcpy(&ev, buffer + offset, sizeof ev);
+        const std::size_t step = sizeof(inotify_event) + ev.len;
+        if (offset + step > len) break;
+        if (ev.wd == dconfWd_ && (ev.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0) {
+            changed = handleDconfWatchInvalidated(ev.mask) || changed;
+        } else if (ev.len > 0) {
+            const char* namePtr = buffer + offset + sizeof(inotify_event);
+            const std::size_t strLen = ::strnlen(namePtr, ev.len);
+            if (matchesWatchedFile(ev.wd, ev.mask, std::string_view(namePtr, strLen))) {
+                changed = true;
+            }
+        }
+        offset += step;
+    }
+    return changed;
+}
+
+void LinuxThemeWatcher::handleReadable() {
+    if (inotifyFd_ < 0) return;
+    bool changed = false;
+    alignas(inotify_event) char buffer[4096];
+    for (;;) {
+        const ssize_t len = ::read(inotifyFd_, buffer, sizeof buffer);
+        if (len <= 0) break;
+        changed = scanInotifyBuffer(buffer, std::size_t(len)) || changed;
+    }
+    if (changed) refreshTheme();
+}
+
+SystemThemeInfo LinuxThemeWatcher::queryWatchedTheme() const {
+    if (queryFn_) return queryFn_();
+    return queryLinuxTheme(configDir_, !customDir_);
+}
+
+void LinuxThemeWatcher::refreshTheme() {
+    const auto next = queryWatchedTheme();
+    if (hasLast_ && sameThemeInfo(lastInfo_, next)) return;
+    lastInfo_ = next;
+    hasLast_ = true;
+    if (callback_) callback_(next);
+}
+
+} // namespace detail
+#endif
 #endif
 
 SystemThemeInfo querySystemTheme() {
+#if defined(_WIN32)
     SystemThemeInfo info;
     auto theme = themeTokens(Theme::Daylight);
-#ifdef _WIN32
     DWORD light = 1, length = sizeof light;
     if (RegGetValueW(HKEY_CURRENT_USER,
             L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
@@ -170,22 +415,28 @@ SystemThemeInfo querySystemTheme() {
         info.dark = true;
         theme = themeTokens(Theme::Midnight);
     }
-#endif
     info.windowBg = theme.window;
     info.surfaceBg = theme.surface;
     info.text = theme.text;
     info.muted = theme.textMuted;
     info.accent = theme.accent;
-#ifdef _WIN32
     DWORD argb{};
     BOOL opaque{};
     if (SUCCEEDED(DwmGetColorizationColor(&argb, &opaque)))
         info.accent = {std::uint8_t(argb >> 16), std::uint8_t(argb >> 8), std::uint8_t(argb), 255};
-#elif defined(__APPLE__)
-    readCocoaTheme(info);
-#else
-    readKde(info);
-#endif
     return info;
+#elif defined(__APPLE__)
+    SystemThemeInfo info;
+    const auto theme = themeTokens(Theme::Daylight);
+    info.windowBg = theme.window;
+    info.surfaceBg = theme.surface;
+    info.text = theme.text;
+    info.muted = theme.textMuted;
+    info.accent = theme.accent;
+    readCocoaTheme(info);
+    return info;
+#else
+    return queryLinuxTheme(defaultConfigDir(), true);
+#endif
 }
 } // namespace nuski::window

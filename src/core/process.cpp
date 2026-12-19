@@ -1,8 +1,12 @@
 #include "nuski/core/process.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <chrono>
 #include <climits>
+#include <cstring>
+#include <limits>
 #include <string_view>
 #include <system_error>
 #include <thread>
@@ -12,11 +16,17 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <mutex>
 #include <windows.h>
 #else
+#include <condition_variable>
 #include <fcntl.h>
+#include <mutex>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -30,8 +40,8 @@ namespace nuski::core {
 namespace {
 
 using Path = std::filesystem::path;
-using Arguments = Process::Arguments;
 using Overrides = Process::Environment;
+using Clock = std::chrono::steady_clock;
 
 bool validVariable(const Overrides::value_type& entry) {
     const auto& [key, value] = entry;
@@ -39,10 +49,14 @@ bool validVariable(const Overrides::value_type& entry) {
         && (!value || value->find('\0') == std::string::npos);
 }
 
-bool validate(const Path& executable, const Arguments& arguments, const Overrides& environment,
+bool hasNull(const Path& path) {
+    return path.native().find(Path::value_type{}) != Path::string_type::npos;
+}
+
+bool validate(const Path& executable, const Process::Arguments& arguments, const Overrides& environment,
               std::string* error) {
     if (error) error->clear();
-    if (executable.empty() || executable.native().find(Path::value_type{}) != Path::string_type::npos) {
+    if (executable.empty() || hasNull(executable)) {
         if (error) *error = "Invalid executable path";
         return false;
     }
@@ -51,6 +65,15 @@ bool validate(const Path& executable, const Arguments& arguments, const Override
         return true;
     if (error) *error = "Invalid process arguments or environment overrides";
     return false;
+}
+
+bool validate(const ProcessSpec& spec, std::string* error) {
+    if (!validate(spec.executable, spec.arguments, spec.environment, error)) return false;
+    if (!spec.workingDirectory.empty() && hasNull(spec.workingDirectory)) {
+        if (error) *error = "Invalid working directory";
+        return false;
+    }
+    return true;
 }
 
 #ifdef _WIN32
@@ -86,7 +109,7 @@ void appendArgument(std::wstring& command, std::wstring_view arg) {
     command += L'"';
 }
 
-std::optional<std::wstring> commandLine(const Path& executable, const Arguments& arguments) {
+std::optional<std::wstring> commandLine(const Path& executable, const Process::Arguments& arguments) {
     std::wstring command;
     // The CRT parses argv[0] separately and strips its enclosing quotes.
     command += L'"' + executable.native() + L'"';
@@ -105,20 +128,20 @@ struct KeyOrder {
     }
 };
 
-using Environment = std::map<std::wstring, std::wstring, KeyOrder>;
+using EnvironmentMap = std::map<std::wstring, std::wstring, KeyOrder>;
 
 struct InheritedEnvironment {
     wchar_t* text = GetEnvironmentStringsW();
     ~InheritedEnvironment() { if (text) FreeEnvironmentStringsW(text); }
 };
 
-std::optional<Environment> makeEnvironment(const Overrides& overrides, std::string* error) {
+std::optional<EnvironmentMap> makeEnvironment(const Overrides& overrides, std::string* error) {
     InheritedEnvironment inherited;
     if (!inherited.text) {
         systemError(error);
         return std::nullopt;
     }
-    Environment result;
+    EnvironmentMap result;
     for (const wchar_t* cursor = inherited.text; *cursor;) {
         const std::wstring_view entry(cursor);
         const auto equals = entry.find(L'=', 1);
@@ -139,7 +162,7 @@ std::optional<Environment> makeEnvironment(const Overrides& overrides, std::stri
     return result;
 }
 
-std::wstring environmentBlock(const Environment& environment) {
+std::wstring environmentBlock(const EnvironmentMap& environment) {
     std::wstring block;
     for (const auto& [key, value] : environment) {
         block += key + L'=' + value;
@@ -165,7 +188,7 @@ std::wstring_view stripQuotes(std::wstring_view directory) {
     return directory;
 }
 
-std::optional<Path> resolveExecutable(const Path& executable, const Environment& environment) {
+std::optional<Path> resolveExecutable(const Path& executable, const EnvironmentMap& environment) {
     if (auto resolved = executableAt(executable)) return resolved;
     if (executable.has_parent_path() || executable.has_root_path()) return std::nullopt;
     const auto search = environment.find(L"PATH");
@@ -180,8 +203,26 @@ std::optional<Path> resolveExecutable(const Path& executable, const Environment&
     }
 }
 
-HANDLE launch(const Path& executable, const Arguments& arguments, const Overrides& overrides,
-              bool detached, std::string* error) {
+STARTUPINFOW startupFor(HANDLE standardInput, HANDLE standardOutput, HANDLE standardError) {
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags |= STARTF_USESTDHANDLES;
+    startup.hStdInput = standardInput;
+    startup.hStdOutput = standardOutput;
+    startup.hStdError = standardError;
+    return startup;
+}
+
+DWORD creationFlags(bool detached) {
+    DWORD flags = CREATE_UNICODE_ENVIRONMENT;
+    if (detached) flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    return flags;
+}
+
+HANDLE launch(const Path& executable, const Process::Arguments& arguments, const Overrides& overrides,
+              bool detached, std::string* error, HANDLE standardInput = nullptr,
+              HANDLE standardOutput = nullptr, HANDLE standardError = nullptr,
+              const wchar_t* workingDirectory = nullptr) {
     auto environment = makeEnvironment(overrides, error);
     if (!environment) return nullptr;
     const auto application = resolveExecutable(executable, *environment);
@@ -195,13 +236,13 @@ HANDLE launch(const Path& executable, const Arguments& arguments, const Override
         return nullptr;
     }
     auto block = environmentBlock(*environment);
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
+    const bool redirect = standardInput != nullptr;
+    auto startup = redirect ? startupFor(standardInput, standardOutput, standardError) : STARTUPINFOW{};
+    if (!redirect) startup.cb = sizeof(startup);
     PROCESS_INFORMATION child{};
-    DWORD flags = CREATE_UNICODE_ENVIRONMENT;
-    if (detached) flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
-    if (!CreateProcessW(application->c_str(), command->data(), nullptr, nullptr, FALSE, flags,
-                        block.data(), nullptr, &startup, &child)) {
+    if (!CreateProcessW(application->c_str(), command->data(), nullptr, nullptr,
+                        redirect ? TRUE : FALSE, creationFlags(detached), block.data(), workingDirectory,
+                        &startup, &child)) {
         systemError(error);
         return nullptr;
     }
@@ -224,12 +265,196 @@ bool releaseChild(HANDLE process, std::string*) {
     CloseHandle(process);
     return true;
 }
+
+class WinHandle {
+public:
+    explicit WinHandle(HANDLE value = nullptr) : value_(value) {}
+    ~WinHandle() { close(); }
+    WinHandle(const WinHandle&) = delete;
+    WinHandle& operator=(const WinHandle&) = delete;
+    WinHandle(WinHandle&& other) noexcept : value_(std::exchange(other.value_, nullptr)) {}
+    WinHandle& operator=(WinHandle&& other) noexcept {
+        if (this != &other) {
+            close();
+            value_ = std::exchange(other.value_, nullptr);
+        }
+        return *this;
+    }
+
+    void reset(HANDLE value) {
+        close();
+        value_ = value;
+    }
+
+    void close() noexcept {
+        if (value_) CloseHandle(value_);
+        value_ = nullptr;
+    }
+
+    [[nodiscard]] HANDLE get() const noexcept { return value_; }
+    explicit operator bool() const noexcept { return value_ != nullptr; }
+
+private:
+    HANDLE value_;
+};
+
+bool createPipePair(WinHandle& readEnd, WinHandle& writeEnd, bool inheritRead,
+                    std::string* error) {
+    SECURITY_ATTRIBUTES security{};
+    security.nLength = sizeof(security);
+    security.bInheritHandle = TRUE;
+    HANDLE readHandle = nullptr;
+    HANDLE writeHandle = nullptr;
+    if (!CreatePipe(&readHandle, &writeHandle, &security, 0)) {
+        systemError(error);
+        return false;
+    }
+    readEnd.reset(readHandle);
+    writeEnd.reset(writeHandle);
+    const HANDLE parentEnd = inheritRead ? writeHandle : readHandle;
+    if (!SetHandleInformation(parentEnd, HANDLE_FLAG_INHERIT, 0)) {
+        systemError(error);
+        return false;
+    }
+    return true;
+}
+
+struct WindowsCapture {
+    explicit WindowsCapture(std::size_t bytes) : cap(bytes) {}
+    const std::size_t cap;
+    std::mutex mutex;
+    std::size_t captured = 0;
+};
+
+void appendWindowsCapture(WindowsCapture& capture, std::string& output,
+                          const char* bytes, DWORD count) {
+    std::lock_guard lock(capture.mutex);
+    const auto used = std::min(capture.captured, capture.cap);
+    const auto keep = std::min<std::size_t>(count, capture.cap - used);
+    output.append(bytes, keep);
+    capture.captured += keep;
+}
+
+void readWindowsPipe(HANDLE pipe, std::string& output, WindowsCapture& capture) {
+    std::array<char, 8192> bytes{};
+    for (;;) {
+        DWORD count = 0;
+        if (!ReadFile(pipe, bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) || count == 0)
+            return;
+        appendWindowsCapture(capture, output, bytes.data(), count);
+    }
+}
+
+void writeWindowsPipe(WinHandle pipe, std::string_view bytes) {
+    while (!bytes.empty()) {
+        DWORD count = 0;
+        if (!WriteFile(pipe.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) || count == 0)
+            return;
+        bytes.remove_prefix(count);
+    }
+}
+
+struct WindowsThreads {
+    std::thread stdoutReader;
+    std::thread stderrReader;
+    std::thread stdinWriter;
+
+    void join() noexcept {
+        if (stdoutReader.joinable()) stdoutReader.join();
+        if (stderrReader.joinable()) stderrReader.join();
+        if (stdinWriter.joinable()) stdinWriter.join();
+    }
+};
+
+bool startWindowsThreads(WindowsThreads& threads, WinHandle& input, HANDLE output, HANDLE errorPipe,
+                         std::string_view inputBytes, ProcessOutput& result,
+                         WindowsCapture& capture, std::string* error) {
+    try {
+        threads.stdoutReader = std::thread(readWindowsPipe, output, std::ref(result.stdoutData),
+                                           std::ref(capture));
+        threads.stderrReader = std::thread(readWindowsPipe, errorPipe, std::ref(result.stderrData),
+                                           std::ref(capture));
+        if (inputBytes.empty()) {
+            input.close();
+        } else {
+            threads.stdinWriter = std::thread(writeWindowsPipe, std::move(input), inputBytes);
+        }
+    } catch (const std::system_error& failure) {
+        input.close();
+        if (error) *error = failure.what();
+        return false;
+    }
+    return true;
+}
+
+bool waitWindowsProcess(HANDLE process, int timeoutMs, bool& timedOut, std::string* error) {
+    const auto wait = WaitForSingleObject(process, timeoutMs < 0 ? INFINITE : DWORD(timeoutMs));
+    if (wait == WAIT_OBJECT_0) return true;
+    if (wait != WAIT_TIMEOUT) {
+        systemError(error);
+        return false;
+    }
+    timedOut = true;
+    TerminateProcess(process, 1);
+    if (WaitForSingleObject(process, INFINITE) == WAIT_OBJECT_0) return true;
+    systemError(error);
+    return false;
+}
+
+void abandonWindowsProcess(HANDLE process) noexcept {
+    TerminateProcess(process, 1);
+    WaitForSingleObject(process, INFINITE);
+}
+
+std::optional<ProcessOutput> execWindows(const ProcessSpec& spec, std::string* error) {
+    WinHandle inputRead;
+    WinHandle inputWrite;
+    WinHandle outputRead;
+    WinHandle outputWrite;
+    WinHandle errorRead;
+    WinHandle errorWrite;
+    if (!createPipePair(inputRead, inputWrite, true, error) ||
+        !createPipePair(outputRead, outputWrite, false, error) ||
+        !createPipePair(errorRead, errorWrite, false, error)) {
+        return std::nullopt;
+    }
+    const auto directory = spec.workingDirectory.empty() ? nullptr : spec.workingDirectory.c_str();
+    WinHandle process(launch(spec.executable, spec.arguments, spec.environment, false, error,
+                             inputRead.get(), outputWrite.get(), errorWrite.get(), directory));
+    inputRead.close();
+    outputWrite.close();
+    errorWrite.close();
+    if (!process) return std::nullopt;
+
+    ProcessOutput result;
+    WindowsCapture capture(spec.maxOutputBytes);
+    WindowsThreads threads;
+    if (!startWindowsThreads(threads, inputWrite, outputRead.get(), errorRead.get(),
+                             spec.stdinData, result, capture, error)) {
+        abandonWindowsProcess(process.get());
+        threads.join();
+        return std::nullopt;
+    }
+    if (!waitWindowsProcess(process.get(), spec.timeoutMs, result.timedOut, error)) {
+        abandonWindowsProcess(process.get());
+        threads.join();
+        return std::nullopt;
+    }
+    threads.join();
+    DWORD status = 0;
+    if (!GetExitCodeProcess(process.get(), &status)) {
+        systemError(error);
+        return std::nullopt;
+    }
+    result.exitCode = static_cast<int>(status);
+    return result;
+}
 #else
 void systemError(std::string* error, int code) {
     if (error) *error = std::generic_category().message(code);
 }
 
-using Environment = std::map<std::string, std::string>;
+using EnvironmentMap = std::map<std::string, std::string>;
 
 char** inheritedEnvironment() {
 #ifdef __APPLE__
@@ -239,8 +464,8 @@ char** inheritedEnvironment() {
 #endif
 }
 
-Environment makeEnvironment(const Overrides& overrides) {
-    Environment result;
+EnvironmentMap makeEnvironment(const Overrides& overrides) {
+    EnvironmentMap result;
     for (char** entry = inheritedEnvironment(); entry && *entry; ++entry) {
         const std::string_view variable(*entry);
         const auto equals = variable.find('=');
@@ -303,7 +528,7 @@ public:
     const int status;
 };
 
-std::string_view executableSearchPath(const Environment& environment) {
+std::string_view executableSearchPath(const EnvironmentMap& environment) {
     const auto path = environment.find("PATH");
     return path == environment.end() ? std::string_view("/bin:/usr/bin") : path->second;
 }
@@ -330,7 +555,7 @@ int configureDetached(SpawnActions& actions, SpawnAttributes& attributes) {
     return attributes.detach();
 }
 
-pid_t launch(const Path& executable, const Arguments& arguments, const Overrides& overrides,
+pid_t launch(const Path& executable, const Process::Arguments& arguments, const Overrides& overrides,
              bool detached, std::string* error) {
     const auto environment = makeEnvironment(overrides);
     std::vector<std::string> entries;
@@ -358,6 +583,13 @@ pid_t launch(const Path& executable, const Arguments& arguments, const Overrides
     return 0;
 }
 
+std::optional<int> decodeStatus(int status, std::string* error) {
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    if (error) *error = "Unexpected child process status";
+    return std::nullopt;
+}
+
 std::optional<int> waitChild(pid_t child, std::string* error) {
     int status = 0;
     pid_t result;
@@ -366,22 +598,553 @@ std::optional<int> waitChild(pid_t child, std::string* error) {
         systemError(error, errno);
         return std::nullopt;
     }
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-    if (error) *error = "Unexpected child process status";
-    return std::nullopt;
+    return decodeStatus(status, error);
 }
 
+class DetachedReaper {
+public:
+    static DetachedReaper& instance() {
+        static DetachedReaper reaper;
+        return reaper;
+    }
+
+    bool add(pid_t child, std::string* error) {
+        std::lock_guard lock(mutex_);
+        if (stopping_) {
+            if (error) *error = "Detached process reaper is shutting down";
+            return false;
+        }
+        if (worker_.joinable() && !running_) worker_.join();
+        children_.push_back(child);
+        if (running_) return true;
+        try {
+            worker_ = std::thread([this] { reap(); });
+        } catch (const std::system_error& failure) {
+            children_.pop_back();
+            if (error) *error = failure.what();
+            return false;
+        }
+        running_ = true;
+        return true;
+    }
+
+    ~DetachedReaper() {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        condition_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+
+private:
+    void scanLocked() {
+        for (std::size_t i = 0; i < children_.size();) {
+            int status = 0;
+            pid_t result;
+            do {
+                result = ::waitpid(children_[i], &status, WNOHANG);
+            } while (result < 0 && errno == EINTR);
+            if (result == children_[i] || (result < 0 && errno == ECHILD)) {
+                children_.erase(children_.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    void reap() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            if (stopping_) break;
+            scanLocked();
+            if (children_.empty()) break;
+            condition_.wait_for(lock, std::chrono::milliseconds(5));
+        }
+        running_ = false;
+        condition_.notify_all();
+    }
+
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    std::vector<pid_t> children_;
+    std::thread worker_;
+    bool running_ = false;
+    bool stopping_ = false;
+};
+
 bool releaseChild(pid_t child, std::string* error) {
-    try {
-        std::thread([child] { waitChild(child, nullptr); }).detach();
-    } catch (const std::system_error& failure) {
-        ::kill(child, SIGKILL);
-        waitChild(child, nullptr);
-        if (error) *error = failure.what();
+    if (DetachedReaper::instance().add(child, error)) return true;
+    ::kill(child, SIGKILL);
+    waitChild(child, nullptr);
+    return false;
+}
+
+class Fd {
+public:
+    explicit Fd(int value = -1) : value_(value) {}
+    ~Fd() { close(); }
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    Fd(Fd&& other) noexcept : value_(std::exchange(other.value_, -1)) {}
+    Fd& operator=(Fd&& other) noexcept {
+        if (this != &other) {
+            close();
+            value_ = std::exchange(other.value_, -1);
+        }
+        return *this;
+    }
+
+    void reset(int value) {
+        close();
+        value_ = value;
+    }
+
+    int release() noexcept { return std::exchange(value_, -1); }
+    void close() noexcept {
+        if (value_ >= 0) ::close(value_);
+        value_ = -1;
+    }
+
+    [[nodiscard]] int get() const noexcept { return value_; }
+    explicit operator bool() const noexcept { return value_ >= 0; }
+
+private:
+    int value_;
+};
+
+struct PipePair {
+    Fd readEnd;
+    Fd writeEnd;
+};
+
+struct ExecPipes {
+    PipePair input;
+    PipePair output;
+    PipePair error;
+    PipePair launch;
+};
+
+bool makePipe(PipePair& pipe, std::string* error) {
+    int ends[2] = {-1, -1};
+    if (::pipe(ends) == -1) {
+        systemError(error, errno);
+        return false;
+    }
+    pipe.readEnd.reset(ends[0]);
+    pipe.writeEnd.reset(ends[1]);
+    if (::fcntl(ends[0], F_SETFD, FD_CLOEXEC) == -1 ||
+        ::fcntl(ends[1], F_SETFD, FD_CLOEXEC) == -1) {
+        systemError(error, errno);
         return false;
     }
     return true;
+}
+
+bool makeExecPipes(ExecPipes& pipes, std::string* error) {
+    return makePipe(pipes.input, error) && makePipe(pipes.output, error) &&
+           makePipe(pipes.error, error) && makePipe(pipes.launch, error);
+}
+
+bool makeNonblocking(int fd, std::string* error) {
+    if (::fcntl(fd, F_SETFL, O_NONBLOCK) != -1) return true;
+    systemError(error, errno);
+    return false;
+}
+
+bool configureExecPipes(ExecPipes& pipes, std::string* error) {
+    return makeNonblocking(pipes.input.writeEnd.get(), error) &&
+           makeNonblocking(pipes.output.readEnd.get(), error) &&
+           makeNonblocking(pipes.error.readEnd.get(), error) &&
+           makeNonblocking(pipes.launch.readEnd.get(), error);
+}
+
+struct ExecutableResolution {
+    std::string path;
+    int error = 0;
+};
+
+bool isExecutableFile(const Path& candidate) {
+    struct stat info{};
+    return ::stat(candidate.c_str(), &info) == 0 && !S_ISDIR(info.st_mode) &&
+           ::access(candidate.c_str(), X_OK) == 0;
+}
+
+ExecutableResolution resolveExecutable(const Path& executable, const EnvironmentMap& environment) {
+    if (executable.has_parent_path()) return {executable.native(), 0};
+    const auto searchPath = executableSearchPath(environment);
+    int failure = ENOENT;
+    std::string_view remaining(searchPath);
+    for (;;) {
+        const auto end = remaining.find(':');
+        const auto directory = remaining.substr(0, end);
+        const auto candidate = Path(directory.empty() ? "." : directory) / executable;
+        if (isExecutableFile(candidate)) return {candidate.native(), 0};
+        if (errno == EACCES) failure = EACCES;
+        if (end == std::string_view::npos) return {{}, failure};
+        remaining.remove_prefix(end + 1);
+    }
+}
+
+struct ChildLaunch {
+    int inputRead;
+    int inputWrite;
+    int outputRead;
+    int outputWrite;
+    int errorRead;
+    int errorWrite;
+    int launchRead;
+    int launchWrite;
+    const char* directory;
+    const char* path;
+    char* const* arguments;
+    char* const* environment;
+};
+
+void writeChildError(int fd, int code) noexcept {
+    const auto* bytes = reinterpret_cast<const char*>(&code);
+    std::size_t left = sizeof(code);
+    while (left != 0) {
+        const auto written = ::write(fd, bytes, left);
+        if (written > 0) {
+            bytes += written;
+            left -= static_cast<std::size_t>(written);
+        } else if (written < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+bool moveFd(int fd, int target) noexcept {
+    if (fd == target) return ::fcntl(fd, F_SETFD, 0) != -1;
+    if (::dup2(fd, target) == -1) return false;
+    ::close(fd);
+    return true;
+}
+
+[[noreturn]] void execChild(const ChildLaunch& launch) noexcept {
+    ::close(launch.inputWrite);
+    ::close(launch.outputRead);
+    ::close(launch.errorRead);
+    ::close(launch.launchRead);
+    int failure = 0;
+    if (!moveFd(launch.inputRead, STDIN_FILENO) ||
+        !moveFd(launch.outputWrite, STDOUT_FILENO) ||
+        !moveFd(launch.errorWrite, STDERR_FILENO)) {
+        failure = errno;
+    } else if (launch.directory && ::chdir(launch.directory) == -1) {
+        failure = errno;
+    } else {
+        ::execve(launch.path, launch.arguments, launch.environment);
+        failure = errno;
+    }
+    writeChildError(launch.launchWrite, failure);
+    ::_exit(127);
+}
+
+ssize_t pipeWrite(int fd, std::string_view bytes) {
+    sigset_t set;
+    sigset_t old;
+    sigset_t pending;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &set, &old);
+    sigpending(&pending);
+    const bool alreadyPending = sigismember(&pending, SIGPIPE) == 1;
+    const auto written = ::write(fd, bytes.data(), bytes.size());
+    const int error = errno;
+    if (written < 0 && error == EPIPE && !alreadyPending) {
+        sigpending(&pending);
+        int signalNumber = 0;
+        if (sigismember(&pending, SIGPIPE) == 1) sigwait(&set, &signalNumber);
+    }
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    errno = error;
+    return written;
+}
+
+struct CaptureState {
+    Fd input;
+    Fd output;
+    Fd error;
+    std::string_view inputData;
+    std::size_t inputOffset = 0;
+    std::size_t captured = 0;
+    std::size_t cap = 0;
+    pid_t child = 0;
+    bool childRunning = true;
+    bool timedOut = false;
+    int status = 0;
+    Clock::time_point deadline = Clock::time_point::max();
+};
+
+bool captureHasFd(const CaptureState& state) {
+    return static_cast<bool>(state.input) || static_cast<bool>(state.output) ||
+           static_cast<bool>(state.error);
+}
+
+bool captureActive(const CaptureState& state) {
+    return state.childRunning || captureHasFd(state);
+}
+
+bool captureExpired(const CaptureState& state) {
+    return state.deadline != Clock::time_point::max() && Clock::now() >= state.deadline;
+}
+
+int captureTimeout(const CaptureState& state) {
+    if (state.deadline == Clock::time_point::max()) return captureHasFd(state) ? -1 : 5;
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(state.deadline - Clock::now()).count();
+    const auto clamped = std::clamp<decltype(left)>(left, 0, std::numeric_limits<int>::max());
+    const auto bounded = static_cast<int>(clamped);
+    return captureHasFd(state) ? bounded : std::min(bounded, 5);
+}
+
+std::array<pollfd, 3> capturePollFds(const CaptureState& state) {
+    return {{{state.input.get(), POLLOUT, 0},
+             {state.output.get(), POLLIN, 0},
+             {state.error.get(), POLLIN, 0}}};
+}
+
+void reapCaptureChild(CaptureState& state) {
+    if (!state.childRunning) return;
+    int status = 0;
+    pid_t result;
+    do {
+        result = ::waitpid(state.child, &status, WNOHANG);
+    } while (result < 0 && errno == EINTR);
+    if (result != state.child) return;
+    state.status = status;
+    state.childRunning = false;
+    state.input.close();
+}
+
+void appendCapture(CaptureState& state, std::string& output, const char* bytes, std::size_t count) {
+    const auto used = std::min(state.captured, state.cap);
+    const auto keep = std::min(count, state.cap - used);
+    output.append(bytes, keep);
+    state.captured += keep;
+}
+
+enum class PipeReadResult { Data, Retry, Wait, Done };
+
+PipeReadResult classifyPipeRead(ssize_t count) {
+    if (count > 0) return PipeReadResult::Data;
+    if (count == 0) return PipeReadResult::Done;
+    if (errno == EINTR) return PipeReadResult::Retry;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return PipeReadResult::Wait;
+    return PipeReadResult::Done;
+}
+
+void drainCaptureOutput(CaptureState& state, Fd& fd, std::string& output, short events) {
+    if ((events & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) == 0) return;
+    std::array<char, 8192> bytes{};
+    for (;;) {
+        const auto count = ::read(fd.get(), bytes.data(), bytes.size());
+        const auto result = classifyPipeRead(count);
+        if (result == PipeReadResult::Data) {
+            appendCapture(state, output, bytes.data(), static_cast<std::size_t>(count));
+            continue;
+        }
+        if (result == PipeReadResult::Retry) continue;
+        if (result == PipeReadResult::Done) fd.close();
+        break;
+    }
+}
+
+enum class PipeWriteResult { Wrote, Retry, Wait, Failed };
+
+PipeWriteResult writeInputChunk(CaptureState& state) {
+    const auto remaining = state.inputData.substr(state.inputOffset);
+    const auto written = pipeWrite(state.input.get(), remaining);
+    if (written > 0) {
+        state.inputOffset += static_cast<std::size_t>(written);
+        return PipeWriteResult::Wrote;
+    }
+    if (written < 0 && errno == EINTR) return PipeWriteResult::Retry;
+    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return PipeWriteResult::Wait;
+    return PipeWriteResult::Failed;
+}
+
+void writeCaptureInput(CaptureState& state, short events) {
+    if (!state.input) return;
+    if ((events & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        state.input.close();
+        return;
+    }
+    if ((events & POLLOUT) == 0) return;
+    while (state.inputOffset < state.inputData.size()) {
+        const auto result = writeInputChunk(state);
+        if (result == PipeWriteResult::Wrote || result == PipeWriteResult::Retry) continue;
+        if (result == PipeWriteResult::Failed) state.input.close();
+        break;
+    }
+    if (state.inputOffset == state.inputData.size()) state.input.close();
+}
+
+void handleCaptureEvents(CaptureState& state, ProcessOutput& result,
+                         const std::array<pollfd, 3>& fds) {
+    writeCaptureInput(state, fds[0].revents);
+    drainCaptureOutput(state, state.output, result.stdoutData, fds[1].revents);
+    drainCaptureOutput(state, state.error, result.stderrData, fds[2].revents);
+}
+
+void waitCaptureChild(CaptureState& state) noexcept {
+    if (!state.childRunning) return;
+    int status = 0;
+    pid_t result;
+    do {
+        result = ::waitpid(state.child, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    if (result == state.child) state.status = status;
+    state.childRunning = false;
+    state.input.close();
+}
+
+void expireCapture(CaptureState& state) noexcept {
+    state.timedOut = true;
+    if (state.childRunning) ::kill(state.child, SIGKILL);
+    state.input.close();
+    state.output.close();
+    state.error.close();
+    waitCaptureChild(state);
+}
+
+bool pollCaptureStep(CaptureState& state, ProcessOutput& result, std::string* error) {
+    auto fds = capturePollFds(state);
+    const int resultCount = ::poll(fds.data(), fds.size(), captureTimeout(state));
+    if (resultCount < 0 && errno != EINTR) {
+        systemError(error, errno);
+        return false;
+    }
+    if (resultCount > 0) handleCaptureEvents(state, result, fds);
+    return true;
+}
+
+bool pumpCapture(CaptureState& state, ProcessOutput& result, std::string* error) {
+    for (;;) {
+        reapCaptureChild(state);
+        if (!captureActive(state)) return true;
+        if (captureExpired(state) && state.childRunning) {
+            expireCapture(state);
+            return true;
+        }
+        if (!captureHasFd(state) && state.deadline == Clock::time_point::max()) {
+            waitCaptureChild(state);
+            return true;
+        }
+        if (!pollCaptureStep(state, result, error)) return false;
+    }
+}
+
+int readLaunchError(Fd& fd) {
+    int code = 0;
+    auto* bytes = reinterpret_cast<char*>(&code);
+    std::size_t received = 0;
+    while (received < sizeof(code)) {
+        const auto count = ::read(fd.get(), bytes + received, sizeof(code) - received);
+        if (count > 0) received += static_cast<std::size_t>(count);
+        else if (count < 0 && errno == EINTR) continue;
+        else break;
+    }
+    return received == sizeof(code) ? code : 0;
+}
+
+
+struct PosixExecInput {
+    EnvironmentMap environment;
+    std::vector<std::string> entries;
+    std::vector<char*> envp;
+    std::vector<std::string> argv;
+    std::vector<char*> args;
+    ExecutableResolution resolved;
+    std::string directory;
+};
+
+PosixExecInput makeExecInput(const ProcessSpec& spec) {
+    PosixExecInput input;
+    input.environment = makeEnvironment(spec.environment);
+    input.entries.reserve(input.environment.size());
+    for (const auto& [key, value] : input.environment) input.entries.push_back(key + '=' + value);
+    input.envp = pointers(input.entries);
+    input.argv = {spec.executable.native()};
+    input.argv.insert(input.argv.end(), spec.arguments.begin(), spec.arguments.end());
+    input.args = pointers(input.argv);
+    input.resolved = resolveExecutable(spec.executable, input.environment);
+    input.directory = spec.workingDirectory.native();
+    return input;
+}
+
+pid_t forkExecChild(ExecPipes& pipes, const PosixExecInput& input, std::string* error) {
+    const ChildLaunch childLaunch{pipes.input.readEnd.get(), pipes.input.writeEnd.get(),
+        pipes.output.readEnd.get(), pipes.output.writeEnd.get(), pipes.error.readEnd.get(),
+        pipes.error.writeEnd.get(), pipes.launch.readEnd.get(), pipes.launch.writeEnd.get(),
+        input.directory.empty() ? nullptr : input.directory.c_str(), input.resolved.path.c_str(),
+        input.args.data(), input.envp.data()};
+    const pid_t child = ::fork();
+    if (child == 0) execChild(childLaunch);
+    if (child < 0) systemError(error, errno);
+    return child;
+}
+
+Clock::time_point captureDeadline(int timeoutMs) {
+    if (timeoutMs < 0) return Clock::time_point::max();
+    return Clock::now() + std::chrono::milliseconds(timeoutMs);
+}
+
+void closeChildPipeEnds(ExecPipes& pipes) noexcept {
+    pipes.input.readEnd.close();
+    pipes.output.writeEnd.close();
+    pipes.error.writeEnd.close();
+    pipes.launch.writeEnd.close();
+}
+
+CaptureState makeCaptureState(ExecPipes& pipes, const ProcessSpec& spec, pid_t child) {
+    CaptureState state;
+    state.input = std::move(pipes.input.writeEnd);
+    state.output = std::move(pipes.output.readEnd);
+    state.error = std::move(pipes.error.readEnd);
+    state.inputData = spec.stdinData;
+    state.cap = spec.maxOutputBytes;
+    state.child = child;
+    state.deadline = captureDeadline(spec.timeoutMs);
+    if (spec.stdinData.empty()) state.input.close();
+    return state;
+}
+
+void cleanupFailedCapture(CaptureState& state) noexcept {
+    if (state.childRunning) ::kill(state.child, SIGKILL);
+    waitChild(state.child, nullptr);
+    state.childRunning = false;
+}
+
+std::optional<ProcessOutput> execPosix(const ProcessSpec& spec, std::string* error) {
+    const auto input = makeExecInput(spec);
+    if (input.resolved.error != 0) {
+        systemError(error, input.resolved.error);
+        return std::nullopt;
+    }
+    ExecPipes pipes;
+    if (!makeExecPipes(pipes, error) || !configureExecPipes(pipes, error)) return std::nullopt;
+    const pid_t child = forkExecChild(pipes, input, error);
+    if (child < 0) return std::nullopt;
+    closeChildPipeEnds(pipes);
+    ProcessOutput result;
+    auto state = makeCaptureState(pipes, spec, child);
+    if (!pumpCapture(state, result, error)) {
+        cleanupFailedCapture(state);
+        return std::nullopt;
+    }
+    if (const int launchError = readLaunchError(pipes.launch.readEnd)) {
+        systemError(error, launchError);
+        return std::nullopt;
+    }
+    const auto exitCode = decodeStatus(state.status, error);
+    if (!exitCode) return std::nullopt;
+    result.exitCode = *exitCode;
+    result.timedOut = state.timedOut;
+    return result;
 }
 #endif
 
@@ -400,6 +1163,15 @@ std::optional<int> Process::run(const Path& executable, const Arguments& argumen
     const auto child = launch(executable, arguments, environment, false, error);
     if (!child) return std::nullopt;
     return waitChild(child, error);
+}
+
+std::optional<ProcessOutput> Process::exec(const ProcessSpec& spec, std::string* error) {
+    if (!validate(spec, error)) return std::nullopt;
+#ifdef _WIN32
+    return execWindows(spec, error);
+#else
+    return execPosix(spec, error);
+#endif
 }
 
 } // namespace nuski::core

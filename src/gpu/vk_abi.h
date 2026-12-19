@@ -23,6 +23,8 @@ constexpr U readShader = 0x20, writeColor = 0x100, readTransfer = 0x800,
             writeTransfer = 0x1000, readHost = 0x2000;
 constexpr U vertexStage = 1, fragmentStage = 16, stages = vertexStage | fragmentStage;
 constexpr U storageBuffer = 7, combinedSampler = 1;
+constexpr U dynamicViewport = 0, dynamicScissor = 1;
+constexpr U fenceSignaled = 1;
 constexpr I suboptimal = 1000001003, outOfDate = -1000001004;
 
 struct Extent { U width, height; };
@@ -166,11 +168,15 @@ struct Blend {
     U type = 26; Ptr next{}; U flags{}, logicEnable{}, logicOp{}, count = 1;
     const BlendAttachment* attachments{}; float constants[4]{};
 };
+struct DynamicState {
+    U type = 27; Ptr next{}; U flags{}, count{}; const U* states{};
+};
 struct PipelineInfo {
     U type = 28; Ptr next{}; U flags{}, count = 2; const Stage* stages{};
     const VertexInput* input{}; const Assembly* assembly{}; Ptr tessellation{};
     const Viewports* viewport{}; const Raster* raster{}; const Multisample* samples{};
-    Ptr depth{}; const Blend* blend{}; Ptr dynamic{}; H layout{}, pass{}; U subpass{}; H base{}; I index = -1;
+    Ptr depth{}; const Blend* blend{}; const DynamicState* dynamic{};
+    H layout{}, pass{}; U subpass{}; H base{}; I index = -1;
 };
 struct SimpleInfo { U type; Ptr next{}; U flags{}; };
 struct CommandPoolInfo { U type = 39; Ptr next{}; U flags = 2, family{}; };
@@ -185,6 +191,7 @@ struct SubmitInfo {
 };
 
 // Guard the pointer padding and 64-bit handle alignment of the Linux LP64 ABI.
+static_assert(sizeof(D) != 8 || sizeof(DynamicState) == 32);
 static_assert(sizeof(D) != 8 || sizeof(PipelineInfo) == 144);
 static_assert(sizeof(D) != 8 || sizeof(SwapchainInfo) == 104);
 static_assert(sizeof(D) != 8 || sizeof(ImageBarrier) == 72);
@@ -192,7 +199,7 @@ static_assert(sizeof(D) != 8 || sizeof(Write) == 64);
 static_assert(sizeof(D) != 8 || sizeof(SubmitInfo) == 72);
 
 class Library {
-    D handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    D handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
 public:
     Library() { if (!handle) throw std::runtime_error("Vulkan loader unavailable"); }
     Library(const Library&) = delete;
@@ -254,6 +261,8 @@ struct Api {
     VK_FN(void, CmdBeginRenderPass, D, const PassBegin*, U);
     VK_FN(void, CmdEndRenderPass, D);
     VK_FN(void, CmdBindPipeline, D, U, H);
+    VK_FN(void, CmdSetViewport, D, U, U, const Viewport*);
+    VK_FN(void, CmdSetScissor, D, U, U, const Rect*);
     VK_FN(void, CmdBindDescriptorSets, D, U, H, U, U, const H*, U, const U*);
     VK_FN(void, CmdPushConstants, D, H, U, U, U, Ptr);
     VK_FN(void, CmdDraw, D, U, U, U, U);

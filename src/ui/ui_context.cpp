@@ -1,5 +1,8 @@
-#include <nuski/ui/ui_context.h>
+#include <nuski/ui/controls.h>
 #include <bit>
+#include <cstring>
+#include <type_traits>
+#include <typeinfo>
 
 namespace nuski::ui {
 namespace {
@@ -23,7 +26,9 @@ void tabStops(Widget& w, std::vector<Widget*>& stops) {
 std::uint64_t layoutHash(const Widget& w, std::uint64_t hash) {
     if (!w.visible) return hash;
     auto mix = [&](std::uint32_t v) { hash = (hash ^ v) * 1099511628211ull; };
-    mix(semanticHash(w.semanticId));
+    mix(static_cast<std::uint32_t>(w.nodeId()));
+    mix(static_cast<std::uint32_t>(w.nodeId() >> 32));
+    for (unsigned char ch : w.semanticId) mix(ch);
     mix(static_cast<unsigned>(w.role));
     for (float v : {w.bounds.x, w.bounds.y, w.bounds.width, w.bounds.height})
         mix(std::bit_cast<std::uint32_t>(v));
@@ -47,8 +52,8 @@ template <class Image> bool validPixels(const Image& image, unsigned channels) {
     return image.width <= gfx::SkylineAtlas::maxSize && image.height <= gfx::SkylineAtlas::maxSize &&
            image.pixels.size() == image.width * image.height * channels;
 }
-std::string_view fallbackGlyphText(char32_t cp, const gfx::FontFace& font) {
-    if (cp == 0x25CF) return font.glyphId(0x2022) ? "\xe2\x80\xa2" : "*";
+std::string_view fallbackGlyphText(char32_t cp, const gfx::FontCollection& fonts) {
+    if (cp == 0x25CF) return fonts.hasGlyph(0x2022) ? "\xe2\x80\xa2" : "*";
     constexpr std::pair<char32_t, std::string_view> table[]{
         {0x2026, "..."}, {0x2013, "-"},  {0x2014, "-"},  {0x2190, "<-"}, {0x2192, "->"},
         {0x2191, "^"},   {0x2193, "v"},  {0x2022, "-"},  {0x00B7, "-"},  {0x2713, "*"},
@@ -59,13 +64,13 @@ std::string_view fallbackGlyphText(char32_t cp, const gfx::FontFace& font) {
     return {};
 }
 
-std::optional<std::string> sanitizeForFont(std::string_view s, const gfx::FontFace& font) {
+std::optional<std::string> sanitizeForFont(std::string_view s, const gfx::FontCollection& fonts) {
     std::optional<std::string> out;
     size_t pos = 0;
     while (pos < s.size()) {
         auto sc = gfx::decodeUtf8(s, pos);
-        if (sc.codepoint > 127 && font.glyphId(sc.codepoint) == 0) {
-            if (auto repl = fallbackGlyphText(sc.codepoint, font); !repl.empty()) {
+        if (sc.codepoint > 127 && !fonts.hasGlyph(sc.codepoint)) {
+            if (auto repl = fallbackGlyphText(sc.codepoint, fonts); !repl.empty()) {
                 if (!out) out.emplace(s.substr(0, pos));
                 out->append(repl);
                 pos = sc.next_byte;
@@ -77,7 +82,353 @@ std::optional<std::string> sanitizeForFont(std::string_view s, const gfx::FontFa
     }
     return out;
 }
+
+bool validRasterRequest(float px, unsigned phase) {
+    return px > 0.f && std::isfinite(px) && phase < 4;
+}
+
+std::uint64_t quantizeGlyphPx(float px) noexcept {
+    return static_cast<std::uint64_t>(std::clamp<long long>(std::llround(double(px) * 64.0), 0, 0x3fffff));
+}
+
+std::uint64_t packGlyphKey(std::uint32_t faceId, std::uint16_t glyphId, std::uint64_t pxQ,
+                           unsigned phase) noexcept {
+    return (static_cast<std::uint64_t>(faceId & 0xffffffu) << 40) |
+           (static_cast<std::uint64_t>(glyphId) << 24) |
+           (pxQ << 2) |
+           static_cast<std::uint64_t>(phase & 0x3u);
+}
+
+std::uint64_t mixGlyphKey(std::uint64_t k) noexcept {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdull;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ull;
+    k ^= k >> 33;
+    return k;
+}
+
+void countMissingGlyphs(const gfx::ShapedRun& run, std::uint64_t& missingGlyphs) noexcept {
+    for (const auto& g : run.glyphs) {
+        if (g.glyph_id == 0) ++missingGlyphs;
+    }
+}
+
+std::uint32_t floatBits(float v) noexcept {
+    return std::bit_cast<std::uint32_t>(v == 0.f ? 0.f : v);
+}
+
+bool textFitsBox(RectF box, const gfx::ShapedRun& run, const gfx::FontMetrics& m, float px) {
+    if (run.width() > double(box.width)) return false;
+    float lineH = m.units_per_em ? float(m.ascent - m.descent) * px / m.units_per_em : px;
+    return lineH <= box.height;
+}
+
+enum class RetainedKind : std::uint8_t { FlexBox, Label, Button };
+
+struct AtlasSnapshot {
+    std::uint64_t identity{};
+    unsigned pageCount{};
+    std::vector<std::uint64_t> epochs;
+    std::vector<std::uint64_t> serials;
+};
+
+struct RetainedNode {
+    Widget* ptr{};
+    NodeId nodeId{};
+    LayoutDirection layoutDirection{};
+    bool overlay{};
+    Widget* parent{};
+    std::size_t childCount{};
+    std::uint64_t structureVersion{};
+    RetainedKind kind{RetainedKind::FlexBox};
+    SemanticRole role{SemanticRole::Panel};
+    SemanticStates states{};
+    bool visible{};
+    bool hovered{};
+    bool allowElide{};
+    bool painted{};
+    bool textTruncated{};
+    float flexGrow{};
+    float flexShrink{};
+    SizeF preferred{};
+    SizeF minSize{};
+    SizeF maxSize{};
+    RectF bounds{};
+    RectF clippedBounds{};
+    std::string semanticId;
+    std::string accessibleName;
+    std::string value;
+    std::string tooltip;
+    Direction direction{Direction::Row};
+    Align align{Align::Stretch};
+    Justify justify{Justify::Start};
+    float gap{};
+    float padding{};
+    gfx::EdgeInsets insets{};
+    bool wrap{};
+    float fontSize{};
+    bool secondary{};
+    bool wordWrap{};
+    ButtonVariant variant{ButtonVariant::Tonal};
+    bool centered{true};
+};
+
+bool sameFloat(float a, float b) noexcept {
+    return !std::isnan(a) && std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+}
+
+bool sameSize(SizeF a, SizeF b) noexcept {
+    return sameFloat(a.width, b.width) && sameFloat(a.height, b.height);
+}
+
+bool sameRect(RectF a, RectF b) noexcept {
+    return sameFloat(a.x, b.x) && sameFloat(a.y, b.y) &&
+           sameFloat(a.width, b.width) && sameFloat(a.height, b.height);
+}
+
+bool sameInsets(gfx::EdgeInsets a, gfx::EdgeInsets b) noexcept {
+    return sameFloat(a.left, b.left) && sameFloat(a.top, b.top) &&
+           sameFloat(a.right, b.right) && sameFloat(a.bottom, b.bottom);
+}
+
+bool sameStates(const SemanticStates& a, const SemanticStates& b) noexcept {
+    return a.enabled == b.enabled && a.focusable == b.focusable && a.focused == b.focused &&
+           a.checked == b.checked && a.selected == b.selected && a.expanded == b.expanded &&
+           a.pressed == b.pressed;
+}
+
+bool sameTheme(const ThemeTokens& a, const ThemeTokens& b) noexcept {
+    static_assert(std::has_unique_object_representations_v<ThemeTokens>);
+    return std::memcmp(&a, &b, sizeof(ThemeTokens)) == 0;
+}
+
+struct AtlasEpochSnapshot {
+    std::uint64_t identity{};
+    unsigned pageCount{};
+    std::vector<std::uint64_t> epochs;
+};
+
+AtlasEpochSnapshot snapshotAtlasEpochs(const gfx::SkylineAtlas& atlas) {
+    AtlasEpochSnapshot snap;
+    snap.identity = atlas.identity();
+    snap.pageCount = atlas.pageCount();
+    snap.epochs.resize(snap.pageCount);
+    for (unsigned i = 0; i < snap.pageCount; ++i) {
+        snap.epochs[i] = atlas.pageEpoch(i);
+    }
+    return snap;
+}
+
+bool atlasEvictedSince(const gfx::SkylineAtlas& atlas, const AtlasEpochSnapshot& before) noexcept {
+    if (atlas.identity() != before.identity || atlas.pageCount() < before.pageCount) return true;
+    for (unsigned i = 0; i < before.pageCount; ++i) {
+        if (atlas.pageEpoch(i) != before.epochs[i]) return true;
+    }
+    return false;
+}
+
+struct PaintAtlasEpochs {
+    AtlasEpochSnapshot masks;
+    AtlasEpochSnapshot sprites;
+
+    static PaintAtlasEpochs capture(const gfx::SkylineAtlas& maskAtlas,
+                                    const gfx::SkylineAtlas& spriteAtlas) {
+        return {snapshotAtlasEpochs(maskAtlas), snapshotAtlasEpochs(spriteAtlas)};
+    }
+    bool evicted(const gfx::SkylineAtlas& maskAtlas,
+                 const gfx::SkylineAtlas& spriteAtlas) const noexcept {
+        return atlasEvictedSince(maskAtlas, masks) || atlasEvictedSince(spriteAtlas, sprites);
+    }
+};
+
+void captureAtlasSnapshot(const gfx::SkylineAtlas& atlas, AtlasSnapshot& out) {
+    out.identity = atlas.identity();
+    out.pageCount = atlas.pageCount();
+    out.epochs.resize(out.pageCount);
+    out.serials.resize(out.pageCount);
+    for (unsigned i = 0; i < out.pageCount; ++i) {
+        out.epochs[i] = atlas.pageEpoch(i);
+        out.serials[i] = atlas.pageMutationSerial(i);
+    }
+}
+
+bool matchesAtlasSnapshot(const gfx::SkylineAtlas& atlas, const AtlasSnapshot& snap) noexcept {
+    if (atlas.identity() != snap.identity || atlas.pageCount() != snap.pageCount) return false;
+    for (unsigned i = 0; i < snap.pageCount; ++i) {
+        if (atlas.pageEpoch(i) != snap.epochs[i] ||
+            atlas.pageMutationSerial(i) != snap.serials[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<RetainedKind> classifyRetainedWidget(const Widget& w) noexcept {
+    const auto& ti = typeid(w);
+    if (ti == typeid(FlexBox)) return RetainedKind::FlexBox;
+    if (ti == typeid(Label)) return RetainedKind::Label;
+    if (ti == typeid(Button)) return RetainedKind::Button;
+    return std::nullopt;
+}
+
+void captureSpecificFields(const Widget& w, RetainedNode& node) noexcept {
+    if (node.kind == RetainedKind::FlexBox) {
+        const auto& box = static_cast<const FlexBox&>(w);
+        node.direction = box.direction;
+        node.align = box.align;
+        node.justify = box.justify;
+        node.gap = box.gap;
+        node.padding = box.padding;
+        node.insets = box.insets;
+        node.wrap = box.wrap;
+    } else if (node.kind == RetainedKind::Label) {
+        const auto& lbl = static_cast<const Label&>(w);
+        node.fontSize = lbl.fontSize;
+        node.secondary = lbl.secondary;
+        node.wordWrap = lbl.wordWrap;
+    } else {
+        const auto& btn = static_cast<const Button&>(w);
+        node.variant = btn.variant;
+        node.centered = btn.centered;
+    }
+}
+
+void captureCommonFields(Widget& w, RetainedKind kind, std::uint64_t version, bool painted,
+                         RetainedNode& node) {
+    node.ptr = &w;
+    node.nodeId = w.nodeId();
+    node.layoutDirection = w.layoutDirection;
+    node.overlay = w.isDevToolsOverlay;
+    node.parent = w.parent();
+    node.childCount = w.children().size();
+    node.structureVersion = version;
+    node.kind = kind;
+    node.role = w.role;
+    node.states = w.states;
+    node.visible = w.visible;
+    node.hovered = w.hovered;
+    node.allowElide = w.allowElide;
+    node.painted = painted;
+    node.textTruncated = w.textTruncated;
+    node.flexGrow = w.flexGrow;
+    node.flexShrink = w.flexShrink;
+    node.preferred = w.preferred;
+    node.minSize = w.minSize;
+    node.maxSize = w.maxSize;
+    node.bounds = w.bounds;
+    node.clippedBounds = w.clippedBounds;
+    node.semanticId = w.semanticId;
+    node.accessibleName = w.accessibleName;
+    node.value = w.value;
+    node.tooltip = w.tooltip;
+    captureSpecificFields(w, node);
+}
+
+bool matchesFlexFields(const FlexBox& box, const RetainedNode& snap) noexcept {
+    return box.direction == snap.direction && box.align == snap.align &&
+           box.justify == snap.justify && box.wrap == snap.wrap &&
+           sameFloat(box.gap, snap.gap) && sameFloat(box.padding, snap.padding) &&
+           sameInsets(box.insets, snap.insets);
+}
+
+bool matchesSpecificFields(const Widget& w, const RetainedNode& snap) noexcept {
+    if (snap.kind == RetainedKind::FlexBox) {
+        return matchesFlexFields(static_cast<const FlexBox&>(w), snap);
+    }
+    if (snap.kind == RetainedKind::Label) {
+        const auto& lbl = static_cast<const Label&>(w);
+        return sameFloat(lbl.fontSize, snap.fontSize) && lbl.secondary == snap.secondary &&
+               lbl.wordWrap == snap.wordWrap;
+    }
+    const auto& btn = static_cast<const Button&>(w);
+    return btn.variant == snap.variant && btn.centered == snap.centered;
+}
+
+bool matchesGeometryFields(const Widget& w, const RetainedNode& snap) noexcept {
+    return sameFloat(w.flexGrow, snap.flexGrow) && sameFloat(w.flexShrink, snap.flexShrink) &&
+           sameSize(w.preferred, snap.preferred) && sameSize(w.minSize, snap.minSize) &&
+           sameSize(w.maxSize, snap.maxSize) && sameRect(w.bounds, snap.bounds) &&
+           sameRect(w.clippedBounds, snap.clippedBounds);
+}
+
+bool matchesTextFields(const Widget& w, const RetainedNode& snap) noexcept {
+    return w.semanticId == snap.semanticId && w.accessibleName == snap.accessibleName &&
+           w.value == snap.value && w.tooltip == snap.tooltip;
+}
+
+bool matchesIdentity(const Widget& w, std::uint64_t version, const RetainedNode& snap) noexcept {
+    return w.nodeId() == snap.nodeId && &w == snap.ptr && w.parent() == snap.parent &&
+           w.children().size() == snap.childCount && version == snap.structureVersion;
+}
+
+bool matchesCommonFlags(const Widget& w, const RetainedNode& snap) noexcept {
+    return w.layoutDirection == snap.layoutDirection && w.isDevToolsOverlay == snap.overlay &&
+           w.role == snap.role && w.visible == snap.visible && w.hovered == snap.hovered &&
+           w.allowElide == snap.allowElide && sameStates(w.states, snap.states);
+}
+
+bool matchesWidgetFields(const Widget& w, const RetainedNode& snap) noexcept {
+    return matchesCommonFlags(w, snap) && matchesGeometryFields(w, snap) &&
+           matchesTextFields(w, snap) && matchesSpecificFields(w, snap);
+}
+
+bool canCaptureRetained(bool tooltipReady, float w, float h, std::size_t primCount) noexcept {
+    constexpr std::size_t kMaxRetainedPrimBytes = 2u * 1024u * 1024u;
+    return !tooltipReady && !std::isnan(w) && !std::isnan(h) &&
+           primCount * sizeof(gfx::DrawPrim) <= kMaxRetainedPrimBytes;
+}
+
+float sanitizeScale(float factor) noexcept {
+    return std::isfinite(factor) && factor > 0 ? factor : 1.f;
+}
+
+std::size_t widgetTextBytes(const Widget& w) noexcept {
+    return w.semanticId.size() + w.accessibleName.size() + w.value.size() + w.tooltip.size();
+}
+
+bool isNodePainted(const Widget& w, bool parentPainted) noexcept {
+    return parentPainted && w.visible && !w.clippedBounds.empty();
+}
+
+bool shouldInvalidateRetained(bool focusCleared, std::uint64_t allocBefore,
+                              std::uint64_t evictionsBefore, const PaintAtlasEpochs& epochsBefore,
+                              const GlyphAtlasCache& glyphs,
+                              const SpriteAtlasCache& sprites) noexcept {
+    return focusCleared || glyphs.allocationFailures != allocBefore ||
+           glyphs.pageEvictions != evictionsBefore ||
+           epochsBefore.evicted(glyphs.atlas, sprites.atlas);
+}
 } // namespace
+
+namespace detail {
+ScopedFlexScratch::ScopedFlexScratch(UiContext* c)
+    : ctx(c), frame(ctx ? ctx->acquireFlexScratch() : local) {}
+
+ScopedFlexScratch::~ScopedFlexScratch() {
+    if (ctx) ctx->releaseFlexScratch();
+}
+} // namespace detail
+
+struct UiContext::RetainedFrame {
+    bool valid{};
+    const Widget* root{};
+    const Widget* rootParent{};
+    RectF rootParentClippedBounds{};
+    float width{};
+    float height{};
+    float scale{};
+    ThemeTokens theme{};
+    std::uint64_t fontRevision{};
+    std::uint64_t glyphMapGeneration{};
+    LayoutDirection baseDirection{};
+    std::string language;
+    std::uint64_t missingGlyphDelta{};
+    AtlasSnapshot maskAtlas;
+    AtlasSnapshot spriteAtlas;
+    std::vector<RetainedNode> nodes;
+    gfx::DrawList drawList;
+};
 
 void IconMask::set(std::string key, gfx::MaskImage image) {
     key_ = std::move(key);
@@ -108,34 +459,128 @@ bool IconMask::draw(Painter& p, UiContext& c, RectF box, Color color) {
     return true;
 }
 
-std::optional<GlyphAtlasCache::Glyph> GlyphAtlasCache::lookup(std::uint16_t id, float px, unsigned phase) {
-    auto key = std::tuple{id, px, phase};
-    auto it = entries_.find(key);
-    if (it != entries_.end() && atlas.valid(it->second.region)) return it->second;
-    auto bitmap = font.rasterize(id, px, phase);
-    auto region = atlas.allocate(bitmap.width, bitmap.height);
-    if (!region || !atlas.write(*region, bitmap.alpha)) return {};
-    return entries_[key] = Glyph{*region, bitmap.bearing_x, bitmap.bearing_y};
+void GlyphAtlasCache::clearGlyphTable() const noexcept {
+    for (auto& slot : entries_) slot.occupied = false;
+    entryCount_ = 0;
+}
+
+void GlyphAtlasCache::invalidateGlyphMap() const {
+    clearGlyphTable();
+    cacheRevision_ = fonts.revision();
+    ++glyphMapGeneration_;
+}
+
+void GlyphAtlasCache::syncFontRevision() const {
+    const auto rev = fonts.revision();
+    if (cacheRevision_ == rev) return;
+    clearGlyphTable();
+    cacheRevision_ = rev;
+}
+
+const GlyphAtlasCache::Glyph* GlyphAtlasCache::findGlyph(std::uint64_t key) const noexcept {
+    if (entries_.empty()) return nullptr;
+    const std::size_t mask = entries_.size() - 1;
+    std::size_t idx = static_cast<std::size_t>(mixGlyphKey(key)) & mask;
+    while (entries_[idx].occupied) {
+        if (entries_[idx].key == key) {
+            return entries_[idx].glyph.valid(atlas) ? &entries_[idx].glyph : nullptr;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return nullptr;
+}
+
+void GlyphAtlasCache::growGlyphTable(std::size_t minCap) {
+    std::size_t cap = entries_.empty() ? 256 : entries_.size();
+    while (cap < minCap) cap <<= 1;
+    std::vector<GlyphSlot> next(cap);
+    const std::size_t mask = cap - 1;
+    std::size_t live = 0;
+    for (const auto& slot : entries_) {
+        if (!slot.occupied) continue;
+        std::size_t idx = static_cast<std::size_t>(mixGlyphKey(slot.key)) & mask;
+        while (next[idx].occupied) idx = (idx + 1) & mask;
+        next[idx] = slot;
+        ++live;
+    }
+    entries_.swap(next);
+    entryCount_ = live;
+}
+
+const GlyphAtlasCache::Glyph& GlyphAtlasCache::storeGlyph(std::uint64_t key, const Glyph& glyph) {
+    if (entries_.empty() || (entryCount_ + 1) * 2 > entries_.size()) {
+        growGlyphTable(std::max<std::size_t>(256, entries_.size() * 2));
+    }
+    const std::size_t mask = entries_.size() - 1;
+    std::size_t idx = static_cast<std::size_t>(mixGlyphKey(key)) & mask;
+    while (entries_[idx].occupied && entries_[idx].key != key) {
+        idx = (idx + 1) & mask;
+    }
+    if (!entries_[idx].occupied) ++entryCount_;
+    entries_[idx] = GlyphSlot{key, glyph, true};
+    ++glyphMapGeneration_;
+    return entries_[idx].glyph;
+}
+
+std::optional<gfx::AtlasRegion> GlyphAtlasCache::allocateAtlasRegion(unsigned w, unsigned h) {
+    const unsigned prevPages = atlas.pageCount();
+    prevPageEpochs_.resize(prevPages);
+    for (unsigned i = 0; i < prevPages; ++i) {
+        prevPageEpochs_[i] = atlas.pageEpoch(i);
+    }
+    auto region = atlas.allocate(w, h);
+    if (region && unsigned(region->page) < prevPages &&
+        region->epoch != prevPageEpochs_[region->page]) {
+        ++pageEvictions;
+    }
+    return region;
+}
+
+const GlyphAtlasCache::Glyph* GlyphAtlasCache::lookup(std::uint32_t faceId, std::uint16_t id,
+                                                      float px, std::uint64_t pxQ, unsigned phase) {
+    if (phase >= 4) return nullptr;
+    const auto key = packGlyphKey(faceId, id, pxQ, phase);
+    if (const auto* hit = findGlyph(key)) return hit;
+    ++rasterizations;
+    auto bitmap = fonts.face(faceId).rasterize(id, px, phase);
+    if (bitmap.width <= 0 || bitmap.height <= 0) {
+        return &storeGlyph(key, Glyph{{}, 0, 0, 0.f, 0.f, true});
+    }
+    auto region = allocateAtlasRegion(static_cast<unsigned>(bitmap.width),
+                                      static_cast<unsigned>(bitmap.height));
+    if (!region || !atlas.write(*region, bitmap.alpha)) {
+        ++allocationFailures;
+        return nullptr;
+    }
+    return &storeGlyph(key, Glyph{*region, bitmap.bearing_x, bitmap.bearing_y,
+                                  float(region->rect.width), float(region->rect.height), false});
 }
 
 void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float baseline, float px,
                            Color color) {
+    syncFontRevision();
+    const auto tint = UiContext::rgba(color);
+    if (!validRasterRequest(px, 0)) {
+        countMissingGlyphs(run, missingGlyphs);
+        return;
+    }
+    const auto pxQ = quantizeGlyphPx(px);
     double pen = x;
-    for (auto& g : run.glyphs) {
-        double pos = std::round((pen + g.offset_x / 64.0) * 4) / 4;
+    for (const auto& g : run.glyphs) {
+        const double pos = std::round((pen + g.offset_x / 64.0) * 4) / 4;
         pen += g.advance_26_6 / 64.0;
         if (g.glyph_id == 0) {
             ++missingGlyphs;
             continue;
         }
         if (!std::isfinite(pos)) continue;
-        auto phase = static_cast<unsigned>((pos - std::floor(pos)) * 4);
-        auto glyph = lookup(g.glyph_id, px, phase);
-        if (!glyph) continue;
-        auto r = glyph->region.rect;
-        RectF b{float(std::floor(pos)) + glyph->left, std::round(baseline - g.offset_y / 64.f) - glyph->top,
-                float(r.width), float(r.height)};
-        p.drawGlyph(b, glyph->region, UiContext::rgba(color), gfx::StemDarkening);
+        const auto phase = static_cast<unsigned>((pos - std::floor(pos)) * 4);
+        const auto* glyph = lookup(g.face_id, g.glyph_id, px, pxQ, phase);
+        if (!glyph || glyph->empty) continue;
+        const RectF b{float(std::floor(pos)) + glyph->left,
+                      std::round(baseline - g.offset_y / 64.f) - glyph->top,
+                      glyph->width, glyph->height};
+        p.drawGlyph(b, glyph->region, tint, gfx::StemDarkening);
     }
 }
 
@@ -143,8 +588,11 @@ std::optional<gfx::AtlasRegion> GlyphAtlasCache::mask(std::string key, const gfx
     auto it = masks_.find(key);
     if (it != masks_.end() && atlas.valid(it->second)) return it->second;
     if (!validPixels(image, 1)) return {};
-    auto region = atlas.allocate(image.width, image.height);
-    if (!region || !atlas.write(*region, image.pixels)) return {};
+    auto region = allocateAtlasRegion(image.width, image.height);
+    if (!region || !atlas.write(*region, image.pixels)) {
+        ++allocationFailures;
+        return {};
+    }
     return masks_[std::move(key)] = *region;
 }
 
@@ -168,17 +616,44 @@ std::optional<gfx::AtlasRegion> SpriteAtlasCache::get(std::string key, const gfx
 }
 
 UiContext::UiContext(gfx::FontFace face, ThemeTokens tokens, EventLoop* loop)
-    : theme(tokens), glyphs(std::move(face)), loop(loop) {
+    : UiContext(std::make_shared<TextResources>(std::move(face)), tokens, loop) {}
+
+UiContext::UiContext(std::shared_ptr<TextResources> resources, ThemeTokens tokens, EventLoop* loop)
+    : resources_(resources ? std::move(resources) : throw std::invalid_argument("null text resources")),
+      theme(tokens), glyphs(resources_->glyphs), loop(loop) {
 }
 
 UiContext::~UiContext() {
+    a11yObservers_.clear();
+    primaryA11yKey_ = nullptr;
+    primaryA11yObserver_ = {};
+    snapshotObservers_.clear();
+    if (contextCell_) *contextCell_ = nullptr;
     window = nullptr;
+    animator_.reset();
+    animatorLoop_ = nullptr;
     cancelTooltip();
     detachLifetime();
-    focus_.invoke([](Widget& w) { w.states.focused = false; });
-    hover(nullptr);
+    auto oldFocus = std::exchange(focus_, {});
+    oldFocus.invoke([](Widget& w) { w.states.focused = false; });
+    auto oldHover = std::exchange(hover_, {});
+    oldHover.invoke([](Widget& w) { w.hovered = false; });
     cancelCapture();
     flushDeferred();
+}
+
+Animator* UiContext::animator() {
+    if (!loop) {
+        animator_.reset();
+        animatorLoop_ = nullptr;
+        return nullptr;
+    }
+    if (!animator_ || animatorLoop_ != loop) {
+        animator_ = std::make_unique<Animator>(*loop);
+        animatorLoop_ = loop;
+    }
+    animator_->reducedMotion = reducedMotion;
+    return animator_.get();
 }
 
 RectF UiContext::physical(RectF b) const {
@@ -193,19 +668,65 @@ void UiContext::outline(Painter& p, RectF b, Color color, float radius, float wi
     p.strokeRoundedRect(physical(b), gfx::CornerRadii::uniform(radius * scale), width * scale, rgba(color));
 }
 
+std::uint32_t UiContext::addFallbackFont(gfx::FontFace face) {
+    auto id = glyphs.addFallback(std::move(face));
+    glyphs.invalidateGlyphMap();
+    return id;
+}
+
+namespace {
+float textScale(float scale) noexcept {
+    return static_cast<float>(std::max(1., std::round(double(sanitizeScale(scale)) * 1024)) / 1024);
+}
+} // namespace
+
+TextResources::KeyView UiContext::textKey(std::string_view text, float size, float width) const {
+    const auto scaleBits = floatBits(textScale(scale));
+    // A measurement at another DPI invalidates this context's retained drawing
+    // only. Both scales remain available to every user of the shared caches.
+    if (retainedFrame_ && scaleBits != floatBits(textScale(retainedFrame_->scale)))
+        retainedFrame_->valid = false;
+    return {text, language, glyphs.fonts.revision(), floatBits(size), floatBits(width),
+            scaleBits, baseDirection == LayoutDirection::Rtl ? LayoutDirection::Rtl : LayoutDirection::Ltr};
+}
+
+gfx::TextShapeParams shapeParamsFor(LayoutDirection dir) noexcept {
+    gfx::TextShapeParams params;
+    params.direction = (dir == LayoutDirection::Rtl) ? gfx::BidiDirection::Rtl : gfx::BidiDirection::Auto;
+    return params;
+}
+
 const gfx::ShapedRun& UiContext::shapeCached(std::string_view s, float size) const {
-    if (shapeCacheScale_ != scale || shapeCache_.size() > 2048) {
-        shapeCache_.clear();
-        shapeCacheScale_ = scale;
-    }
-    if (auto it = shapeCache_.find(std::pair{s, size}); it != shapeCache_.end()) return it->second;
-    auto clean = sanitizeForFont(s, font());
-    auto run = gfx::TextLayout::shape(clean ? std::string_view(*clean) : s, font(), size, scale);
-    return shapeCache_.emplace(ShapeKey{std::string(s), size}, std::move(run)).first->second;
+    const auto key = textKey(s, size, 0);
+    auto& cache = resources_->shapes_;
+    if (auto* hit = cache.find(key)) return *hit;
+    ++shapeMisses;
+    auto clean = sanitizeForFont(s, glyphs.fonts);
+    auto run = gfx::TextLayout::shape(clean ? std::string_view(*clean) : s, glyphs.fonts,
+                                      size, shapeParamsFor(baseDirection), textScale(scale));
+    return cache.insert(TextResources::own(key), std::move(run));
+}
+
+const std::string& UiContext::ellipsizeCached(std::string_view s, float size, float maxWidth) const {
+    const auto key = textKey(s, size, maxWidth);
+    auto& cache = resources_->ellipses_;
+    if (auto* hit = cache.find(key)) return *hit;
+    ++ellipsizeMisses;
+    auto clean = sanitizeForFont(s, glyphs.fonts);
+    auto shortText = gfx::TextLayout::ellipsize(clean ? std::string_view(*clean) : s, glyphs.fonts,
+                                                size, maxWidth, shapeParamsFor(baseDirection),
+                                                textScale(scale));
+    return cache.insert(TextResources::own(key), std::move(shortText));
 }
 
 float UiContext::width(std::string_view s, float size) const {
-    return float(shapeCached(s, size).width() / scale);
+    return float(shapeCached(s, size).width() / textScale(scale));
+}
+
+gfx::ParagraphLayout UiContext::wrapText(std::string_view s, float size, float maxWidth) const {
+    auto clean = sanitizeForFont(s, glyphs.fonts);
+    return gfx::TextLayout::wrap(clean ? std::string_view(*clean) : s, glyphs.fonts, size,
+                                 double(maxWidth) * scale, shapeParamsFor(baseDirection), scale);
 }
 
 bool UiContext::text(Painter& p, RectF box, std::string_view s, Color color, float size, bool centered,
@@ -215,36 +736,222 @@ bool UiContext::text(Painter& p, RectF box, std::string_view s, Color color, flo
     const auto* run = &shapeCached(s, size);
     bool clipped = run->width() > double(b.width) + 0.5;
     if (clipped && ellipsis) {
-        auto shortText = gfx::TextLayout::ellipsize(s, font(), size, b.width, scale);
+        const auto& shortText = ellipsizeCached(s, size, box.width * textScale(scale));
         run = &shapeCached(shortText, size);
     }
-    auto m = font().metrics();
-    float baseline = b.y + (b.height + (m.ascent + m.descent) * size * scale / m.units_per_em) * 0.5f;
+    auto m = glyphs.fonts.primary().metrics();
+    float px = size * scale;
+    float baseline = b.y + (b.height + (m.ascent + m.descent) * px / m.units_per_em) * 0.5f;
     float x = centered ? b.x + (b.width - float(run->width())) * 0.5f : b.x;
-    p.pushClip(b);
-    glyphs.draw(p, *run, x, baseline, size * scale, color);
-    p.popClip();
+    bool needClip = clipped || !textFitsBox(b, *run, m, px);
+    if (needClip) p.pushClip(b);
+    glyphs.draw(p, *run, x, baseline, px, color);
+    if (needClip) p.popClip();
     return clipped;
+}
+
+detail::FlexScratchFrame& UiContext::acquireFlexScratch() {
+    const std::size_t depth = flexScratchDepth_;
+    if (depth >= flexScratch_.size()) {
+        flexScratch_.push_back(std::make_unique<detail::FlexScratchFrame>());
+    }
+    ++flexScratchDepth_;
+    auto& frame = *flexScratch_[depth];
+    frame.reset();
+    return frame;
+}
+
+void UiContext::releaseFlexScratch() noexcept {
+    if (flexScratchDepth_ > 0) --flexScratchDepth_;
+}
+
+bool UiContext::hasInvalidFocus(Widget& root) const {
+    auto* active = focused();
+    return active && (!active->interactive() || !active->within(*root.focusScope()));
+}
+
+bool UiContext::matchesRetainedViewport(const Widget& root, float w, float h,
+                                        float nextScale) const noexcept {
+    const auto& rf = *retainedFrame_;
+    if (rf.root != &root || rf.rootParent != root.parent()) return false;
+    if (root.parent() && !sameRect(root.parent()->clippedBounds, rf.rootParentClippedBounds)) {
+        return false;
+    }
+    return sameFloat(w, rf.width) && sameFloat(h, rf.height) && sameFloat(nextScale, rf.scale);
+}
+
+bool UiContext::matchesRetainedContext() const noexcept {
+    const auto& rf = *retainedFrame_;
+    return rf.fontRevision == glyphs.fonts.revision() &&
+           rf.glyphMapGeneration == glyphs.glyphMapGeneration() &&
+           rf.language == language && rf.baseDirection == baseDirection && sameTheme(theme, rf.theme) &&
+           matchesAtlasSnapshot(glyphs.atlas, rf.maskAtlas) &&
+           matchesAtlasSnapshot(sprites.atlas, rf.spriteAtlas);
+}
+
+bool UiContext::canCheckRetained(const Widget& root, float w, float h,
+                                 float nextScale) const noexcept {
+    if (!retainedFrame_ || !retainedFrame_->valid || tooltipReady_) return false;
+    return matchesRetainedViewport(root, w, h, nextScale) &&
+           classifyRetainedWidget(root).has_value() && matchesRetainedContext();
+}
+
+bool UiContext::verifyRetainedNode(const Widget& w, std::size_t idx) const noexcept {
+    if (w.contextPtr() != this) return false;
+    const auto& snap = retainedFrame_->nodes[idx];
+    const auto kind = classifyRetainedWidget(w);
+    if (!kind || *kind != snap.kind) return false;
+    return matchesIdentity(w, w.structureVersion(), snap) && matchesWidgetFields(w, snap);
+}
+
+bool UiContext::verifyRetainedSubtree(const Widget& w, std::size_t& idx) const noexcept {
+    if (idx >= retainedFrame_->nodes.size()) return false;
+    if (!verifyRetainedNode(w, idx++)) return false;
+    for (const auto& child : w.children()) {
+        if (!verifyRetainedSubtree(*child, idx)) return false;
+    }
+    return true;
+}
+
+bool UiContext::captureRetainedSubtree(Widget& w, bool parentPainted,
+                                       std::size_t& stringBytes) const {
+    constexpr std::size_t kMaxRetainedNodes = 8192u;
+    constexpr std::size_t kMaxRetainedStringBytes = 2u * 1024u * 1024u;
+    if (w.contextPtr() != this) return false;
+    const auto kind = classifyRetainedWidget(w);
+    if (!kind) return false;
+    const auto bytes = widgetTextBytes(w);
+    if (retainedFrame_->nodes.size() >= kMaxRetainedNodes ||
+        bytes > kMaxRetainedStringBytes - stringBytes) {
+        return false;
+    }
+    stringBytes += bytes;
+    const bool painted = isNodePainted(w, parentPainted);
+    auto& node = retainedFrame_->nodes.emplace_back();
+    captureCommonFields(w, *kind, w.structureVersion(), painted, node);
+    for (auto& child : w.children()) {
+        if (!captureRetainedSubtree(*child, painted, stringBytes)) return false;
+    }
+    return true;
+}
+
+void UiContext::invalidateRetained() noexcept {
+    if (!retainedFrame_) return;
+    retainedFrame_->valid = false;
+    retainedFrame_->root = nullptr;
+    retainedFrame_->missingGlyphDelta = 0;
+    retainedFrame_->nodes.clear();
+    retainedFrame_->drawList.clear();
+}
+
+bool UiContext::tryReplayRetained(Widget& root, gfx::DrawList& list, float w, float h,
+                                  float nextScale) {
+    if (!canCheckRetained(root, w, h, nextScale)) return false;
+    std::size_t idx = 0;
+    if (!verifyRetainedSubtree(root, idx) || idx != retainedFrame_->nodes.size()) return false;
+    if (hasInvalidFocus(root)) return false;
+    scale = nextScale;
+    ++layoutEpoch_;
+    for (const auto& node : retainedFrame_->nodes) {
+        if (node.painted) node.ptr->textTruncated = node.textTruncated;
+    }
+    glyphs.missingGlyphs += retainedFrame_->missingGlyphDelta;
+    ++retainedHits;
+    syncCursor();
+    list = retainedFrame_->drawList;
+    return true;
+}
+
+void UiContext::captureRetained(Widget& root, const gfx::DrawList& list, float w, float h,
+                                float nextScale, std::uint64_t missingGlyphDelta) {
+    if (!canCaptureRetained(tooltipReady_, w, h, list.prims().size()) ||
+        !classifyRetainedWidget(root)) {
+        invalidateRetained();
+        return;
+    }
+    if (!retainedFrame_) retainedFrame_ = std::make_unique<RetainedFrame>();
+    auto& rf = *retainedFrame_;
+    rf.valid = false;
+    rf.nodes.clear();
+    std::size_t stringBytes = 0;
+    if (!captureRetainedSubtree(root, true, stringBytes)) {
+        invalidateRetained();
+        return;
+    }
+    rf.root = &root;
+    rf.rootParent = root.parent();
+    rf.rootParentClippedBounds = rf.rootParent ? rf.rootParent->clippedBounds : RectF{};
+    rf.width = w;
+    rf.height = h;
+    rf.scale = nextScale;
+    rf.theme = theme;
+    rf.fontRevision = glyphs.fonts.revision();
+    rf.glyphMapGeneration = glyphs.glyphMapGeneration();
+    rf.language = language;
+    rf.baseDirection = baseDirection;
+    rf.missingGlyphDelta = missingGlyphDelta;
+    captureAtlasSnapshot(glyphs.atlas, rf.maskAtlas);
+    captureAtlasSnapshot(sprites.atlas, rf.spriteAtlas);
+    rf.drawList = list;
+    rf.valid = true;
+}
+
+const FrameSemanticId* UiContext::frameSemanticId(std::uint32_t id) const noexcept {
+    auto it = frameIds_.find(id);
+    return it == frameIds_.end() ? nullptr : &it->second;
+}
+
+std::uint32_t UiContext::registerFrameId(NodeId node, std::string_view name) {
+    if (auto it = frameKeys_.find(node); it != frameKeys_.end()) return it->second;
+    // Preserve legacy draw tags when available. Only node IDs identify widgets.
+    auto key = semanticHash(name);
+    if (!key || frameIds_.contains(key)) {
+        while (nextFrameId_ && frameIds_.contains(nextFrameId_)) ++nextFrameId_;
+        if (!nextFrameId_) throw std::overflow_error("Frame semantic IDs exhausted");
+        key = nextFrameId_++;
+    }
+    frameIds_.emplace(key, FrameSemanticId{node, std::string(name)});
+    frameKeys_.emplace(node, key);
+    return key;
 }
 
 void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h, float factor) {
     flushDeferred();
-    scale = std::isfinite(factor) && factor > 0 ? factor : 1;
+    const float nextScale = sanitizeScale(factor);
+    if (tryReplayRetained(root, list, w, h, nextScale)) {
+        syncA11yTree(root, true);
+        return;
+    }
+    scale = nextScale;
     ++layoutEpoch_;
-    root.bind(WeakRef<UiContext>(*this));
+    root.bind(contextCell_);
     root.measureCached(w, h);
     root.arrange({0, 0, w, h});
     auto hash = layoutHash(root, std::bit_cast<std::uint32_t>(scale));
     if (hash != previousLayout_) ++layoutRevision;
     previousLayout_ = hash;
-    auto* active = focused();
-    if (active && (!active->interactive() || !active->within(*root.focusScope()))) focus(nullptr);
+    const bool focusCleared = hasInvalidFocus(root);
+    if (focusCleared) focus(nullptr);
     syncCursor();
+    const auto allocFailuresBefore = glyphs.allocationFailures;
+    const auto missingBefore = glyphs.missingGlyphs;
+    const auto evictionsBefore = glyphs.pageEvictions;
+    const auto epochsBefore = PaintAtlasEpochs::capture(glyphs.atlas, sprites.atlas);
     list.clear();
+    frameIds_.clear();
+    frameKeys_.clear();
+    nextFrameId_ = 1;
     Painter p(list);
     fill(p, root.bounds, theme.window);
     root.paintTree(p, *this);
     paintTooltip(p, w, h);
+    if (shouldInvalidateRetained(focusCleared, allocFailuresBefore, evictionsBefore,
+                                 epochsBefore, glyphs, sprites)) {
+        invalidateRetained();
+    } else {
+        captureRetained(root, list, w, h, nextScale, glyphs.missingGlyphs - missingBefore);
+    }
+    syncA11yTree(root);
 }
 
 std::string_view UiContext::tooltipText(const Widget& w) const {
@@ -285,7 +992,7 @@ void UiContext::paintTooltip(Painter& p, float w, float h) {
     if (ty + 28 > h && tip->bounds.y >= 32) ty = tip->bounds.y - 32;
     RectF b{std::clamp(tip->bounds.x, 0.f, std::max(0.f, w - tw)), std::clamp(ty, 0.f, std::max(0.f, h - 28)),
             tw, 28};
-    p.setSemanticId(semanticHash(tip->semanticId));
+    p.setSemanticId(registerFrameId(tip->nodeId(), tip->semanticId));
     fill(p, b, theme.tooltip, 5);
     outline(p, b, theme.border, 5);
     text(p, inset(b, 10, 0), label, theme.onTooltip, 14, false, tw >= w - 1.f);
@@ -390,6 +1097,40 @@ bool UiContext::dispatch(Widget& root, const window::InputEvent& event) {
     syncCursor();
     if (used && window) window->requestFrame();
     return used;
+}
+
+bool UiContext::dispatch(Widget& root, const window::PlatformEvent& event) {
+    bool used = std::visit([&](const auto& e) { return handlePlatform(root, e); }, event);
+    syncCursor();
+    if (used && window) window->requestFrame();
+    return used;
+}
+
+bool UiContext::handlePlatform(Widget&, const window::PointerLeaveEvent&) {
+    bool changed = hovered() != nullptr || tooltipReady_ || tooltipTimer_ != 0;
+    hover(nullptr);
+    cancelTooltip();
+    syncCursor();
+    return changed;
+}
+
+bool UiContext::handlePlatform(Widget&, const window::ThemeChangedEvent& e) {
+    if (!followSystemTheme) return false;
+    theme = e.palette ? themeTokensFromPalette(*e.palette)
+                      : themeTokens(e.dark ? Theme::Midnight : Theme::Daylight);
+    return true;
+}
+
+bool UiContext::handlePlatform(Widget&, const window::WindowStateEvent& e) {
+    if (!e.minimized) return false;
+    bool changed = hovered() != nullptr || tooltipReady_ || tooltipTimer_ != 0;
+    hover(nullptr);
+    cancelTooltip();
+    return changed;
+}
+
+bool UiContext::handlePlatform(Widget& root, const window::FileDropEvent& e) {
+    return bubble(root.hitTest(e.x, e.y), [&](Widget& w) { return w.onFileDrop(e, *this); }) != nullptr;
 }
 
 bool UiContext::handle(Widget& root, const PointerButtonEvent& e) {

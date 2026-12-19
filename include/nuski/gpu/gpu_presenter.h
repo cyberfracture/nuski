@@ -2,6 +2,7 @@
 
 #include "nuski/window/presenter.h"
 
+#include <stdexcept>
 #include <string>
 
 namespace nuski::window { class Window; }
@@ -11,6 +12,7 @@ namespace nuski::gpu {
 using window::NativeSurfaceHandle;
 using window::Presenter;
 using window::PresentResult;
+using window::PresentStatus;
 using window::RendererPolicy;
 using window::Window;
 
@@ -28,6 +30,9 @@ std::unique_ptr<Presenter> createGpuPresenter(const NativeSurfaceHandle& handle,
 class HybridPresenter : public Presenter {
 public:
     virtual bool upgradeToGpu() = 0;
+    // Hybrid present() leaves PresentResult::frameDigest zero. Hash the last
+    // readable frame on demand (software BGRA or offscreen GPU RGBA).
+    virtual std::uint64_t frameDigest() const = 0;
 };
 
 // The optional software commit sink must outlive the presenter.
@@ -35,6 +40,24 @@ std::unique_ptr<HybridPresenter> createPresenter(const NativeSurfaceHandle& hand
                                                  RendererPolicy policy, Window* swSink = nullptr);
 
 namespace detail {
+#ifdef NUSKI_VULKAN_PARITY_TEST
+// Exercise Vulkan offscreen on hosts that expose only a CPU ICD.
+void allowCpuIcdForParity();
+// Initial data accepted by the most recent Vulkan cache creation on this thread.
+std::size_t pipelineCacheBytesForParity();
+#endif
+
+struct GpuBackend : Presenter {
+    bool eagerDigest = true;
+    virtual std::uint64_t readbackDigest() const = 0;
+};
+
+std::unique_ptr<GpuBackend> makeGpuBackend(const NativeSurfaceHandle&, bool offscreen);
+
+struct FrameUnsupportedError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // std430 array stride in ui_sdf.frag. The parent follows the two float4s.
 struct alignas(16) ClipGpu {
     gfx::ClipRect rect;
@@ -50,7 +73,6 @@ static_assert(sizeof(Push) == 16);
 struct AtlasLayout {
     gfx::SkylineAtlas& atlas;
     unsigned size{1}, pages{1};
-    bool linear{true}, filterChosen{};
 
     explicit AtlasLayout(gfx::SkylineAtlas&);
     unsigned height() const { return size * pages; }
@@ -60,11 +82,21 @@ struct AtlasLayout {
     unsigned stride(unsigned page) const;
 };
 
+struct AtlasUploadTracker {
+    std::uint64_t atlasIdentity{};
+    std::vector<std::uint64_t> epochs;
+    std::vector<std::uint64_t> serials;
+    std::vector<std::uint64_t> clearEpochs;
+
+    gfx::AtlasRect dirtyForPage(const AtlasLayout& layout, unsigned page, bool fresh) const;
+    void markUploaded(const AtlasLayout& layout);
+};
+
 struct Frame {
     AtlasLayout masks, sprites;
     std::vector<gfx::DrawPrim> prims;
     std::vector<ClipGpu> clips;
-    std::uint64_t token;
+    std::uint64_t token{};
 
     Frame(const gfx::DrawList&, gfx::SkylineAtlas&, gfx::SkylineAtlas&);
     Frame(const Frame&) = delete;

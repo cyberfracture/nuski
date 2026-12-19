@@ -1,9 +1,22 @@
 #include "nuski/gpu/gpu_presenter.h"
 #include "nuski/gfx/painter.h"
 #include "nuski/gfx/software_backend.h"
+#include "nuski/window/window.h"
+#include "../src/gpu/frame_ring.h"
 
+#ifdef NUSKI_VULKAN_PARITY_TEST
+#include "nuski/core/fs.h"
+#include <fstream>
+#endif
+
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <ranges>
+#include <stdexcept>
+#include <string_view>
 
 namespace {
 using namespace nuski;
@@ -15,6 +28,50 @@ void require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "%s\n", message);
     std::exit(1);
+}
+
+void writeMask(SkylineAtlas& atlas, AtlasRegion region, unsigned seed) {
+    std::vector<std::uint8_t> data;
+    const auto r = region.rect;
+    data.reserve(std::size_t(r.width) * r.height);
+    for (unsigned y = 0; y < r.height; ++y) {
+        for (unsigned x = 0; x < r.width; ++x) {
+            const bool cell = ((x / 4 + y / 4 + seed) & 1u) != 0;
+            data.push_back(cell ? 240 : 28);
+        }
+    }
+    require(atlas.write(region, data), "mask write failed");
+}
+
+void writeCheckerSprite(SkylineAtlas& atlas, AtlasRegion region, unsigned seed) {
+    std::vector<std::uint8_t> data;
+    const auto r = region.rect;
+    data.reserve(std::size_t(r.width) * r.height * 4);
+    for (unsigned y = 0; y < r.height; ++y) {
+        for (unsigned x = 0; x < r.width; ++x) {
+            const bool on = ((x / 4 + y / 4 + seed) & 1u) != 0;
+            const std::uint8_t red = on ? std::uint8_t(40 + seed * 60) : 20;
+            const std::uint8_t grn = on ? 220 : std::uint8_t(30 + seed * 50);
+            const std::uint8_t blu = on ? std::uint8_t(210 - seed * 50) : 210;
+            data.insert(data.end(), {red, grn, blu, 240});
+        }
+    }
+    require(atlas.write(region, data), "sprite write failed");
+}
+
+void writeUniqueOpaqueSprite(SkylineAtlas& atlas, AtlasRegion region, unsigned seed) {
+    std::vector<std::uint8_t> data;
+    const auto r = region.rect;
+    data.reserve(std::size_t(r.width) * r.height * 4);
+    for (unsigned y = 0; y < r.height; ++y) {
+        for (unsigned x = 0; x < r.width; ++x) {
+            const auto red = std::uint8_t(24 + (seed % 3) * 72 + x * 4);
+            const auto grn = std::uint8_t(20 + y * 12 + (seed / 3) * 17);
+            const auto blu = std::uint8_t(224 - (seed % 3) * 64 - x * 2);
+            data.insert(data.end(), {red, grn, blu, 255});
+        }
+    }
+    require(atlas.write(region, data), "opaque sprite write failed");
 }
 
 struct Scene {
@@ -43,11 +100,7 @@ struct Scene {
         constexpr CornerRadii corners{20, 16, 12, 8};
         constexpr RectF box{24, 20, 208, 148};
         painter.drawShadow(box, corners, {1, 4}, 5, {0, 0, 0, 160});
-        DrawPrim gradient{24, 20, 232, 168, 20, 16, 12, 8};
-        gradient.flags = VerticalGradient;
-        gradient.fill_rgba = Rgba8{32, 80, 120, 255}.pack();
-        gradient.aux_rgba = Rgba8{96, 144, 184, 255}.pack();
-        list.append(gradient);
+        painter.fillVerticalGradient(box, corners, {32, 80, 120, 255}, {96, 144, 184, 255});
         painter.strokeRoundedRect(box, corners, 3, {244, 164, 24, 255});
         painter.pushClip({38, 36, 180, 112}, CornerRadii::uniform(26));
         painter.pushClip({42, 34, 168, 116}, {8, 38, 32, 8});
@@ -60,11 +113,120 @@ struct Scene {
     }
 };
 
+struct AtlasScene {
+    DrawList list;
+    SkylineAtlas masks{AtlasFormat::R8};
+    SkylineAtlas sprites{AtlasFormat::RGBA8};
+};
+
+DrawList buildDeepClipList() {
+    DrawList list;
+    Painter painter(list);
+    for (unsigned i = 0; i < 17; ++i) {
+        const float inset = float(i);
+        painter.pushClip({12 + inset, 12 + inset, 232 - 2 * inset, 168 - 2 * inset},
+                         CornerRadii::uniform(6));
+    }
+    painter.fillRoundedRect({36, 36, 184, 120}, CornerRadii::uniform(12), {220, 88, 64, 255});
+    for (unsigned i = 0; i < 17; ++i) painter.popClip();
+    return list;
+}
+
+AtlasScene buildMixedFilterScene() {
+    AtlasScene s;
+    const auto g0 = s.masks.allocate(16, 16).value();
+    const auto g1 = s.masks.allocate(16, 16).value();
+    const auto sp0 = s.sprites.allocate(16, 16).value();
+    const auto sp1 = s.sprites.allocate(16, 16).value();
+    writeMask(s.masks, g0, 0);
+    writeMask(s.masks, g1, 1);
+    writeCheckerSprite(s.sprites, sp0, 0);
+    writeCheckerSprite(s.sprites, sp1, 1);
+    Painter painter(s.list);
+    painter.drawSprite({16, 16, 48, 48}, sp0, {255, 255, 255, 255}, 0);
+    painter.drawSprite({80, 16, 48, 48}, sp1, {255, 255, 255, 255}, Bilinear);
+    painter.drawGlyph({144, 16, 48, 48}, g0, {240, 210, 120, 255}, 0);
+    painter.drawGlyph({16, 84, 48, 48}, g1, {120, 220, 240, 255}, Bilinear | StemDarkening);
+    return s;
+}
+
+AtlasRegion allocateOnPage(SkylineAtlas& atlas, unsigned expectedPage) {
+    const auto region = atlas.allocate(16, 16).value();
+    require(region.page == expectedPage, "unexpected atlas page index");
+    if (expectedPage < 2) {
+        require(atlas.allocate(1004, 16).has_value(), "shelf filler allocation failed");
+        require(atlas.allocate(996, 996).has_value(), "page filler allocation failed");
+        require(atlas.pinPageForRead(expectedPage, 9001), "pinPageForRead failed");
+    }
+    return region;
+}
+
+AtlasScene buildThreePageScene() {
+    AtlasScene s;
+    const auto p0 = allocateOnPage(s.sprites, 0);
+    const auto p1 = allocateOnPage(s.sprites, 1);
+    const auto p2 = allocateOnPage(s.sprites, 2);
+    s.sprites.releaseFrameFence(9001);
+    require(s.sprites.pageCount() == 3, "expected 3-page atlas");
+    writeCheckerSprite(s.sprites, p0, 0);
+    writeCheckerSprite(s.sprites, p1, 1);
+    writeCheckerSprite(s.sprites, p2, 2);
+    Painter painter(s.list);
+    painter.drawSprite({16, 16, 48, 48}, p0, {255, 255, 255, 255}, 0);
+    painter.drawSprite({80, 16, 48, 48}, p1, {255, 255, 255, 255}, 0);
+    painter.drawSprite({144, 16, 48, 48}, p2, {255, 255, 255, 255}, 0);
+    painter.drawSprite({16, 88, 48, 48}, p0, {255, 255, 255, 255}, Bilinear);
+    painter.drawSprite({80, 88, 48, 48}, p1, {255, 255, 255, 255}, Bilinear);
+    painter.drawSprite({144, 88, 48, 48}, p2, {255, 255, 255, 255}, Bilinear);
+    return s;
+}
+
+AtlasScene buildThreePageExactNearestScene() {
+    AtlasScene s;
+    const auto p0 = allocateOnPage(s.sprites, 0);
+    const auto p1 = allocateOnPage(s.sprites, 1);
+    const auto p2 = allocateOnPage(s.sprites, 2);
+    s.sprites.releaseFrameFence(9001);
+    require(s.sprites.pageCount() == 3, "expected 3-page atlas");
+    writeUniqueOpaqueSprite(s.sprites, p0, 0);
+    writeUniqueOpaqueSprite(s.sprites, p1, 1);
+    writeUniqueOpaqueSprite(s.sprites, p2, 2);
+    Painter painter(s.list);
+    painter.drawSprite({16, 16, 16, 16}, p0, {255, 255, 255, 255}, 0);
+    painter.drawSprite({64, 16, 16, 16}, p1, {255, 255, 255, 255}, 0);
+    painter.drawSprite({112, 16, 16, 16}, p2, {255, 255, 255, 255}, 0);
+    return s;
+}
+
+AtlasScene buildCombinedRectAndGradientScene() {
+    AtlasScene s;
+    Painter painter(s.list);
+    painter.drawRoundedRect({16, 16, 104, 72}, {16, 12, 16, 12},
+                            {48, 120, 190, 255}, 4.0f, {244, 180, 48, 255});
+    painter.drawRoundedRect({136, 16, 104, 72}, CornerRadii::uniform(20),
+                            {180, 64, 96, 220}, 2.5f, {255, 240, 220, 255});
+    painter.fillVerticalGradient({16, 104, 224, 72}, {12, 12, 20, 20},
+                                 {32, 160, 140, 255}, {96, 48, 180, 255});
+    return s;
+}
+
 window::NativeSurfaceHandle headless() {
     window::NativeSurfaceHandle h;
     h.widthPx = width;
     h.heightPx = height;
     return h;
+}
+
+void verifySoftwareReadback(window::Presenter& presenter, const DrawList& list,
+                            SkylineAtlas& masks, SkylineAtlas& sprites, unsigned w, unsigned h) {
+    SoftwareBackend reference;
+    require(reference.resize(w, h, FramebufferFormat::RGBA8), "RGBA resize failed");
+    reference.render(list, masks, sprites, clear);
+    std::vector<std::uint8_t> pixels;
+    unsigned rw{}, rh{};
+    require(presenter.readbackRgba(pixels, rw, rh), "software readback failed");
+    require(rw == w && rh == h, "software dimensions changed");
+    require(std::ranges::equal(pixels, reference.pixels()), "software RGBA mismatch");
 }
 
 void hybrid(window::RendererPolicy policy, Scene& scene) {
@@ -77,55 +239,816 @@ void hybrid(window::RendererPolicy policy, Scene& scene) {
     SoftwareBackend reference;
     require(reference.resize(width, height), "reference resize failed");
     reference.render(scene.list, scene.masks, scene.sprites, clear);
-    require(reference.frameDigest() == result.frameDigest, "BGRA digest mismatch");
-    std::vector<std::uint8_t> pixels;
-    unsigned w{}, h{};
-    require(presenter->readbackRgba(pixels, w, h), "software readback failed");
-    require(w == width && h == height, "software dimensions changed");
-    require(reference.resize(w, h, FramebufferFormat::RGBA8), "RGBA resize failed");
-    reference.render(scene.list, scene.masks, scene.sprites, clear);
-    require(std::ranges::equal(pixels, reference.pixels()), "software RGBA conversion failed");
+    require(result.frameDigest == 0, "hybrid computed a digest during present");
+    require(reference.frameDigest() == presenter->frameDigest(), "BGRA digest mismatch");
+    require(reference.frameDigest() == presenter->frameDigest(), "cached BGRA digest mismatch");
+    verifySoftwareReadback(*presenter, scene.list, scene.masks, scene.sprites, width, height);
     require(presenter->resize(19, 11, 1), "hybrid resize failed");
     require(presenter->present({}, scene.masks, scene.sprites, clear).ok, "clear failed");
-    require(presenter->readbackRgba(pixels, w, h) && w == 19 && h == 11, "resized readback failed");
+    verifySoftwareReadback(*presenter, {}, scene.masks, scene.sprites, 19, 11);
+    require(reference.resize(19, 11), "digest resize failed");
+    reference.render({}, scene.masks, scene.sprites, clear);
+    require(reference.frameDigest() == presenter->frameDigest(), "stale hybrid digest");
 }
 
-// Known interiors of the gradient, border, clipped panel, glyph, sprite and capsule.
-bool interior(unsigned x, unsigned y) {
-    constexpr RectF areas[]{{50, 20, 154, 2}, {50, 25, 154, 8}, {50, 152, 154, 11},
-                            {55, 63, 130, 24}, {70, 90, 100, 16}, {120, 121, 15, 5}};
-    for (auto r : areas)
-        if (x >= r.x && x < r.right() && y >= r.y && y < r.bottom()) return true;
-    return false;
-}
-
-void compare(std::span<const std::uint8_t> cpu, std::span<const std::uint8_t> gpu) {
-    require(cpu.size() == gpu.size(), "pixel buffer length mismatch");
-    unsigned bad = 0, interiorBad = 0;
-    for (unsigned i = 0; i < width * height; ++i) {
-        int diff = 0;
-        for (unsigned c = i * 4; c < i * 4 + 4; ++c)
-            diff = std::max(diff, std::abs(int(cpu[c]) - gpu[c]));
-        if (diff > 2) ++bad;
-        if (diff > 1 && interior(i % width, i / width)) ++interiorBad;
+void testReentrantDrain() {
+    gpu::FrameRing<2> ring;
+    int calls = 0;
+    ring.retire(0, [&] {
+        ++calls;
+        ring.retire(0, [&] { ++calls; });
+        throw std::runtime_error("retirement failed");
+    });
+    ring.retire(0, [&] { ++calls; });
+    try {
+        ring.drainSlot(0);
+        require(false, "cleanup exception swallowed");
+    } catch (const std::runtime_error&) {
+        require(calls == 2, "original cleanup batch did not finish");
     }
-    std::printf("%u/%u pixels exceed 2, %u interior pixels exceed 1\n", bad, width * height, interiorBad);
-    require(bad * 1000 <= width * height, "less than 99.9% pixel parity");
-    require(interiorBad == 0, "interior parity failed");
+    ring.drainSlot(0);
+    ring.drainAll();
+    require(calls == 3, "cleanup repeated or lost a re-entrant retirement");
 }
 
-void parity(window::Presenter& presenter, Scene& scene) {
+void testFrameRing() {
+    testReentrantDrain();
+    gpu::FrameRing<2> ring;
+    std::vector<int> released;
+    require(ring.index() == 0 && ring.fence(0) == 0, "unexpected initial slot");
+    {
+        auto frame = ring.acquire();
+        ring.retire(0, [&] { released.push_back(1); });
+        ring.retire(0, [&] { released.push_back(2); });
+        frame.commit(11);
+        frame.commit(99);
+        require(ring.fence(0) == 11, "double commit changed the submission fence");
+    }
+    require(ring.index() == 1 && ring.fence(1) == 0, "second slot not available");
+    {
+        auto frame = ring.acquire();
+        ring.retire(1, [&] { released.push_back(3); });
+        frame.commit(12);
+    }
+    require(ring.index() == 0 && ring.fence(0) == 11 && released.empty(), "early slot recycling");
+    {
+        auto abandoned = ring.acquire();
+        require(released == std::vector<int>{1, 2}, "slot retirement order");
+        ring.retire(0, [&] { released.push_back(4); });
+        // Recording failed before submission.
+    }
+    require(ring.index() == 0 && ring.fence(0) == 0 && ring.fence(1) == 12, "failed frame advanced ring");
+    {
+        auto retry = ring.acquire();
+        require(released.size() == 2, "retry released resources before the previous fence");
+        ring.retire(0, [&] { released.push_back(5); });
+        retry.commit(13);
+    }
+    require(ring.fence(0) == 13 && released.size() == 2, "slot retry failed");
+    ring.drainSlot(1);
+    require(released == std::vector<int>{1, 2, 3, 4}, "abandoned retirement lost or reordered");
+    ring.drainAll();
+    ring.drainAll();
+    require(released == std::vector<int>{1, 2, 3, 4, 5}, "drain order or rollback failed");
+    require(ring.fence(0) == 0 && ring.fence(1) == 0, "drain left pending fences");
+}
+
+void testFrameValidation(Scene& scene) {
+    auto deep = buildDeepClipList();
+    bool caughtUnsupported = false;
+    try {
+        gpu::detail::Frame frame(deep, scene.masks, scene.sprites);
+    } catch (const gpu::detail::FrameUnsupportedError&) {
+        caughtUnsupported = true;
+    }
+    require(caughtUnsupported, "clip depth 17 did not throw FrameUnsupportedError");
+
+    auto mixed = buildMixedFilterScene();
+    gpu::detail::Frame mixedFrame(mixed.list, mixed.masks, mixed.sprites);
+    require(mixedFrame.prims.size() == mixed.list.prims().size(), "mixed frame prim count");
+
+    auto paged = buildThreePageScene();
+    gpu::detail::Frame pagedFrame(paged.list, paged.masks, paged.sprites);
+    require(pagedFrame.prims[2].atlas_page == 2, "atlas_page corrupted");
+    require(pagedFrame.prims[2].p1 == paged.list.prims()[2].p1, "page-local UV mutated");
+}
+
+void testTrackerCoherence() {
+    SkylineAtlas masks{AtlasFormat::R8};
+    SkylineAtlas sprites{AtlasFormat::RGBA8, 1};
+    const auto regX = sprites.allocate(16, 16).value();
+    const auto regY = sprites.allocate(16, 16).value();
+    const auto regZ = sprites.allocate(16, 16).value();
+    writeUniqueOpaqueSprite(sprites, regX, 0);
+    writeUniqueOpaqueSprite(sprites, regY, 1);
+    DrawList list;
+    Painter painter(list);
+    painter.drawSprite({16, 16, 16, 16}, regX, {255, 255, 255, 255}, 0);
+    painter.drawSprite({64, 16, 16, 16}, regY, {255, 255, 255, 255}, 0);
+    gpu::detail::AtlasUploadTracker trackerA, trackerB;
+    {
+        gpu::detail::Frame f(list, masks, sprites);
+        require(trackerA.dirtyForPage(f.sprites, 0, true).width == SkylineAtlas::initialSize,
+                "trackerA initial upload was not full page");
+        f.uploaded();
+        trackerA.markUploaded(f.sprites);
+    }
+    {
+        gpu::detail::Frame f(list, masks, sprites);
+        require(trackerB.dirtyForPage(f.sprites, 0, true).width == SkylineAtlas::initialSize,
+                "trackerB initial upload was not full page");
+        f.uploaded();
+        trackerB.markUploaded(f.sprites);
+    }
+    writeUniqueOpaqueSprite(sprites, regX, 2);
+    {
+        gpu::detail::Frame f(list, masks, sprites);
+        const auto incA = trackerA.dirtyForPage(f.sprites, 0, false);
+        require(!incA.empty() && incA.width < SkylineAtlas::initialSize,
+                "single-presenter upload was not incremental");
+        f.uploaded();
+        trackerA.markUploaded(f.sprites);
+    }
+    writeUniqueOpaqueSprite(sprites, regY, 4);
+    {
+        gpu::detail::Frame f(list, masks, sprites);
+        const auto fullB = trackerB.dirtyForPage(f.sprites, 0, false);
+        require(fullB.width == SkylineAtlas::initialSize && fullB.height == SkylineAtlas::initialSize,
+                "shared-atlas peer did not fall back to full page after peer cleared dirty");
+        f.uploaded();
+        trackerB.markUploaded(f.sprites);
+    }
+    writeUniqueOpaqueSprite(sprites, regZ, 5);
+    {
+        gpu::detail::Frame f(list, masks, sprites);
+        const auto incB = trackerB.dirtyForPage(f.sprites, 0, false);
+        require(!incB.empty() && incB.width < SkylineAtlas::initialSize,
+                "subsequent single-presenter upload did not stay incremental");
+        f.uploaded();
+        trackerB.markUploaded(f.sprites);
+    }
+    {
+        gpu::detail::Frame f(list, masks, sprites);
+        require(trackerB.dirtyForPage(f.sprites, 0, false).empty(),
+                "unchanged page requested redundant upload");
+    }
+}
+
+void testPresentResultStatus() {
+    using window::PresentResult;
+    using window::PresentStatus;
+    require(PresentResult{}.status == PresentStatus::Failed,
+            "default PresentResult status must be Failed");
+    require(PresentResult{false, false, 0}.status == PresentStatus::Failed,
+            "failed PresentResult status must be Failed");
+    require(PresentResult{true, false, 42}.status == PresentStatus::Ok,
+            "ok PresentResult status must be Ok");
+    require(PresentResult{false, false, 0, PresentStatus::FrameUnsupported}.status ==
+                PresentStatus::FrameUnsupported,
+            "explicit FrameUnsupported status must be preserved");
+}
+
+void testFramePinRelease() {
+    SkylineAtlas masks{AtlasFormat::R8, 1};
+    SkylineAtlas sprites{AtlasFormat::RGBA8, 1};
+    const auto reg = sprites.allocate(16, 16).value();
+    std::vector<std::uint8_t> data(16u * 16u * 4u, 255);
+    require(sprites.write(reg, data), "initial sprite write failed");
+    DrawList list;
+    Painter(list).drawSprite({16, 16, 16, 16}, reg, {255, 255, 255, 255}, 0);
+    {
+        gpu::detail::Frame unused({}, masks, sprites);
+        require(sprites.write(reg, data), "unused atlas page was unnecessarily pinned");
+    }
+    {
+        gpu::detail::Frame used(list, masks, sprites);
+        require(!sprites.write(reg, data), "used atlas page was not read-pinned during Frame");
+    }
+    require(sprites.write(reg, data), "read pin leaked after Frame destruction");
+    const auto big = sprites.allocate(1500, 1500);
+    require(big.has_value() && big->page == 0, "1500x1500 growth blocked after Frame destruction");
+    require(sprites.pageSize(0) == SkylineAtlas::maxSize, "atlas did not grow to maxSize");
+}
+
+void hybridFallbackAndMixed(Scene& scene) {
+    auto presenter = gpu::createPresenter(headless(), window::RendererPolicy::HybridAuto);
+    auto deep = buildDeepClipList();
+    auto r0 = presenter->present(deep, scene.masks, scene.sprites, clear);
+    require(r0.ok && !r0.usedGpu, "hybrid clip depth 17 frame failed");
+    verifySoftwareReadback(*presenter, deep, scene.masks, scene.sprites, width, height);
+
+    auto r1 = presenter->present(scene.list, scene.masks, scene.sprites, clear);
+    require(r1.ok && !r1.usedGpu, "hybrid recovery frame failed");
+    verifySoftwareReadback(*presenter, scene.list, scene.masks, scene.sprites, width, height);
+
+    auto mixed = buildMixedFilterScene();
+    auto r2 = presenter->present(mixed.list, mixed.masks, mixed.sprites, clear);
+    require(r2.ok && !r2.usedGpu, "hybrid mixed filter frame failed");
+    verifySoftwareReadback(*presenter, mixed.list, mixed.masks, mixed.sprites, width, height);
+}
+
+void hybridRapidResize(Scene& scene) {
+    auto presenter = gpu::createPresenter(headless(), window::RendererPolicy::HybridAuto);
+    constexpr struct { unsigned w, h; } sizes[] = {
+        {256, 192}, {256, 192}, {128, 96}, {311, 173}, {64, 48}, {256, 192},
+    };
+    for (auto s : sizes) {
+        require(presenter->resize(s.w, s.h, 1), "hybrid rapid resize failed");
+        auto res = presenter->present(scene.list, scene.masks, scene.sprites, clear);
+        require(res.ok && !res.usedGpu, "hybrid rapid resize present failed");
+        verifySoftwareReadback(*presenter, scene.list, scene.masks, scene.sprites, s.w, s.h);
+    }
+}
+
+void copyDamageRect(std::vector<std::uint8_t>& dst, std::span<const std::uint8_t> src,
+                    unsigned w, unsigned h, RectF rect) {
+    const unsigned x0 = unsigned(std::clamp(std::floor(double(rect.x)), 0.0, double(w)));
+    const unsigned y0 = unsigned(std::clamp(std::floor(double(rect.y)), 0.0, double(h)));
+    const unsigned x1 = unsigned(std::clamp(std::ceil(double(rect.x) + double(rect.width)), 0.0, double(w)));
+    const unsigned y1 = unsigned(std::clamp(std::ceil(double(rect.y) + double(rect.height)), 0.0, double(h)));
+    if (x1 <= x0 || y1 <= y0) return;
+    const std::size_t rowBytes = std::size_t(x1 - x0) * 4;
+    for (unsigned y = y0; y < y1; ++y) {
+        const std::size_t off = (std::size_t(y) * w + x0) * 4;
+        std::memcpy(dst.data() + off, src.data() + off, rowBytes);
+    }
+}
+
+class RecordingWindowSink final : public window::Window {
+public:
+    explicit RecordingWindowSink(window::NativeSurfaceHandle h) : handle_(h) {}
+
+    window::NativeSurfaceHandle surfaceHandle() const noexcept override { return handle_; }
+    std::uint32_t logicalWidth() const noexcept override { return handle_.widthPx; }
+    std::uint32_t logicalHeight() const noexcept override { return handle_.heightPx; }
+    std::uint32_t physicalWidth() const noexcept override { return handle_.widthPx; }
+    std::uint32_t physicalHeight() const noexcept override { return handle_.heightPx; }
+    float scale() const noexcept override { return handle_.scale; }
+    void setTitle(std::string_view) override {}
+    void setCursor(window::CursorShape) override {}
+    void setImeCursorRect(gfx::RectF) override {}
+    void show() override {}
+    void hide() override {}
+    void close() override {}
+    bool isClosed() const noexcept override { return false; }
+    void requestFrame() override {}
+    void activate(std::string_view) override {}
+    void requestActivationToken(std::string_view, std::function<void(std::string)>) override {}
+    void setClipboardText(std::string_view) override {}
+    std::string clipboardText() const override { return {}; }
+    void setEventCallback(EventCallback) override {}
+    void injectEvent(const window::InputEvent&) override {}
+
+    bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, std::uint32_t,
+                              std::uint32_t) override {
+        ++fullCommits;
+        lastDamage.clear();
+        framebuffer.assign(bytes.begin(), bytes.end());
+        return true;
+    }
+
+    bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, std::uint32_t w,
+                              std::uint32_t h, std::span<const gfx::RectF> damage) override {
+        ++damageCommits;
+        lastDamage.assign(damage.begin(), damage.end());
+        if (throwOnNextDamageCommit) {
+            throwOnNextDamageCommit = false;
+            throw std::runtime_error("simulated damage commit failure");
+        }
+        if (framebuffer.size() != bytes.size()) {
+            framebuffer.assign(bytes.begin(), bytes.end());
+            return true;
+        }
+        for (const auto& rect : damage) copyDamageRect(framebuffer, bytes, w, h, rect);
+        return true;
+    }
+
+    unsigned fullCommits{};
+    unsigned damageCommits{};
+    bool throwOnNextDamageCommit{};
+    std::vector<gfx::RectF> lastDamage;
+    std::vector<std::uint8_t> framebuffer;
+
+private:
+    window::NativeSurfaceHandle handle_;
+};
+
+void verifySinkMatchesBgra(const std::vector<std::uint8_t>& sinkPixels, const DrawList& list,
+                           SkylineAtlas& masks, SkylineAtlas& sprites, unsigned w, unsigned h) {
+    SoftwareBackend ref;
+    require(ref.resize(w, h, FramebufferFormat::BGRA8), "BGRA ref resize failed");
+    ref.render(list, masks, sprites, clear);
+    require(std::ranges::equal(sinkPixels, ref.pixels()), "hybrid sink BGRA pixels mismatch");
+}
+
+void requireSingleTileDamage(const RecordingWindowSink& sink, const char* msg) {
+    require(sink.lastDamage.size() == 1, msg);
+    require(sink.lastDamage[0].width == 64.0f, msg);
+    require(sink.lastDamage[0].height == 64.0f, msg);
+}
+
+window::NativeSurfaceHandle surfaceHandle(window::SurfaceKind kind) {
+    return {kind, nullptr, nullptr, 0, width, height, 1.0f};
+}
+
+void verifyHybridIncrementalPolicy(window::RendererPolicy policy,
+                                   window::SurfaceKind kind = window::SurfaceKind::Headless) {
+    SkylineAtlas masks{AtlasFormat::R8}, sprites{AtlasFormat::RGBA8};
+    DrawList listA, listB;
+    Painter(listA).fillRoundedRect({8, 8, 40, 40}, {}, {80, 120, 200, 255});
+    Painter(listB).fillRoundedRect({8, 8, 40, 40}, {}, {80, 120, 200, 255});
+    Painter(listB).fillRoundedRect({136, 72, 32, 32}, {}, {240, 180, 40, 255});
+
+    RecordingWindowSink sink(surfaceHandle(kind));
+    auto presenter = gpu::createPresenter(sink.surfaceHandle(), policy, &sink);
+    require(!presenter->isGpu(), "incremental test expects software mode");
+
+    const auto r0 = presenter->present(listA, masks, sprites, clear);
+    require(r0.ok, "incremental frame 0 failed");
+    require(!r0.usedGpu, "incremental frame 0 used GPU");
+    require(sink.damageCommits == 1, "frame 0 did not use incremental commit");
+    require(sink.fullCommits == 0, "frame 0 unexpectedly used full commit");
+    require(sink.lastDamage.size() == 1, "frame 0 damage rect count");
+    require(sink.lastDamage[0].width == float(width), "frame 0 damage width");
+    require(sink.lastDamage[0].height == float(height), "frame 0 damage height");
+    verifySinkMatchesBgra(sink.framebuffer, listA, masks, sprites, width, height);
+
+    const auto r1 = presenter->present(listA, masks, sprites, clear);
+    require(r1.ok, "unchanged frame failed");
+    require(!r1.usedGpu, "unchanged frame used GPU");
+    require(sink.damageCommits == 2, "unchanged frame commit count");
+    require(sink.lastDamage.empty(), "unchanged frame delivered non-empty damage");
+
+    const auto r2 = presenter->present(listB, masks, sprites, clear);
+    require(r2.ok, "partial update frame failed");
+    require(!r2.usedGpu, "partial update frame used GPU");
+    require(sink.damageCommits == 3, "partial update commit count");
+    requireSingleTileDamage(sink, "partial update localized to 64x64 tile");
+    verifySinkMatchesBgra(sink.framebuffer, listB, masks, sprites, width, height);
+
+    require(presenter->resize(width, height, 1.0f), "unchanged hybrid resize failed");
+    const auto r3 = presenter->present(listA, masks, sprites, clear);
+    require(r3.ok, "post-noop-resize partial frame failed");
+    require(!r3.usedGpu, "post-noop-resize partial frame used GPU");
+    requireSingleTileDamage(sink, "unchanged resize preserved incremental partial damage");
+    verifySinkMatchesBgra(sink.framebuffer, listA, masks, sprites, width, height);
+}
+
+void verifyFullCommitSurface(window::SurfaceKind kind) {
+    SkylineAtlas masks{AtlasFormat::R8}, sprites{AtlasFormat::RGBA8};
+    DrawList listA, listB;
+    Painter(listA).fillRoundedRect({8, 8, 40, 40}, {}, {80, 120, 200, 255});
+    Painter(listB).fillRoundedRect({8, 8, 40, 40}, {}, {80, 120, 200, 255});
+    Painter(listB).fillRoundedRect({136, 72, 32, 32}, {}, {240, 180, 40, 255});
+
+    RecordingWindowSink sink(surfaceHandle(kind));
+    auto presenter = gpu::createPresenter(sink.surfaceHandle(), window::RendererPolicy::Software, &sink);
+    require(!presenter->isGpu(), "full-commit surface test expects software mode");
+
+    const auto r0 = presenter->present(listA, masks, sprites, clear);
+    require(r0.ok, "full-commit frame 0 failed");
+    require(!r0.usedGpu, "full-commit frame 0 used GPU");
+    require(sink.fullCommits == 1, "frame 0 must use 3-arg full commit");
+    require(sink.damageCommits == 0, "frame 0 must not use 4-arg damage commit");
+    verifySinkMatchesBgra(sink.framebuffer, listA, masks, sprites, width, height);
+
+    const auto r1 = presenter->present(listA, masks, sprites, clear);
+    require(r1.ok, "full-commit unchanged frame failed");
+    require(sink.fullCommits == 2, "unchanged frame must use 3-arg full commit");
+    require(sink.damageCommits == 0, "unchanged frame must not use 4-arg damage commit");
+
+    const auto r2 = presenter->present(listB, masks, sprites, clear);
+    require(r2.ok, "full-commit partial update frame failed");
+    require(sink.fullCommits == 3, "partial update must use 3-arg full commit");
+    require(sink.damageCommits == 0, "partial update must not use 4-arg damage commit");
+    verifySinkMatchesBgra(sink.framebuffer, listB, masks, sprites, width, height);
+
+    require(presenter->resize(width, height, 1.0f), "full-commit unchanged resize failed");
+    const auto r3 = presenter->present(listA, masks, sprites, clear);
+    require(r3.ok, "full-commit post-resize frame failed");
+    require(sink.fullCommits == 4, "post-resize frame must use 3-arg full commit");
+    require(sink.damageCommits == 0, "post-resize frame must not use 4-arg damage commit");
+    verifySinkMatchesBgra(sink.framebuffer, listA, masks, sprites, width, height);
+}
+
+void verifyHybridThrowingSinkRecovery() {
+    SkylineAtlas masks{AtlasFormat::R8}, sprites{AtlasFormat::RGBA8};
+    DrawList listA, listB, listC;
+    Painter(listA).fillRoundedRect({8, 8, 40, 40}, {}, {80, 120, 200, 255});
+    Painter(listB).fillRoundedRect({8, 8, 40, 40}, {}, {80, 120, 200, 255});
+    Painter(listB).fillRoundedRect({136, 72, 32, 32}, {}, {240, 180, 40, 255});
+    Painter(listC).fillRoundedRect({8, 8, 40, 40}, {}, {80, 120, 200, 255});
+    Painter(listC).fillRoundedRect({136, 72, 32, 32}, {}, {240, 180, 40, 255});
+    Painter(listC).fillRoundedRect({200, 136, 32, 32}, {}, {60, 210, 140, 255});
+
+    RecordingWindowSink sink(surfaceHandle(window::SurfaceKind::Wayland));
+    auto presenter = gpu::createPresenter(sink.surfaceHandle(), window::RendererPolicy::Software, &sink);
+    require(!presenter->isGpu(), "throwing-sink test expects software mode");
+
+    const auto rA = presenter->present(listA, masks, sprites, clear);
+    require(rA.ok && !rA.usedGpu, "throwing-sink frame A failed");
+    require(sink.damageCommits == 1, "throwing-sink frame A commit count");
+    verifySinkMatchesBgra(sink.framebuffer, listA, masks, sprites, width, height);
+
+    sink.throwOnNextDamageCommit = true;
+    bool caught = false;
+    try {
+        (void)presenter->present(listB, masks, sprites, clear);
+    } catch (const std::runtime_error&) {
+        caught = true;
+    }
+    require(caught, "throwing-sink frame B did not throw");
+    require(!sink.throwOnNextDamageCommit, "throwing-sink flag was not cleared");
+    requireSingleTileDamage(sink, "throwing-sink frame B should have attempted single-tile damage");
+    verifySinkMatchesBgra(sink.framebuffer, listA, masks, sprites, width, height);
+
+    const auto rC = presenter->present(listC, masks, sprites, clear);
+    require(rC.ok && !rC.usedGpu, "throwing-sink frame C failed");
+    require(sink.damageCommits == 3, "throwing-sink frame C commit count");
+    require(sink.fullCommits == 0, "throwing-sink frame C unexpectedly used full commit");
+    require(sink.lastDamage.size() == 1, "throwing-sink frame C must emit single full-frame damage rect");
+    require(sink.lastDamage[0].x == 0.0f, "throwing-sink frame C full-frame damage x");
+    require(sink.lastDamage[0].y == 0.0f, "throwing-sink frame C full-frame damage y");
+    require(sink.lastDamage[0].width == float(width), "throwing-sink frame C full-frame damage width");
+    require(sink.lastDamage[0].height == float(height), "throwing-sink frame C full-frame damage height");
+    verifySinkMatchesBgra(sink.framebuffer, listC, masks, sprites, width, height);
+
+    const auto rD = presenter->present(listC, masks, sprites, clear);
+    require(rD.ok && !rD.usedGpu, "throwing-sink post-recovery cache re-prime frame failed");
+    require(sink.damageCommits == 4, "throwing-sink post-recovery re-prime commit count");
+    verifySinkMatchesBgra(sink.framebuffer, listC, masks, sprites, width, height);
+
+    const auto rE = presenter->present(listC, masks, sprites, clear);
+    require(rE.ok && !rE.usedGpu, "throwing-sink post-recovery unchanged frame failed");
+    require(sink.damageCommits == 5, "throwing-sink post-recovery unchanged commit count");
+    require(sink.lastDamage.empty(), "throwing-sink recovery did not clear softwareStale");
+}
+
+void testHybridSoftwareIncrementalDamage() {
+    verifyHybridIncrementalPolicy(window::RendererPolicy::Software);
+    verifyHybridIncrementalPolicy(window::RendererPolicy::HybridAuto);
+    verifyHybridIncrementalPolicy(window::RendererPolicy::Software, window::SurfaceKind::Wayland);
+    verifyFullCommitSurface(window::SurfaceKind::Cocoa);
+    verifyFullCommitSurface(window::SurfaceKind::Xcb);
+    verifyFullCommitSurface(window::SurfaceKind::Win32);
+    verifyHybridThrowingSinkRecovery();
+}
+
+void compareSize(std::span<const std::uint8_t> cpu, std::span<const std::uint8_t> gpu,
+                 unsigned w, unsigned h) {
+    require(cpu.size() == gpu.size() && cpu.size() == std::size_t(w) * h * 4,
+            "pixel buffer length mismatch");
+    for (std::size_t i = 0; i < cpu.size(); ++i) {
+        if (std::abs(int(cpu[i]) - gpu[i]) <= 1) continue;
+        std::fprintf(stderr, "Pixel (%zu, %zu) channel %zu CPU %d GPU %d\n",
+                     i / 4 % w, i / 4 / w, i % 4, cpu[i], gpu[i]);
+        require(false, "pixel exceeds 1 LSB parity tolerance");
+    }
+}
+
+std::vector<std::uint8_t> parityAt(window::Presenter& presenter, const DrawList& list,
+                                   SkylineAtlas& masks, SkylineAtlas& sprites,
+                                   unsigned w, unsigned h) {
     SoftwareBackend sw;
-    require(sw.resize(width, height, FramebufferFormat::RGBA8), "software resize failed");
-    sw.render(scene.list, scene.masks, scene.sprites, clear);
-    auto result = presenter.present(scene.list, scene.masks, scene.sprites, clear);
+    require(sw.resize(w, h, FramebufferFormat::RGBA8), "software resize failed");
+    sw.render(list, masks, sprites, clear);
+    auto result = presenter.present(list, masks, sprites, clear);
     require(result.ok && result.usedGpu, "offscreen GPU render failed");
-    require(scene.masks.dirtyRect(0).empty() && scene.sprites.dirtyRect(0).empty(), "dirty upload pending");
+    for (unsigned i = 0; i < masks.pageCount(); ++i)
+        require(masks.dirtyRect(i).empty(), "mask dirty upload pending");
+    for (unsigned i = 0; i < sprites.pageCount(); ++i)
+        require(sprites.dirtyRect(i).empty(), "sprite dirty upload pending");
+    unsigned rw{}, rh{};
+    std::vector<std::uint8_t> pixels;
+    require(presenter.readbackRgba(pixels, rw, rh), "GPU readback failed");
+    require(rw == w && rh == h, "GPU readback dimensions changed");
+    compareSize(sw.pixels(), pixels, w, h);
+    return pixels;
+}
+
+std::vector<std::uint8_t> renderGpu(window::Presenter& presenter, const DrawList& list,
+                                    AtlasScene& atlas, Rgba8 background) {
+    auto result = presenter.present(list, atlas.masks, atlas.sprites, background);
+    require(result.ok && result.usedGpu, "expected offscreen GPU frame");
     unsigned w{}, h{};
     std::vector<std::uint8_t> pixels;
-    require(presenter.readbackRgba(pixels, w, h), "GPU readback failed");
-    require(w == width && h == height, "GPU readback dimensions changed");
-    compare(sw.pixels(), pixels);
+    require(presenter.readbackRgba(pixels, w, h), "offscreen readback failed");
+    require(w == width && h == height && pixels.size() == width * height * 4, "bad readback size");
+    require(result.frameDigest == gpu::detail::digest(pixels), "direct readback digest mismatch");
+    return pixels;
+}
+
+void testQuantizedShading(window::Presenter& presenter) {
+    AtlasScene scene;
+    auto glyph = scene.masks.allocate(256, 1).value();
+    std::vector<std::uint8_t> ramp(256);
+    for (unsigned i = 0; i < ramp.size(); ++i) ramp[i] = std::uint8_t(i);
+    require(scene.masks.write(glyph, ramp), "glyph coverage ramp write failed");
+    Painter painter(scene.list);
+    painter.drawGlyph({0, 0, 256, 1}, glyph, {255, 255, 255, 255}, StemDarkening);
+    painter.drawGlyph({0, 1, 256, 1}, glyph, {255, 255, 255, 255}, StemDarkening | Bilinear);
+    // Halfway between 0 and 1, software rounds up before darkening.
+    painter.drawGlyph({-0.5f, 2, 256, 1}, glyph, {255, 255, 255, 255}, StemDarkening | Bilinear);
+    painter.fillVerticalGradient({0, 4, 8, 5}, {}, {0, 0, 0, 255}, {254, 254, 254, 255});
+    auto pixels = renderGpu(presenter, scene.list, scene, {});
+    for (unsigned i = 0; i < 2 * width * 4; ++i)
+        require(pixels[i] == glyphStemDarkening[i / 4 % 256], "darkened glyph byte mismatch");
+    require(pixels[(2 * width) * 4] == glyphStemDarkening[1], "fractional stem coverage mismatch");
+    // The first pixel center maps to t=26/256, giving 26 instead of 25.
+    constexpr std::uint8_t expected[]{26, 76, 127, 178, 228};
+    for (unsigned row = 0; row < 5; ++row) {
+        auto base = ((row + 4) * width + 3) * 4;
+        for (unsigned c = 0; c < 3; ++c)
+            require(pixels[base + c] == expected[row], "5px gradient byte mismatch");
+    }
+}
+
+DrawList damageScene(unsigned step) {
+    DrawList list;
+    Painter painter(list);
+    painter.fillVerticalGradient({0, 0, width, height}, {}, {10, 20, 30, 200}, {90, 140, 220, 220});
+    painter.pushClip({8, 8, 240, 176}, CornerRadii::uniform(step >= 4 ? 30 : 12));
+    painter.fillRoundedRect({26, 28, 176, 96}, {}, {200, 50, 90, 112});
+    if (step < 3) {
+        float x = step == 0 ? 16.f : 166.25f;
+        painter.fillRoundedRect({x, 19, 42, 42}, CornerRadii::uniform(8), {45, 240, 180, 170});
+        painter.drawCapsule({x, 42}, {x + 32, 52}, 4, {255, 255, 255, 160});
+    }
+    painter.popClip();
+    return list;
+}
+
+void testIncrementalReadback(window::Presenter& incremental) {
+    AtlasScene atlas;
+    auto full = gpu::createGpuPresenter(headless(), true);
+    require(bool(full), "full GPU presenter creation failed");
+    for (unsigned step = 0; step < 6; ++step) {
+        auto list = damageScene(step);
+        auto background = step == 5 ? Rgba8{} : clear;
+        auto actual = renderGpu(incremental, list, atlas, background);
+        // Discard the reference backing before each frame, including the unchanged frame.
+        require(full->resize(width + 1, height, 1) && full->resize(width, height, 1),
+                "reference backing resize failed");
+        auto expected = renderGpu(*full, list, atlas, background);
+        require(actual == expected, "incremental GPU readback differs from full replay");
+    }
+}
+
+DrawList distantRects(Rgba8 left, Rgba8 right) {
+    DrawList list;
+    Painter painter(list);
+    painter.fillRoundedRect({8, 12, 36, 28}, {}, left);
+    // The center must survive both clears without another blend.
+    painter.fillRoundedRect({104, 76, 48, 40}, {}, {90, 190, 120, 128});
+    painter.fillRoundedRect({196, 144, 48, 32}, {}, right);
+    return list;
+}
+
+void testDistantDamage(window::Presenter& incremental) {
+    AtlasScene atlas;
+    constexpr Rgba8 red{238, 36, 60, 170}, blue{22, 76, 234, 170};
+    renderGpu(incremental, distantRects(red, blue), atlas, clear);
+    const auto changed = distantRects(blue, red);
+    const auto actual = renderGpu(incremental, changed, atlas, clear);
+    auto fresh = gpu::createGpuPresenter(headless(), true);
+    require(bool(fresh), "fresh GPU presenter creation failed");
+    require(actual == renderGpu(*fresh, changed, atlas, clear),
+            "two distant translucent updates differ from full replay");
+}
+
+#ifdef NUSKI_VULKAN_PARITY_TEST
+std::vector<std::uint8_t> renderCachedFrame(bool expectReload) {
+    auto presenter = gpu::createGpuPresenter(headless(), true);
+    require(bool(presenter), "pipeline cache presenter creation failed");
+    require((gpu::detail::pipelineCacheBytesForParity() > 0) == expectReload,
+            expectReload ? "saved pipeline cache did not reload" : "unexpected pipeline cache reload");
+    AtlasScene atlas;
+    return renderGpu(*presenter, damageScene(0), atlas, clear);
+}
+
+void testPipelineCache() {
+    namespace fs = std::filesystem;
+    const char* previous = std::getenv("XDG_CACHE_HOME");
+    const bool hadCacheHome = previous != nullptr;
+    const std::string saved = hadCacheHome ? previous : "";
+    const auto root = fs::temp_directory_path() / ("nuski-cache-" + core::uuidV4());
+    require(fs::create_directory(root), "cache test directory creation failed");
+    require(setenv("XDG_CACHE_HOME", root.c_str(), 1) == 0, "cache isolation failed");
+
+    // Destruction saves the cache. Each subsequent frame uses a new device.
+    const auto original = renderCachedFrame(false);
+    const auto dir = root / "nuski";
+    require(fs::is_directory(dir) && !fs::is_empty(dir), "pipeline cache was not saved");
+    const auto path = fs::directory_iterator(dir)->path();
+    std::string blob(fs::file_size(path), '\0');
+    require(!blob.empty(), "empty pipeline cache file");
+    require(bool(std::ifstream(path, std::ios::binary).read(blob.data(), blob.size())),
+            "pipeline cache read failed");
+    require(renderCachedFrame(true) == original, "cached pipeline changed rendering");
+
+    // Damage the shader key and driver data independently, preserving the file size.
+    for (auto index : {std::size_t(0), blob.size() - 1}) {
+        blob[index] ^= 1;
+        require(core::AtomicFile::write(path, blob), "pipeline cache corruption failed");
+        require(renderCachedFrame(false) == original, "corrupt cache recovery changed rendering");
+        blob[index] ^= 1;
+    }
+    require(renderCachedFrame(true) == original, "repaired pipeline cache did not reload");
+    require(core::AtomicFile::write(path, "short"), "pipeline cache truncation failed");
+    require(renderCachedFrame(false) == original, "truncated cache recovery changed rendering");
+
+    const int restored = hadCacheHome ? setenv("XDG_CACHE_HOME", saved.c_str(), 1)
+                                      : unsetenv("XDG_CACHE_HOME");
+    require(restored == 0, "cache directory restoration failed");
+    fs::remove_all(root);
+}
+#endif
+
+void testThreePageAtlas(window::Presenter& presenter) {
+    auto paged = buildThreePageScene();
+    parityAt(presenter, paged.list, paged.masks, paged.sprites, width, height);
+}
+
+void testThreePageExactNearest(window::Presenter& presenter) {
+    auto paged = buildThreePageExactNearestScene();
+    SoftwareBackend sw;
+    require(sw.resize(width, height, FramebufferFormat::RGBA8), "software resize failed");
+    sw.render(paged.list, paged.masks, paged.sprites, clear);
+    auto gpuPixels = parityAt(presenter, paged.list, paged.masks, paged.sprites, width, height);
+    require(std::ranges::equal(sw.pixels(), gpuPixels), "exact nearest sprite mismatch");
+}
+
+void testSharedAtlasCoherence() {
+    auto presenterA = gpu::createGpuPresenter(headless(), true);
+    auto presenterB = gpu::createGpuPresenter(headless(), true);
+    require(presenterA && presenterA->isGpu(), "presenter A init failed");
+    require(presenterB && presenterB->isGpu(), "presenter B init failed");
+    SkylineAtlas masks{AtlasFormat::R8};
+    SkylineAtlas sprites{AtlasFormat::RGBA8};
+    const auto regX = sprites.allocate(16, 16).value();
+    const auto regY = sprites.allocate(16, 16).value();
+    writeUniqueOpaqueSprite(sprites, regX, 0);
+    writeUniqueOpaqueSprite(sprites, regY, 1);
+    DrawList list;
+    Painter painter(list);
+    painter.drawSprite({16, 16, 16, 16}, regX, {255, 255, 255, 255}, 0);
+    painter.drawSprite({64, 16, 16, 16}, regY, {255, 255, 255, 255}, 0);
+    parityAt(*presenterA, list, masks, sprites, width, height);
+    parityAt(*presenterB, list, masks, sprites, width, height);
+
+    writeUniqueOpaqueSprite(sprites, regX, 2);
+    parityAt(*presenterA, list, masks, sprites, width, height);
+    writeUniqueOpaqueSprite(sprites, regY, 4);
+    auto gpuB = parityAt(*presenterB, list, masks, sprites, width, height);
+
+    SoftwareBackend sw;
+    require(sw.resize(width, height, FramebufferFormat::RGBA8), "software resize failed");
+    sw.render(list, masks, sprites, clear);
+    require(std::ranges::equal(gpuB, sw.pixels()), "shared atlas whole-buffer parity failed");
+}
+
+void testPostPresentAtlasGrowthAndOverwrite() {
+    SkylineAtlas masks{AtlasFormat::R8, 1};
+    SkylineAtlas sprites{AtlasFormat::RGBA8, 1};
+    const auto maskReg = masks.allocate(16, 16).value();
+    const auto spriteReg = sprites.allocate(16, 16).value();
+    writeMask(masks, maskReg, 0);
+    writeUniqueOpaqueSprite(sprites, spriteReg, 0);
+    DrawList list;
+    Painter painter(list);
+    painter.drawGlyph({16, 16, 16, 16}, maskReg, {240, 210, 120, 255}, 0);
+    painter.drawSprite({64, 16, 16, 16}, spriteReg, {255, 255, 255, 255}, 0);
+
+    auto presenter = gpu::createGpuPresenter(headless(), true);
+    require(presenter && presenter->isGpu(), "growth test presenter init failed");
+    parityAt(*presenter, list, masks, sprites, width, height);
+
+    writeMask(masks, maskReg, 1);
+    writeUniqueOpaqueSprite(sprites, spriteReg, 1);
+    const auto bigMask = masks.allocate(1500, 1500);
+    require(bigMask.has_value() && bigMask->page == 0, "post-present 1500x1500 mask growth failed");
+    require(masks.pageSize(0) == SkylineAtlas::maxSize, "mask atlas did not grow to 2048");
+    parityAt(*presenter, list, masks, sprites, width, height);
+
+    presenter.reset();
+    writeUniqueOpaqueSprite(sprites, spriteReg, 2);
+    const auto bigSprite = sprites.allocate(1500, 1500);
+    require(bigSprite.has_value() && bigSprite->page == 0, "post-destroy 1500x1500 sprite growth failed");
+    require(sprites.pageSize(0) == SkylineAtlas::maxSize, "sprite atlas did not grow to 2048");
+}
+
+void testClipFallbackRecovery(Scene& scene) {
+    RecordingWindowSink sink(headless());
+    auto lazy = gpu::createPresenter(sink.surfaceHandle(), window::RendererPolicy::HybridAuto, &sink);
+    auto deep = buildDeepClipList();
+    const auto primed = lazy->present(deep, scene.masks, scene.sprites, clear);
+    require(primed.ok && !primed.usedGpu, "initial software prime failed");
+    require(sink.damageCommits == 1, "initial software prime must use 4-arg damage commit");
+    require(sink.fullCommits == 0, "Headless software prime must not use 3-arg full commit");
+
+    require(lazy->upgradeToGpu() && lazy->isGpu(), "hybrid upgrade failed");
+    auto pixels = parityAt(*lazy, scene.list, scene.masks, scene.sprites, width, height);
+    require(lazy->frameDigest() == gpu::detail::digest(pixels), "hybrid GPU digest mismatch");
+    std::fill(sink.framebuffer.begin(), sink.framebuffer.end(), std::uint8_t{0xAA});
+
+    auto fallback = lazy->present(deep, scene.masks, scene.sprites, clear);
+    require(fallback.ok && !fallback.usedGpu, "clip depth 17 did not fall back to software");
+    require(lazy->isGpu(), "single-frame fallback permanently killed GPU presenter");
+    require(sink.damageCommits == 2, "GPU-to-software transition must use 4-arg damage commit");
+    require(sink.fullCommits == 0, "Headless GPU-to-software transition must not use 3-arg full commit");
+    require(sink.lastDamage.size() == 1, "GPU-to-software transition must emit single full-frame damage rect");
+    require(sink.lastDamage[0].x == 0.0f, "GPU-to-software full-frame damage x");
+    require(sink.lastDamage[0].y == 0.0f, "GPU-to-software full-frame damage y");
+    require(sink.lastDamage[0].width == float(width), "GPU-to-software full-frame damage width");
+    require(sink.lastDamage[0].height == float(height), "GPU-to-software full-frame damage height");
+    verifySinkMatchesBgra(sink.framebuffer, deep, scene.masks, scene.sprites, width, height);
+    verifySoftwareReadback(*lazy, deep, scene.masks, scene.sprites, width, height);
+
+    parityAt(*lazy, scene.list, scene.masks, scene.sprites, width, height);
+}
+
+void testRapidResize(window::Presenter& presenter, Scene& scene) {
+    constexpr struct { unsigned w, h; } sizes[] = {
+        {320, 200}, {320, 200}, {160, 120}, {97, 73}, {256, 192}, {192, 144}, {256, 192},
+    };
+    for (auto s : sizes) {
+        require(presenter.resize(s.w, s.h, 1), "rapid GPU resize failed");
+        parityAt(presenter, scene.list, scene.masks, scene.sprites, s.w, s.h);
+        parityAt(presenter, scene.list, scene.masks, scene.sprites, s.w, s.h);
+    }
+}
+
+void checkClippedPixels(std::span<const std::uint8_t> pixels, Rgba8 ink) {
+    auto pixel = [&](unsigned x, unsigned y) {
+        const auto i = (y * width + x) * 4;
+        return Rgba8{pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]};
+    };
+    require(pixel(82, 18) == ink && pixel(81, 18) == clear, "fractional clip edge");
+    require(pixel(192, 22) == clear, "disjoint primitive leaked");
+    require(pixel(20, 20) != clear && pixel(21, 20) == clear, "subpixel glyph coverage");
+    require(pixel(24, 24) != clear && pixel(24, 25) == clear, "subpixel sprite coverage");
+    require(pixel(26, 26) == clear && pixel(27, 27) == clear, "sprite between pixel centers leaked");
+    require(pixel(225, 80) == ink, "rounded clip interior lost");
+    require(pixel(209, 80) == clear, "outer clip left edge leaked");
+    require(pixel(246, 80) == clear, "middle clip right edge leaked");
+    require(pixel(225, 110) == clear, "inner clip bottom edge leaked");
+    require(pixel(210, 60) == clear && pixel(245, 60) == clear, "rounded clip corners leaked");
+}
+
+void testClippedQuads(window::Presenter* presenter, Scene& scene) {
+    DrawList list;
+    Painter painter(list);
+    constexpr Rgba8 ink{244, 132, 64, 255};
+    constexpr auto corners = CornerRadii::uniform(14);
+
+    painter.pushClip({82.25f, 18.5f, 36.5f, 15.25f});
+    painter.fillRoundedRect({-4096, -32768, 8192, 65536}, corners, ink);
+    // DrawList rejects disjoint bounds on append. Move this test instance
+    // afterwards so a fully clipped on-screen quad reaches the vertex shader.
+    painter.fillRoundedRect({90, 20, 8, 8}, {}, ink);
+    auto& hidden = const_cast<DrawPrim&>(list.prims().back());
+    hidden.x0 += 100;
+    hidden.x1 += 100;
+    painter.popClip();
+
+    painter.drawGlyph({20.25f, 20.25f, 0.5f, 0.5f}, scene.glyph, ink, 0);
+    painter.drawSprite({24.125f, 24.125f, 0.75f, 0.75f}, scene.sprite);
+    painter.drawSprite({26.6f, 26.6f, 0.8f, 0.8f}, scene.sprite);
+
+    // Rounded clips keep their local bounds. Walking both parents narrows
+    // the leaf to [210, 246) x [60, 110) before corner coverage.
+    painter.pushClip({210, 56, 42, 64}, corners);
+    painter.pushClip({204, 60, 42, 68}, corners);
+    painter.pushClip({198, 46, 56, 64}, corners);
+    painter.fillRoundedRect({180, 36, 90, 100}, {}, ink);
+    painter.popClip();
+    painter.popClip();
+    painter.popClip();
+
+    painter.pushClip({46.25f, 50.25f, 148.5f, 82.5f}, corners);
+    painter.pushClip({49.5f, 51.5f, 142, 78});
+    painter.drawGlyph({39.25f, 46.75f, 64, 48}, scene.glyph, ink, 0);
+    painter.drawSprite({136.75f, 46.25f, 64, 48}, scene.sprite);
+    painter.drawCapsule({12, 111}, {223, 121}, 6.5f, ink);
+    painter.popClip();
+    painter.popClip();
+
+    painter.pushClip({44, 149, 168, 19});
+    painter.drawShadow({33, 153, 186, 22}, corners, {0, 1}, 4, {0, 0, 0, 190});
+    painter.popClip();
+    painter.fillRoundedRect({-28, 5, 44, 32}, corners, ink);
+    painter.drawSprite({260, 12, 32, 32}, scene.sprite);
+    painter.drawCapsule({10, -31}, {218, -14}, 4, ink);
+    if (presenter) {
+        const auto pixels = parityAt(*presenter, list, scene.masks, scene.sprites,
+                                     width, height);
+        checkClippedPixels(pixels, ink);
+    } else {
+        SoftwareBackend sw;
+        require(sw.resize(width, height, FramebufferFormat::RGBA8), "clipped reference resize failed");
+        sw.render(list, scene.masks, scene.sprites, clear);
+        checkClippedPixels(sw.pixels(), ink);
+    }
 }
 
 int hardware(Scene& scene) {
@@ -135,17 +1058,37 @@ int hardware(Scene& scene) {
         require(!fallback->isGpu(), "unexpected hardware or CPU ICD selected");
         require(fallback->present(scene.list, scene.masks, scene.sprites, clear).ok, "fallback failed");
         std::puts("No supported hardware GPU. Software fallback passed.");
-        return 77;
+#ifdef NUSKI_VULKAN_PARITY_TEST
+        gpu::detail::allowCpuIcdForParity();
+        info = gpu::queryGpuInfo();
+#endif
+        if (!info.available) return 77;
     }
     std::printf("Checking %s\n", info.deviceName.c_str());
+#ifdef NUSKI_VULKAN_PARITY_TEST
+    testPipelineCache();
+#endif
     auto presenter = gpu::createGpuPresenter(headless(), true);
     require(presenter && presenter->isGpu(), "detected GPU failed initialization");
-    parity(*presenter, scene);
+    parityAt(*presenter, scene.list, scene.masks, scene.sprites, width, height);
     scene.textures(64);
-    parity(*presenter, scene);
-    auto lazy = gpu::createPresenter(headless(), window::RendererPolicy::HybridAuto);
-    require(lazy->upgradeToGpu(), "hybrid upgrade failed");
-    parity(*lazy, scene);
+    parityAt(*presenter, scene.list, scene.masks, scene.sprites, width, height);
+
+    testQuantizedShading(*presenter);
+    testIncrementalReadback(*presenter);
+    testDistantDamage(*presenter);
+    testClippedQuads(presenter.get(), scene);
+    auto mixed = buildMixedFilterScene();
+    parityAt(*presenter, mixed.list, mixed.masks, mixed.sprites, width, height);
+    testThreePageAtlas(*presenter);
+    testThreePageExactNearest(*presenter);
+    testSharedAtlasCoherence();
+    testPostPresentAtlasGrowthAndOverwrite();
+
+    auto combined = buildCombinedRectAndGradientScene();
+    parityAt(*presenter, combined.list, combined.masks, combined.sprites, width, height);
+    testClipFallbackRecovery(scene);
+    testRapidResize(*presenter, scene);
     return 0;
 }
 } // namespace
@@ -153,8 +1096,17 @@ int hardware(Scene& scene) {
 int main(int argc, char** argv) {
     Scene scene;
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid") {
+        testFrameRing();
+        testClippedQuads(nullptr, scene);
+        testPresentResultStatus();
         hybrid(window::RendererPolicy::Software, scene);
         hybrid(window::RendererPolicy::HybridAuto, scene);
+        testFrameValidation(scene);
+        testTrackerCoherence();
+        testFramePinRelease();
+        hybridFallbackAndMixed(scene);
+        hybridRapidResize(scene);
+        testHybridSoftwareIncrementalDamage();
         return 0;
     }
     return hardware(scene);

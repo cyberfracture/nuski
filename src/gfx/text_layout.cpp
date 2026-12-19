@@ -1,767 +1,1442 @@
 #include <nuski/gfx/text_layout.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <optional>
+#include <utility>
 
 namespace nuski::gfx {
 namespace {
 
-uint8_t byteAt(std::string_view text, size_t at) { return static_cast<uint8_t>(text[at]); }
-bool continuation(uint8_t byte) { return (byte & 0xc0) == 0x80; }
-
-unsigned utf8Length(uint8_t byte) {
-    if (byte < 0x80) return 1;
-    if (byte >= 0xc2 && byte <= 0xdf) return 2;
-    if (byte >= 0xe0 && byte <= 0xef) return 3;
-    return byte >= 0xf0 && byte <= 0xf4 ? 4 : 0;
+uint8_t byteAt(std::string_view text, size_t at) noexcept {
+    return static_cast<uint8_t>(text[at]);
 }
 
-Utf8Scalar multibyte(std::string_view text, size_t at, unsigned length) {
+bool isContinuation(uint8_t byte) noexcept {
+    return (byte & 0xc0u) == 0x80u;
+}
+
+unsigned utf8Length(uint8_t byte) noexcept {
+    if (byte < 0x80u) return 1;
+    if (byte >= 0xc2u && byte <= 0xdfu) return 2;
+    if (byte >= 0xe0u && byte <= 0xefu) return 3;
+    return byte >= 0xf0u && byte <= 0xf4u ? 4 : 0;
+}
+
+Utf8Scalar decodeMultibyte(std::string_view text, size_t at, unsigned length) noexcept {
     constexpr std::array<char32_t, 5> minimum{0, 0, 0x80, 0x800, 0x10000};
-    constexpr std::array<uint8_t, 5> mask{0, 0, 0x1f, 0x0f, 0x07};
+    constexpr std::array<uint8_t, 5> mask{0, 0, 0x1fu, 0x0fu, 0x07u};
     const Utf8Scalar invalid{0xfffd, at + 1};
     if (length == 0 || length > text.size() - at) return invalid;
-    char32_t cp = byteAt(text, at) & mask[length];
+    char32_t cp = static_cast<char32_t>(byteAt(text, at) & mask[length]);
     for (unsigned i = 1; i < length; ++i) {
-        auto byte = byteAt(text, at + i);
-        if (!continuation(byte)) return invalid;
-        cp = (cp << 6) | (byte & 0x3f);
+        const auto byte = byteAt(text, at + i);
+        if (!isContinuation(byte)) return invalid;
+        cp = (cp << 6) | static_cast<char32_t>(byte & 0x3fu);
     }
     if (cp < minimum[length] || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return invalid;
     return {cp, at + length};
 }
 
-enum class Break : uint8_t {
-    Other, Control, CR, Extend, L, LF, LV, LVT, T, V, SpacingMark, Prepend, RegionalIndicator, ZWJ
-};
-
-enum class Indic : uint8_t { None, Consonant, Extend, Linker };
-
-struct Range {
-    char32_t first;
-    uint16_t span;
-    uint8_t value;
-
-    template<class Property>
-    constexpr Range(char32_t start, char32_t end, Property property)
-        : first(start), span(static_cast<uint16_t>(end - start)), value(static_cast<uint8_t>(property)) {}
-};
-
-// Unicode 17.0 Character Database properties, merged into ranges.
-// Copyright Unicode, Inc. https://www.unicode.org/license.txt
-// https://www.unicode.org/Public/17.0.0/ucd/
-constexpr Range break_ranges[]{
-    {0x0, 0x9, Break::Control}, {0xA, 0xA, Break::LF}, {0xB, 0xC, Break::Control},
-    {0xD, 0xD, Break::CR}, {0xE, 0x1F, Break::Control}, {0x7F, 0x9F, Break::Control},
-    {0xAD, 0xAD, Break::Control}, {0x300, 0x36F, Break::Extend}, {0x483, 0x489, Break::Extend},
-    {0x591, 0x5BD, Break::Extend}, {0x5BF, 0x5BF, Break::Extend}, {0x5C1, 0x5C2, Break::Extend},
-    {0x5C4, 0x5C5, Break::Extend}, {0x5C7, 0x5C7, Break::Extend}, {0x600, 0x605, Break::Prepend},
-    {0x610, 0x61A, Break::Extend}, {0x61C, 0x61C, Break::Control}, {0x64B, 0x65F, Break::Extend},
-    {0x670, 0x670, Break::Extend}, {0x6D6, 0x6DC, Break::Extend}, {0x6DD, 0x6DD, Break::Prepend},
-    {0x6DF, 0x6E4, Break::Extend}, {0x6E7, 0x6E8, Break::Extend}, {0x6EA, 0x6ED, Break::Extend},
-    {0x70F, 0x70F, Break::Prepend}, {0x711, 0x711, Break::Extend}, {0x730, 0x74A, Break::Extend},
-    {0x7A6, 0x7B0, Break::Extend}, {0x7EB, 0x7F3, Break::Extend}, {0x7FD, 0x7FD, Break::Extend},
-    {0x816, 0x819, Break::Extend}, {0x81B, 0x823, Break::Extend}, {0x825, 0x827, Break::Extend},
-    {0x829, 0x82D, Break::Extend}, {0x859, 0x85B, Break::Extend}, {0x890, 0x891, Break::Prepend},
-    {0x897, 0x89F, Break::Extend}, {0x8CA, 0x8E1, Break::Extend}, {0x8E2, 0x8E2, Break::Prepend},
-    {0x8E3, 0x902, Break::Extend}, {0x903, 0x903, Break::SpacingMark}, {0x93A, 0x93A, Break::Extend},
-    {0x93B, 0x93B, Break::SpacingMark}, {0x93C, 0x93C, Break::Extend}, {0x93E, 0x940, Break::SpacingMark},
-    {0x941, 0x948, Break::Extend}, {0x949, 0x94C, Break::SpacingMark}, {0x94D, 0x94D, Break::Extend},
-    {0x94E, 0x94F, Break::SpacingMark}, {0x951, 0x957, Break::Extend}, {0x962, 0x963, Break::Extend},
-    {0x981, 0x981, Break::Extend}, {0x982, 0x983, Break::SpacingMark}, {0x9BC, 0x9BC, Break::Extend},
-    {0x9BE, 0x9BE, Break::Extend}, {0x9BF, 0x9C0, Break::SpacingMark}, {0x9C1, 0x9C4, Break::Extend},
-    {0x9C7, 0x9C8, Break::SpacingMark}, {0x9CB, 0x9CC, Break::SpacingMark}, {0x9CD, 0x9CD, Break::Extend},
-    {0x9D7, 0x9D7, Break::Extend}, {0x9E2, 0x9E3, Break::Extend}, {0x9FE, 0x9FE, Break::Extend},
-    {0xA01, 0xA02, Break::Extend}, {0xA03, 0xA03, Break::SpacingMark}, {0xA3C, 0xA3C, Break::Extend},
-    {0xA3E, 0xA40, Break::SpacingMark}, {0xA41, 0xA42, Break::Extend}, {0xA47, 0xA48, Break::Extend},
-    {0xA4B, 0xA4D, Break::Extend}, {0xA51, 0xA51, Break::Extend}, {0xA70, 0xA71, Break::Extend},
-    {0xA75, 0xA75, Break::Extend}, {0xA81, 0xA82, Break::Extend}, {0xA83, 0xA83, Break::SpacingMark},
-    {0xABC, 0xABC, Break::Extend}, {0xABE, 0xAC0, Break::SpacingMark}, {0xAC1, 0xAC5, Break::Extend},
-    {0xAC7, 0xAC8, Break::Extend}, {0xAC9, 0xAC9, Break::SpacingMark}, {0xACB, 0xACC, Break::SpacingMark},
-    {0xACD, 0xACD, Break::Extend}, {0xAE2, 0xAE3, Break::Extend}, {0xAFA, 0xAFF, Break::Extend},
-    {0xB01, 0xB01, Break::Extend}, {0xB02, 0xB03, Break::SpacingMark}, {0xB3C, 0xB3C, Break::Extend},
-    {0xB3E, 0xB3F, Break::Extend}, {0xB40, 0xB40, Break::SpacingMark}, {0xB41, 0xB44, Break::Extend},
-    {0xB47, 0xB48, Break::SpacingMark}, {0xB4B, 0xB4C, Break::SpacingMark}, {0xB4D, 0xB4D, Break::Extend},
-    {0xB55, 0xB57, Break::Extend}, {0xB62, 0xB63, Break::Extend}, {0xB82, 0xB82, Break::Extend},
-    {0xBBE, 0xBBE, Break::Extend}, {0xBBF, 0xBBF, Break::SpacingMark}, {0xBC0, 0xBC0, Break::Extend},
-    {0xBC1, 0xBC2, Break::SpacingMark}, {0xBC6, 0xBC8, Break::SpacingMark}, {0xBCA, 0xBCC, Break::SpacingMark},
-    {0xBCD, 0xBCD, Break::Extend}, {0xBD7, 0xBD7, Break::Extend}, {0xC00, 0xC00, Break::Extend},
-    {0xC01, 0xC03, Break::SpacingMark}, {0xC04, 0xC04, Break::Extend}, {0xC3C, 0xC3C, Break::Extend},
-    {0xC3E, 0xC40, Break::Extend}, {0xC41, 0xC44, Break::SpacingMark}, {0xC46, 0xC48, Break::Extend},
-    {0xC4A, 0xC4D, Break::Extend}, {0xC55, 0xC56, Break::Extend}, {0xC62, 0xC63, Break::Extend},
-    {0xC81, 0xC81, Break::Extend}, {0xC82, 0xC83, Break::SpacingMark}, {0xCBC, 0xCBC, Break::Extend},
-    {0xCBE, 0xCBE, Break::SpacingMark}, {0xCBF, 0xCC0, Break::Extend}, {0xCC1, 0xCC1, Break::SpacingMark},
-    {0xCC2, 0xCC2, Break::Extend}, {0xCC3, 0xCC4, Break::SpacingMark}, {0xCC6, 0xCC8, Break::Extend},
-    {0xCCA, 0xCCD, Break::Extend}, {0xCD5, 0xCD6, Break::Extend}, {0xCE2, 0xCE3, Break::Extend},
-    {0xCF3, 0xCF3, Break::SpacingMark}, {0xD00, 0xD01, Break::Extend}, {0xD02, 0xD03, Break::SpacingMark},
-    {0xD3B, 0xD3C, Break::Extend}, {0xD3E, 0xD3E, Break::Extend}, {0xD3F, 0xD40, Break::SpacingMark},
-    {0xD41, 0xD44, Break::Extend}, {0xD46, 0xD48, Break::SpacingMark}, {0xD4A, 0xD4C, Break::SpacingMark},
-    {0xD4D, 0xD4D, Break::Extend}, {0xD4E, 0xD4E, Break::Prepend}, {0xD57, 0xD57, Break::Extend},
-    {0xD62, 0xD63, Break::Extend}, {0xD81, 0xD81, Break::Extend}, {0xD82, 0xD83, Break::SpacingMark},
-    {0xDCA, 0xDCA, Break::Extend}, {0xDCF, 0xDCF, Break::Extend}, {0xDD0, 0xDD1, Break::SpacingMark},
-    {0xDD2, 0xDD4, Break::Extend}, {0xDD6, 0xDD6, Break::Extend}, {0xDD8, 0xDDE, Break::SpacingMark},
-    {0xDDF, 0xDDF, Break::Extend}, {0xDF2, 0xDF3, Break::SpacingMark}, {0xE31, 0xE31, Break::Extend},
-    {0xE33, 0xE33, Break::SpacingMark}, {0xE34, 0xE3A, Break::Extend}, {0xE47, 0xE4E, Break::Extend},
-    {0xEB1, 0xEB1, Break::Extend}, {0xEB3, 0xEB3, Break::SpacingMark}, {0xEB4, 0xEBC, Break::Extend},
-    {0xEC8, 0xECE, Break::Extend}, {0xF18, 0xF19, Break::Extend}, {0xF35, 0xF35, Break::Extend},
-    {0xF37, 0xF37, Break::Extend}, {0xF39, 0xF39, Break::Extend}, {0xF3E, 0xF3F, Break::SpacingMark},
-    {0xF71, 0xF7E, Break::Extend}, {0xF7F, 0xF7F, Break::SpacingMark}, {0xF80, 0xF84, Break::Extend},
-    {0xF86, 0xF87, Break::Extend}, {0xF8D, 0xF97, Break::Extend}, {0xF99, 0xFBC, Break::Extend},
-    {0xFC6, 0xFC6, Break::Extend}, {0x102D, 0x1030, Break::Extend}, {0x1031, 0x1031, Break::SpacingMark},
-    {0x1032, 0x1037, Break::Extend}, {0x1039, 0x103A, Break::Extend}, {0x103B, 0x103C, Break::SpacingMark},
-    {0x103D, 0x103E, Break::Extend}, {0x1056, 0x1057, Break::SpacingMark}, {0x1058, 0x1059, Break::Extend},
-    {0x105E, 0x1060, Break::Extend}, {0x1071, 0x1074, Break::Extend}, {0x1082, 0x1082, Break::Extend},
-    {0x1084, 0x1084, Break::SpacingMark}, {0x1085, 0x1086, Break::Extend}, {0x108D, 0x108D, Break::Extend},
-    {0x109D, 0x109D, Break::Extend}, {0x1100, 0x115F, Break::L}, {0x1160, 0x11A7, Break::V},
-    {0x11A8, 0x11FF, Break::T}, {0x135D, 0x135F, Break::Extend}, {0x1712, 0x1715, Break::Extend},
-    {0x1732, 0x1734, Break::Extend}, {0x1752, 0x1753, Break::Extend}, {0x1772, 0x1773, Break::Extend},
-    {0x17B4, 0x17B5, Break::Extend}, {0x17B6, 0x17B6, Break::SpacingMark}, {0x17B7, 0x17BD, Break::Extend},
-    {0x17BE, 0x17C5, Break::SpacingMark}, {0x17C6, 0x17C6, Break::Extend}, {0x17C7, 0x17C8, Break::SpacingMark},
-    {0x17C9, 0x17D3, Break::Extend}, {0x17DD, 0x17DD, Break::Extend}, {0x180B, 0x180D, Break::Extend},
-    {0x180E, 0x180E, Break::Control}, {0x180F, 0x180F, Break::Extend}, {0x1885, 0x1886, Break::Extend},
-    {0x18A9, 0x18A9, Break::Extend}, {0x1920, 0x1922, Break::Extend}, {0x1923, 0x1926, Break::SpacingMark},
-    {0x1927, 0x1928, Break::Extend}, {0x1929, 0x192B, Break::SpacingMark}, {0x1930, 0x1931, Break::SpacingMark},
-    {0x1932, 0x1932, Break::Extend}, {0x1933, 0x1938, Break::SpacingMark}, {0x1939, 0x193B, Break::Extend},
-    {0x1A17, 0x1A18, Break::Extend}, {0x1A19, 0x1A1A, Break::SpacingMark}, {0x1A1B, 0x1A1B, Break::Extend},
-    {0x1A55, 0x1A55, Break::SpacingMark}, {0x1A56, 0x1A56, Break::Extend}, {0x1A57, 0x1A57, Break::SpacingMark},
-    {0x1A58, 0x1A5E, Break::Extend}, {0x1A60, 0x1A60, Break::Extend}, {0x1A62, 0x1A62, Break::Extend},
-    {0x1A65, 0x1A6C, Break::Extend}, {0x1A6D, 0x1A72, Break::SpacingMark}, {0x1A73, 0x1A7C, Break::Extend},
-    {0x1A7F, 0x1A7F, Break::Extend}, {0x1AB0, 0x1ADD, Break::Extend}, {0x1AE0, 0x1AEB, Break::Extend},
-    {0x1B00, 0x1B03, Break::Extend}, {0x1B04, 0x1B04, Break::SpacingMark}, {0x1B34, 0x1B3D, Break::Extend},
-    {0x1B3E, 0x1B41, Break::SpacingMark}, {0x1B42, 0x1B44, Break::Extend}, {0x1B6B, 0x1B73, Break::Extend},
-    {0x1B80, 0x1B81, Break::Extend}, {0x1B82, 0x1B82, Break::SpacingMark}, {0x1BA1, 0x1BA1, Break::SpacingMark},
-    {0x1BA2, 0x1BA5, Break::Extend}, {0x1BA6, 0x1BA7, Break::SpacingMark}, {0x1BA8, 0x1BAD, Break::Extend},
-    {0x1BE6, 0x1BE6, Break::Extend}, {0x1BE7, 0x1BE7, Break::SpacingMark}, {0x1BE8, 0x1BE9, Break::Extend},
-    {0x1BEA, 0x1BEC, Break::SpacingMark}, {0x1BED, 0x1BED, Break::Extend}, {0x1BEE, 0x1BEE, Break::SpacingMark},
-    {0x1BEF, 0x1BF3, Break::Extend}, {0x1C24, 0x1C2B, Break::SpacingMark}, {0x1C2C, 0x1C33, Break::Extend},
-    {0x1C34, 0x1C35, Break::SpacingMark}, {0x1C36, 0x1C37, Break::Extend}, {0x1CD0, 0x1CD2, Break::Extend},
-    {0x1CD4, 0x1CE0, Break::Extend}, {0x1CE1, 0x1CE1, Break::SpacingMark}, {0x1CE2, 0x1CE8, Break::Extend},
-    {0x1CED, 0x1CED, Break::Extend}, {0x1CF4, 0x1CF4, Break::Extend}, {0x1CF7, 0x1CF7, Break::SpacingMark},
-    {0x1CF8, 0x1CF9, Break::Extend}, {0x1DC0, 0x1DFF, Break::Extend}, {0x200B, 0x200B, Break::Control},
-    {0x200C, 0x200C, Break::Extend}, {0x200D, 0x200D, Break::ZWJ}, {0x200E, 0x200F, Break::Control},
-    {0x2028, 0x202E, Break::Control}, {0x2060, 0x206F, Break::Control}, {0x20D0, 0x20F0, Break::Extend},
-    {0x2CEF, 0x2CF1, Break::Extend}, {0x2D7F, 0x2D7F, Break::Extend}, {0x2DE0, 0x2DFF, Break::Extend},
-    {0x302A, 0x302F, Break::Extend}, {0x3099, 0x309A, Break::Extend}, {0xA66F, 0xA672, Break::Extend},
-    {0xA674, 0xA67D, Break::Extend}, {0xA69E, 0xA69F, Break::Extend}, {0xA6F0, 0xA6F1, Break::Extend},
-    {0xA802, 0xA802, Break::Extend}, {0xA806, 0xA806, Break::Extend}, {0xA80B, 0xA80B, Break::Extend},
-    {0xA823, 0xA824, Break::SpacingMark}, {0xA825, 0xA826, Break::Extend}, {0xA827, 0xA827, Break::SpacingMark},
-    {0xA82C, 0xA82C, Break::Extend}, {0xA880, 0xA881, Break::SpacingMark}, {0xA8B4, 0xA8C3, Break::SpacingMark},
-    {0xA8C4, 0xA8C5, Break::Extend}, {0xA8E0, 0xA8F1, Break::Extend}, {0xA8FF, 0xA8FF, Break::Extend},
-    {0xA926, 0xA92D, Break::Extend}, {0xA947, 0xA951, Break::Extend}, {0xA952, 0xA952, Break::SpacingMark},
-    {0xA953, 0xA953, Break::Extend}, {0xA960, 0xA97C, Break::L}, {0xA980, 0xA982, Break::Extend},
-    {0xA983, 0xA983, Break::SpacingMark}, {0xA9B3, 0xA9B3, Break::Extend}, {0xA9B4, 0xA9B5, Break::SpacingMark},
-    {0xA9B6, 0xA9B9, Break::Extend}, {0xA9BA, 0xA9BB, Break::SpacingMark}, {0xA9BC, 0xA9BD, Break::Extend},
-    {0xA9BE, 0xA9BF, Break::SpacingMark}, {0xA9C0, 0xA9C0, Break::Extend}, {0xA9E5, 0xA9E5, Break::Extend},
-    {0xAA29, 0xAA2E, Break::Extend}, {0xAA2F, 0xAA30, Break::SpacingMark}, {0xAA31, 0xAA32, Break::Extend},
-    {0xAA33, 0xAA34, Break::SpacingMark}, {0xAA35, 0xAA36, Break::Extend}, {0xAA43, 0xAA43, Break::Extend},
-    {0xAA4C, 0xAA4C, Break::Extend}, {0xAA4D, 0xAA4D, Break::SpacingMark}, {0xAA7C, 0xAA7C, Break::Extend},
-    {0xAAB0, 0xAAB0, Break::Extend}, {0xAAB2, 0xAAB4, Break::Extend}, {0xAAB7, 0xAAB8, Break::Extend},
-    {0xAABE, 0xAABF, Break::Extend}, {0xAAC1, 0xAAC1, Break::Extend}, {0xAAEB, 0xAAEB, Break::SpacingMark},
-    {0xAAEC, 0xAAED, Break::Extend}, {0xAAEE, 0xAAEF, Break::SpacingMark}, {0xAAF5, 0xAAF5, Break::SpacingMark},
-    {0xAAF6, 0xAAF6, Break::Extend}, {0xABE3, 0xABE4, Break::SpacingMark}, {0xABE5, 0xABE5, Break::Extend},
-    {0xABE6, 0xABE7, Break::SpacingMark}, {0xABE8, 0xABE8, Break::Extend}, {0xABE9, 0xABEA, Break::SpacingMark},
-    {0xABEC, 0xABEC, Break::SpacingMark}, {0xABED, 0xABED, Break::Extend}, {0xD7B0, 0xD7C6, Break::V},
-    {0xD7CB, 0xD7FB, Break::T}, {0xFB1E, 0xFB1E, Break::Extend}, {0xFE00, 0xFE0F, Break::Extend},
-    {0xFE20, 0xFE2F, Break::Extend}, {0xFEFF, 0xFEFF, Break::Control}, {0xFF9E, 0xFF9F, Break::Extend},
-    {0xFFF0, 0xFFFB, Break::Control}, {0x101FD, 0x101FD, Break::Extend}, {0x102E0, 0x102E0, Break::Extend},
-    {0x10376, 0x1037A, Break::Extend}, {0x10A01, 0x10A03, Break::Extend}, {0x10A05, 0x10A06, Break::Extend},
-    {0x10A0C, 0x10A0F, Break::Extend}, {0x10A38, 0x10A3A, Break::Extend}, {0x10A3F, 0x10A3F, Break::Extend},
-    {0x10AE5, 0x10AE6, Break::Extend}, {0x10D24, 0x10D27, Break::Extend}, {0x10D69, 0x10D6D, Break::Extend},
-    {0x10EAB, 0x10EAC, Break::Extend}, {0x10EFA, 0x10EFF, Break::Extend}, {0x10F46, 0x10F50, Break::Extend},
-    {0x10F82, 0x10F85, Break::Extend}, {0x11000, 0x11000, Break::SpacingMark}, {0x11001, 0x11001, Break::Extend},
-    {0x11002, 0x11002, Break::SpacingMark}, {0x11038, 0x11046, Break::Extend}, {0x11070, 0x11070, Break::Extend},
-    {0x11073, 0x11074, Break::Extend}, {0x1107F, 0x11081, Break::Extend}, {0x11082, 0x11082, Break::SpacingMark},
-    {0x110B0, 0x110B2, Break::SpacingMark}, {0x110B3, 0x110B6, Break::Extend}, {0x110B7, 0x110B8, Break::SpacingMark},
-    {0x110B9, 0x110BA, Break::Extend}, {0x110BD, 0x110BD, Break::Prepend}, {0x110C2, 0x110C2, Break::Extend},
-    {0x110CD, 0x110CD, Break::Prepend}, {0x11100, 0x11102, Break::Extend}, {0x11127, 0x1112B, Break::Extend},
-    {0x1112C, 0x1112C, Break::SpacingMark}, {0x1112D, 0x11134, Break::Extend}, {0x11145, 0x11146, Break::SpacingMark},
-    {0x11173, 0x11173, Break::Extend}, {0x11180, 0x11181, Break::Extend}, {0x11182, 0x11182, Break::SpacingMark},
-    {0x111B3, 0x111B5, Break::SpacingMark}, {0x111B6, 0x111BE, Break::Extend}, {0x111BF, 0x111BF, Break::SpacingMark},
-    {0x111C0, 0x111C0, Break::Extend}, {0x111C2, 0x111C3, Break::Prepend}, {0x111C9, 0x111CC, Break::Extend},
-    {0x111CE, 0x111CE, Break::SpacingMark}, {0x111CF, 0x111CF, Break::Extend}, {0x1122C, 0x1122E, Break::SpacingMark},
-    {0x1122F, 0x11231, Break::Extend}, {0x11232, 0x11233, Break::SpacingMark}, {0x11234, 0x11237, Break::Extend},
-    {0x1123E, 0x1123E, Break::Extend}, {0x11241, 0x11241, Break::Extend}, {0x112DF, 0x112DF, Break::Extend},
-    {0x112E0, 0x112E2, Break::SpacingMark}, {0x112E3, 0x112EA, Break::Extend}, {0x11300, 0x11301, Break::Extend},
-    {0x11302, 0x11303, Break::SpacingMark}, {0x1133B, 0x1133C, Break::Extend}, {0x1133E, 0x1133E, Break::Extend},
-    {0x1133F, 0x1133F, Break::SpacingMark}, {0x11340, 0x11340, Break::Extend}, {0x11341, 0x11344, Break::SpacingMark},
-    {0x11347, 0x11348, Break::SpacingMark}, {0x1134B, 0x1134C, Break::SpacingMark}, {0x1134D, 0x1134D, Break::Extend},
-    {0x11357, 0x11357, Break::Extend}, {0x11362, 0x11363, Break::SpacingMark}, {0x11366, 0x1136C, Break::Extend},
-    {0x11370, 0x11374, Break::Extend}, {0x113B8, 0x113B8, Break::Extend}, {0x113B9, 0x113BA, Break::SpacingMark},
-    {0x113BB, 0x113C0, Break::Extend}, {0x113C2, 0x113C2, Break::Extend}, {0x113C5, 0x113C5, Break::Extend},
-    {0x113C7, 0x113C9, Break::Extend}, {0x113CA, 0x113CA, Break::SpacingMark}, {0x113CC, 0x113CD, Break::SpacingMark},
-    {0x113CE, 0x113D0, Break::Extend}, {0x113D1, 0x113D1, Break::Prepend}, {0x113D2, 0x113D2, Break::Extend},
-    {0x113E1, 0x113E2, Break::Extend}, {0x11435, 0x11437, Break::SpacingMark}, {0x11438, 0x1143F, Break::Extend},
-    {0x11440, 0x11441, Break::SpacingMark}, {0x11442, 0x11444, Break::Extend}, {0x11445, 0x11445, Break::SpacingMark},
-    {0x11446, 0x11446, Break::Extend}, {0x1145E, 0x1145E, Break::Extend}, {0x114B0, 0x114B0, Break::Extend},
-    {0x114B1, 0x114B2, Break::SpacingMark}, {0x114B3, 0x114B8, Break::Extend}, {0x114B9, 0x114B9, Break::SpacingMark},
-    {0x114BA, 0x114BA, Break::Extend}, {0x114BB, 0x114BC, Break::SpacingMark}, {0x114BD, 0x114BD, Break::Extend},
-    {0x114BE, 0x114BE, Break::SpacingMark}, {0x114BF, 0x114C0, Break::Extend}, {0x114C1, 0x114C1, Break::SpacingMark},
-    {0x114C2, 0x114C3, Break::Extend}, {0x115AF, 0x115AF, Break::Extend}, {0x115B0, 0x115B1, Break::SpacingMark},
-    {0x115B2, 0x115B5, Break::Extend}, {0x115B8, 0x115BB, Break::SpacingMark}, {0x115BC, 0x115BD, Break::Extend},
-    {0x115BE, 0x115BE, Break::SpacingMark}, {0x115BF, 0x115C0, Break::Extend}, {0x115DC, 0x115DD, Break::Extend},
-    {0x11630, 0x11632, Break::SpacingMark}, {0x11633, 0x1163A, Break::Extend}, {0x1163B, 0x1163C, Break::SpacingMark},
-    {0x1163D, 0x1163D, Break::Extend}, {0x1163E, 0x1163E, Break::SpacingMark}, {0x1163F, 0x11640, Break::Extend},
-    {0x116AB, 0x116AB, Break::Extend}, {0x116AC, 0x116AC, Break::SpacingMark}, {0x116AD, 0x116AD, Break::Extend},
-    {0x116AE, 0x116AF, Break::SpacingMark}, {0x116B0, 0x116B7, Break::Extend}, {0x1171D, 0x1171D, Break::Extend},
-    {0x1171E, 0x1171E, Break::SpacingMark}, {0x1171F, 0x1171F, Break::Extend}, {0x11722, 0x11725, Break::Extend},
-    {0x11726, 0x11726, Break::SpacingMark}, {0x11727, 0x1172B, Break::Extend}, {0x1182C, 0x1182E, Break::SpacingMark},
-    {0x1182F, 0x11837, Break::Extend}, {0x11838, 0x11838, Break::SpacingMark}, {0x11839, 0x1183A, Break::Extend},
-    {0x11930, 0x11930, Break::Extend}, {0x11931, 0x11935, Break::SpacingMark}, {0x11937, 0x11938, Break::SpacingMark},
-    {0x1193B, 0x1193E, Break::Extend}, {0x1193F, 0x1193F, Break::Prepend}, {0x11940, 0x11940, Break::SpacingMark},
-    {0x11941, 0x11941, Break::Prepend}, {0x11942, 0x11942, Break::SpacingMark}, {0x11943, 0x11943, Break::Extend},
-    {0x119D1, 0x119D3, Break::SpacingMark}, {0x119D4, 0x119D7, Break::Extend}, {0x119DA, 0x119DB, Break::Extend},
-    {0x119DC, 0x119DF, Break::SpacingMark}, {0x119E0, 0x119E0, Break::Extend}, {0x119E4, 0x119E4, Break::SpacingMark},
-    {0x11A01, 0x11A0A, Break::Extend}, {0x11A33, 0x11A38, Break::Extend}, {0x11A39, 0x11A39, Break::SpacingMark},
-    {0x11A3B, 0x11A3E, Break::Extend}, {0x11A47, 0x11A47, Break::Extend}, {0x11A51, 0x11A56, Break::Extend},
-    {0x11A57, 0x11A58, Break::SpacingMark}, {0x11A59, 0x11A5B, Break::Extend}, {0x11A84, 0x11A89, Break::Prepend},
-    {0x11A8A, 0x11A96, Break::Extend}, {0x11A97, 0x11A97, Break::SpacingMark}, {0x11A98, 0x11A99, Break::Extend},
-    {0x11B60, 0x11B60, Break::Extend}, {0x11B61, 0x11B61, Break::SpacingMark}, {0x11B62, 0x11B64, Break::Extend},
-    {0x11B65, 0x11B65, Break::SpacingMark}, {0x11B66, 0x11B66, Break::Extend}, {0x11B67, 0x11B67, Break::SpacingMark},
-    {0x11C2F, 0x11C2F, Break::SpacingMark}, {0x11C30, 0x11C36, Break::Extend}, {0x11C38, 0x11C3D, Break::Extend},
-    {0x11C3E, 0x11C3E, Break::SpacingMark}, {0x11C3F, 0x11C3F, Break::Extend}, {0x11C92, 0x11CA7, Break::Extend},
-    {0x11CA9, 0x11CA9, Break::SpacingMark}, {0x11CAA, 0x11CB0, Break::Extend}, {0x11CB1, 0x11CB1, Break::SpacingMark},
-    {0x11CB2, 0x11CB3, Break::Extend}, {0x11CB4, 0x11CB4, Break::SpacingMark}, {0x11CB5, 0x11CB6, Break::Extend},
-    {0x11D31, 0x11D36, Break::Extend}, {0x11D3A, 0x11D3A, Break::Extend}, {0x11D3C, 0x11D3D, Break::Extend},
-    {0x11D3F, 0x11D45, Break::Extend}, {0x11D46, 0x11D46, Break::Prepend}, {0x11D47, 0x11D47, Break::Extend},
-    {0x11D8A, 0x11D8E, Break::SpacingMark}, {0x11D90, 0x11D91, Break::Extend}, {0x11D93, 0x11D94, Break::SpacingMark},
-    {0x11D95, 0x11D95, Break::Extend}, {0x11D96, 0x11D96, Break::SpacingMark}, {0x11D97, 0x11D97, Break::Extend},
-    {0x11EF3, 0x11EF4, Break::Extend}, {0x11EF5, 0x11EF6, Break::SpacingMark}, {0x11F00, 0x11F01, Break::Extend},
-    {0x11F02, 0x11F02, Break::Prepend}, {0x11F03, 0x11F03, Break::SpacingMark}, {0x11F34, 0x11F35, Break::SpacingMark},
-    {0x11F36, 0x11F3A, Break::Extend}, {0x11F3E, 0x11F3F, Break::SpacingMark}, {0x11F40, 0x11F42, Break::Extend},
-    {0x11F5A, 0x11F5A, Break::Extend}, {0x13430, 0x1343F, Break::Control}, {0x13440, 0x13440, Break::Extend},
-    {0x13447, 0x13455, Break::Extend}, {0x1611E, 0x16129, Break::Extend}, {0x1612A, 0x1612C, Break::SpacingMark},
-    {0x1612D, 0x1612F, Break::Extend}, {0x16AF0, 0x16AF4, Break::Extend}, {0x16B30, 0x16B36, Break::Extend},
-    {0x16D63, 0x16D63, Break::V}, {0x16D67, 0x16D6A, Break::V}, {0x16F4F, 0x16F4F, Break::Extend},
-    {0x16F51, 0x16F87, Break::SpacingMark}, {0x16F8F, 0x16F92, Break::Extend}, {0x16FE4, 0x16FE4, Break::Extend},
-    {0x16FF0, 0x16FF1, Break::Extend}, {0x1BC9D, 0x1BC9E, Break::Extend}, {0x1BCA0, 0x1BCA3, Break::Control},
-    {0x1CF00, 0x1CF2D, Break::Extend}, {0x1CF30, 0x1CF46, Break::Extend}, {0x1D165, 0x1D169, Break::Extend},
-    {0x1D16D, 0x1D172, Break::Extend}, {0x1D173, 0x1D17A, Break::Control}, {0x1D17B, 0x1D182, Break::Extend},
-    {0x1D185, 0x1D18B, Break::Extend}, {0x1D1AA, 0x1D1AD, Break::Extend}, {0x1D242, 0x1D244, Break::Extend},
-    {0x1DA00, 0x1DA36, Break::Extend}, {0x1DA3B, 0x1DA6C, Break::Extend}, {0x1DA75, 0x1DA75, Break::Extend},
-    {0x1DA84, 0x1DA84, Break::Extend}, {0x1DA9B, 0x1DA9F, Break::Extend}, {0x1DAA1, 0x1DAAF, Break::Extend},
-    {0x1E000, 0x1E006, Break::Extend}, {0x1E008, 0x1E018, Break::Extend}, {0x1E01B, 0x1E021, Break::Extend},
-    {0x1E023, 0x1E024, Break::Extend}, {0x1E026, 0x1E02A, Break::Extend}, {0x1E08F, 0x1E08F, Break::Extend},
-    {0x1E130, 0x1E136, Break::Extend}, {0x1E2AE, 0x1E2AE, Break::Extend}, {0x1E2EC, 0x1E2EF, Break::Extend},
-    {0x1E4EC, 0x1E4EF, Break::Extend}, {0x1E5EE, 0x1E5EF, Break::Extend}, {0x1E6E3, 0x1E6E3, Break::Extend},
-    {0x1E6E6, 0x1E6E6, Break::Extend}, {0x1E6EE, 0x1E6EF, Break::Extend}, {0x1E6F5, 0x1E6F5, Break::Extend},
-    {0x1E8D0, 0x1E8D6, Break::Extend}, {0x1E944, 0x1E94A, Break::Extend}, {0x1F1E6, 0x1F1FF, Break::RegionalIndicator},
-    {0x1F3FB, 0x1F3FF, Break::Extend}, {0xE0000, 0xE001F, Break::Control}, {0xE0020, 0xE007F, Break::Extend},
-    {0xE0080, 0xE00FF, Break::Control}, {0xE0100, 0xE01EF, Break::Extend}, {0xE01F0, 0xE0FFF, Break::Control},
-};
-
-constexpr Range indic_ranges[]{
-    {0x300, 0x36F, Indic::Extend}, {0x483, 0x489, Indic::Extend}, {0x591, 0x5BD, Indic::Extend},
-    {0x5BF, 0x5BF, Indic::Extend}, {0x5C1, 0x5C2, Indic::Extend}, {0x5C4, 0x5C5, Indic::Extend},
-    {0x5C7, 0x5C7, Indic::Extend}, {0x610, 0x61A, Indic::Extend}, {0x64B, 0x65F, Indic::Extend},
-    {0x670, 0x670, Indic::Extend}, {0x6D6, 0x6DC, Indic::Extend}, {0x6DF, 0x6E4, Indic::Extend},
-    {0x6E7, 0x6E8, Indic::Extend}, {0x6EA, 0x6ED, Indic::Extend}, {0x711, 0x711, Indic::Extend},
-    {0x730, 0x74A, Indic::Extend}, {0x7A6, 0x7B0, Indic::Extend}, {0x7EB, 0x7F3, Indic::Extend},
-    {0x7FD, 0x7FD, Indic::Extend}, {0x816, 0x819, Indic::Extend}, {0x81B, 0x823, Indic::Extend},
-    {0x825, 0x827, Indic::Extend}, {0x829, 0x82D, Indic::Extend}, {0x859, 0x85B, Indic::Extend},
-    {0x897, 0x89F, Indic::Extend}, {0x8CA, 0x8E1, Indic::Extend}, {0x8E3, 0x902, Indic::Extend},
-    {0x915, 0x939, Indic::Consonant}, {0x93A, 0x93A, Indic::Extend}, {0x93C, 0x93C, Indic::Extend},
-    {0x941, 0x948, Indic::Extend}, {0x94D, 0x94D, Indic::Linker}, {0x951, 0x957, Indic::Extend},
-    {0x958, 0x95F, Indic::Consonant}, {0x962, 0x963, Indic::Extend}, {0x978, 0x97F, Indic::Consonant},
-    {0x981, 0x981, Indic::Extend}, {0x995, 0x9A8, Indic::Consonant}, {0x9AA, 0x9B0, Indic::Consonant},
-    {0x9B2, 0x9B2, Indic::Consonant}, {0x9B6, 0x9B9, Indic::Consonant}, {0x9BC, 0x9BC, Indic::Extend},
-    {0x9BE, 0x9BE, Indic::Extend}, {0x9C1, 0x9C4, Indic::Extend}, {0x9CD, 0x9CD, Indic::Linker},
-    {0x9D7, 0x9D7, Indic::Extend}, {0x9DC, 0x9DD, Indic::Consonant}, {0x9DF, 0x9DF, Indic::Consonant},
-    {0x9E2, 0x9E3, Indic::Extend}, {0x9F0, 0x9F1, Indic::Consonant}, {0x9FE, 0x9FE, Indic::Extend},
-    {0xA01, 0xA02, Indic::Extend}, {0xA3C, 0xA3C, Indic::Extend}, {0xA41, 0xA42, Indic::Extend},
-    {0xA47, 0xA48, Indic::Extend}, {0xA4B, 0xA4D, Indic::Extend}, {0xA51, 0xA51, Indic::Extend},
-    {0xA70, 0xA71, Indic::Extend}, {0xA75, 0xA75, Indic::Extend}, {0xA81, 0xA82, Indic::Extend},
-    {0xA95, 0xAA8, Indic::Consonant}, {0xAAA, 0xAB0, Indic::Consonant}, {0xAB2, 0xAB3, Indic::Consonant},
-    {0xAB5, 0xAB9, Indic::Consonant}, {0xABC, 0xABC, Indic::Extend}, {0xAC1, 0xAC5, Indic::Extend},
-    {0xAC7, 0xAC8, Indic::Extend}, {0xACD, 0xACD, Indic::Linker}, {0xAE2, 0xAE3, Indic::Extend},
-    {0xAF9, 0xAF9, Indic::Consonant}, {0xAFA, 0xAFF, Indic::Extend}, {0xB01, 0xB01, Indic::Extend},
-    {0xB15, 0xB28, Indic::Consonant}, {0xB2A, 0xB30, Indic::Consonant}, {0xB32, 0xB33, Indic::Consonant},
-    {0xB35, 0xB39, Indic::Consonant}, {0xB3C, 0xB3C, Indic::Extend}, {0xB3E, 0xB3F, Indic::Extend},
-    {0xB41, 0xB44, Indic::Extend}, {0xB4D, 0xB4D, Indic::Linker}, {0xB55, 0xB57, Indic::Extend},
-    {0xB5C, 0xB5D, Indic::Consonant}, {0xB5F, 0xB5F, Indic::Consonant}, {0xB62, 0xB63, Indic::Extend},
-    {0xB71, 0xB71, Indic::Consonant}, {0xB82, 0xB82, Indic::Extend}, {0xBBE, 0xBBE, Indic::Extend},
-    {0xBC0, 0xBC0, Indic::Extend}, {0xBCD, 0xBCD, Indic::Extend}, {0xBD7, 0xBD7, Indic::Extend},
-    {0xC00, 0xC00, Indic::Extend}, {0xC04, 0xC04, Indic::Extend}, {0xC15, 0xC28, Indic::Consonant},
-    {0xC2A, 0xC39, Indic::Consonant}, {0xC3C, 0xC3C, Indic::Extend}, {0xC3E, 0xC40, Indic::Extend},
-    {0xC46, 0xC48, Indic::Extend}, {0xC4A, 0xC4C, Indic::Extend}, {0xC4D, 0xC4D, Indic::Linker},
-    {0xC55, 0xC56, Indic::Extend}, {0xC58, 0xC5A, Indic::Consonant}, {0xC62, 0xC63, Indic::Extend},
-    {0xC81, 0xC81, Indic::Extend}, {0xCBC, 0xCBC, Indic::Extend}, {0xCBF, 0xCC0, Indic::Extend},
-    {0xCC2, 0xCC2, Indic::Extend}, {0xCC6, 0xCC8, Indic::Extend}, {0xCCA, 0xCCD, Indic::Extend},
-    {0xCD5, 0xCD6, Indic::Extend}, {0xCE2, 0xCE3, Indic::Extend}, {0xD00, 0xD01, Indic::Extend},
-    {0xD15, 0xD3A, Indic::Consonant}, {0xD3B, 0xD3C, Indic::Extend}, {0xD3E, 0xD3E, Indic::Extend},
-    {0xD41, 0xD44, Indic::Extend}, {0xD4D, 0xD4D, Indic::Linker}, {0xD57, 0xD57, Indic::Extend},
-    {0xD62, 0xD63, Indic::Extend}, {0xD81, 0xD81, Indic::Extend}, {0xDCA, 0xDCA, Indic::Extend},
-    {0xDCF, 0xDCF, Indic::Extend}, {0xDD2, 0xDD4, Indic::Extend}, {0xDD6, 0xDD6, Indic::Extend},
-    {0xDDF, 0xDDF, Indic::Extend}, {0xE31, 0xE31, Indic::Extend}, {0xE34, 0xE3A, Indic::Extend},
-    {0xE47, 0xE4E, Indic::Extend}, {0xEB1, 0xEB1, Indic::Extend}, {0xEB4, 0xEBC, Indic::Extend},
-    {0xEC8, 0xECE, Indic::Extend}, {0xF18, 0xF19, Indic::Extend}, {0xF35, 0xF35, Indic::Extend},
-    {0xF37, 0xF37, Indic::Extend}, {0xF39, 0xF39, Indic::Extend}, {0xF71, 0xF7E, Indic::Extend},
-    {0xF80, 0xF84, Indic::Extend}, {0xF86, 0xF87, Indic::Extend}, {0xF8D, 0xF97, Indic::Extend},
-    {0xF99, 0xFBC, Indic::Extend}, {0xFC6, 0xFC6, Indic::Extend}, {0x1000, 0x102A, Indic::Consonant},
-    {0x102D, 0x1030, Indic::Extend}, {0x1032, 0x1037, Indic::Extend}, {0x1039, 0x1039, Indic::Linker},
-    {0x103A, 0x103A, Indic::Extend}, {0x103D, 0x103E, Indic::Extend}, {0x103F, 0x103F, Indic::Consonant},
-    {0x1050, 0x1055, Indic::Consonant}, {0x1058, 0x1059, Indic::Extend}, {0x105A, 0x105D, Indic::Consonant},
-    {0x105E, 0x1060, Indic::Extend}, {0x1061, 0x1061, Indic::Consonant}, {0x1065, 0x1066, Indic::Consonant},
-    {0x106E, 0x1070, Indic::Consonant}, {0x1071, 0x1074, Indic::Extend}, {0x1075, 0x1081, Indic::Consonant},
-    {0x1082, 0x1082, Indic::Extend}, {0x1085, 0x1086, Indic::Extend}, {0x108D, 0x108D, Indic::Extend},
-    {0x108E, 0x108E, Indic::Consonant}, {0x109D, 0x109D, Indic::Extend}, {0x135D, 0x135F, Indic::Extend},
-    {0x1712, 0x1715, Indic::Extend}, {0x1732, 0x1734, Indic::Extend}, {0x1752, 0x1753, Indic::Extend},
-    {0x1772, 0x1773, Indic::Extend}, {0x1780, 0x17B3, Indic::Consonant}, {0x17B4, 0x17B5, Indic::Extend},
-    {0x17B7, 0x17BD, Indic::Extend}, {0x17C6, 0x17C6, Indic::Extend}, {0x17C9, 0x17D1, Indic::Extend},
-    {0x17D2, 0x17D2, Indic::Linker}, {0x17D3, 0x17D3, Indic::Extend}, {0x17DD, 0x17DD, Indic::Extend},
-    {0x180B, 0x180D, Indic::Extend}, {0x180F, 0x180F, Indic::Extend}, {0x1885, 0x1886, Indic::Extend},
-    {0x18A9, 0x18A9, Indic::Extend}, {0x1920, 0x1922, Indic::Extend}, {0x1927, 0x1928, Indic::Extend},
-    {0x1932, 0x1932, Indic::Extend}, {0x1939, 0x193B, Indic::Extend}, {0x1A17, 0x1A18, Indic::Extend},
-    {0x1A1B, 0x1A1B, Indic::Extend}, {0x1A20, 0x1A54, Indic::Consonant}, {0x1A56, 0x1A56, Indic::Extend},
-    {0x1A58, 0x1A5E, Indic::Extend}, {0x1A60, 0x1A60, Indic::Linker}, {0x1A62, 0x1A62, Indic::Extend},
-    {0x1A65, 0x1A6C, Indic::Extend}, {0x1A73, 0x1A7C, Indic::Extend}, {0x1A7F, 0x1A7F, Indic::Extend},
-    {0x1AB0, 0x1ADD, Indic::Extend}, {0x1AE0, 0x1AEB, Indic::Extend}, {0x1B00, 0x1B03, Indic::Extend},
-    {0x1B0B, 0x1B0C, Indic::Consonant}, {0x1B13, 0x1B33, Indic::Consonant}, {0x1B34, 0x1B3D, Indic::Extend},
-    {0x1B42, 0x1B43, Indic::Extend}, {0x1B44, 0x1B44, Indic::Linker}, {0x1B45, 0x1B4C, Indic::Consonant},
-    {0x1B6B, 0x1B73, Indic::Extend}, {0x1B80, 0x1B81, Indic::Extend}, {0x1B83, 0x1BA0, Indic::Consonant},
-    {0x1BA2, 0x1BA5, Indic::Extend}, {0x1BA8, 0x1BAA, Indic::Extend}, {0x1BAB, 0x1BAB, Indic::Linker},
-    {0x1BAC, 0x1BAD, Indic::Extend}, {0x1BAE, 0x1BAF, Indic::Consonant}, {0x1BBB, 0x1BBD, Indic::Consonant},
-    {0x1BE6, 0x1BE6, Indic::Extend}, {0x1BE8, 0x1BE9, Indic::Extend}, {0x1BED, 0x1BED, Indic::Extend},
-    {0x1BEF, 0x1BF3, Indic::Extend}, {0x1C2C, 0x1C33, Indic::Extend}, {0x1C36, 0x1C37, Indic::Extend},
-    {0x1CD0, 0x1CD2, Indic::Extend}, {0x1CD4, 0x1CE0, Indic::Extend}, {0x1CE2, 0x1CE8, Indic::Extend},
-    {0x1CED, 0x1CED, Indic::Extend}, {0x1CF4, 0x1CF4, Indic::Extend}, {0x1CF8, 0x1CF9, Indic::Extend},
-    {0x1DC0, 0x1DFF, Indic::Extend}, {0x200D, 0x200D, Indic::Extend}, {0x20D0, 0x20F0, Indic::Extend},
-    {0x2CEF, 0x2CF1, Indic::Extend}, {0x2D7F, 0x2D7F, Indic::Extend}, {0x2DE0, 0x2DFF, Indic::Extend},
-    {0x302A, 0x302F, Indic::Extend}, {0x3099, 0x309A, Indic::Extend}, {0xA66F, 0xA672, Indic::Extend},
-    {0xA674, 0xA67D, Indic::Extend}, {0xA69E, 0xA69F, Indic::Extend}, {0xA6F0, 0xA6F1, Indic::Extend},
-    {0xA802, 0xA802, Indic::Extend}, {0xA806, 0xA806, Indic::Extend}, {0xA80B, 0xA80B, Indic::Extend},
-    {0xA825, 0xA826, Indic::Extend}, {0xA82C, 0xA82C, Indic::Extend}, {0xA8C4, 0xA8C5, Indic::Extend},
-    {0xA8E0, 0xA8F1, Indic::Extend}, {0xA8FF, 0xA8FF, Indic::Extend}, {0xA926, 0xA92D, Indic::Extend},
-    {0xA947, 0xA951, Indic::Extend}, {0xA953, 0xA953, Indic::Extend}, {0xA980, 0xA982, Indic::Extend},
-    {0xA989, 0xA98B, Indic::Consonant}, {0xA98F, 0xA9B2, Indic::Consonant}, {0xA9B3, 0xA9B3, Indic::Extend},
-    {0xA9B6, 0xA9B9, Indic::Extend}, {0xA9BC, 0xA9BD, Indic::Extend}, {0xA9C0, 0xA9C0, Indic::Linker},
-    {0xA9E0, 0xA9E4, Indic::Consonant}, {0xA9E5, 0xA9E5, Indic::Extend}, {0xA9E7, 0xA9EF, Indic::Consonant},
-    {0xA9FA, 0xA9FE, Indic::Consonant}, {0xAA29, 0xAA2E, Indic::Extend}, {0xAA31, 0xAA32, Indic::Extend},
-    {0xAA35, 0xAA36, Indic::Extend}, {0xAA43, 0xAA43, Indic::Extend}, {0xAA4C, 0xAA4C, Indic::Extend},
-    {0xAA60, 0xAA6F, Indic::Consonant}, {0xAA71, 0xAA73, Indic::Consonant}, {0xAA7A, 0xAA7A, Indic::Consonant},
-    {0xAA7C, 0xAA7C, Indic::Extend}, {0xAA7E, 0xAA7F, Indic::Consonant}, {0xAAB0, 0xAAB0, Indic::Extend},
-    {0xAAB2, 0xAAB4, Indic::Extend}, {0xAAB7, 0xAAB8, Indic::Extend}, {0xAABE, 0xAABF, Indic::Extend},
-    {0xAAC1, 0xAAC1, Indic::Extend}, {0xAAE0, 0xAAEA, Indic::Consonant}, {0xAAEC, 0xAAED, Indic::Extend},
-    {0xAAF6, 0xAAF6, Indic::Linker}, {0xABC0, 0xABDA, Indic::Consonant}, {0xABE5, 0xABE5, Indic::Extend},
-    {0xABE8, 0xABE8, Indic::Extend}, {0xABED, 0xABED, Indic::Extend}, {0xFB1E, 0xFB1E, Indic::Extend},
-    {0xFE00, 0xFE0F, Indic::Extend}, {0xFE20, 0xFE2F, Indic::Extend}, {0xFF9E, 0xFF9F, Indic::Extend},
-    {0x101FD, 0x101FD, Indic::Extend}, {0x102E0, 0x102E0, Indic::Extend}, {0x10376, 0x1037A, Indic::Extend},
-    {0x10A00, 0x10A00, Indic::Consonant}, {0x10A01, 0x10A03, Indic::Extend}, {0x10A05, 0x10A06, Indic::Extend},
-    {0x10A0C, 0x10A0F, Indic::Extend}, {0x10A10, 0x10A13, Indic::Consonant}, {0x10A15, 0x10A17, Indic::Consonant},
-    {0x10A19, 0x10A35, Indic::Consonant}, {0x10A38, 0x10A3A, Indic::Extend}, {0x10A3F, 0x10A3F, Indic::Linker},
-    {0x10AE5, 0x10AE6, Indic::Extend}, {0x10D24, 0x10D27, Indic::Extend}, {0x10D69, 0x10D6D, Indic::Extend},
-    {0x10EAB, 0x10EAC, Indic::Extend}, {0x10EFA, 0x10EFF, Indic::Extend}, {0x10F46, 0x10F50, Indic::Extend},
-    {0x10F82, 0x10F85, Indic::Extend}, {0x11001, 0x11001, Indic::Extend}, {0x11038, 0x11046, Indic::Extend},
-    {0x11070, 0x11070, Indic::Extend}, {0x11073, 0x11074, Indic::Extend}, {0x1107F, 0x11081, Indic::Extend},
-    {0x110B3, 0x110B6, Indic::Extend}, {0x110B9, 0x110BA, Indic::Extend}, {0x110C2, 0x110C2, Indic::Extend},
-    {0x11100, 0x11102, Indic::Extend}, {0x11103, 0x11126, Indic::Consonant}, {0x11127, 0x1112B, Indic::Extend},
-    {0x1112D, 0x11132, Indic::Extend}, {0x11133, 0x11133, Indic::Linker}, {0x11134, 0x11134, Indic::Extend},
-    {0x11144, 0x11144, Indic::Consonant}, {0x11147, 0x11147, Indic::Consonant}, {0x11173, 0x11173, Indic::Extend},
-    {0x11180, 0x11181, Indic::Extend}, {0x111B6, 0x111BE, Indic::Extend}, {0x111C0, 0x111C0, Indic::Extend},
-    {0x111C9, 0x111CC, Indic::Extend}, {0x111CF, 0x111CF, Indic::Extend}, {0x1122F, 0x11231, Indic::Extend},
-    {0x11234, 0x11237, Indic::Extend}, {0x1123E, 0x1123E, Indic::Extend}, {0x11241, 0x11241, Indic::Extend},
-    {0x112DF, 0x112DF, Indic::Extend}, {0x112E3, 0x112EA, Indic::Extend}, {0x11300, 0x11301, Indic::Extend},
-    {0x1133B, 0x1133C, Indic::Extend}, {0x1133E, 0x1133E, Indic::Extend}, {0x11340, 0x11340, Indic::Extend},
-    {0x1134D, 0x1134D, Indic::Extend}, {0x11357, 0x11357, Indic::Extend}, {0x11366, 0x1136C, Indic::Extend},
-    {0x11370, 0x11374, Indic::Extend}, {0x11380, 0x11389, Indic::Consonant}, {0x1138B, 0x1138B, Indic::Consonant},
-    {0x1138E, 0x1138E, Indic::Consonant}, {0x11390, 0x113B5, Indic::Consonant}, {0x113B8, 0x113B8, Indic::Extend},
-    {0x113BB, 0x113C0, Indic::Extend}, {0x113C2, 0x113C2, Indic::Extend}, {0x113C5, 0x113C5, Indic::Extend},
-    {0x113C7, 0x113C9, Indic::Extend}, {0x113CE, 0x113CF, Indic::Extend}, {0x113D0, 0x113D0, Indic::Linker},
-    {0x113D2, 0x113D2, Indic::Extend}, {0x113E1, 0x113E2, Indic::Extend}, {0x11438, 0x1143F, Indic::Extend},
-    {0x11442, 0x11444, Indic::Extend}, {0x11446, 0x11446, Indic::Extend}, {0x1145E, 0x1145E, Indic::Extend},
-    {0x114B0, 0x114B0, Indic::Extend}, {0x114B3, 0x114B8, Indic::Extend}, {0x114BA, 0x114BA, Indic::Extend},
-    {0x114BD, 0x114BD, Indic::Extend}, {0x114BF, 0x114C0, Indic::Extend}, {0x114C2, 0x114C3, Indic::Extend},
-    {0x115AF, 0x115AF, Indic::Extend}, {0x115B2, 0x115B5, Indic::Extend}, {0x115BC, 0x115BD, Indic::Extend},
-    {0x115BF, 0x115C0, Indic::Extend}, {0x115DC, 0x115DD, Indic::Extend}, {0x11633, 0x1163A, Indic::Extend},
-    {0x1163D, 0x1163D, Indic::Extend}, {0x1163F, 0x11640, Indic::Extend}, {0x116AB, 0x116AB, Indic::Extend},
-    {0x116AD, 0x116AD, Indic::Extend}, {0x116B0, 0x116B7, Indic::Extend}, {0x1171D, 0x1171D, Indic::Extend},
-    {0x1171F, 0x1171F, Indic::Extend}, {0x11722, 0x11725, Indic::Extend}, {0x11727, 0x1172B, Indic::Extend},
-    {0x1182F, 0x11837, Indic::Extend}, {0x11839, 0x1183A, Indic::Extend}, {0x11900, 0x11906, Indic::Consonant},
-    {0x11909, 0x11909, Indic::Consonant}, {0x1190C, 0x11913, Indic::Consonant}, {0x11915, 0x11916, Indic::Consonant},
-    {0x11918, 0x1192F, Indic::Consonant}, {0x11930, 0x11930, Indic::Extend}, {0x1193B, 0x1193D, Indic::Extend},
-    {0x1193E, 0x1193E, Indic::Linker}, {0x11943, 0x11943, Indic::Extend}, {0x119D4, 0x119D7, Indic::Extend},
-    {0x119DA, 0x119DB, Indic::Extend}, {0x119E0, 0x119E0, Indic::Extend}, {0x11A00, 0x11A00, Indic::Consonant},
-    {0x11A01, 0x11A0A, Indic::Extend}, {0x11A0B, 0x11A32, Indic::Consonant}, {0x11A33, 0x11A38, Indic::Extend},
-    {0x11A3B, 0x11A3E, Indic::Extend}, {0x11A47, 0x11A47, Indic::Linker}, {0x11A50, 0x11A50, Indic::Consonant},
-    {0x11A51, 0x11A56, Indic::Extend}, {0x11A59, 0x11A5B, Indic::Extend}, {0x11A5C, 0x11A83, Indic::Consonant},
-    {0x11A8A, 0x11A96, Indic::Extend}, {0x11A98, 0x11A98, Indic::Extend}, {0x11A99, 0x11A99, Indic::Linker},
-    {0x11B60, 0x11B60, Indic::Extend}, {0x11B62, 0x11B64, Indic::Extend}, {0x11B66, 0x11B66, Indic::Extend},
-    {0x11C30, 0x11C36, Indic::Extend}, {0x11C38, 0x11C3D, Indic::Extend}, {0x11C3F, 0x11C3F, Indic::Extend},
-    {0x11C92, 0x11CA7, Indic::Extend}, {0x11CAA, 0x11CB0, Indic::Extend}, {0x11CB2, 0x11CB3, Indic::Extend},
-    {0x11CB5, 0x11CB6, Indic::Extend}, {0x11D31, 0x11D36, Indic::Extend}, {0x11D3A, 0x11D3A, Indic::Extend},
-    {0x11D3C, 0x11D3D, Indic::Extend}, {0x11D3F, 0x11D45, Indic::Extend}, {0x11D47, 0x11D47, Indic::Extend},
-    {0x11D90, 0x11D91, Indic::Extend}, {0x11D95, 0x11D95, Indic::Extend}, {0x11D97, 0x11D97, Indic::Extend},
-    {0x11EF3, 0x11EF4, Indic::Extend}, {0x11F00, 0x11F01, Indic::Extend}, {0x11F04, 0x11F10, Indic::Consonant},
-    {0x11F12, 0x11F33, Indic::Consonant}, {0x11F36, 0x11F3A, Indic::Extend}, {0x11F40, 0x11F41, Indic::Extend},
-    {0x11F42, 0x11F42, Indic::Linker}, {0x11F5A, 0x11F5A, Indic::Extend}, {0x13440, 0x13440, Indic::Extend},
-    {0x13447, 0x13455, Indic::Extend}, {0x1611E, 0x16129, Indic::Extend}, {0x1612D, 0x1612F, Indic::Extend},
-    {0x16AF0, 0x16AF4, Indic::Extend}, {0x16B30, 0x16B36, Indic::Extend}, {0x16F4F, 0x16F4F, Indic::Extend},
-    {0x16F8F, 0x16F92, Indic::Extend}, {0x16FE4, 0x16FE4, Indic::Extend}, {0x16FF0, 0x16FF1, Indic::Extend},
-    {0x1BC9D, 0x1BC9E, Indic::Extend}, {0x1CF00, 0x1CF2D, Indic::Extend}, {0x1CF30, 0x1CF46, Indic::Extend},
-    {0x1D165, 0x1D169, Indic::Extend}, {0x1D16D, 0x1D172, Indic::Extend}, {0x1D17B, 0x1D182, Indic::Extend},
-    {0x1D185, 0x1D18B, Indic::Extend}, {0x1D1AA, 0x1D1AD, Indic::Extend}, {0x1D242, 0x1D244, Indic::Extend},
-    {0x1DA00, 0x1DA36, Indic::Extend}, {0x1DA3B, 0x1DA6C, Indic::Extend}, {0x1DA75, 0x1DA75, Indic::Extend},
-    {0x1DA84, 0x1DA84, Indic::Extend}, {0x1DA9B, 0x1DA9F, Indic::Extend}, {0x1DAA1, 0x1DAAF, Indic::Extend},
-    {0x1E000, 0x1E006, Indic::Extend}, {0x1E008, 0x1E018, Indic::Extend}, {0x1E01B, 0x1E021, Indic::Extend},
-    {0x1E023, 0x1E024, Indic::Extend}, {0x1E026, 0x1E02A, Indic::Extend}, {0x1E08F, 0x1E08F, Indic::Extend},
-    {0x1E130, 0x1E136, Indic::Extend}, {0x1E2AE, 0x1E2AE, Indic::Extend}, {0x1E2EC, 0x1E2EF, Indic::Extend},
-    {0x1E4EC, 0x1E4EF, Indic::Extend}, {0x1E5EE, 0x1E5EF, Indic::Extend}, {0x1E6E3, 0x1E6E3, Indic::Extend},
-    {0x1E6E6, 0x1E6E6, Indic::Extend}, {0x1E6EE, 0x1E6EF, Indic::Extend}, {0x1E6F5, 0x1E6F5, Indic::Extend},
-    {0x1E8D0, 0x1E8D6, Indic::Extend}, {0x1E944, 0x1E94A, Indic::Extend}, {0x1F3FB, 0x1F3FF, Indic::Extend},
-    {0xE0020, 0xE007F, Indic::Extend}, {0xE0100, 0xE01EF, Indic::Extend},
-};
-
-constexpr Range pictograph_ranges[]{
-    {0xA9, 0xA9, true}, {0xAE, 0xAE, true}, {0x203C, 0x203C, true},
-    {0x2049, 0x2049, true}, {0x2122, 0x2122, true}, {0x2139, 0x2139, true},
-    {0x2194, 0x2199, true}, {0x21A9, 0x21AA, true}, {0x231A, 0x231B, true},
-    {0x2328, 0x2328, true}, {0x23CF, 0x23CF, true}, {0x23E9, 0x23F3, true},
-    {0x23F8, 0x23FA, true}, {0x24C2, 0x24C2, true}, {0x25AA, 0x25AB, true},
-    {0x25B6, 0x25B6, true}, {0x25C0, 0x25C0, true}, {0x25FB, 0x25FE, true},
-    {0x2600, 0x2604, true}, {0x260E, 0x260E, true}, {0x2611, 0x2611, true},
-    {0x2614, 0x2615, true}, {0x2618, 0x2618, true}, {0x261D, 0x261D, true},
-    {0x2620, 0x2620, true}, {0x2622, 0x2623, true}, {0x2626, 0x2626, true},
-    {0x262A, 0x262A, true}, {0x262E, 0x262F, true}, {0x2638, 0x263A, true},
-    {0x2640, 0x2640, true}, {0x2642, 0x2642, true}, {0x2648, 0x2653, true},
-    {0x265F, 0x2660, true}, {0x2663, 0x2663, true}, {0x2665, 0x2666, true},
-    {0x2668, 0x2668, true}, {0x267B, 0x267B, true}, {0x267E, 0x267F, true},
-    {0x2692, 0x2697, true}, {0x2699, 0x2699, true}, {0x269B, 0x269C, true},
-    {0x26A0, 0x26A1, true}, {0x26A7, 0x26A7, true}, {0x26AA, 0x26AB, true},
-    {0x26B0, 0x26B1, true}, {0x26BD, 0x26BE, true}, {0x26C4, 0x26C5, true},
-    {0x26C8, 0x26C8, true}, {0x26CE, 0x26CF, true}, {0x26D1, 0x26D1, true},
-    {0x26D3, 0x26D4, true}, {0x26E9, 0x26EA, true}, {0x26F0, 0x26F5, true},
-    {0x26F7, 0x26FA, true}, {0x26FD, 0x26FD, true}, {0x2702, 0x2702, true},
-    {0x2705, 0x2705, true}, {0x2708, 0x270D, true}, {0x270F, 0x270F, true},
-    {0x2712, 0x2712, true}, {0x2714, 0x2714, true}, {0x2716, 0x2716, true},
-    {0x271D, 0x271D, true}, {0x2721, 0x2721, true}, {0x2728, 0x2728, true},
-    {0x2733, 0x2734, true}, {0x2744, 0x2744, true}, {0x2747, 0x2747, true},
-    {0x274C, 0x274C, true}, {0x274E, 0x274E, true}, {0x2753, 0x2755, true},
-    {0x2757, 0x2757, true}, {0x2763, 0x2764, true}, {0x2795, 0x2797, true},
-    {0x27A1, 0x27A1, true}, {0x27B0, 0x27B0, true}, {0x27BF, 0x27BF, true},
-    {0x2934, 0x2935, true}, {0x2B05, 0x2B07, true}, {0x2B1B, 0x2B1C, true},
-    {0x2B50, 0x2B50, true}, {0x2B55, 0x2B55, true}, {0x3030, 0x3030, true},
-    {0x303D, 0x303D, true}, {0x3297, 0x3297, true}, {0x3299, 0x3299, true},
-    {0x1F004, 0x1F004, true}, {0x1F02C, 0x1F02F, true}, {0x1F094, 0x1F09F, true},
-    {0x1F0AF, 0x1F0B0, true}, {0x1F0C0, 0x1F0C0, true}, {0x1F0CF, 0x1F0D0, true},
-    {0x1F0F6, 0x1F0FF, true}, {0x1F170, 0x1F171, true}, {0x1F17E, 0x1F17F, true},
-    {0x1F18E, 0x1F18E, true}, {0x1F191, 0x1F19A, true}, {0x1F1AE, 0x1F1E5, true},
-    {0x1F201, 0x1F20F, true}, {0x1F21A, 0x1F21A, true}, {0x1F22F, 0x1F22F, true},
-    {0x1F232, 0x1F23A, true}, {0x1F23C, 0x1F23F, true}, {0x1F249, 0x1F25F, true},
-    {0x1F266, 0x1F321, true}, {0x1F324, 0x1F393, true}, {0x1F396, 0x1F397, true},
-    {0x1F399, 0x1F39B, true}, {0x1F39E, 0x1F3F0, true}, {0x1F3F3, 0x1F3F5, true},
-    {0x1F3F7, 0x1F3FA, true}, {0x1F400, 0x1F4FD, true}, {0x1F4FF, 0x1F53D, true},
-    {0x1F549, 0x1F54E, true}, {0x1F550, 0x1F567, true}, {0x1F56F, 0x1F570, true},
-    {0x1F573, 0x1F57A, true}, {0x1F587, 0x1F587, true}, {0x1F58A, 0x1F58D, true},
-    {0x1F590, 0x1F590, true}, {0x1F595, 0x1F596, true}, {0x1F5A4, 0x1F5A5, true},
-    {0x1F5A8, 0x1F5A8, true}, {0x1F5B1, 0x1F5B2, true}, {0x1F5BC, 0x1F5BC, true},
-    {0x1F5C2, 0x1F5C4, true}, {0x1F5D1, 0x1F5D3, true}, {0x1F5DC, 0x1F5DE, true},
-    {0x1F5E1, 0x1F5E1, true}, {0x1F5E3, 0x1F5E3, true}, {0x1F5E8, 0x1F5E8, true},
-    {0x1F5EF, 0x1F5EF, true}, {0x1F5F3, 0x1F5F3, true}, {0x1F5FA, 0x1F64F, true},
-    {0x1F680, 0x1F6C5, true}, {0x1F6CB, 0x1F6D2, true}, {0x1F6D5, 0x1F6E5, true},
-    {0x1F6E9, 0x1F6E9, true}, {0x1F6EB, 0x1F6F0, true}, {0x1F6F3, 0x1F6FF, true},
-    {0x1F7DA, 0x1F7FF, true}, {0x1F80C, 0x1F80F, true}, {0x1F848, 0x1F84F, true},
-    {0x1F85A, 0x1F85F, true}, {0x1F888, 0x1F88F, true}, {0x1F8AE, 0x1F8AF, true},
-    {0x1F8BC, 0x1F8BF, true}, {0x1F8C2, 0x1F8CF, true}, {0x1F8D9, 0x1F8FF, true},
-    {0x1F90C, 0x1F93A, true}, {0x1F93C, 0x1F945, true}, {0x1F947, 0x1F9FF, true},
-    {0x1FA58, 0x1FA5F, true}, {0x1FA6E, 0x1FAFF, true}, {0x1FC00, 0x1FFFD, true},
-};
-
-template<class Property, size_t Count>
-Property property(char32_t cp, const Range (&ranges)[Count]) {
-    auto it = std::upper_bound(std::begin(ranges), std::end(ranges), cp,
-                               [](auto value, const Range& range) { return value < range.first; });
-    if (it == std::begin(ranges)) return {};
-    --it;
-    if (cp - it->first > it->span) return {};
-    return static_cast<Property>(it->value);
-}
-
-Break breakProperty(char32_t cp) {
-    if (cp >= 0xac00 && cp <= 0xd7a3) return (cp - 0xac00) % 28 ? Break::LVT : Break::LV;
-    return property<Break>(cp, break_ranges);
-}
-
-bool control(Break p) { return p == Break::Control || p == Break::CR || p == Break::LF; }
-
-bool hangulJoin(Break a, Break b) {
-    constexpr auto l = Break::L, v = Break::V, t = Break::T, lv = Break::LV, lvt = Break::LVT;
-    if (a == l) return b == l || b == v || b == lv || b == lvt;
-    if (a == lv || a == v) return b == v || b == t;
-    return (a == lvt || a == t) && b == t;
-}
-
-// Locates the scalar immediately before a boundary, or containing an interior offset.
-size_t scalarBefore(std::string_view text, size_t offset) {
-    size_t start = offset - 1;
-    while (start && offset - start < 4 && continuation(byteAt(text, start))) --start;
-    if (decodeUtf8(text, start).next_byte >= offset) return start;
-    return offset - 1;
-}
-
-bool indicJoin(std::string_view text, size_t right, size_t floor) {
-    bool linker = false;
-    while (right > floor) {
-        right = scalarBefore(text, right);
-        auto p = property<Indic>(decodeUtf8(text, right).codepoint, indic_ranges);
-        if (p == Indic::Linker) linker = true;
-        else if (p != Indic::Extend) return p == Indic::Consonant && linker;
-    }
-    return false;
-}
-
-bool emojiJoin(std::string_view text, size_t zwj, size_t floor) {
-    while (zwj > floor) {
-        zwj = scalarBefore(text, zwj);
-        auto cp = decodeUtf8(text, zwj).codepoint;
-        if (breakProperty(cp) != Break::Extend) return property<bool>(cp, pictograph_ranges);
-    }
-    return false;
-}
-
-bool regionalJoin(std::string_view text, size_t left, size_t floor) {
-    bool odd = true;
-    while (left > floor) {
-        left = scalarBefore(text, left);
-        if (breakProperty(decodeUtf8(text, left).codepoint) != Break::RegionalIndicator) break;
-        odd = !odd;
-    }
-    return odd;
-}
-
-// UAX #29 GB3–GB9b, then the context-sensitive GB9c, GB11, GB12 and GB13.
-std::optional<bool> adjacentBoundary(Break a, Break b) {
-    if (a == Break::CR && b == Break::LF) return false;
-    if (control(a) || control(b)) return true;
-    if (hangulJoin(a, b)) return false;
-    if (b == Break::Extend || b == Break::ZWJ || b == Break::SpacingMark || a == Break::Prepend) return false;
-    return std::nullopt;
-}
-
-bool boundary(std::string_view text, size_t left, size_t right, size_t floor) {
-    auto a = breakProperty(decodeUtf8(text, left).codepoint);
-    auto cp = decodeUtf8(text, right).codepoint;
-    auto b = breakProperty(cp);
-    if (auto adjacent = adjacentBoundary(a, b)) return *adjacent;
-    if (property<Indic>(cp, indic_ranges) == Indic::Consonant && indicJoin(text, right, floor)) return false;
-    if (a == Break::ZWJ && property<bool>(cp, pictograph_ranges)) return !emojiJoin(text, left, floor);
-    if (a == Break::RegionalIndicator && b == a) return !regionalJoin(text, left, floor);
-    return true;
-}
-
-size_t seekNext(std::string_view text, size_t left, size_t floor) {
-    while (left < text.size()) {
-        auto right = decodeUtf8(text, left).next_byte;
-        if (right == text.size() || boundary(text, left, right, floor)) return right;
-        left = right;
-    }
-    return text.size();
-}
-
-bool lineBreak(char32_t cp) {
+bool isHardBreak(char32_t cp) noexcept {
     return cp == U'\n' || cp == U'\r' || cp == 0x85 || cp == 0x2028 || cp == 0x2029;
 }
 
-std::string_view firstLine(std::string_view text) {
+std::string_view firstLine(std::string_view text) noexcept {
     for (size_t at = 0; at < text.size();) {
-        auto scalar = decodeUtf8(text, at);
-        if (lineBreak(scalar.codepoint)) return text.substr(0, at);
+        const auto scalar = decodeUtf8(text, at);
+        if (isHardBreak(scalar.codepoint)) return text.substr(0, at);
         at = scalar.next_byte;
     }
     return text;
 }
 
-bool invisible(char32_t cp) {
-    return cp == 0x200c || cp == 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f) ||
-           (cp >= 0xe0020 && cp <= 0xe007f) || (cp >= 0xe0100 && cp <= 0xe01ef);
+bool isFormatControl(char32_t cp) noexcept {
+    if (cp == 0x061c || cp == 0x200b || cp == 0x200e || cp == 0x200f) return true;
+    if (cp >= 0x202a && cp <= 0x202e) return true;
+    return cp >= 0x2066 && cp <= 0x2069;
 }
 
-double pixelsPerUnit(const FontFace& font, double size, double scale) {
-    auto pixels = size * scale;
+bool isVariationOrTag(char32_t cp) noexcept {
+    if (cp >= 0xfe00 && cp <= 0xfe0f) return true;
+    if (cp >= 0xe0020 && cp <= 0xe007f) return true;
+    return cp >= 0xe0100 && cp <= 0xe01ef;
+}
+
+bool isJoinControl(char32_t cp) noexcept {
+    return cp == 0x200c || cp == 0x200d;
+}
+
+bool isIgnoredForCoverage(char32_t cp, bool skipSoftHyphen) noexcept {
+    if (isJoinControl(cp) || isVariationOrTag(cp) || isFormatControl(cp)) return true;
+    return skipSoftHyphen && cp == 0x00ad;
+}
+
+bool isStrippedBeforeShaping(char32_t cp, bool skipSoftHyphen) noexcept {
+    if (isVariationOrTag(cp) || isFormatControl(cp)) return true;
+    return skipSoftHyphen && cp == 0x00ad;
+}
+
+bool isBreakSpace(char32_t cp) noexcept {
+    return cp == U' ' || cp == U'\t' || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x3000;
+}
+
+double pixelsPerUnit(const FontFace& font, double size, double scale) noexcept {
+    const double pixels = size * scale;
     if (!(size > 0 && scale > 0 && std::isfinite(pixels))) return 0;
     return pixels / font.metrics().units_per_em;
 }
 
-int32_t narrow(int64_t fixed) {
-    return static_cast<int32_t>(std::clamp(fixed, int64_t(std::numeric_limits<int32_t>::min()),
-                                         int64_t(std::numeric_limits<int32_t>::max())));
+int32_t narrowFixed(int64_t val) noexcept {
+    return static_cast<int32_t>(
+        std::clamp(val, int64_t(std::numeric_limits<int32_t>::min()),
+                   int64_t(std::numeric_limits<int32_t>::max())));
 }
 
-int64_t fixed(double scaled) {
-    return static_cast<int64_t>(std::round(std::clamp(scaled * 64, double(std::numeric_limits<int32_t>::min()),
-                                                     double(std::numeric_limits<int32_t>::max()))));
+int64_t toFixed(double scaled) noexcept {
+    return static_cast<int64_t>(
+        std::round(std::clamp(scaled * 64.0, double(std::numeric_limits<int32_t>::min()),
+                              double(std::numeric_limits<int32_t>::max()))));
 }
 
-struct DraftGlyph {
-    uint16_t id;
-    size_t cluster;
-    int64_t advance{}, x{}, y{};
-};
+uint16_t readU16Be(std::span<const uint8_t> bytes, size_t at) noexcept {
+    return static_cast<uint16_t>((uint16_t(bytes[at]) << 8) | bytes[at + 1]);
+}
 
-struct DraftRun {
-    std::vector<DraftGlyph> glyphs;
-    std::vector<size_t> boundaries;
-};
+uint32_t readU32Be(std::span<const uint8_t> bytes, size_t at) noexcept {
+    return (uint32_t(bytes[at]) << 24) | (uint32_t(bytes[at + 1]) << 16) |
+           (uint32_t(bytes[at + 2]) << 8) | uint32_t(bytes[at + 3]);
+}
 
-void appendGlyph(DraftRun& run, const FontFace& font, DraftGlyph glyph, double scale) {
-    if (!run.glyphs.empty()) {
-        auto& left = run.glyphs.back();
-        auto pair = font.pairAdjustment(left.id, glyph.id);
-        left.advance += fixed(scale * pair.first_advance);
-        left.x += fixed(scale * pair.first_x);
-        left.y += fixed(scale * pair.first_y);
-        glyph.advance += fixed(scale * pair.second_advance);
-        glyph.x += fixed(scale * pair.second_x);
-        glyph.y += fixed(scale * pair.second_y);
+bool hasGposScriptList(const FontFace& face) noexcept {
+    const auto gpos = face.layoutTable(otTag("GPOS"));
+    return gpos.size() >= 10 && readU16Be(gpos, 4) != 0;
+}
+
+bool gposHasFeature(const FontFace& face, uint32_t tag) noexcept {
+    const auto gpos = face.layoutTable(otTag("GPOS"));
+    if (gpos.size() < 10) return false;
+    const size_t featOff = readU16Be(gpos, 6);
+    if (!featOff || featOff + 2 > gpos.size()) return false;
+    const size_t count = readU16Be(gpos, featOff);
+    if (featOff + 2 + count * 6 > gpos.size()) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (readU32Be(gpos, featOff + 2 + i * 6) == tag) return true;
     }
-    run.glyphs.push_back(glyph);
+    return false;
 }
 
-void appendCluster(DraftRun& run, std::string_view text, size_t start, size_t end,
-                   const FontFace& font, double scale) {
+bool isFeatureDisabled(const TextShapeParams& params, uint32_t tag) noexcept {
+    for (const auto& f : params.features) {
+        if (f.tag == tag && f.value == 0) return true;
+    }
+    return false;
+}
+
+uint32_t scriptToOpenTypeTag(Script s) noexcept {
+    struct Entry {
+        Script script;
+        uint32_t tag;
+    };
+    static constexpr std::array<Entry, 24> kMap{{
+        {Script::Latin, otTag("latn")},      {Script::Greek, otTag("grek")},
+        {Script::Cyrillic, otTag("cyrl")},   {Script::Armenian, otTag("armn")},
+        {Script::Georgian, otTag("geor")},   {Script::Arabic, otTag("arab")},
+        {Script::Hebrew, otTag("hebr")},     {Script::Syriac, otTag("syrc")},
+        {Script::Thaana, otTag("thaa")},     {Script::NKo, otTag("nko ")},
+        {Script::Devanagari, otTag("dev2")}, {Script::Bengali, otTag("bng2")},
+        {Script::Gurmukhi, otTag("gur2")},   {Script::Gujarati, otTag("gjr2")},
+        {Script::Oriya, otTag("ory2")},      {Script::Tamil, otTag("tml2")},
+        {Script::Telugu, otTag("tel2")},     {Script::Kannada, otTag("knd2")},
+        {Script::Malayalam, otTag("mlm2")},  {Script::Thai, otTag("thai")},
+        {Script::Han, otTag("hani")},        {Script::Hiragana, otTag("kana")},
+        {Script::Katakana, otTag("kana")},   {Script::Hangul, otTag("hang")},
+    }};
+    for (const auto& entry : kMap) {
+        if (entry.script == s) return entry.tag;
+    }
+    return otTag("DFLT");
+}
+
+bool isWeakScript(Script s) noexcept {
+    return s == Script::Common || s == Script::Inherited || s == Script::Unknown;
+}
+
+// ---------------------------------------------------------------------------
+// FontSource: unified single-face and collection resolver
+// ---------------------------------------------------------------------------
+
+bool faceCoversCluster(std::string_view text, size_t start, size_t end, const FontFace& face,
+                       bool skipSoftHyphen) {
     for (size_t at = start; at < end;) {
-        auto scalar = decodeUtf8(text, at);
-        at = scalar.next_byte;
-        if (invisible(scalar.codepoint)) continue;
-        auto glyph = font.glyphId(scalar.codepoint);
-        auto mark = breakProperty(scalar.codepoint) == Break::Extend;
-        if (mark && !glyph) continue;
-        int advance = mark ? 0 : font.glyphMetrics(glyph).advance;
-        appendGlyph(run, font, {glyph, start, fixed(scale * advance)}, scale);
+        const auto sc = decodeUtf8(text, at);
+        at = sc.next_byte;
+        if (!isIgnoredForCoverage(sc.codepoint, skipSoftHyphen) && face.glyphId(sc.codepoint) == 0)
+            return false;
+    }
+    return true;
+}
+
+int faceStylePenalty(const FontNames& names, uint16_t weight, bool italic) noexcept {
+    return (names.italic != italic ? 10000 : 0) + std::abs(int(names.weight) - int(weight));
+}
+
+uint32_t findClusterFace(std::string_view text, size_t start, size_t end,
+                         const FontCollection& fonts, uint16_t weight, bool italic,
+                         uint32_t fallback, bool skipSoftHyphen) {
+    uint32_t best = fallback;
+    int bestPenalty = std::numeric_limits<int>::max();
+    for (uint32_t i = 0; i < fonts.faceCount(); ++i) {
+        const int p = faceStylePenalty(fonts.face(i).names(), weight, italic);
+        if (p >= bestPenalty) continue;
+        if (!faceCoversCluster(text, start, end, fonts.face(i), skipSoftHyphen)) continue;
+        best = i;
+        bestPenalty = p;
+    }
+    return best;
+}
+
+uint32_t resolveClusterFace(std::string_view text, size_t start, size_t end,
+                            const FontCollection& fonts, uint16_t weight, bool italic,
+                            bool skipSoftHyphen) {
+    char32_t first = 0;
+    unsigned visibleCount = 0;
+    for (size_t at = start; at < end;) {
+        const auto sc = decodeUtf8(text, at);
+        at = sc.next_byte;
+        if (isIgnoredForCoverage(sc.codepoint, skipSoftHyphen)) continue;
+        if (!visibleCount++) first = sc.codepoint;
+    }
+    if (!visibleCount) return 0;
+    const uint32_t baseFace = fonts.resolve(first, weight, italic);
+    if (visibleCount == 1 ||
+        faceCoversCluster(text, start, end, fonts.face(baseFace), skipSoftHyphen)) {
+        return baseFace;
+    }
+    return findClusterFace(text, start, end, fonts, weight, italic, baseFace, skipSoftHyphen);
+}
+
+struct FontSource {
+    const FontFace* single_face{};
+    const FontCollection* collection{};
+    uint32_t single_face_id{};
+    uint16_t weight{400};
+    bool italic{false};
+
+    const FontFace& primary() const noexcept {
+        return collection ? collection->primary() : *single_face;
+    }
+    const FontFace& face(uint32_t id) const noexcept {
+        return collection ? collection->face(id) : *single_face;
+    }
+    uint32_t resolveCluster(std::string_view text, size_t start, size_t end,
+                            bool skipSoftHyphen) const {
+        if (!collection) return single_face_id;
+        return resolveClusterFace(text, start, end, *collection, weight, italic, skipSoftHyphen);
+    }
+    uint32_t resolveChar(char32_t cp) const {
+        return collection ? collection->resolve(cp, weight, italic) : single_face_id;
+    }
+    bool hasGlyph(char32_t cp) const {
+        return collection ? collection->hasGlyph(cp) : single_face->glyphId(cp) != 0;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Paragraph clusters & script/face itemization
+// ---------------------------------------------------------------------------
+
+struct ClusterInfo {
+    size_t start_byte{};
+    size_t end_byte{};
+    size_t char_start{};
+    size_t char_end{};
+    uint32_t face_id{};
+    Script script{Script::Common};
+    bool is_space{};
+    bool is_soft_hyphen{};
+    bool all_ignored{};
+};
+
+Script clusterStrongScript(const BidiParagraph& bidi, size_t charStart, size_t charEnd) noexcept {
+    for (size_t i = charStart; i < charEnd; ++i) {
+        const Script sc = unicodeScript(bidi.chars[i].codepoint);
+        if (!isWeakScript(sc)) return sc;
+    }
+    return Script::Common;
+}
+
+void classifyClusterFlags(const BidiParagraph& bidi, ClusterInfo& cl, bool skipSoftHyphen) noexcept {
+    bool allSpace = cl.char_start < cl.char_end;
+    bool allIgnored = true;
+    for (size_t i = cl.char_start; i < cl.char_end; ++i) {
+        const char32_t cp = bidi.chars[i].codepoint;
+        if (!isBreakSpace(cp)) allSpace = false;
+        if (cp == 0x00ad) cl.is_soft_hyphen = true;
+        if (!isIgnoredForCoverage(cp, skipSoftHyphen)) allIgnored = false;
+    }
+    cl.is_space = allSpace;
+    cl.all_ignored = allIgnored;
+}
+
+std::vector<ClusterInfo> buildParagraphClusters(std::string_view para, const BidiParagraph& bidi,
+                                                const FontSource& fonts, bool skipSoftHyphen) {
+    const auto offsets = graphemeBreakOffsets(para);
+    std::vector<ClusterInfo> clusters;
+    if (offsets.size() < 2) return clusters;
+    clusters.reserve(offsets.size() - 1);
+    size_t charIdx = 0;
+    for (size_t i = 1; i < offsets.size(); ++i) {
+        ClusterInfo cl{};
+        cl.start_byte = offsets[i - 1];
+        cl.end_byte = offsets[i];
+        cl.char_start = charIdx;
+        while (charIdx < bidi.chars.size() && bidi.chars[charIdx].byte_offset < cl.end_byte) {
+            ++charIdx;
+        }
+        cl.char_end = charIdx;
+        cl.face_id = fonts.resolveCluster(para, cl.start_byte, cl.end_byte, skipSoftHyphen);
+        cl.script = clusterStrongScript(bidi, cl.char_start, cl.char_end);
+        classifyClusterFlags(bidi, cl, skipSoftHyphen);
+        clusters.push_back(cl);
+    }
+    return clusters;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: Itemized OpenType shaping + L4 mirroring + legacy fallback
+// ---------------------------------------------------------------------------
+
+struct ItemRun {
+    size_t cluster_begin{};
+    size_t cluster_end{};
+    uint32_t face_id{};
+    uint32_t script_tag{};
+    uint8_t level{};
+};
+
+void resolveScriptsInRange(std::span<const ClusterInfo> clusters, size_t begin, size_t end,
+                           std::vector<uint32_t>& outTags) {
+    outTags.resize(end - begin);
+    Script firstStrong = Script::Common;
+    for (size_t i = begin; i < end; ++i) {
+        if (!isWeakScript(clusters[i].script)) {
+            firstStrong = clusters[i].script;
+            break;
+        }
+    }
+    Script current = firstStrong;
+    for (size_t i = begin; i < end; ++i) {
+        if (!isWeakScript(clusters[i].script)) current = clusters[i].script;
+        outTags[i - begin] = scriptToOpenTypeTag(current);
     }
 }
 
-DraftRun draft(std::string_view text, const FontFace& font, double scale) {
-    DraftRun run;
-    for (size_t at = 0; at < text.size();) {
-        run.boundaries.push_back(at);
-        auto end = seekNext(text, at, at);
-        appendCluster(run, text, at, end, font, scale);
-        at = end;
+std::vector<ItemRun> itemizeRunSlice(std::span<const ClusterInfo> clusters, size_t clBegin,
+                                     size_t clEnd, uint8_t level) {
+    std::vector<ItemRun> items;
+    if (clBegin >= clEnd) return items;
+    std::vector<uint32_t> scriptTags;
+    resolveScriptsInRange(clusters, clBegin, clEnd, scriptTags);
+    size_t start = clBegin;
+    while (start < clEnd) {
+        const uint32_t faceId = clusters[start].face_id;
+        const uint32_t tag = scriptTags[start - clBegin];
+        size_t end = start + 1;
+        while (end < clEnd && (end - start) < 4096 && clusters[end].face_id == faceId &&
+               scriptTags[end - clBegin] == tag) {
+            ++end;
+        }
+        items.push_back({start, end, faceId, tag, level});
+        start = end;
     }
-    run.boundaries.push_back(text.size());
-    return run;
+    return items;
 }
 
-int64_t width(std::span<const DraftGlyph> glyphs) {
+struct PreparedInput {
+    std::u32string cps;
+    std::vector<size_t> cluster_indices;
+    std::vector<bool> is_extend;
+};
+
+char32_t mirroredCodepoint(const FontFace& face, char32_t cp, uint8_t level) noexcept {
+    const char32_t mirrored = applyBidiMirror(cp, level);
+    if (mirrored == cp) return cp;
+    if (face.glyphId(mirrored) != 0 || face.glyphId(cp) == 0) return mirrored;
+    return cp;
+}
+
+PreparedInput prepareItemInput(const BidiParagraph& bidi, std::span<const ClusterInfo> clusters,
+                               const ItemRun& item, const FontFace& face, bool skipSoftHyphen) {
+    PreparedInput out;
+    for (size_t ci = item.cluster_begin; ci < item.cluster_end; ++ci) {
+        for (size_t idx = clusters[ci].char_start; idx < clusters[ci].char_end; ++idx) {
+            const char32_t rawCp = bidi.chars[idx].codepoint;
+            if (isStrippedBeforeShaping(rawCp, skipSoftHyphen)) continue;
+            const char32_t cp = mirroredCodepoint(face, rawCp, item.level);
+            const bool extend = !isJoinControl(cp) &&
+                                graphemeBreakClass(cp) == GraphemeBreakClass::Extend;
+            if (extend && face.glyphId(cp) == 0) continue;
+            out.cps.push_back(cp);
+            out.cluster_indices.push_back(ci);
+            out.is_extend.push_back(extend);
+        }
+    }
+    return out;
+}
+
+bool isMarkGlyph(const FontFace& face, const OpenTypeGlyph& g, const PreparedInput& in) noexcept {
+    if (face.glyphClass(g.glyph_id) == GlyphClass::Mark) return true;
+    if (g.cluster < in.is_extend.size() && in.is_extend[g.cluster] && g.components.size() <= 1) {
+        return face.glyphClass(g.glyph_id) != GlyphClass::Base &&
+               face.glyphClass(g.glyph_id) != GlyphClass::Ligature;
+    }
+    return false;
+}
+
+int64_t advanceSpanUnits(std::span<const OpenTypeGlyph> glyphs, size_t from, size_t to) noexcept {
     int64_t sum = 0;
-    for (const auto& glyph : glyphs) sum += narrow(glyph.advance);
+    for (size_t k = from; k < to; ++k) sum += glyphs[k].advance;
     return sum;
 }
 
-int64_t decorationAdjustment(const DraftRun& prefix, const DraftRun& suffix, size_t count,
-                             const FontFace& font, double scale) {
-    if (!count || suffix.glyphs.empty()) return 0;
-    const auto& left = prefix.glyphs[count - 1];
-    const auto& right = suffix.glyphs.front();
-    auto join = font.pairAdjustment(left.id, right.id);
-    auto previous = count == prefix.glyphs.size() ? 0 : font.pairAdjustment(left.id, prefix.glyphs[count].id).first_advance;
-    auto new_left = left.advance - fixed(scale * previous) + fixed(scale * join.first_advance);
-    auto new_right = right.advance + fixed(scale * join.second_advance);
-    return int64_t(narrow(new_left)) - narrow(left.advance) + narrow(new_right) - narrow(right.advance);
+bool tryLegacyMarkAttach(const FontFace& face, std::vector<OpenTypeGlyph>& glyphs,
+                         std::optional<size_t> targetIdx, size_t markIdx, bool markToMark,
+                         bool rtl) noexcept {
+    if (!targetIdx) return false;
+    const auto& target = glyphs[*targetIdx];
+    auto& mark = glyphs[markIdx];
+    const auto adj = face.markAdjustment(target.glyph_id, mark.glyph_id, markToMark);
+    if (!adj.matched) return false;
+    const int64_t delta = rtl ? advanceSpanUnits(glyphs, *targetIdx + 1, markIdx + 1)
+                              : -advanceSpanUnits(glyphs, *targetIdx, markIdx);
+    mark.offset_x = target.offset_x + delta + adj.dx;
+    mark.offset_y = target.offset_y + adj.dy;
+    return true;
 }
 
-size_t ellipsisBoundary(const DraftRun& prefix, const DraftRun& suffix, const FontFace& font,
-                        double scale, double max_width) {
-    int64_t suffix_width = width(suffix.glyphs);
-    int64_t prefix_width = 0;
-    size_t best = 0, count = 0;
-    for (auto byte : prefix.boundaries) {
-        while (count < prefix.glyphs.size() && prefix.glyphs[count].cluster < byte)
-            prefix_width += narrow(prefix.glyphs[count++].advance);
-        auto total = prefix_width + suffix_width + decorationAdjustment(prefix, suffix, count, font, scale);
-        if (total / 64.0 <= max_width) best = byte;
+struct LegacyPosState {
+    std::optional<size_t> prev_non_mark;
+    std::optional<size_t> cluster_base;
+    std::optional<size_t> cluster_mark;
+    size_t last_cluster{std::numeric_limits<size_t>::max()};
+};
+
+void stepLegacyGlyphPos(const FontFace& face, std::vector<OpenTypeGlyph>& glyphs, size_t k,
+                        const PreparedInput& in, bool applyMarks, bool applyKern, bool rtl,
+                        LegacyPosState& st) noexcept {
+    const size_t cl = glyphs[k].cluster < in.cluster_indices.size()
+                          ? in.cluster_indices[glyphs[k].cluster]
+                          : 0;
+    if (cl != st.last_cluster) {
+        st.cluster_base.reset();
+        st.cluster_mark.reset();
+        st.last_cluster = cl;
+    }
+    if (isMarkGlyph(face, glyphs[k], in)) {
+        glyphs[k].advance = 0;
+        if (applyMarks) {
+            if (!tryLegacyMarkAttach(face, glyphs, st.cluster_mark, k, true, rtl)) {
+                tryLegacyMarkAttach(face, glyphs, st.cluster_base, k, false, rtl);
+            }
+        }
+        st.cluster_mark = k;
+        return;
+    }
+    if (applyKern && st.prev_non_mark) {
+        const auto pair = face.pairAdjustment(glyphs[*st.prev_non_mark].glyph_id, glyphs[k].glyph_id);
+        glyphs[*st.prev_non_mark].advance += pair.first_advance;
+        glyphs[*st.prev_non_mark].offset_x += pair.first_x;
+        glyphs[*st.prev_non_mark].offset_y += pair.first_y;
+        glyphs[k].advance += pair.second_advance;
+        glyphs[k].offset_x += pair.second_x;
+        glyphs[k].offset_y += pair.second_y;
+    }
+    st.prev_non_mark = k;
+    st.cluster_base = k;
+    st.cluster_mark.reset();
+}
+
+void finalizeOpenTypeGlyphs(const FontFace& face, std::vector<OpenTypeGlyph>& glyphs,
+                            const PreparedInput& in, const TextShapeParams& params,
+                            bool rtl) noexcept {
+    for (auto& g : glyphs) {
+        if (isMarkGlyph(face, g, in)) g.advance = 0;
+    }
+    const bool hasScriptList = hasGposScriptList(face);
+    const bool applyMarks = !hasScriptList;
+    const bool applyKern = (!hasScriptList || !gposHasFeature(face, otTag("kern"))) &&
+                           !isFeatureDisabled(params, otTag("kern"));
+    if (!applyMarks && !applyKern) return;
+    LegacyPosState st;
+    for (size_t k = 0; k < glyphs.size(); ++k) {
+        stepLegacyGlyphPos(face, glyphs, k, in, applyMarks, applyKern, rtl, st);
+    }
+}
+
+struct ShapedItemGlyph {
+    uint16_t glyph_id{};
+    uint32_t face_id{};
+    size_t cluster_idx{};
+    int32_t advance_26_6{};
+    int32_t offset_x{};
+    int32_t offset_y{};
+    std::vector<size_t> comp_clusters;
+};
+
+ShapingOptions makeShapingOptions(const FontFace& face, const ItemRun& item,
+                                  const TextShapeParams& params) {
+    ShapingOptions opts;
+    opts.script = item.script_tag;
+    opts.language = params.language;
+    opts.features = params.features;
+    if (params.instance.face_revision == face.revision()) opts.instance = params.instance;
+    opts.right_to_left = (item.level & 1u) != 0;
+    return opts;
+}
+
+std::vector<size_t> mapComponents(const OpenTypeGlyph& og, const PreparedInput& in) {
+    std::vector<size_t> comps;
+    for (size_t c : og.components) {
+        if (c >= in.cluster_indices.size()) continue;
+        const size_t ci = in.cluster_indices[c];
+        if (comps.empty() || comps.back() != ci) comps.push_back(ci);
+    }
+    return comps;
+}
+
+std::vector<ShapedItemGlyph> shapeItemRun(const BidiParagraph& bidi,
+                                          std::span<const ClusterInfo> clusters,
+                                          const ItemRun& item, const FontSource& fonts,
+                                          double pxSize, double scale,
+                                          const TextShapeParams& params, bool skipSoftHyphen) {
+    const auto& face = fonts.face(item.face_id);
+    const PreparedInput in = prepareItemInput(bidi, clusters, item, face, skipSoftHyphen);
+    if (in.cps.empty()) return {};
+    const bool rtl = (item.level & 1u) != 0;
+    auto otGlyphs = shapeOpenType(face, in.cps, makeShapingOptions(face, item, params));
+    finalizeOpenTypeGlyphs(face, otGlyphs, in, params, rtl);
+
+    const double factor = pixelsPerUnit(face, pxSize, scale);
+    std::vector<ShapedItemGlyph> out;
+    out.reserve(otGlyphs.size());
+    for (const auto& og : otGlyphs) {
+        const size_t ci = og.cluster < in.cluster_indices.size()
+                              ? in.cluster_indices[og.cluster]
+                              : item.cluster_begin;
+        out.push_back({og.glyph_id, item.face_id, ci,
+                       narrowFixed(toFixed(factor * double(og.advance))),
+                       narrowFixed(toFixed(factor * double(og.offset_x))),
+                       narrowFixed(toFixed(factor * double(og.offset_y))),
+                       mapComponents(og, in)});
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 6 & 7: Per-line visual assembly, CaretStops, VisualClusters, Carets
+// ---------------------------------------------------------------------------
+
+void distributeLigatureAdvance(const ShapedItemGlyph& g, size_t clBegin,
+                               std::vector<int64_t>& clusterAdv) noexcept {
+    const size_t n = g.comp_clusters.size();
+    const int64_t base = g.advance_26_6 / static_cast<int64_t>(n);
+    int64_t rem = g.advance_26_6 - base * static_cast<int64_t>(n);
+    for (size_t ci : g.comp_clusters) {
+        if (ci < clBegin || ci - clBegin >= clusterAdv.size()) continue;
+        const int64_t extra = rem > 0 ? 1 : (rem < 0 ? -1 : 0);
+        rem -= extra;
+        clusterAdv[ci - clBegin] += base + extra;
+    }
+}
+
+void distributeGlyphAdvances(std::span<const ShapedItemGlyph> glyphs, size_t clBegin,
+                             std::vector<int64_t>& clusterAdv) noexcept {
+    for (const auto& g : glyphs) {
+        if (g.comp_clusters.size() > 1) {
+            distributeLigatureAdvance(g, clBegin, clusterAdv);
+        } else if (g.cluster_idx >= clBegin && g.cluster_idx - clBegin < clusterAdv.size()) {
+            clusterAdv[g.cluster_idx - clBegin] += g.advance_26_6;
+        }
+    }
+}
+
+void shiftRunRight(ShapedRun& out, int64_t delta) noexcept {
+    for (auto& cl : out.clusters) {
+        cl.x0_26_6 += delta;
+        cl.x1_26_6 += delta;
+    }
+    for (auto& st : out.stops) st.x_26_6 += delta;
+}
+
+void shiftTrailingEdge(ShapedRun& out, int64_t oldWidth, int64_t delta) noexcept {
+    if (delta == 0) return;
+    for (auto& cl : out.clusters) {
+        if (cl.x0_26_6 == oldWidth) cl.x0_26_6 += delta;
+        if (cl.x1_26_6 == oldWidth) cl.x1_26_6 += delta;
+    }
+    for (auto& st : out.stops) {
+        if (st.x_26_6 == oldWidth) st.x_26_6 += delta;
+    }
+}
+
+bool matchesZeroWidthCluster(const VisualCluster& cl, size_t startByte, size_t endByte,
+                             int64_t x) noexcept {
+    return cl.start_byte == startByte && cl.end_byte == endByte && cl.x0_26_6 == x &&
+           cl.x1_26_6 == x;
+}
+
+bool matchesEdgeStop(const CaretStop& st, size_t byte, int64_t x) noexcept {
+    return st.byte == byte && st.x_26_6 == x;
+}
+
+void insertHyphenLeft(ShapedRun& out, const ShapedGlyph& hyp, size_t lineByteLen) {
+    const int64_t adv = hyp.advance_26_6;
+    out.glyphs.insert(out.glyphs.begin(), hyp);
+    out.width_26_6 += adv;
+    shiftRunRight(out, adv);
+    if (!out.clusters.empty() &&
+        matchesZeroWidthCluster(out.clusters.front(), hyp.cluster_byte, lineByteLen, adv)) {
+        out.clusters.front().x0_26_6 = 0;
+    } else {
+        out.clusters.insert(out.clusters.begin(),
+                            {hyp.cluster_byte, lineByteLen, 0, adv, 0, out.base_level});
+    }
+    if (!out.stops.empty() && matchesEdgeStop(out.stops.front(), lineByteLen, adv)) {
+        out.stops.front().x_26_6 = 0;
+    } else {
+        out.stops.insert(out.stops.begin(),
+                         {lineByteLen, 0, 0, out.base_level, CaretAffinity::Upstream});
+    }
+}
+
+void insertHyphenRight(ShapedRun& out, const ShapedGlyph& hyp, size_t lineByteLen) {
+    const int64_t x0 = out.width_26_6;
+    const int64_t adv = hyp.advance_26_6;
+    out.glyphs.push_back(hyp);
+    out.width_26_6 += adv;
+    if (!out.clusters.empty() &&
+        matchesZeroWidthCluster(out.clusters.back(), hyp.cluster_byte, lineByteLen, x0)) {
+        out.clusters.back().x1_26_6 = x0 + adv;
+    } else {
+        const uint32_t runId = out.clusters.empty() ? 0 : out.clusters.back().run;
+        out.clusters.push_back({hyp.cluster_byte, lineByteLen, x0, x0 + adv, runId, out.base_level});
+    }
+    if (!out.stops.empty() && matchesEdgeStop(out.stops.back(), lineByteLen, x0)) {
+        out.stops.back().x_26_6 = x0 + adv;
+    } else {
+        const uint32_t runId = out.clusters.empty() ? 0 : out.clusters.back().run;
+        out.stops.push_back({lineByteLen, x0 + adv, runId, out.base_level, CaretAffinity::Upstream});
+    }
+}
+
+void appendHyphenToRun(ShapedRun& out, const FontSource& fonts, double pxSize, double scale,
+                       const TextShapeParams& params, size_t clusterByte, size_t lineByteLen) {
+    const uint32_t faceId = fonts.resolveChar(U'-');
+    const auto& face = fonts.face(faceId);
+    const uint16_t glyph = face.glyphId(U'-');
+    const double factor = pixelsPerUnit(face, pxSize, scale);
+    const FontInstanceKey key = params.instance.face_revision == face.revision()
+                                    ? params.instance
+                                    : FontInstanceKey{};
+    int64_t advUnits = face.glyphMetrics(glyph, key).advance;
+    int64_t offX = 0;
+    int64_t offY = 0;
+    if (!out.isRtl() && !out.glyphs.empty() && out.glyphs.back().face_id == faceId &&
+        !isFeatureDisabled(params, otTag("kern"))) {
+        const auto pair = face.pairAdjustment(out.glyphs.back().glyph_id, glyph);
+        const int32_t prevAdv = out.glyphs.back().advance_26_6;
+        const int32_t newPrev = narrowFixed(int64_t(prevAdv) + toFixed(factor * pair.first_advance));
+        const int64_t delta = int64_t(newPrev) - int64_t(prevAdv);
+        out.glyphs.back().advance_26_6 = newPrev;
+        out.glyphs.back().offset_x = narrowFixed(int64_t(out.glyphs.back().offset_x) +
+                                                 toFixed(factor * pair.first_x));
+        out.glyphs.back().offset_y = narrowFixed(int64_t(out.glyphs.back().offset_y) +
+                                                 toFixed(factor * pair.first_y));
+        shiftTrailingEdge(out, out.width_26_6, delta);
+        out.width_26_6 += delta;
+        advUnits += pair.second_advance;
+        offX += pair.second_x;
+        offY += pair.second_y;
+    }
+    const ShapedGlyph hyp{glyph, faceId, clusterByte,
+                          narrowFixed(toFixed(factor * double(advUnits))),
+                          narrowFixed(toFixed(factor * double(offX))),
+                          narrowFixed(toFixed(factor * double(offY)))};
+    if (out.isRtl()) {
+        insertHyphenLeft(out, hyp, lineByteLen);
+    } else {
+        insertHyphenRight(out, hyp, lineByteLen);
+    }
+}
+
+void emitVisualClustersAndStops(ShapedRun& out, std::span<const ClusterInfo> clusters,
+                                size_t clBegin, size_t clEnd, size_t lineBaseByte,
+                                std::span<const int64_t> clusterAdv, uint32_t runIdx,
+                                uint8_t level, int64_t& penX) {
+    const bool rtl = (level & 1u) != 0;
+    const size_t count = clEnd - clBegin;
+    if (count == 0) return;
+    if (!rtl) {
+        for (size_t k = 0; k < count; ++k) {
+            const auto& cl = clusters[clBegin + k];
+            const size_t sByte = cl.start_byte - lineBaseByte;
+            const size_t eByte = cl.end_byte - lineBaseByte;
+            const int64_t x0 = penX;
+            const int64_t x1 = penX + clusterAdv[k];
+            out.clusters.push_back({sByte, eByte, x0, x1, runIdx, level});
+            out.stops.push_back({sByte, x0, runIdx, level, CaretAffinity::Downstream});
+            penX = x1;
+        }
+        const size_t endByte = clusters[clEnd - 1].end_byte - lineBaseByte;
+        out.stops.push_back({endByte, penX, runIdx, level, CaretAffinity::Upstream});
+        return;
+    }
+    const size_t firstVisualEnd = clusters[clEnd - 1].end_byte - lineBaseByte;
+    out.stops.push_back({firstVisualEnd, penX, runIdx, level, CaretAffinity::Upstream});
+    for (size_t rev = count; rev-- > 0;) {
+        const auto& cl = clusters[clBegin + rev];
+        const size_t sByte = cl.start_byte - lineBaseByte;
+        const size_t eByte = cl.end_byte - lineBaseByte;
+        const int64_t x0 = penX;
+        const int64_t x1 = penX + clusterAdv[rev];
+        out.clusters.push_back({sByte, eByte, x0, x1, runIdx, level});
+        penX = x1;
+        out.stops.push_back({sByte, x1, runIdx, level, CaretAffinity::Downstream});
+    }
+}
+
+void buildLogicalCarets(ShapedRun& out, std::span<const ClusterInfo> clusters, size_t clBegin,
+                        size_t clEnd, size_t lineBaseByte, size_t lineByteLen) {
+    out.carets.clear();
+    out.carets.reserve((clEnd - clBegin) + 1);
+    out.monotonic_carets = true;
+    for (size_t ci = clBegin; ci < clEnd; ++ci) {
+        const size_t relByte = clusters[ci].start_byte - lineBaseByte;
+        const int64_t x = out.caretX26_6(relByte, CaretAffinity::Downstream);
+        if (!out.carets.empty() && x < out.carets.back().x_26_6) out.monotonic_carets = false;
+        out.carets.push_back({relByte, x});
+    }
+    const int64_t endX = out.caretX26_6(lineByteLen, CaretAffinity::Upstream);
+    if (!out.carets.empty() && endX < out.carets.back().x_26_6) out.monotonic_carets = false;
+    out.carets.push_back({lineByteLen, endX});
+}
+
+size_t clusterForCharStart(std::span<const ClusterInfo> clusters, size_t clBegin, size_t clEnd,
+                           size_t charIdx) noexcept {
+    auto it = std::lower_bound(clusters.begin() + static_cast<std::ptrdiff_t>(clBegin),
+                               clusters.begin() + static_cast<std::ptrdiff_t>(clEnd), charIdx,
+                               [](const ClusterInfo& cl, size_t idx) { return cl.char_end <= idx; });
+    return static_cast<size_t>(it - clusters.begin());
+}
+
+void emitVisualBidiRun(ShapedRun& out, const BidiParagraph& bidi,
+                       std::span<const ClusterInfo> clusters, size_t lineClBegin,
+                       size_t lineClEnd, size_t lineBaseByte, const BidiRun& visRun,
+                       uint32_t runIdx, const FontSource& fonts, double pxSize, double scale,
+                       const TextShapeParams& params, bool skipSoftHyphen, int64_t& penX) {
+    const size_t runClBegin = clusterForCharStart(clusters, lineClBegin, lineClEnd, visRun.start_index);
+    const size_t runClEnd = clusterForCharStart(clusters, runClBegin, lineClEnd, visRun.end_index);
+    if (runClBegin >= runClEnd) return;
+
+    auto items = itemizeRunSlice(clusters, runClBegin, runClEnd, visRun.level);
+    const bool rtl = visRun.isRtl();
+    if (rtl) std::reverse(items.begin(), items.end());
+
+    std::vector<int64_t> clusterAdv(runClEnd - runClBegin, 0);
+    for (const auto& item : items) {
+        auto shaped = shapeItemRun(bidi, clusters, item, fonts, pxSize, scale, params, skipSoftHyphen);
+        distributeGlyphAdvances(shaped, runClBegin, clusterAdv);
+        if (rtl) std::reverse(shaped.begin(), shaped.end());
+        for (const auto& g : shaped) {
+            const size_t relByte = clusters[g.cluster_idx].start_byte - lineBaseByte;
+            out.glyphs.push_back({g.glyph_id, g.face_id, relByte, g.advance_26_6,
+                                  g.offset_x, g.offset_y});
+            out.width_26_6 += g.advance_26_6;
+        }
+    }
+    emitVisualClustersAndStops(out, clusters, runClBegin, runClEnd, lineBaseByte, clusterAdv,
+                               runIdx, visRun.level, penX);
+}
+
+ShapedRun shapeLineSlice(const BidiParagraph& bidi, std::span<const ClusterInfo> clusters,
+                         size_t clBegin, size_t clEnd, const FontSource& fonts, double pxSize,
+                         double scale, const TextShapeParams& params, bool skipSoftHyphen,
+                         bool addHyphen = false) {
+    ShapedRun out;
+    out.base_level = bidi.base_level;
+    if (clBegin >= clEnd) {
+        out.carets.push_back({0, 0});
+        out.stops.push_back({0, 0, 0, bidi.base_level, CaretAffinity::Downstream});
+        out.monotonic_carets = true;
+        return out;
+    }
+    const size_t lineBaseByte = clusters[clBegin].start_byte;
+    const size_t lineByteLen = clusters[clEnd - 1].end_byte - lineBaseByte;
+    const size_t charStart = clusters[clBegin].char_start;
+    const size_t charEnd = clusters[clEnd - 1].char_end;
+    const auto visualLine = reorderBidiLine(bidi, charStart, charEnd);
+
+    int64_t penX = 0;
+    for (size_t r = 0; r < visualLine.visual_runs.size(); ++r) {
+        emitVisualBidiRun(out, bidi, clusters, clBegin, clEnd, lineBaseByte,
+                          visualLine.visual_runs[r], static_cast<uint32_t>(r), fonts, pxSize,
+                          scale, params, skipSoftHyphen, penX);
+    }
+    if (addHyphen) {
+        const size_t lastClusterRel = clusters[clEnd - 1].start_byte - lineBaseByte;
+        appendHyphenToRun(out, fonts, pxSize, scale, params, lastClusterRel, lineByteLen);
+    }
+    buildLogicalCarets(out, clusters, clBegin, clEnd, lineBaseByte, lineByteLen);
+    return out;
+}
+
+ShapedRun shapeSingleLine(std::string_view line, const FontSource& fonts, double pxSize,
+                          double scale, const TextShapeParams& params, bool skipSoftHyphen = false) {
+    const auto bidi = resolveBidiParagraph(line, params.direction);
+    const auto clusters = buildParagraphClusters(line, bidi, fonts, skipSoftHyphen);
+    return shapeLineSlice(bidi, clusters, 0, clusters.size(), fonts, pxSize, scale, params,
+                          skipSoftHyphen);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5: UAX #14 Line Breaking & Paragraph Wrapping
+// ---------------------------------------------------------------------------
+
+struct WrapClusterMetrics {
+    int64_t adv_26_6{};
+    int64_t end_adv_26_6{};
+    uint16_t last_glyph{};
+    uint32_t last_face{};
+    bool has_glyph{};
+    LineBreakOpportunity break_after{LineBreakOpportunity::Prohibited};
+};
+
+void fillClusterBreakOpps(const BidiParagraph& bidi, std::span<const ClusterInfo> clusters,
+                          std::vector<WrapClusterMetrics>& metrics) {
+    std::vector<char32_t> cps;
+    cps.reserve(bidi.chars.size());
+    for (const auto& ch : bidi.chars) cps.push_back(ch.codepoint);
+    const auto opps = findLineBreaks(cps);
+    for (size_t i = 0; i < clusters.size(); ++i) {
+        if (clusters[i].char_end > 0 && clusters[i].char_end - 1 < opps.size()) {
+            metrics[i].break_after = opps[clusters[i].char_end - 1];
+        }
+    }
+}
+
+void measureParagraphClusters(const BidiParagraph& bidi, std::span<const ClusterInfo> clusters,
+                              const FontSource& fonts, double pxSize, double scale,
+                              const TextShapeParams& params,
+                              std::vector<WrapClusterMetrics>& metrics) {
+    metrics.assign(clusters.size(), {});
+    fillClusterBreakOpps(bidi, clusters, metrics);
+    for (const auto& logicalRun : bidi.logical_runs) {
+        const size_t runBegin = clusterForCharStart(clusters, 0, clusters.size(), logicalRun.start_index);
+        const size_t runEnd = clusterForCharStart(clusters, runBegin, clusters.size(), logicalRun.end_index);
+        for (const auto& item : itemizeRunSlice(clusters, runBegin, runEnd, logicalRun.level)) {
+            const auto shaped = shapeItemRun(bidi, clusters, item, fonts, pxSize, scale, params, true);
+            std::vector<int64_t> advs(item.cluster_end - item.cluster_begin, 0);
+            distributeGlyphAdvances(shaped, item.cluster_begin, advs);
+            const auto& face = fonts.face(item.face_id);
+            const double factor = pixelsPerUnit(face, pxSize, scale);
+            const FontInstanceKey key = params.instance.face_revision == face.revision()
+                                            ? params.instance
+                                            : FontInstanceKey{};
+            for (size_t k = 0; k < advs.size(); ++k) {
+                metrics[item.cluster_begin + k].adv_26_6 = advs[k];
+                metrics[item.cluster_begin + k].end_adv_26_6 = advs[k];
+            }
+            for (const auto& g : shaped) {
+                auto& m = metrics[g.cluster_idx];
+                m.has_glyph = true;
+                m.last_glyph = g.glyph_id;
+                m.last_face = g.face_id;
+                if (g.advance_26_6 != 0 && g.comp_clusters.size() <= 1) {
+                    const int64_t nom = toFixed(factor * double(face.glyphMetrics(g.glyph_id, key).advance));
+                    m.end_adv_26_6 += (nom - g.advance_26_6);
+                }
+            }
+        }
+    }
+}
+
+struct WrapConfig {
+    const FontSource& fonts;
+    double pxSize{};
+    double maxWidth{};
+    double scale{1};
+    const TextShapeParams& params;
+};
+
+double widthWithSoftHyphen(int64_t curVisibleW, std::optional<size_t> lastVisibleIdx,
+                           std::span<const WrapClusterMetrics> metrics, const WrapConfig& cfg) {
+    const uint32_t hypFace = cfg.fonts.resolveChar(U'-');
+    const auto& face = cfg.fonts.face(hypFace);
+    const uint16_t hypGlyph = face.glyphId(U'-');
+    const double factor = pixelsPerUnit(face, cfg.pxSize, cfg.scale);
+    const FontInstanceKey key = cfg.params.instance.face_revision == face.revision()
+                                    ? cfg.params.instance
+                                    : FontInstanceKey{};
+    int64_t hypAdv = toFixed(factor * double(face.glyphMetrics(hypGlyph, key).advance));
+    int64_t total = curVisibleW;
+    if (lastVisibleIdx) {
+        const auto& lm = metrics[*lastVisibleIdx];
+        total += lm.end_adv_26_6 - lm.adv_26_6;
+        if (lm.last_face == hypFace && !isFeatureDisabled(cfg.params, otTag("kern"))) {
+            const auto pair = face.pairAdjustment(lm.last_glyph, hypGlyph);
+            total += toFixed(factor * double(pair.first_advance));
+            hypAdv += toFixed(factor * double(pair.second_advance));
+        }
+    }
+    return double(total + hypAdv) / 64.0;
+}
+
+struct LineBreakDecision {
+    size_t vis_end{};
+    size_t next_start{};
+    bool add_hyphen{};
+};
+
+size_t skipSpaces(std::span<const ClusterInfo> clusters, size_t idx) noexcept {
+    while (idx < clusters.size() && clusters[idx].is_space) ++idx;
+    return idx;
+}
+
+bool hasVisibleAfter(std::span<const ClusterInfo> clusters, size_t idx) noexcept {
+    for (size_t k = idx; k < clusters.size(); ++k) {
+        if (!clusters[k].is_space && !clusters[k].all_ignored) return true;
+    }
+    return false;
+}
+
+bool hasOnlyIgnoredAfter(std::span<const ClusterInfo> clusters, size_t idx) noexcept {
+    if (idx >= clusters.size()) return false;
+    for (size_t k = idx; k < clusters.size(); ++k) {
+        if (!clusters[k].all_ignored) return false;
+    }
+    return true;
+}
+
+size_t trimTrailingSpaces(std::span<const ClusterInfo> clusters, size_t start,
+                          size_t end) noexcept {
+    while (end > start && clusters[end - 1].is_space) --end;
+    return end;
+}
+
+void considerBreakCandidate(std::span<const ClusterInfo> clusters,
+                            std::span<const WrapClusterMetrics> metrics, size_t j,
+                            size_t lineStart, int64_t visibleW,
+                            std::optional<size_t> lastVisIdx, const WrapConfig& cfg,
+                            std::optional<LineBreakDecision>& best) {
+    if (metrics[j].break_after == LineBreakOpportunity::Prohibited) return;
+    size_t visEnd = trimTrailingSpaces(clusters, lineStart, j + 1);
+    if (visEnd == lineStart && clusters[j].is_space) visEnd = j + 1;
+    const size_t nextStart = skipSpaces(clusters, j + 1);
+    const bool softHyph = clusters[j].is_soft_hyphen && hasVisibleAfter(clusters, nextStart);
+    if (softHyph && widthWithSoftHyphen(visibleW, lastVisIdx, metrics, cfg) > cfg.maxWidth) return;
+    best = LineBreakDecision{visEnd, nextStart, softHyph};
+}
+
+bool clusterFitsWidth(int64_t totalW, const WrapClusterMetrics& m, double maxWidth) noexcept {
+    const int64_t endW = totalW - m.adv_26_6 + m.end_adv_26_6;
+    return double(endW) / 64.0 <= maxWidth;
+}
+
+struct LineScanState {
+    int64_t total_w{};
+    int64_t visible_w{};
+    bool has_visible{};
+    std::optional<size_t> last_vis_idx;
+    std::optional<LineBreakDecision> best;
+};
+
+std::optional<LineBreakDecision> scanWrapCluster(std::span<const ClusterInfo> clusters,
+                                                 std::span<const WrapClusterMetrics> metrics,
+                                                 size_t start, size_t j, const WrapConfig& cfg,
+                                                 LineScanState& st) {
+    const auto& cl = clusters[j];
+    const auto& m = metrics[j];
+    st.total_w += m.adv_26_6;
+    if (cl.is_space) {
+        considerBreakCandidate(clusters, metrics, j, start, st.visible_w, st.last_vis_idx, cfg,
+                               st.best);
+        return std::nullopt;
+    }
+    if (!cl.all_ignored && !clusterFitsWidth(st.total_w, m, cfg.maxWidth)) {
+        if (st.best) return st.best;
+        const size_t cut = st.has_visible ? j : j + 1;
+        return LineBreakDecision{cut, cut, false};
+    }
+    if (m.has_glyph) {
+        st.has_visible = true;
+        st.last_vis_idx = j;
+        st.visible_w = st.total_w;
+    }
+    if (st.has_visible) {
+        considerBreakCandidate(clusters, metrics, j, start, st.visible_w, st.last_vis_idx, cfg,
+                               st.best);
+    }
+    return std::nullopt;
+}
+
+LineBreakDecision chooseWrappedLine(std::span<const ClusterInfo> clusters,
+                                    std::span<const WrapClusterMetrics> metrics, size_t start,
+                                    const WrapConfig& cfg) {
+    LineScanState st;
+    for (size_t j = start; j < clusters.size(); ++j) {
+        if (auto done = scanWrapCluster(clusters, metrics, start, j, cfg, st)) return *done;
+    }
+    size_t visEnd = clusters.size();
+    if (double(st.total_w) / 64.0 > cfg.maxWidth) {
+        visEnd = trimTrailingSpaces(clusters, start, visEnd);
+    }
+    return {visEnd, clusters.size(), false};
+}
+
+WrappedLine makeWrappedLine(const BidiParagraph& bidi, std::span<const ClusterInfo> clusters,
+                            size_t paraOffset, size_t clBegin, size_t clEnd, bool addHyphen,
+                            const WrapConfig& cfg) {
+    const size_t beginByte = clBegin < clusters.size() ? paraOffset + clusters[clBegin].start_byte
+                                                       : paraOffset + bidi.end_byte;
+    const size_t endByte = (clEnd > clBegin && clEnd <= clusters.size())
+                               ? paraOffset + clusters[clEnd - 1].end_byte
+                               : beginByte;
+    ShapedRun run = shapeLineSlice(bidi, clusters, clBegin, clEnd, cfg.fonts, cfg.pxSize,
+                                   cfg.scale, cfg.params, true, addHyphen);
+    const auto& primary = cfg.fonts.primary();
+    const double pf = pixelsPerUnit(primary, cfg.pxSize, cfg.scale);
+    double asc = primary.metrics().ascent * pf;
+    double desc = -primary.metrics().descent * pf;
+    double gap = primary.metrics().line_gap * pf;
+    for (const auto& g : run.glyphs) {
+        if (g.face_id == 0) continue;
+        const auto& face = cfg.fonts.face(g.face_id);
+        const double ff = pixelsPerUnit(face, cfg.pxSize, cfg.scale);
+        asc = std::max(asc, face.metrics().ascent * ff);
+        desc = std::max(desc, -face.metrics().descent * ff);
+        gap = std::max(gap, face.metrics().line_gap * ff);
+    }
+    return {beginByte, endByte, std::move(run), asc, desc, gap, bidi.base_level};
+}
+
+bool isUnconstrained(double maxWidth) noexcept {
+    return !(maxWidth > 0 && std::isfinite(maxWidth));
+}
+
+std::vector<std::pair<size_t, size_t>> splitHardParagraphs(std::string_view utf8) {
+    std::vector<std::pair<size_t, size_t>> result;
+    size_t start = 0;
+    for (size_t at = 0; at < utf8.size();) {
+        const auto sc = decodeUtf8(utf8, at);
+        if (isHardBreak(sc.codepoint)) {
+            result.emplace_back(start, at);
+            at = sc.next_byte;
+            if (sc.codepoint == U'\r' && at < utf8.size() && utf8[at] == '\n') ++at;
+            start = at;
+            continue;
+        }
+        at = sc.next_byte;
+    }
+    result.emplace_back(start, utf8.size());
+    return result;
+}
+
+void wrapParagraph(std::string_view utf8, size_t paraStart, size_t paraEnd, const WrapConfig& cfg,
+                   std::vector<WrappedLine>& out, uint8_t& firstBaseLevel, bool& hasBaseLevel) {
+    const auto para = utf8.substr(paraStart, paraEnd - paraStart);
+    const auto bidi = resolveBidiParagraph(para, cfg.params.direction);
+    if (!hasBaseLevel) {
+        firstBaseLevel = bidi.base_level;
+        hasBaseLevel = true;
+    }
+    const auto clusters = buildParagraphClusters(para, bidi, cfg.fonts, true);
+    if (clusters.empty() || isUnconstrained(cfg.maxWidth)) {
+        out.push_back(makeWrappedLine(bidi, clusters, paraStart, 0, clusters.size(), false, cfg));
+        return;
+    }
+    std::vector<WrapClusterMetrics> metrics;
+    measureParagraphClusters(bidi, clusters, cfg.fonts, cfg.pxSize, cfg.scale, cfg.params, metrics);
+    for (size_t pos = 0; pos < clusters.size();) {
+        const auto decision = chooseWrappedLine(clusters, metrics, pos, cfg);
+        size_t visEnd = decision.vis_end;
+        size_t nextStart = std::max(decision.next_start, pos + 1);
+        if (nextStart < clusters.size() && !hasVisibleAfter(clusters, nextStart)) {
+            if (hasOnlyIgnoredAfter(clusters, nextStart)) visEnd = clusters.size();
+            nextStart = clusters.size();
+        }
+        out.push_back(makeWrappedLine(bidi, clusters, paraStart, pos, visEnd,
+                                      decision.add_hyphen, cfg));
+        pos = nextStart;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hit testing, caret queries, selection rects, visual stepping
+// ---------------------------------------------------------------------------
+
+size_t linearHitTestCarets(std::span<const ShapedCluster> carets, double x) noexcept {
+    size_t best = carets.front().byte;
+    double bestDist = std::abs(x - double(carets.front().x_26_6) / 64.0);
+    for (size_t i = 1; i < carets.size(); ++i) {
+        const double dist = std::abs(x - double(carets[i].x_26_6) / 64.0);
+        if (dist <= bestDist) {
+            best = carets[i].byte;
+            bestDist = dist;
+        }
     }
     return best;
+}
+
+size_t binaryHitTestCarets(std::span<const ShapedCluster> carets, double x) noexcept {
+    auto it = std::lower_bound(carets.begin(), carets.end(), x,
+                               [](const ShapedCluster& c, double pos) {
+                                   return double(c.x_26_6) / 64.0 < pos;
+                               });
+    if (it == carets.end()) return carets.back().byte;
+    if (it != carets.begin()) {
+        const auto prev = std::prev(it);
+        if (double(it->x_26_6) / 64.0 - x > x - double(prev->x_26_6) / 64.0) return prev->byte;
+    }
+    auto end = std::upper_bound(it, carets.end(), it->x_26_6,
+                                [](int64_t val, const ShapedCluster& c) { return val < c.x_26_6; });
+    return std::prev(end)->byte;
+}
+
+CaretStop hitTestClusterSpan(const VisualCluster& vc, double x) noexcept {
+    const double x0 = double(vc.x0_26_6) / 64.0;
+    const double x1 = double(vc.x1_26_6) / 64.0;
+    const bool rightHalf = (x - x0) >= (x1 - x);
+    const bool rtl = (vc.level & 1u) != 0;
+    if (!rtl) {
+        return rightHalf ? CaretStop{vc.end_byte, vc.x1_26_6, vc.run, vc.level, CaretAffinity::Upstream}
+                         : CaretStop{vc.start_byte, vc.x0_26_6, vc.run, vc.level, CaretAffinity::Downstream};
+    }
+    return rightHalf ? CaretStop{vc.start_byte, vc.x1_26_6, vc.run, vc.level, CaretAffinity::Downstream}
+                     : CaretStop{vc.end_byte, vc.x0_26_6, vc.run, vc.level, CaretAffinity::Upstream};
+}
+
+std::optional<size_t> findExactStopIndex(std::span<const CaretStop> stops, size_t byte,
+                                         const CaretAffinity* affinity) noexcept {
+    if (affinity) {
+        for (size_t i = 0; i < stops.size(); ++i) {
+            if (stops[i].byte == byte && stops[i].affinity == *affinity) return i;
+        }
+    }
+    std::optional<size_t> fallback;
+    for (size_t i = 0; i < stops.size(); ++i) {
+        if (stops[i].byte != byte) continue;
+        if (stops[i].affinity == CaretAffinity::Downstream) return i;
+        if (!fallback) fallback = i;
+    }
+    return fallback;
+}
+
+size_t findNearestStopIndex(std::span<const CaretStop> stops, size_t byte) noexcept {
+    size_t best = 0;
+    size_t bestDiff = std::numeric_limits<size_t>::max();
+    for (size_t i = 0; i < stops.size(); ++i) {
+        const size_t diff = stops[i].byte > byte ? stops[i].byte - byte : byte - stops[i].byte;
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            best = i;
+        }
+    }
+    return best;
+}
+
+size_t findCurrentStopIndex(std::span<const CaretStop> stops, size_t byte,
+                            const CaretAffinity* affinity) noexcept {
+    if (auto exact = findExactStopIndex(stops, byte, affinity)) return *exact;
+    return findNearestStopIndex(stops, byte);
+}
+
+size_t stepStopOnce(std::span<const CaretStop> stops, size_t cur, int dir) noexcept {
+    const int64_t curX = stops[cur].x_26_6;
+    if (dir > 0) {
+        size_t next = cur + 1;
+        while (next < stops.size() && stops[next].x_26_6 == curX) ++next;
+        return next < stops.size() ? next : cur;
+    }
+    size_t prev = cur;
+    while (prev > 0 && stops[prev - 1].x_26_6 == curX) --prev;
+    return prev > 0 ? prev - 1 : cur;
+}
+
+uint64_t absInt(int value) noexcept {
+    return value >= 0 ? static_cast<uint64_t>(value) : static_cast<uint64_t>(-(value + 1)) + 1u;
+}
+
+double lineTotalHeight(const WrappedLine& line) noexcept {
+    return line.ascent + line.descent + std::max(0.0, line.lineGap);
+}
+
+std::string ellipsizeImpl(std::string_view utf8, const FontSource& fonts, double pxSize,
+                          double maxWidth, double scale, const TextShapeParams& params) {
+    if (!(maxWidth >= 0)) return {};
+    const auto text = firstLine(utf8);
+    if (shapeSingleLine(text, fonts, pxSize, scale, params).width() <= maxWidth + 0.5) {
+        return std::string(text);
+    }
+    const std::string_view symbol = fonts.hasGlyph(0x2026) ? "\xe2\x80\xa6" : "...";
+    if (shapeSingleLine(symbol, fonts, pxSize, scale, params).width() > maxWidth) return {};
+
+    const auto bounds = graphemeBreakOffsets(text);
+    if (bounds.size() < 2) return std::string(symbol);
+    size_t lo = 0;
+    size_t hi = bounds.size() - 1;
+    while (lo + 1 < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        std::string cand(text.substr(0, bounds[mid]));
+        cand.append(symbol);
+        if (shapeSingleLine(cand, fonts, pxSize, scale, params).width() <= maxWidth) lo = mid;
+        else hi = mid;
+    }
+    if (bounds[lo] >= text.size()) return std::string(text);
+    return std::string(text.substr(0, bounds[lo])).append(symbol);
+}
+
+ParagraphLayout wrapImpl(std::string_view utf8, const FontSource& fonts, double pxSize,
+                         double maxWidth, double scale, const TextShapeParams& params) {
+    const WrapConfig cfg{fonts, pxSize, maxWidth, scale, params};
+    ParagraphLayout layout;
+    const auto& primary = fonts.primary();
+    const double pf = pixelsPerUnit(primary, pxSize, scale);
+    layout.lineHeight = (primary.metrics().ascent - primary.metrics().descent) * pf +
+                        std::max(0.0, primary.metrics().line_gap * pf);
+    bool hasBase = false;
+    for (auto [start, end] : splitHardParagraphs(utf8)) {
+        wrapParagraph(utf8, start, end, cfg, layout.lines, layout.baseLevel, hasBase);
+    }
+    for (const auto& line : layout.lines) {
+        layout.width = std::max(layout.width, line.run.width());
+        layout.height += lineTotalHeight(line);
+    }
+    return layout;
 }
 
 } // namespace
 
 Utf8Scalar decodeUtf8(std::string_view utf8, size_t offset) {
     if (offset >= utf8.size()) return {0, utf8.size()};
-    auto byte = byteAt(utf8, offset);
-    auto length = utf8Length(byte);
+    const auto byte = byteAt(utf8, offset);
+    const auto length = utf8Length(byte);
     if (length == 1) return {byte, offset + 1};
-    return multibyte(utf8, offset, length);
+    return decodeMultibyte(utf8, offset, length);
 }
 
 size_t nextGrapheme(std::string_view utf8, size_t offset) {
-    if (offset >= utf8.size()) return utf8.size();
-    if (offset) {
-        auto before = scalarBefore(utf8, offset);
-        if (decodeUtf8(utf8, before).next_byte > offset) offset = before;
-    }
-    return seekNext(utf8, offset, 0);
+    return nextGraphemeCluster(utf8, offset);
 }
 
 size_t prevGrapheme(std::string_view utf8, size_t offset) {
-    offset = std::min(offset, utf8.size());
-    if (!offset) return 0;
-    auto right = scalarBefore(utf8, offset);
-    while (right) {
-        auto left = scalarBefore(utf8, right);
-        if (boundary(utf8, left, right, 0)) return right;
-        right = left;
-    }
-    return 0;
+    return prevGraphemeCluster(utf8, offset);
 }
 
-double ShapedRun::width() const noexcept { return width_26_6 / 64.0; }
+double ShapedRun::width() const noexcept { return double(width_26_6) / 64.0; }
+
+CaretStop ShapedRun::hitTestStop(double x) const noexcept {
+    if (stops.empty()) {
+        const size_t b = hitTest(x);
+        return {b, caretX26_6(b), 0, base_level, CaretAffinity::Downstream};
+    }
+    if (x == std::numeric_limits<double>::infinity()) return stops.back();
+    if (!std::isfinite(x)) return stops.front();
+    if (clusters.empty() || x <= double(clusters.front().x0_26_6) / 64.0) return stops.front();
+    if (x >= double(clusters.back().x1_26_6) / 64.0) return stops.back();
+
+    auto it = std::upper_bound(clusters.begin(), clusters.end(), x,
+                               [](double pos, const VisualCluster& vc) {
+                                   return pos < double(vc.x1_26_6) / 64.0;
+                               });
+    if (it == clusters.end()) return stops.back();
+    return hitTestClusterSpan(*it, x);
+}
 
 size_t ShapedRun::hitTest(double x) const noexcept {
+    if (!stops.empty() && !monotonic_carets) return hitTestStop(x).byte;
     if (carets.empty()) return 0;
     if (x == std::numeric_limits<double>::infinity()) return carets.back().byte;
     if (!std::isfinite(x)) return carets.front().byte;
-    size_t closest = carets.front().byte;
-    double best = std::abs(x - carets.front().x_26_6 / 64.0);
-    for (const auto& caret : carets) {
-        auto distance = std::abs(x - caret.x_26_6 / 64.0);
-        if (distance <= best) {
-            closest = caret.byte;
-            best = distance;
+    if (!monotonic_carets) return linearHitTestCarets(carets, x);
+    return binaryHitTestCarets(carets, x);
+}
+
+int64_t ShapedRun::caretX26_6(size_t byte, CaretAffinity affinity) const noexcept {
+    if (!stops.empty()) {
+        const CaretStop* fallback = nullptr;
+        for (const auto& st : stops) {
+            if (st.byte != byte) continue;
+            if (st.affinity == affinity) return st.x_26_6;
+            if (!fallback) fallback = &st;
+        }
+        if (fallback) return fallback->x_26_6;
+    }
+    if (carets.empty()) return 0;
+    auto it = std::lower_bound(carets.begin(), carets.end(), byte,
+                               [](const ShapedCluster& cl, size_t pos) { return cl.byte < pos; });
+    return it == carets.end() ? carets.back().x_26_6 : it->x_26_6;
+}
+
+std::vector<SelectionRect> ShapedRun::selectionRects(size_t startByte, size_t endByte) const {
+    if (startByte > endByte) std::swap(startByte, endByte);
+    std::vector<SelectionRect> rects;
+    if (startByte == endByte) return rects;
+    if (clusters.empty()) {
+        const double x0 = double(caretX26_6(startByte)) / 64.0;
+        const double x1 = double(caretX26_6(endByte)) / 64.0;
+        rects.push_back({std::min(x0, x1), std::max(x0, x1)});
+        return rects;
+    }
+    for (const auto& vc : clusters) {
+        if (vc.end_byte <= startByte || vc.start_byte >= endByte) continue;
+        const double x0 = double(vc.x0_26_6) / 64.0;
+        const double x1 = double(vc.x1_26_6) / 64.0;
+        if (!rects.empty() && std::abs(rects.back().x1 - x0) <= 1e-4) {
+            rects.back().x1 = std::max(rects.back().x1, x1);
+        } else {
+            rects.push_back({x0, x1});
         }
     }
-    return closest;
+    return rects;
+}
+
+size_t ShapedRun::visualStepCaret(size_t byte, int visualDelta,
+                                  CaretAffinity* affinity) const noexcept {
+    if (stops.empty() || visualDelta == 0) return byte;
+    size_t cur = findCurrentStopIndex(stops, byte, affinity);
+    const size_t start = cur;
+    const int dir = visualDelta > 0 ? 1 : -1;
+    const size_t steps = static_cast<size_t>(std::min<uint64_t>(absInt(visualDelta), stops.size()));
+    for (size_t s = 0; s < steps; ++s) {
+        const size_t next = stepStopOnce(stops, cur, dir);
+        if (next == cur) break;
+        cur = next;
+    }
+    if (cur == start) return byte;
+    if (affinity) *affinity = stops[cur].affinity;
+    return stops[cur].byte;
+}
+
+std::size_t ParagraphLayout::hitTest(double x, double y) const noexcept {
+    if (lines.empty()) return 0;
+    if (!std::isfinite(y)) {
+        const auto& target = y == std::numeric_limits<double>::infinity() ? lines.back() : lines.front();
+        return target.beginByte + std::min(target.run.hitTest(x), target.endByte - target.beginByte);
+    }
+    double top = 0;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const auto& line = lines[i];
+        const double h = lineTotalHeight(line);
+        if (y < top + h || i + 1 == lines.size()) {
+            return line.beginByte + std::min(line.run.hitTest(x), line.endByte - line.beginByte);
+        }
+        top += h;
+    }
+    return lines.back().endByte;
 }
 
 ShapedRun TextLayout::shape(std::string_view utf8, const FontFace& font, double pxSize,
                             double scale, uint32_t face_id) {
-    auto source = draft(firstLine(utf8), font, pixelsPerUnit(font, pxSize, scale));
-    ShapedRun run;
-    run.glyphs.reserve(source.glyphs.size());
-    size_t index = 0;
-    for (auto byte : source.boundaries) {
-        while (index < source.glyphs.size() && source.glyphs[index].cluster < byte) {
-            const auto& glyph = source.glyphs[index++];
-            auto advance = narrow(glyph.advance);
-            run.glyphs.push_back({glyph.id, face_id, glyph.cluster, advance, narrow(glyph.x), narrow(glyph.y)});
-            run.width_26_6 += advance;
-        }
-        run.carets.push_back({byte, run.width_26_6});
-    }
-    return run;
+    return shape(utf8, font, pxSize, TextShapeParams{}, scale, face_id);
 }
 
-LineMetrics TextLayout::measure(std::string_view utf8, const FontFace& font, double pxSize, double scale) {
-    auto factor = pixelsPerUnit(font, pxSize, scale);
-    auto metrics = font.metrics();
-    auto run = draft(firstLine(utf8), font, factor);
-    return {width(run.glyphs) / 64.0, metrics.ascent * factor, -metrics.descent * factor, metrics.line_gap * factor};
+ShapedRun TextLayout::shape(std::string_view utf8, const FontCollection& fonts, double pxSize,
+                            double scale, std::uint16_t weight, bool italic) {
+    return shape(utf8, fonts, pxSize, TextShapeParams{}, scale, weight, italic);
+}
+
+ShapedRun TextLayout::shape(std::string_view utf8, const FontFace& font, double pxSize,
+                            const TextShapeParams& params, double scale, uint32_t face_id) {
+    const FontSource src{&font, nullptr, face_id, font.names().weight, font.names().italic};
+    return shapeSingleLine(firstLine(utf8), src, pxSize, scale, params);
+}
+
+ShapedRun TextLayout::shape(std::string_view utf8, const FontCollection& fonts, double pxSize,
+                            const TextShapeParams& params, double scale, std::uint16_t weight,
+                            bool italic) {
+    const FontSource src{nullptr, &fonts, 0, weight, italic};
+    return shapeSingleLine(firstLine(utf8), src, pxSize, scale, params);
+}
+
+LineMetrics TextLayout::measure(std::string_view utf8, const FontFace& font, double pxSize,
+                                double scale) {
+    return measure(utf8, font, pxSize, TextShapeParams{}, scale);
+}
+
+LineMetrics TextLayout::measure(std::string_view utf8, const FontCollection& fonts, double pxSize,
+                                double scale, std::uint16_t weight, bool italic) {
+    return measure(utf8, fonts, pxSize, TextShapeParams{}, scale, weight, italic);
+}
+
+LineMetrics TextLayout::measure(std::string_view utf8, const FontFace& font, double pxSize,
+                                const TextShapeParams& params, double scale) {
+    const double factor = pixelsPerUnit(font, pxSize, scale);
+    const auto metrics = font.metrics();
+    const auto run = shape(utf8, font, pxSize, params, scale);
+    return {run.width(), metrics.ascent * factor, -metrics.descent * factor,
+            metrics.line_gap * factor};
+}
+
+LineMetrics TextLayout::measure(std::string_view utf8, const FontCollection& fonts, double pxSize,
+                                const TextShapeParams& params, double scale, std::uint16_t weight,
+                                bool italic) {
+    const auto& primary = fonts.primary();
+    const double factor = pixelsPerUnit(primary, pxSize, scale);
+    const auto metrics = primary.metrics();
+    const auto run = shape(utf8, fonts, pxSize, params, scale, weight, italic);
+    return {run.width(), metrics.ascent * factor, -metrics.descent * factor,
+            metrics.line_gap * factor};
 }
 
 std::string TextLayout::ellipsize(std::string_view utf8, const FontFace& font, double pxSize,
                                   double max_width, double scale) {
-    if (!(max_width >= 0)) return {};
-    auto text = firstLine(utf8);
-    auto factor = pixelsPerUnit(font, pxSize, scale);
-    auto prefix = draft(text, font, factor);
-    if (width(prefix.glyphs) / 64.0 <= max_width + 0.5) return std::string(text);
-    std::string_view symbol = font.glyphId(0x2026) ? "\xe2\x80\xa6" : "...";
-    auto suffix = draft(symbol, font, factor);
-    if (width(suffix.glyphs) / 64.0 > max_width) return {};
-    auto cut = ellipsisBoundary(prefix, suffix, font, factor, max_width);
-    if (cut >= text.size()) return std::string(text);
-    return std::string(text.substr(0, cut)).append(symbol);
+    return ellipsize(utf8, font, pxSize, max_width, TextShapeParams{}, scale);
+}
+
+std::string TextLayout::ellipsize(std::string_view utf8, const FontCollection& fonts, double pxSize,
+                                  double max_width, double scale, std::uint16_t weight,
+                                  bool italic) {
+    return ellipsize(utf8, fonts, pxSize, max_width, TextShapeParams{}, scale, weight, italic);
+}
+
+std::string TextLayout::ellipsize(std::string_view utf8, const FontFace& font, double pxSize,
+                                  double max_width, const TextShapeParams& params, double scale) {
+    const FontSource src{&font, nullptr, 0, font.names().weight, font.names().italic};
+    return ellipsizeImpl(utf8, src, pxSize, max_width, scale, params);
+}
+
+std::string TextLayout::ellipsize(std::string_view utf8, const FontCollection& fonts, double pxSize,
+                                  double max_width, const TextShapeParams& params, double scale,
+                                  std::uint16_t weight, bool italic) {
+    const FontSource src{nullptr, &fonts, 0, weight, italic};
+    return ellipsizeImpl(utf8, src, pxSize, max_width, scale, params);
+}
+
+ParagraphLayout TextLayout::wrap(std::string_view utf8, const FontCollection& fonts, double pxSize,
+                                 double maxWidth, double scale, std::uint16_t weight, bool italic) {
+    return wrap(utf8, fonts, pxSize, maxWidth, TextShapeParams{}, scale, weight, italic);
+}
+
+ParagraphLayout TextLayout::wrap(std::string_view utf8, const FontFace& font, double pxSize,
+                                 double maxWidth, double scale) {
+    return wrap(utf8, font, pxSize, maxWidth, TextShapeParams{}, scale);
+}
+
+ParagraphLayout TextLayout::wrap(std::string_view utf8, const FontCollection& fonts, double pxSize,
+                                 double maxWidth, const TextShapeParams& params, double scale,
+                                 std::uint16_t weight, bool italic) {
+    const FontSource src{nullptr, &fonts, 0, weight, italic};
+    return wrapImpl(utf8, src, pxSize, maxWidth, scale, params);
+}
+
+ParagraphLayout TextLayout::wrap(std::string_view utf8, const FontFace& font, double pxSize,
+                                 double maxWidth, const TextShapeParams& params, double scale) {
+    const FontSource src{&font, nullptr, 0, font.names().weight, font.names().italic};
+    return wrapImpl(utf8, src, pxSize, maxWidth, scale, params);
 }
 
 } // namespace nuski::gfx

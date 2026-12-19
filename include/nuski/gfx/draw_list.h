@@ -16,6 +16,7 @@ enum PrimFlag : std::uint16_t {
     Bilinear = 1u << 1,
     StemDarkening = 1u << 2,
     PixelSnap = 1u << 3,
+    PathMask = 1u << 4,
 };
 
 struct alignas(16) DrawPrim {
@@ -58,8 +59,12 @@ public:
     std::span<const ClipRect> clips() const { return clips_; }
     std::span<const std::uint16_t> clipParents() const { return parents_; }
     RectF clipBounds(std::uint16_t id) const { return bounds_[id]; }
+    bool clipHasRoundedAncestor(std::uint16_t id) const {
+        return id < hasRoundedAncestor_.size() && hasRoundedAncestor_[id] != 0;
+    }
 
 private:
+    void growClipTable(std::size_t minEntries);
     std::uint16_t internClip(ClipRect clip, RectF bounds, std::uint16_t parent);
 
     static constexpr std::uint16_t emptyClip = 65535;
@@ -67,7 +72,9 @@ private:
     std::vector<ClipRect> clips_;
     std::vector<std::uint16_t> parents_;
     std::vector<RectF> bounds_;
+    std::vector<std::uint8_t> hasRoundedAncestor_;
     std::vector<std::uint16_t> stack_;
+    std::vector<std::uint16_t> clipTable_;
 };
 
 } // namespace nuski::gfx

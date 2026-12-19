@@ -36,7 +36,23 @@ float VirtualList::contentHeight(float width, float) {
 }
 
 float VirtualList::cellWidth() const {
-    return std::max(0.f, bounds.width - (maximum() > 0 ? gutter : 0)) / columns_;
+    float reserve = (!overlayScrollbar && maximum() > 0) ? gutter : 0.f;
+    return std::max(0.f, bounds.width - reserve) / columns_;
+}
+
+std::pair<std::size_t, std::size_t> VirtualList::visibleRange() const {
+    if (clippedBounds.empty() || items_.empty()) return {0, 0};
+    float step = stride();
+    float relTop = clippedBounds.y - bounds.y + offset();
+    float relBottom = clippedBounds.bottom() - bounds.y + offset();
+    if (!std::isfinite(relTop) || !std::isfinite(relBottom) || relBottom <= 0.f) return {0, 0};
+    size_t cols = std::max<size_t>(1, columns_);
+    size_t totalRows = (items_.size() + cols - 1) / cols;
+    size_t firstRow = relTop > 0.f ? static_cast<size_t>(std::floor(relTop / step)) : 0;
+    size_t lastRow = static_cast<size_t>(std::ceil(relBottom / step));
+    size_t first = std::min(items_.size(), std::min(firstRow, totalRows) * cols);
+    size_t last = std::min(items_.size(), std::min(lastRow, totalRows) * cols);
+    return first < last ? std::pair<std::size_t, std::size_t>{first, last} : std::pair<std::size_t, std::size_t>{0, 0};
 }
 
 RectF VirtualList::itemBounds(size_t i) const {
@@ -248,8 +264,7 @@ void VirtualList::drawDrag(Painter& p, UiContext& c) {
 }
 
 void VirtualList::paint(Painter& p, UiContext& c) {
-    size_t start = size_t(offset() / stride()) * columns_;
-    size_t end = std::min(items_.size(), size_t(std::ceil((offset() + bounds.height) / stride())) * columns_);
+    auto [start, end] = visibleRange();
     for (size_t i = start; i < end; ++i)
         drawItem(p, c, i);
     if (dragging_) drawDrag(p, c);

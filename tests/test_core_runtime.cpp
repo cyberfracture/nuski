@@ -1,17 +1,25 @@
 #include <nuski/core/cli.h>
 #include <nuski/core/event_loop.h>
+#include <nuski/core/fs.h>
+#include <nuski/core/reactive.h>
 #include <nuski/core/signal.h>
 #include <nuski/core/theme.h>
 #include <nuski/core/thread_pool.h>
 #include <nuski/core/weak_ref.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <source_location>
 #include <stdexcept>
@@ -22,6 +30,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -268,10 +277,592 @@ void testVirtualTimers() {
 void testTimerCancellation() {
     HeadlessEventLoop loop;
     EventLoop::TimerId next = 0;
-    loop.addTimer(0, false, [&] { check(loop.cancelTimer(next), "Next due timer cancelled"); });
+    loop.addTimer(0, false, [&] {
+        check(loop.activeTimerCount() == 1, "Expired one-shot timer is inactive");
+        check(loop.cancelTimer(next), "Next due timer cancelled");
+    });
     next = loop.addTimer(0, false, [] { check(false, "Cancelled timer ran"); });
+    check(loop.activeTimerCount() == 2, "Both timers registered");
     loop.run();
+    check(loop.activeTimerCount() == 0, "Cancelled timer was removed during dispatch");
     check(!loop.runOnce(), "Cancelled timer was removed during dispatch");
+}
+
+void testLoopClockAndTimerCount() {
+    const auto clock = std::make_shared<VirtualClock>();
+    HeadlessEventLoop loop(clock);
+    check(loop.now() == Clock::Time::zero(), "Virtual clock starts at zero");
+    loop.advance(7ms);
+    check(loop.now() == Clock::Time(7), "EventLoop exposes clock time");
+    const auto repeat = loop.addTimer(10, true, [] {});
+    loop.addTimer(0, false, [] {});
+    check(loop.activeTimerCount() == 2, "Timer count tracks registration");
+    loop.run();
+    check(loop.activeTimerCount() == 1, "One-shot timer expires");
+    check(loop.cancelTimer(repeat), "Repeating timer cancellation");
+    check(loop.activeTimerCount() == 0, "Timer count tracks cancellation");
+}
+
+void testWaitHook() {
+    EventLoop loop;
+    int calls = 0;
+    int firstTimeout = -1;
+    int secondTimeout = -1;
+    bool firstPending = true;
+    bool secondPending = false;
+    loop.setWaitHook([&](int timeoutMs, std::function<bool()> hasPending) {
+        ++calls;
+        if (calls == 1) {
+            firstTimeout = timeoutMs;
+            firstPending = hasPending();
+        } else {
+            secondTimeout = timeoutMs;
+            secondPending = hasPending();
+        }
+    });
+    check(!loop.runOnce(5), "Empty wait hook dispatch has no work");
+    check(loop.post([] {}), "Post accepted");
+    check(loop.runOnce(5), "Posted callback dispatched after wait hook");
+    check(calls == 2, "Wait hook invoked for each blocking dispatch");
+    check(firstTimeout == 5 && !firstPending, "Wait hook receives timeout and empty state");
+    check(secondTimeout == 0 && secondPending, "Wait hook observes pending post");
+}
+
+struct MockNativeWaiter {
+    void signal() {
+        {
+            std::lock_guard lock(mutex);
+            signaled = true;
+        }
+        ++wakeCalls;
+        cv.notify_one();
+    }
+
+    void wait(int timeoutMs, const std::function<bool()>& hasPending) {
+        std::unique_lock lock(mutex);
+        if (timeoutMs == 0 || hasPending() || signaled) {
+            signaled = false;
+            return;
+        }
+        ++waitEntries;
+        enteredCv.notify_all();
+        const auto ready = [&] { return signaled; };
+        if (timeoutMs < 0) {
+            cv.wait(lock, ready);
+        } else {
+            cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), ready);
+        }
+        signaled = false;
+    }
+
+    bool waitUntilWaiting(int targetEntries) {
+        std::unique_lock lock(mutex);
+        return enteredCv.wait_for(lock, 2s, [&] { return waitEntries >= targetEntries; });
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::condition_variable enteredCv;
+    bool signaled = false;
+    int waitEntries = 0;
+    std::atomic<int> wakeCalls{0};
+};
+
+void testWakeCoalescer() {
+    WakeCoalescer coalescer;
+    check(!coalescer.pending(), "WakeCoalescer starts clear");
+    check(coalescer.request(), "First request triggers edge");
+    check(!coalescer.request(), "Second request coalesces");
+    check(coalescer.pending(), "Pending latch remains set");
+    check(coalescer.consume(), "Consume returns latched state");
+    check(!coalescer.consume(), "Second consume sees clear state");
+    check(coalescer.request(), "Request triggers again after consume");
+    coalescer.reset();
+    check(!coalescer.pending(), "Reset clears pending state");
+}
+
+void testWakeHookScenarios() {
+    MockNativeWaiter waiter;
+    EventLoop loop;
+    loop.setWaitHook(
+        [&](int timeoutMs, std::function<bool()> hasPending) {
+            waiter.wait(timeoutMs, hasPending);
+        },
+        [&] { waiter.signal(); });
+
+    // Wake-before-wait: bare wake() must not sleep for 5,000 ms.
+    loop.wake();
+    auto start = std::chrono::steady_clock::now();
+    check(!loop.runOnce(5000), "Bare wake before wait returns without callbacks");
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    check(elapsed < 500ms, "Wake before wait did not sleep until timeout");
+
+    // Bare wake() during blocking wait.
+    bool enteredWakeWait = false;
+    start = std::chrono::steady_clock::now();
+    std::jthread waker([&] {
+        enteredWakeWait = waiter.waitUntilWaiting(1);
+        loop.wake();
+    });
+    const bool wakeRan = loop.runOnce(5000);
+    waker.join();
+    check(enteredWakeWait, "Wait hook entered blocking wait for bare wake");
+    check(!wakeRan, "Bare wake during wait unblocks promptly");
+    check(std::chrono::steady_clock::now() - start < 500ms, "Bare wake interrupted wait hook");
+
+    // Cross-thread post() during blocking wait.
+    int ran = 0;
+    bool enteredPostWait = false;
+    bool postAccepted = false;
+    start = std::chrono::steady_clock::now();
+    std::jthread poster([&] {
+        enteredPostWait = waiter.waitUntilWaiting(2);
+        postAccepted = loop.post([&] { ++ran; });
+    });
+    const bool postRan = loop.runOnce(5000);
+    poster.join();
+    check(enteredPostWait, "Wait hook entered blocking wait for cross-thread post");
+    check(postAccepted, "Cross-thread post accepted");
+    check(postRan, "Cross-thread post ran after interrupting wait hook");
+    check(ran == 1, "Posted callback ran once");
+    check(std::chrono::steady_clock::now() - start < 500ms, "Post interrupted wait hook");
+
+    // quit() interrupting unbounded blocking wait.
+    bool enteredQuitWait = false;
+    start = std::chrono::steady_clock::now();
+    std::jthread quitter([&] {
+        enteredQuitWait = waiter.waitUntilWaiting(3);
+        loop.quit();
+    });
+    loop.run();
+    quitter.join();
+    check(enteredQuitWait, "Wait hook entered blocking wait for quit");
+    check(std::chrono::steady_clock::now() - start < 500ms, "Quit interrupted wait hook");
+    check(waiter.wakeCalls.load() >= 4, "WakeHook fired for wake, post, and quit");
+}
+
+void testPostAtWaitBoundary() {
+    MockNativeWaiter waiter;
+    EventLoop loop;
+    std::promise<void> checked;
+    auto ready = checked.get_future();
+    std::promise<void> posted;
+    auto done = posted.get_future();
+    bool pending = false;
+    bool ran = false;
+    loop.setWaitHook([&](int timeoutMs, std::function<bool()> hasPending) {
+        const bool before = hasPending();
+        checked.set_value();
+        done.wait();
+        pending = !before && hasPending();
+        // Simulate the gap after the native hook's last check and before sleep.
+        waiter.wait(timeoutMs, [before] { return before; });
+    }, [&] { waiter.signal(); });
+    std::jthread worker([&] {
+        ready.wait();
+        loop.post([&] { ran = true; });
+        posted.set_value();
+    });
+    const auto start = std::chrono::steady_clock::now();
+    loop.runOnce(5000);
+    worker.join();
+    check(pending && ran, "Post at the wait boundary is visible and dispatched");
+    check(std::chrono::steady_clock::now() - start < 500ms, "Native wake survives the wait boundary");
+    loop.setWaitHook({});
+}
+
+void testWakeHookMultiThreadStress() {
+    constexpr int workerCount = 4;
+    constexpr int postsPerWorker = 500;
+    constexpr int totalPosts = workerCount * postsPerWorker;
+
+    MockNativeWaiter waiter;
+    EventLoop loop;
+    loop.setWaitHook(
+        [&](int timeoutMs, std::function<bool()> hasPending) {
+            waiter.wait(timeoutMs, hasPending);
+        },
+        [&] { waiter.signal(); });
+
+    std::atomic<int> completed{0};
+    std::atomic<int> rejected{0};
+    std::promise<void> go;
+    const auto startSignal = go.get_future().share();
+    const auto poster = loop.poster();
+    std::vector<std::jthread> workers;
+    workers.reserve(workerCount);
+    for (int w = 0; w < workerCount; ++w) {
+        workers.emplace_back([&, startSignal] {
+            startSignal.wait();
+            for (int i = 0; i < postsPerWorker; ++i) {
+                if (!poster.post([&] { completed.fetch_add(1, std::memory_order_relaxed); })) {
+                    rejected.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    go.set_value();
+    while (completed.load(std::memory_order_relaxed) < totalPosts) {
+        loop.runOnce(5000);
+        check(std::chrono::steady_clock::now() - start < 2000ms,
+              "Lost wakeup detected during multi-thread stress");
+    }
+    workers.clear();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    check(rejected.load() == 0, "All stress posts accepted");
+    check(completed.load() == totalPosts, "All stress posts executed");
+    check(elapsed < 500ms, "Stress test completed well below 500 ms with zero lost wakeups");
+    loop.setWaitHook({});
+}
+
+void testObservableAndBatch() {
+    Observable<int> count{1};
+    check(count.get() == 1 && count.version() == 0, "Observable initializes cleanly");
+
+    std::vector<int> seen;
+    const auto conn = count.subscribe([&](const int& value) { seen.push_back(value); });
+    count.set(1);
+    check(count.version() == 0 && seen.empty(), "Equal set suppresses version and notifications");
+
+    count.set(2);
+    check(count.version() == 1 && seen == std::vector{2}, "Distinct set notifies subscriber");
+
+    {
+        ReactiveBatch outer;
+        count.set(3);
+        {
+            ReactiveBatch inner;
+            count.set(4);
+            count.set(5);
+        }
+        check(seen == std::vector{2}, "Nested batch defers notifications until outermost exit");
+        count.set(6);
+    }
+    check(seen == std::vector{2, 6}, "Outermost ReactiveBatch coalesces writes into one flush");
+    int calls = 0;
+    auto other = count.subscribe([&] { ++calls; });
+    count.set(7);
+    other.disconnect();
+    count.set(8);
+    check(calls == 1 && seen == std::vector{2, 6, 7, 8},
+          "Disconnecting one observer keeps the other subscribed");
+}
+
+void testComputedLazyAndCutoff() {
+    Observable<int> source{2};
+    int parityEvals = 0;
+    int labelEvals = 0;
+    auto parity = Computed<int>::make([&] {
+        ++parityEvals;
+        return source.get() % 2;
+    }, source);
+    auto label = makeComputed([&] {
+        ++labelEvals;
+        return parity.get() == 0 ? std::string("even") : std::string("odd");
+    }, parity);
+
+    check(parityEvals == 0, "Parity computed evaluates lazily");
+    check(labelEvals == 0, "Label computed evaluates lazily");
+    check(label.get() == "even", "First get evaluates chain");
+    check(parityEvals == 1, "Parity evaluated once");
+    check(labelEvals == 1, "Label evaluated once");
+    check(label.get() == "even", "Cached get avoids recomputation");
+    check(parityEvals == 1, "Cached get did not re-evaluate parity");
+    check(labelEvals == 1, "Cached get did not re-evaluate label");
+
+    std::vector<std::string> observed;
+    auto conn = label.subscribe([&](const std::string& text) { observed.push_back(text); });
+    const auto parityVer = parity.version();
+    source.set(4);
+    check(parityEvals == 2, "Parity recomputed on upstream change");
+    check(parity.version() == parityVer, "Unchanged Computed value preserves version");
+    check(labelEvals == 1, "Early cutoff skips downstream evaluation");
+    check(observed.empty(), "Early cutoff suppresses downstream notification");
+
+    source.set(5);
+    check(parity.version() == parityVer + 1, "Changed Computed value advances version");
+    check(label.get() == "odd", "Downstream value updated");
+    check(labelEvals == 2, "Downstream evaluated once");
+    check(observed == std::vector<std::string>{"odd"}, "Downstream notified once");
+
+    conn.disconnect();
+    source.set(6);
+    check(parityEvals == 3, "Unsubscribed upstream does not eagerly evaluate");
+    check(labelEvals == 2, "Unsubscribed Computed returns to lazy evaluation");
+    check(label.get() == "even", "Lazy get refreshes after disconnect");
+    check(labelEvals == 3, "Lazy get evaluated label once after disconnect");
+}
+
+void testComputedDiamondGlitchFree() {
+    Observable<int> root{1};
+    auto left = makeComputed([&] { return root.get() * 2; }, root);
+    auto right = makeComputed([&] { return root.get() + 10; }, root);
+    int sinkEvals = 0;
+    auto sink = makeComputed([&] {
+        ++sinkEvals;
+        return left.get() + right.get();
+    }, left, right);
+
+    std::vector<int> values;
+    const auto sinkConn = sink.subscribe([&](const int& value) { values.push_back(value); });
+    check(sink.get() == 13, "Initial diamond value computed");
+    check(sinkEvals == 1, "Initial diamond evaluated once");
+
+    root.set(5);
+    check(sink.get() == 25, "Diamond updated consistently");
+    check(sinkEvals == 2, "Single write evaluates diamond sink exactly once");
+    check(values == std::vector{25}, "Single write notifies diamond observer once without glitch");
+
+    Observable<int> a{1};
+    Observable<int> b{2};
+    auto sum = makeComputed([&] { return a.get() + b.get(); }, a, b);
+    auto diff = makeComputed([&] { return a.get() - b.get(); }, a, b);
+    int combinedEvals = 0;
+    auto combined = makeComputed([&] {
+        ++combinedEvals;
+        return sum.get() * 100 + diff.get();
+    }, sum, diff);
+    std::vector<int> batchValues;
+    const auto combinedConn = combined.subscribe([&](const int& v) { batchValues.push_back(v); });
+    check(combined.get() == 299, "Initial two-source diamond computed");
+    check(combinedEvals == 1, "Initial two-source diamond evaluated once");
+
+    {
+        ReactiveBatch batch;
+        a.set(10);
+        b.set(4);
+    }
+    check(combined.get() == 1406, "Batched two-source diamond reflects both writes");
+    check(combinedEvals == 2, "Diamond sink evaluates exactly once per ReactiveBatch");
+    check(batchValues == std::vector{1406}, "Diamond observer fires once per ReactiveBatch");
+
+    {
+        ReactiveBatch batch;
+        a.set(20);
+        check(combined.get() == 2416, "In-batch get returns fresh value immediately");
+    }
+    check(batchValues == std::vector{1406, 2416},
+          "In-batch get still notifies subscriber once on batch exit");
+}
+
+void testComputedCycleDetection() {
+    Observable<int> trigger{1};
+    Computed<int>* selfPtr = nullptr;
+    auto selfCycle = Computed<int>::make([&] {
+        return trigger.get() + selfPtr->get();
+    }, trigger);
+    selfPtr = &selfCycle;
+    throws<std::logic_error>([&] { (void)selfCycle.get(); });
+
+    bool enableCycle = true;
+    Computed<int>* bPtr = nullptr;
+    auto nodeA = Computed<int>::make([&] {
+        return enableCycle ? (trigger.get() + bPtr->get()) : (trigger.get() * 3);
+    }, trigger);
+    auto nodeB = Computed<int>::make([&] {
+        return nodeA.get() + 1;
+    }, nodeA);
+    bPtr = &nodeB;
+
+    throws<std::logic_error>([&] { (void)nodeA.get(); });
+    enableCycle = false;
+    check(nodeB.get() == 4, "Computed recovers cleanly after cycle exception");
+}
+
+void testReactiveBindAndLifetime() {
+    Observable<int> value{10};
+    auto doubled = makeComputed([&] { return value.get() * 2; }, value);
+    auto receiver = std::make_unique<Receiver>();
+    const WeakRef weak(*receiver);
+
+    const auto bindObs = bindObservable(value, weak, [](Receiver& target, int current) {
+        target.value = current;
+    });
+    check(receiver->value == 10, "bindObservable invokes immediately with initial value");
+    value.set(15);
+    check(receiver->value == 15, "bindObservable updates target on change");
+
+    int computedBound = 0;
+    const auto bindComp = bindObservable(doubled, weak, [&](Receiver&, int current) {
+        computedBound = current;
+    });
+    check(computedBound == 30, "bindObservable works on Computed initial value");
+    value.set(20);
+    check(computedBound == 40, "bindObservable updates on Computed change");
+
+    // Observer disconnecting self and next slot during emission.
+    ScopedConnection first;
+    ScopedConnection second;
+    int secondCalls = 0;
+    first = value.subscribe([&](const int&) {
+        first.disconnect();
+        second.disconnect();
+    });
+    second = value.subscribe([&](const int&) { ++secondCalls; });
+    value.set(21);
+    check(secondCalls == 0, "Disconnected sibling observer skipped during emission");
+
+    // WeakRef target destroyed by an earlier observer during emission.
+    int guardedCalls = 0;
+    const auto killer = value.subscribe([&](const int&) { receiver.reset(); });
+    const auto guarded = value.subscribe(weak, [&](Receiver&, const int&) { ++guardedCalls; });
+    value.set(22);
+    check(!weak.alive() && guardedCalls == 0, "Destroyed WeakRef skipped with zero UAF");
+
+    // Queued Computed destroyed by upstream observer before its turn in flush.
+    auto ephemeral = std::make_unique<Computed<int>>(
+        Computed<int>::make([&] { return value.get() + 1; }, value));
+    int ephemeralCalls = 0;
+    const auto ephConn = ephemeral->subscribe([&](const int&) { ++ephemeralCalls; });
+    const auto destroyEph = value.subscribe([&](const int&) { ephemeral.reset(); });
+    value.set(23);
+    check(!ephemeral && ephemeralCalls == 0,
+          "Queued Computed destroyed mid-flush is skipped cleanly");
+}
+
+std::int64_t expectedFanOutSum(int rootValue, std::size_t midCount, std::size_t leafCount) {
+    std::int64_t total = 0;
+    for (std::size_t i = 0; i < leafCount; ++i) {
+        const auto mid = static_cast<std::int64_t>(rootValue) + static_cast<std::int64_t>(i % midCount);
+        total += mid * 2 + static_cast<std::int64_t>(i);
+    }
+    return total;
+}
+
+void testReactive10kFanOut() {
+    constexpr std::size_t midCount = 100;
+    constexpr std::size_t leafCount = 10000;
+    Observable<int> root{1};
+    std::vector<Computed<int>> midLayer;
+    midLayer.reserve(midCount);
+    for (std::size_t i = 0; i < midCount; ++i) {
+        midLayer.push_back(makeComputed([&root, i] {
+            return root.get() + static_cast<int>(i);
+        }, root));
+    }
+    std::vector<Computed<int>> leaves;
+    std::vector<ScopedConnection> conns;
+    leaves.reserve(leafCount);
+    conns.reserve(leafCount);
+    std::size_t evalCount = 0;
+    std::size_t notifyCount = 0;
+    std::int64_t sum = 0;
+    for (std::size_t i = 0; i < leafCount; ++i) {
+        const auto& parent = midLayer[i % midCount];
+        leaves.push_back(makeComputed([&parent, &evalCount, i] {
+            ++evalCount;
+            return parent.get() * 2 + static_cast<int>(i);
+        }, parent));
+        conns.push_back(leaves.back().subscribe([&](const int& value) {
+            ++notifyCount;
+            sum += value;
+        }));
+    }
+
+    root.set(2);
+    check(evalCount == leafCount, "10k fan-out evaluates every leaf once");
+    check(notifyCount == leafCount, "10k fan-out notifies every subscriber once");
+    check(sum == expectedFanOutSum(2, midCount, leafCount), "10k fan-out computes exact sum");
+
+    sum = 0;
+    {
+        ReactiveBatch batch;
+        root.set(3);
+        root.set(4);
+        root.set(5);
+    }
+    check(evalCount == leafCount * 2, "Batched 10k fan-out evaluates once per batch");
+    check(notifyCount == leafCount * 2, "Batched 10k fan-out notifies once per batch");
+    check(sum == expectedFanOutSum(5, midCount, leafCount), "Batched 10k fan-out sum matches");
+}
+
+void testReactiveDeepOrderAndThreadLocal() {
+    constexpr std::size_t depthCount = 64;
+    Observable<int> root{0};
+    std::vector<Computed<int>> chain;
+    chain.reserve(depthCount);
+    chain.push_back(makeComputed([&] { return root.get() + 1; }, root));
+    for (std::size_t i = 1; i < depthCount; ++i) {
+        const auto& prev = chain[i - 1];
+        chain.push_back(makeComputed([&prev] { return prev.get() + 1; }, prev));
+    }
+
+    std::vector<std::size_t> order;
+    std::vector<ScopedConnection> conns;
+    conns.reserve(depthCount + 1);
+    for (std::size_t i = depthCount; i > 0; --i) {
+        const auto depth = i;
+        conns.push_back(chain[depth - 1].subscribe([&, depth](const int&) {
+            order.push_back(depth);
+        }));
+    }
+    conns.push_back(root.subscribe([&](const int&) { order.push_back(0); }));
+
+    root.set(7);
+    check(order.size() == depthCount + 1, "All deep chain depths notified");
+    for (std::size_t i = 0; i <= depthCount; ++i) {
+        check(order[i] == i, "Depth-bucket scheduler dispatches strictly by ascending depth");
+    }
+
+    // Re-entrant lower-depth mutation scheduled mid-flush runs before higher-depth nodes.
+    Observable<int> primary{1};
+    Observable<int> secondary{1};
+    auto mid = makeComputed([&] { return primary.get() * 2; }, primary);
+    auto leaf = makeComputed([&] { return mid.get() + 1; }, mid);
+    std::vector<int> trace;
+    const auto cMid = mid.subscribe([&](const int&) {
+        trace.push_back(1);
+        secondary.set(2);
+    });
+    const auto cSec = secondary.subscribe([&](const int&) { trace.push_back(0); });
+    const auto cLeaf = leaf.subscribe([&](const int&) { trace.push_back(2); });
+    primary.set(2);
+    check(trace == std::vector{1, 0, 2},
+          "Lower-depth node scheduled mid-flush preempts higher-depth queued node");
+
+    // Per-thread thread_local scheduler isolates concurrent batches across threads.
+    Observable<int> mainObs{1};
+    int mainSeen = 0;
+    const auto mainConn = mainObs.subscribe([&](const int& v) { mainSeen = v; });
+    {
+        ReactiveBatch mainBatch;
+        mainObs.set(10);
+        int workerImmediate = 0;
+        int workerBatched = 0;
+        std::jthread worker([&] {
+            Observable<int> workerObs{1};
+            auto workerComp = makeComputed([&] { return workerObs.get() * 3; }, workerObs);
+            int workerLatest = 0;
+            const auto wc = workerComp.subscribe([&](const int& v) { workerLatest = v; });
+            workerObs.set(4);
+            workerImmediate = workerLatest;
+            {
+                ReactiveBatch workerBatch;
+                workerObs.set(5);
+                workerObs.set(6);
+            }
+            workerBatched = workerLatest;
+        });
+        worker.join();
+        check(workerImmediate == 12, "Worker thread flushed independently during main batch");
+        check(workerBatched == 18, "Worker thread batch flushed independently");
+        check(mainSeen == 0, "Main thread batch remained deferred across worker flush");
+    }
+    check(mainSeen == 10, "Main thread batch flushed on exit");
+}
+
+void testPostBurst() {
+    EventLoop loop;
+    constexpr int total = 10000;
+    int count = 0;
+    for (int i = 0; i != total; ++i) {
+        check(loop.post([&] { ++count; }), "Burst post accepted");
+    }
+    check(loop.runOnce(0), "Burst posts dispatch in one turn");
+    check(count == total, "Burst posts dispatch exactly once");
+    check(!loop.runOnce(0), "Wake pipe drained with no remaining work");
 }
 
 #ifndef _WIN32
@@ -307,7 +898,437 @@ void testFdWatch() {
     check(loop.runOnce(100), "Readable watch ran");
     check(!loop.runOnce(), "Removed watches stay inactive");
 }
+
+void testFdWatchWithWaitHook() {
+    const Pipe pipe;
+    EventLoop loop;
+    int lastTimeout = -1;
+    bool lastPending = false;
+    bool writeDuringWait = false;
+    loop.setWaitHook([&](int timeoutMs, std::function<bool()> hasPending) {
+        lastTimeout = timeoutMs;
+        lastPending = hasPending();
+        if (writeDuringWait) {
+            writeDuringWait = false;
+            check(::write(pipe.fds[1], "b", 1) == 1, "Byte written during wait hook");
+        }
+    });
+
+    std::string received;
+    const auto watch = loop.addFdWatch(pipe.fds[0], true, [&] {
+        char byte = 0;
+        check(::read(pipe.fds[0], &byte, 1) == 1, "Watch read byte under wait hook");
+        received.push_back(byte);
+    });
+    check(loop.activeFdWatchCount() == 1, "Watch registered under wait hook");
+
+    check(::write(pipe.fds[1], "a", 1) == 1, "Byte written before wait hook");
+    check(loop.runOnce(5000), "Pre-ready fd watch dispatched under wait hook");
+    check(lastTimeout == 0, "Pre-ready fd watch avoids blocking wait hook");
+    check(lastPending, "Wait hook observes pending readiness");
+    check(received == "a", "Pre-ready byte delivered");
+
+    writeDuringWait = true;
+    check(loop.runOnce(100), "Fd watch becoming ready during wait hook dispatched");
+    check(received == "ab", "Post-wait ready byte delivered");
+
+    check(loop.removeFdWatch(watch), "Watch removed under wait hook");
+    check(loop.activeFdWatchCount() == 0, "No watches remain");
+    check(::write(pipe.fds[1], "c", 1) == 1, "Byte written after watch removal");
+    check(!loop.runOnce(0), "Removed watch does not fire under wait hook");
+}
 #endif
+
+struct ScriptedReadinessSource final : ReadinessSource {
+    void onWatchAdded(const ReadinessWatch& watch) override {
+        if (onAddedHook) {
+            onAddedHook(watch);
+        }
+        added.push_back(watch.id);
+    }
+
+    void onWatchRemoved(std::uint64_t id) override {
+        if (onRemovedHook) {
+            onRemovedHook(id);
+        }
+        removed.push_back(id);
+    }
+
+    bool poll(int timeoutMs, std::vector<ReadinessEvent>& out) override {
+        lastTimeout = timeoutMs;
+        ++pollCalls;
+        if (batches.empty()) {
+            return false;
+        }
+        auto batch = std::move(batches.front());
+        batches.pop_front();
+        const bool any = !batch.empty();
+        for (const auto& ev : batch) {
+            out.push_back(ev);
+        }
+        return any;
+    }
+
+    void wake() noexcept override { ++wakeCalls; }
+
+    std::function<void(const ReadinessWatch&)> onAddedHook;
+    std::function<void(std::uint64_t)> onRemovedHook;
+    std::vector<std::uint64_t> added;
+    std::vector<std::uint64_t> removed;
+    std::deque<std::vector<ReadinessEvent>> batches;
+    int lastTimeout = -1;
+    int pollCalls = 0;
+    std::atomic<int> wakeCalls{0};
+};
+
+void testHeadlessReadinessWatches() {
+    HeadlessEventLoop loop;
+    check(loop.activeFdWatchCount() == 0, "Headless loop starts with zero watches");
+    throws<std::invalid_argument>([&] { (void)loop.addFdWatch(-1, true, [] {}); });
+    throws<std::invalid_argument>([&] { (void)loop.addFdWatch(1, true, {}); });
+    throws<std::invalid_argument>([&] {
+        (void)loop.addReadinessWatch(1, ReadinessMask::None, [] {});
+    });
+
+    std::vector<int> visits;
+    EventLoop::FdWatchId r1 = 0;
+    EventLoop::FdWatchId r2 = 0;
+    bool removeOnFirst = false;
+    r1 = loop.addFdWatch(42, true, [&] {
+        visits.push_back(1);
+        if (removeOnFirst) {
+            check(loop.removeFdWatch(r1), "Watch removed itself in headless dispatch");
+            check(loop.removeFdWatch(r2), "Watch removed sibling in headless dispatch");
+        }
+    });
+    r2 = loop.addFdWatch(42, true, [&] { visits.push_back(2); });
+    const auto w1 = loop.addFdWatch(42, false, [&] { visits.push_back(3); });
+    const auto r3 = loop.addFdWatch(99, true, [&] { visits.push_back(4); });
+
+    check(loop.activeFdWatchCount() == 4, "All four headless watches registered");
+    check(loop.readinessWatches().size() == 4, "readinessWatches lists active watches");
+    check(!loop.runOnce(), "Un-triggered headless watches do not fire");
+    check(!loop.triggerFdReady(777, true), "Unregistered fd returns false");
+
+    check(loop.triggerFdReady(42, true), "Readable trigger matched watches");
+    check(loop.runOnce(), "Readable headless watches dispatched");
+    check(visits == std::vector{1, 2}, "Only readable watches on fd 42 ran");
+    check(!loop.runOnce(), "Scripted readiness is consumed after dispatch");
+
+    check(loop.triggerFdReady(42, false), "Writable trigger matched watch");
+    check(loop.runOnce(), "Writable headless watch dispatched");
+    check(visits == std::vector{1, 2, 3}, "Writable watch on fd 42 ran");
+
+    check(loop.triggerFdReady(42, ReadinessMask::Hangup), "Hangup trigger matched all fd 42 watches");
+    check(loop.runOnce(), "Hangup woke readable and writable watches");
+    check(visits == std::vector{1, 2, 3, 1, 2, 3}, "Hangup delivered to all watches on fd");
+
+    check(loop.triggerFdReady(99, ReadinessMask::Invalid), "Invalid trigger matched fd 99 watch");
+    check(!loop.runOnce(), "Invalid watch auto-removed without invoking callback");
+    check(loop.activeFdWatchCount() == 3, "Invalid watch removed from table");
+
+    removeOnFirst = true;
+    check(loop.triggerFdReady(42, true), "Readable trigger queued for self-removal");
+    check(loop.runOnce(), "First watch ran and cancelled sibling");
+    check(visits == std::vector{1, 2, 3, 1, 2, 3, 1}, "Removed sibling was skipped");
+    check(loop.removeFdWatch(w1), "Remaining writable watch removed");
+    check(!loop.removeFdWatch(r3), "Auto-removed watch already gone");
+    check(loop.activeFdWatchCount() == 0, "All headless watches cleared");
+}
+
+void testReadinessSourceHook() {
+    auto source = std::make_shared<ScriptedReadinessSource>();
+    HeadlessEventLoop headless;
+    int hits = 0;
+    const auto preWatch = headless.addFdWatch(11, true, [&] { hits += 1; });
+    headless.setReadinessSource(source);
+    const auto postWatch = headless.addReadinessWatch(
+        12, ReadinessMask::Readable | ReadinessMask::Writable, [&] { hits += 10; });
+
+    check(source->added == std::vector<std::uint64_t>{preWatch, postWatch},
+          "ReadinessSource notified for pre-existing and newly added watches");
+    source->batches.push_back({ReadinessEvent{preWatch, 11, ReadinessMask::Readable}});
+    source->batches.push_back({ReadinessEvent{0, 12, ReadinessMask::Writable}});
+    headless.run();
+    check(hits == 11, "ReadinessSource delivered both id-addressed and fd-addressed events");
+    check(headless.removeFdWatch(preWatch), "Watch removed from headless source");
+    check(headless.removeFdWatch(postWatch), "Second watch removed from headless source");
+    check(source->removed == std::vector<std::uint64_t>{preWatch, postWatch},
+          "ReadinessSource notified of watch removals");
+
+    auto liveSource = std::make_shared<ScriptedReadinessSource>();
+    EventLoop liveLoop;
+    int liveHits = 0;
+    int waitTimeout = -1;
+    liveLoop.setReadinessSource(liveSource);
+    liveLoop.setWaitHook([&](int timeoutMs, std::function<bool()>) { waitTimeout = timeoutMs; });
+    const auto liveWatch = liveLoop.addFdWatch(25, true, [&] { ++liveHits; });
+    liveSource->batches.push_back({ReadinessEvent{liveWatch, 25, ReadinessMask::Readable}});
+    check(liveLoop.runOnce(500), "Live loop dispatched custom ReadinessSource under WaitHook");
+    check(liveHits == 1, "Live readiness watch callback invoked");
+    check(waitTimeout == 0, "Ready custom ReadinessSource prevented WaitHook blocking");
+    liveLoop.wake();
+    check(liveSource->wakeCalls.load() >= 1, "EventLoop::wake notifies custom ReadinessSource");
+    liveLoop.setReadinessSource({});
+}
+
+void testReadinessSourceEdgeCases() {
+    auto teardownSource = std::make_shared<ScriptedReadinessSource>();
+    EventLoop::FdWatchId t1 = 0;
+    EventLoop::FdWatchId t2 = 0;
+    {
+        EventLoop scopedLoop;
+        scopedLoop.setReadinessSource(teardownSource);
+        t1 = scopedLoop.addFdWatch(31, true, [] {});
+        t2 = scopedLoop.addFdWatch(32, false, [] {});
+    }
+    check(teardownSource->removed == std::vector<std::uint64_t>{t1, t2},
+          "~EventLoop notifies ReadinessSource onWatchRemoved for active watches");
+
+    HeadlessEventLoop rollbackLoop;
+    auto failingSource = std::make_shared<ScriptedReadinessSource>();
+    bool shouldThrow = true;
+    failingSource->onAddedHook = [&](const ReadinessWatch&) {
+        if (shouldThrow) {
+            throw std::runtime_error("onWatchAdded rejected");
+        }
+    };
+    rollbackLoop.setReadinessSource(failingSource);
+    throws<std::runtime_error>([&] { (void)rollbackLoop.addFdWatch(50, true, [] {}); });
+    check(rollbackLoop.activeFdWatchCount() == 0,
+          "Throwing onWatchAdded rolls back watch insertion");
+    check(rollbackLoop.readinessWatches().empty(), "No stale watch remains after throw");
+    shouldThrow = false;
+    const auto accepted = rollbackLoop.addFdWatch(51, true, [] {});
+    check(rollbackLoop.activeFdWatchCount() == 1, "Subsequent watch succeeds after rollback");
+    check(rollbackLoop.removeFdWatch(accepted), "Accepted watch removed cleanly");
+
+    HeadlessEventLoop mutatingLoop;
+    const auto m1 = mutatingLoop.addFdWatch(61, true, [] {});
+    const auto m2 = mutatingLoop.addFdWatch(62, true, [] {});
+    auto firstSource = std::make_shared<ScriptedReadinessSource>();
+    firstSource->onAddedHook = [&](const ReadinessWatch& watch) {
+        if (watch.id == m1) {
+            check(mutatingLoop.removeFdWatch(m2),
+                  "Removing sibling watch during notifyWatchesAdded succeeds");
+        }
+    };
+    mutatingLoop.setReadinessSource(firstSource);
+    check(firstSource->added == std::vector<std::uint64_t>{m1},
+          "Removed sibling watch is not passed to onWatchAdded");
+    const auto m3 = mutatingLoop.addFdWatch(63, true, [] {});
+    firstSource->onRemovedHook = [&](std::uint64_t id) {
+        if (id == m1) {
+            check(mutatingLoop.removeFdWatch(m3),
+                  "Removing sibling watch during notifyWatchesRemoved succeeds");
+        }
+    };
+    mutatingLoop.setReadinessSource({});
+    check(firstSource->removed == std::vector<std::uint64_t>{m2, m1, m3},
+          "Snapshot iteration in notifyWatchesRemoved stays valid under mutation");
+    check(mutatingLoop.activeFdWatchCount() == 1, "Only untouched watch remains after mutation");
+}
+
+void testSetReadinessSourceRollback() {
+    auto initialSource = std::make_shared<ScriptedReadinessSource>();
+    EventLoop loop;
+    loop.setReadinessSource(initialSource);
+    const auto w1 = loop.addFdWatch(71, true, [] {});
+    const auto w2 = loop.addFdWatch(72, false, [] {});
+    const auto w3 = loop.addFdWatch(73, true, [] {});
+
+    auto partialFail = std::make_shared<ScriptedReadinessSource>();
+    partialFail->onAddedHook = [&](const ReadinessWatch& watch) {
+        if (watch.id == w3) {
+            throw std::runtime_error("third watch rejected");
+        }
+    };
+    throws<std::runtime_error>([&] { loop.setReadinessSource(partialFail); });
+    check(initialSource->removed == std::vector<std::uint64_t>{w1, w2, w3},
+          "Previous readiness source detached before installing replacement");
+    check(partialFail->added == std::vector<std::uint64_t>{w1, w2},
+          "Partial registration recorded watches before failure");
+    check(partialFail->removed == std::vector<std::uint64_t>{w2, w1},
+          "Throwing setReadinessSource rolled back already-notified watches");
+
+    const int wakesBefore = partialFail->wakeCalls.load();
+    const int initialWakesBefore = initialSource->wakeCalls.load();
+    const int pollsBefore = partialFail->pollCalls;
+    loop.wake();
+    check(partialFail->wakeCalls.load() == wakesBefore,
+          "Rolled-back readiness source no longer receives wake()");
+    check(initialSource->wakeCalls.load() == initialWakesBefore,
+          "Detached previous readiness source no longer receives wake()");
+    check(loop.activeFdWatchCount() == 3, "Loop preserves watches after failed source install");
+
+    auto healthy = std::make_shared<ScriptedReadinessSource>();
+    loop.setReadinessSource(healthy);
+    check(partialFail->pollCalls == pollsBefore, "Rolled-back source was not retained");
+    check(healthy->added == std::vector<std::uint64_t>{w1, w2, w3},
+          "Subsequent healthy readiness source receives all watches");
+    loop.setReadinessSource({});
+}
+
+class BlockingReadinessSource final : public ReadinessSource {
+public:
+    bool poll(int timeoutMs, std::vector<ReadinessEvent>&) override {
+        lastTimeout = timeoutMs;
+        waiter.wait(timeoutMs, [] { return false; });
+        return false;
+    }
+
+    void wake() noexcept override { waiter.signal(); }
+
+    MockNativeWaiter waiter;
+    int lastTimeout = -1;
+};
+
+void testReadinessSourceBlockingWake() {
+    auto source = std::make_shared<BlockingReadinessSource>();
+    EventLoop loop;
+    loop.setReadinessSource(source);
+
+    loop.wake();
+    auto start = std::chrono::steady_clock::now();
+    check(!loop.runOnce(5000), "Pending wake before ReadinessSource poll does not block");
+    check(source->lastTimeout == 0, "Pending wake clamps ReadinessSource timeout to zero");
+    check(std::chrono::steady_clock::now() - start < 500ms, "Pre-woken poll returned immediately");
+
+    int ran = 0;
+    bool enteredPostWait = false;
+    start = std::chrono::steady_clock::now();
+    std::jthread poster([&] {
+        enteredPostWait = source->waiter.waitUntilWaiting(1);
+        check(loop.post([&] { ++ran; }), "Cross-thread post accepted during ReadinessSource wait");
+    });
+    check(loop.runOnce(5000), "Cross-thread post woke blocking ReadinessSource and ran");
+    poster.join();
+    check(enteredPostWait, "ReadinessSource entered blocking poll before post");
+    check(ran == 1, "Posted callback executed once");
+    check(std::chrono::steady_clock::now() - start < 500ms, "Post woke ReadinessSource promptly");
+
+    bool enteredQuitWait = false;
+    start = std::chrono::steady_clock::now();
+    std::jthread quitter([&] {
+        enteredQuitWait = source->waiter.waitUntilWaiting(2);
+        loop.quit();
+    });
+    loop.run();
+    quitter.join();
+    check(enteredQuitWait, "ReadinessSource entered blocking poll before quit");
+    check(std::chrono::steady_clock::now() - start < 500ms, "Quit woke ReadinessSource promptly");
+}
+
+#ifndef _WIN32
+void testReadinessSourceDrainsWakePipe() {
+    auto source = std::make_shared<ScriptedReadinessSource>();
+    EventLoop loop;
+    loop.setReadinessSource(source);
+    for (int i = 0; i < 8; ++i) {
+        loop.wake();
+        check(!loop.runOnce(0), "Custom readiness source runOnce drains wake pipe");
+    }
+    loop.setReadinessSource({});
+
+    const Pipe pipe;
+    const auto watch = loop.addFdWatch(pipe.fds[0], true, [] {});
+    int observedTimeout = -1;
+    loop.setWaitHook([&](int timeoutMs, std::function<bool()>) { observedTimeout = timeoutMs; });
+    check(!loop.runOnce(250), "No stale wake byte remains after switching back to native poller");
+    check(observedTimeout == 250, "Drained wake pipe does not force zero timeout");
+    check(loop.removeFdWatch(watch), "Cleaned up probe watch");
+}
+#endif
+
+struct ScopedTempDir {
+    ScopedTempDir() {
+        std::error_code ec;
+        path = std::filesystem::temp_directory_path(ec) / ("nuski-core-test-" + core::uuidV4());
+        check(!ec, "Resolved system temp directory");
+        check(std::filesystem::create_directories(path, ec) && !ec, "Created temp directory");
+    }
+
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+
+    std::filesystem::path path;
+};
+
+std::string readFileText(const std::filesystem::path& filePath) {
+    std::ifstream input(filePath, std::ios::binary);
+    check(static_cast<bool>(input), "Opened file for reading");
+    return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+std::size_t countDirectoryEntries(const std::filesystem::path& dir) {
+    std::size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        (void)entry;
+        ++count;
+    }
+    return count;
+}
+
+void testDurableAtomicFileAndFsyncDir() {
+    ScopedTempDir dir;
+    const auto target = dir.path / "state.bin";
+    std::string error;
+
+    check(core::AtomicFile::write(target, "v1", &error, true),
+          "AtomicFile::write with syncParentDir succeeded");
+    check(error.empty(), "Successful AtomicFile::write clears error");
+    check(readFileText(target) == "v1", "AtomicFile::write persisted payload");
+
+    {
+        core::AtomicFile staged(target);
+        check(staged.isOpen(), "Staged AtomicFile opens temp file");
+        check(staged.append("durable-", &error), "First append succeeded");
+        check(staged.append("commit", &error), "Second append succeeded");
+        check(readFileText(target) == "v1", "Uncommitted staged file leaves target unchanged");
+        check(staged.commit(true, &error), "AtomicFile::commit with syncParentDir succeeded");
+        check(!staged.isOpen(), "Committed AtomicFile is no longer open");
+        check(!staged.commit(false, &error), "Second commit fails cleanly");
+        check(!error.empty(), "Second commit populates error");
+    }
+    check(readFileText(target) == "durable-commit", "Committed payload replaced target atomically");
+
+    {
+        core::AtomicFile discarded(target);
+        check(discarded.append("partial", &error), "Discarded AtomicFile accepted bytes");
+    }
+    check(readFileText(target) == "durable-commit", "Uncommitted AtomicFile preserved target");
+    check(countDirectoryEntries(dir.path) == 1, "Uncommitted temp file was cleaned up");
+
+    {
+        core::AtomicFile aborted(target);
+        aborted.abort();
+        check(!aborted.isOpen(), "Aborted AtomicFile closes immediately");
+        check(!aborted.append("x", &error), "Append on aborted AtomicFile fails");
+    }
+
+    check(core::fsyncDir(dir.path, &error), "fsyncDir succeeded on valid directory");
+    check(error.empty(), "fsyncDir clears error on success");
+    check(!core::fsyncDir(dir.path / "missing-dir", &error), "fsyncDir fails on missing directory");
+    check(!error.empty(), "fsyncDir reports error for missing directory");
+    check(!core::fsyncDir(target, &error), "fsyncDir fails on regular file");
+    check(!error.empty(), "fsyncDir reports error for regular file");
+    check(!core::fsyncDir(std::filesystem::path{}, &error), "fsyncDir rejects empty path");
+
+#ifdef _WIN32
+    check(!core::syncFileDurable(nullptr, &error), "syncFileDurable rejects null handle");
+#else
+    check(!core::syncFileDurable(-1, &error), "syncFileDurable rejects negative fd");
+    check(!error.empty(), "syncFileDurable reports error on invalid fd");
+    const int fd = ::open(target.c_str(), O_RDONLY | O_CLOEXEC);
+    check(fd >= 0, "Opened committed file for durable sync");
+    const bool synced = core::syncFileDurable(fd, &error);
+    ::close(fd);
+    check(synced, "syncFileDurable succeeded on valid file descriptor");
+    check(error.empty(), "syncFileDurable clears error on success");
+#endif
+}
 
 void testSerialLane() {
     const auto owner = std::this_thread::get_id();
@@ -485,6 +1506,36 @@ void testThemes() {
     }
 }
 
+void checkPaletteTheme(const ThemeTokens& theme) {
+    const std::array surfaces{theme.window, theme.surface, theme.surfaceRaised,
+                              theme.surfaceSunken, theme.surfaceHover, theme.surfacePressed};
+    const std::array textColors{theme.text, theme.textSecondary, theme.textMuted, theme.textDisabled,
+                                theme.link, theme.linkHover, theme.success, theme.warning,
+                                theme.danger, theme.info};
+    for (const auto surface : surfaces) {
+        for (const auto text : textColors) {
+            check(contrast(text, surface) >= 4.5, "Palette text meets WCAG AA");
+        }
+        check(contrast(theme.accent, surface) >= 3.0, "Palette accent meets WCAG UI contrast");
+        check(contrast(theme.focusRing, surface) >= 3.0, "Palette focus ring contrast");
+        check(contrast(theme.borderStrong, surface) >= 3.0, "Palette border contrast");
+    }
+    checkThemePairs(theme);
+}
+
+void testPaletteThemes() {
+    const SystemPalette light{false, {242, 244, 248}, {255, 255, 255}, {32, 36, 44},
+                              {118, 124, 132}, {174, 184, 196}};
+    const SystemPalette dark{true, {18, 20, 25}, {28, 31, 38}, {232, 235, 240},
+                             {145, 151, 160}, {91, 101, 120}};
+    for (const auto& palette : {light, dark}) {
+        const auto tokens = themeTokensFromPalette(palette);
+        check(tokens.window == palette.window, "Palette window color preserved");
+        check(tokens.surface == palette.surface, "Palette surface color preserved");
+        checkPaletteTheme(tokens);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -500,9 +1551,33 @@ int main() {
         testLoopShutdown();
         testVirtualTimers();
         testTimerCancellation();
+        testLoopClockAndTimerCount();
+        testWaitHook();
+        testWakeCoalescer();
+        testWakeHookScenarios();
+        testPostAtWaitBoundary();
+        testWakeHookMultiThreadStress();
+        testObservableAndBatch();
+        testComputedLazyAndCutoff();
+        testComputedDiamondGlitchFree();
+        testComputedCycleDetection();
+        testReactiveBindAndLifetime();
+        testReactive10kFanOut();
+        testReactiveDeepOrderAndThreadLocal();
+        testPostBurst();
 #ifndef _WIN32
         testFdWatch();
+        testFdWatchWithWaitHook();
 #endif
+        testHeadlessReadinessWatches();
+        testReadinessSourceHook();
+        testReadinessSourceEdgeCases();
+        testSetReadinessSourceRollback();
+        testReadinessSourceBlockingWake();
+#ifndef _WIN32
+        testReadinessSourceDrainsWakePipe();
+#endif
+        testDurableAtomicFileAndFsyncDir();
         testSerialLane();
         testPoolBoundAndExceptions();
         testPoolCompletion();
@@ -510,6 +1585,7 @@ int main() {
         testCliFailuresAndBuiltins();
         testColorMath();
         testThemes();
+        testPaletteThemes();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

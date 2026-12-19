@@ -2,6 +2,7 @@
 
 #include "nuski/core/event_loop.h"
 #include "nuski/core/theme.h"
+#include "nuski/core/thread_pool.h"
 #include "nuski/gfx/types.h"
 #include "nuski/window/input.h"
 #include "nuski/window/presenter.h"
@@ -9,9 +10,13 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace nuski::window {
@@ -35,12 +40,29 @@ struct PopupConfig {
     int y = 0;
     std::uint32_t width = 200;
     std::uint32_t height = 120;
+    // Parent-local logical units. An empty anchor uses (x, y) as a point.
+    gfx::RectF anchorRect{};
+    bool flipX = true;
+    bool flipY = true;
+    bool grabInput = false;
+};
+
+// Prefer below, left-aligned. Flip to the opposite edge when it fits,
+// then slide into the work area without shrinking the popup.
+gfx::RectF solvePopupPlacement(gfx::RectF anchorRect, gfx::SizeF popupSize,
+                               gfx::RectF workArea, bool flipX = true, bool flipY = true) noexcept;
+
+struct FileFilter {
+    std::string name;
+    std::vector<std::string> extensions;
 };
 
 struct FileDialogOptions {
     std::string title = "Open file";
     std::string initialDir;
     bool multiple = false;
+    std::vector<FileFilter> filters;
+    std::string defaultName;
 };
 
 struct SystemThemeInfo {
@@ -57,6 +79,7 @@ struct SystemThemeInfo {
 class Window {
 public:
     using EventCallback = std::function<void(const InputEvent&)>;
+    using PlatformEventCallback = std::function<void(const PlatformEvent&)>;
 
     virtual ~Window() = default;
 
@@ -75,6 +98,9 @@ public:
     virtual void close() = 0;
     virtual bool isClosed() const noexcept = 0;
     virtual void requestFrame() = 0;
+    virtual void minimize() {}
+    virtual void setMaximized(bool maximized) { (void)maximized; }
+    virtual void setFullscreen(bool fullscreen) { (void)fullscreen; }
 
     // Raises/activates this window using an optional Wayland xdg_activation_v1 token.
     virtual void activate(std::string_view activationToken = {}) = 0;
@@ -89,17 +115,134 @@ public:
     // Headless helper to inject synthetic input events deterministically.
     virtual void injectEvent(const InputEvent& event) = 0;
 
+    virtual void setPlatformEventCallback(PlatformEventCallback callback) { (void)callback; }
+    virtual void injectPlatformEvent(const PlatformEvent& event) { (void)event; }
+
     // Platform SHM commit helper used by SoftwarePresenter / HybridPresenter on Wayland/XCB.
     virtual bool commitSoftwarePixels(std::span<const std::uint8_t> bgraPixels,
                                       std::uint32_t widthPx,
                                       std::uint32_t heightPx) = 0;
+    virtual bool commitSoftwarePixels(std::span<const std::uint8_t> bgraPixels,
+                                      std::uint32_t widthPx,
+                                      std::uint32_t heightPx,
+                                      std::span<const nuski::gfx::RectF> damage) {
+        (void)damage;
+        return commitSoftwarePixels(bgraPixels, widthPx, heightPx);
+    }
+    virtual void discardPendingSoftwarePixels() {}
 
+    // Last configured popup bounds in parent-local logical units.
+    virtual std::optional<gfx::RectF> popupRect() const noexcept { return {}; }
+
+    static std::unique_ptr<Window> createPopup(const Window& parent, const PopupConfig& config,
+                                               nuski::EventLoop& loop);
+    static std::unique_ptr<Window> createHeadlessPopup(const Window& parent, const PopupConfig& config,
+                                                       nuski::EventLoop& loop);
     static std::unique_ptr<Window> createHeadless(const WindowConfig& config);
+    static std::unique_ptr<Window> createHeadless(const WindowConfig& config,
+                                                  nuski::EventLoop& loop);
     static std::unique_ptr<Window> createNative(const WindowConfig& config,
                                                 nuski::EventLoop& loop);
 };
 
 SystemThemeInfo querySystemTheme();
 std::vector<std::string> openFileDialog(const Window* parent, const FileDialogOptions& options);
+std::optional<std::string> saveFileDialog(const Window* parent, const FileDialogOptions& options);
+std::optional<std::string> selectFolderDialog(const Window* parent, const FileDialogOptions& options);
+
+namespace detail {
+template<class T, class Work, class Done>
+[[nodiscard]] Future<bool> postFileDialogToMainLoop(EventLoop& loop, WeakRef<T> receiver,
+                                                    Work&& work, Done&& done) {
+    struct State {
+        State(Work&& w, Done&& d)
+            : work(std::forward<Work>(w)), done(std::forward<Done>(d)) {}
+        State(const State&) = delete;
+        State& operator=(const State&) = delete;
+        ~State() { finish(false); }
+        void finish(bool delivered) noexcept {
+            if (!settled) {
+                settled = true;
+                promise.set_value(delivered);
+            }
+        }
+        std::decay_t<Work> work;
+        std::decay_t<Done> done;
+        std::promise<bool> promise;
+        bool settled{false};
+    };
+    auto state = std::make_shared<State>(std::forward<Work>(work), std::forward<Done>(done));
+    auto future = state->promise.get_future();
+    const bool posted = loop.post([receiver, state] {
+        if (!receiver.alive()) {
+            state->finish(false);
+            return;
+        }
+        auto result = std::invoke(state->work);
+        const bool delivered = receiver.invoke([&](T& target) {
+            std::invoke(state->done, target, std::move(result));
+        });
+        state->finish(delivered);
+    });
+    if (!posted) state->finish(false);
+    return future;
+}
+
+template<class T, class Work, class Done>
+[[nodiscard]] Future<bool> submitFileDialogToPool(ThreadPool& pool, EventLoop& loop,
+                                                  WeakRef<T> receiver, Work&& work, Done&& done) {
+    using Result = std::invoke_result_t<std::decay_t<Work>&>;
+    auto guardedWork = [receiver, work = std::forward<Work>(work)]() mutable -> Result {
+        if (!receiver.alive()) return {};
+        return std::invoke(work);
+    };
+    return pool.submitTo(loop, receiver, std::move(guardedWork), std::forward<Done>(done));
+}
+} // namespace detail
+
+template<class T, class Done>
+[[nodiscard]] Future<bool> openFileDialogAsync(ThreadPool& pool, EventLoop& loop,
+                                               WeakRef<T> receiver, FileDialogOptions options,
+                                               Done&& done) {
+    auto work = [options = std::move(options)] { return openFileDialog(nullptr, options); };
+#ifdef __APPLE__
+    (void)pool;
+    return detail::postFileDialogToMainLoop(loop, receiver, std::move(work),
+                                            std::forward<Done>(done));
+#else
+    return detail::submitFileDialogToPool(pool, loop, receiver, std::move(work),
+                                          std::forward<Done>(done));
+#endif
+}
+
+template<class T, class Done>
+[[nodiscard]] Future<bool> saveFileDialogAsync(ThreadPool& pool, EventLoop& loop,
+                                               WeakRef<T> receiver, FileDialogOptions options,
+                                               Done&& done) {
+    auto work = [options = std::move(options)] { return saveFileDialog(nullptr, options); };
+#ifdef __APPLE__
+    (void)pool;
+    return detail::postFileDialogToMainLoop(loop, receiver, std::move(work),
+                                            std::forward<Done>(done));
+#else
+    return detail::submitFileDialogToPool(pool, loop, receiver, std::move(work),
+                                          std::forward<Done>(done));
+#endif
+}
+
+template<class T, class Done>
+[[nodiscard]] Future<bool> selectFolderDialogAsync(ThreadPool& pool, EventLoop& loop,
+                                                   WeakRef<T> receiver, FileDialogOptions options,
+                                                   Done&& done) {
+    auto work = [options = std::move(options)] { return selectFolderDialog(nullptr, options); };
+#ifdef __APPLE__
+    (void)pool;
+    return detail::postFileDialogToMainLoop(loop, receiver, std::move(work),
+                                            std::forward<Done>(done));
+#else
+    return detail::submitFileDialogToPool(pool, loop, receiver, std::move(work),
+                                          std::forward<Done>(done));
+#endif
+}
 
 } // namespace nuski::window

@@ -1,5 +1,9 @@
 #include "nuski/gfx/draw_list.h"
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
 #include <limits>
 
 namespace nuski::gfx {
@@ -15,10 +19,48 @@ bool rounded(ClipRect clip) {
     return clip.r_tl > 0 || clip.r_tr > 0 || clip.r_br > 0 || clip.r_bl > 0;
 }
 
+bool sameClipBits(const ClipRect& a, const ClipRect& b) {
+    return std::memcmp(&a, &b, sizeof(ClipRect)) == 0;
+}
+
+std::uint64_t hashClipKey(std::uint16_t parent, const ClipRect& clip) {
+    const auto words = std::bit_cast<std::array<std::uint32_t, 8>>(clip);
+    std::uint64_t h = 14695981039346656037ull ^ parent;
+    h *= 1099511628211ull;
+    for (const auto w : words) {
+        h ^= w;
+        h *= 1099511628211ull;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return h;
+}
+
+std::size_t nextTableSize(std::size_t minEntries) {
+    std::size_t size = 16;
+    const std::size_t target = std::max<std::size_t>(minEntries, 1) * 2;
+    while (size < target) size <<= 1;
+    return size;
+}
+
 } // namespace
 
 DrawList::DrawList() {
     clear();
+}
+
+void DrawList::growClipTable(std::size_t minEntries) {
+    const std::size_t clamped = std::min<std::size_t>(minEntries, emptyClip);
+    const std::size_t needed = nextTableSize(clamped);
+    if (clipTable_.size() >= needed) return;
+    clipTable_.assign(needed, 0);
+    const std::size_t mask = needed - 1;
+    for (std::size_t i = 1; i < clips_.size(); ++i) {
+        std::size_t slot = static_cast<std::size_t>(hashClipKey(parents_[i], clips_[i])) & mask;
+        while (clipTable_[slot] != 0) slot = (slot + 1) & mask;
+        clipTable_[slot] = static_cast<std::uint16_t>(i);
+    }
 }
 
 void DrawList::reserve(std::size_t primCount, std::size_t clipCount) {
@@ -26,27 +68,46 @@ void DrawList::reserve(std::size_t primCount, std::size_t clipCount) {
     clips_.reserve(clipCount);
     parents_.reserve(clipCount);
     bounds_.reserve(clipCount);
+    hasRoundedAncestor_.reserve(clipCount);
     stack_.reserve(clipCount);
+    if (clipCount > 1) growClipTable(clipCount);
 }
 
 void DrawList::clear() {
     constexpr float extent = std::numeric_limits<float>::max() / 4;
     prims_.clear();
-    clips_.assign(1, {-extent, -extent, extent, extent, 0, 0, 0, 0});
-    parents_.assign(1, 0);
-    bounds_.assign(1, {-extent, -extent, 2 * extent, 2 * extent});
-    stack_.assign(1, 0);
+    clips_.clear();
+    clips_.push_back({-extent, -extent, extent, extent, 0, 0, 0, 0});
+    parents_.clear();
+    parents_.push_back(0);
+    bounds_.clear();
+    bounds_.push_back({-extent, -extent, 2 * extent, 2 * extent});
+    hasRoundedAncestor_.clear();
+    hasRoundedAncestor_.push_back(0);
+    stack_.clear();
+    stack_.push_back(0);
+    std::fill(clipTable_.begin(), clipTable_.end(), std::uint16_t{0});
 }
 
 std::uint16_t DrawList::internClip(ClipRect clip, RectF bounds, std::uint16_t parent) {
-    for (std::size_t i = 1; i < clips_.size(); ++i) {
-        if (parents_[i] == parent && clips_[i] == clip) return static_cast<std::uint16_t>(i);
+    if (clipTable_.empty() || clips_.size() * 2 >= clipTable_.size()) {
+        growClipTable(clips_.size() + 1);
+    }
+    const std::size_t mask = clipTable_.size() - 1;
+    std::size_t slot = static_cast<std::size_t>(hashClipKey(parent, clip)) & mask;
+    while (clipTable_[slot] != 0) {
+        const auto id = clipTable_[slot];
+        if (parents_[id] == parent && sameClipBits(clips_[id], clip)) return id;
+        slot = (slot + 1) & mask;
     }
     if (clips_.size() >= emptyClip) return emptyClip;
     const auto id = static_cast<std::uint16_t>(clips_.size());
     clips_.push_back(clip);
     parents_.push_back(parent);
     bounds_.push_back(bounds);
+    hasRoundedAncestor_.push_back(
+        static_cast<std::uint8_t>(rounded(clip) || hasRoundedAncestor_[parent] != 0));
+    clipTable_[slot] = id;
     return id;
 }
 

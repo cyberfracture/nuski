@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/net/net.h>
 
 #include <array>
@@ -23,6 +25,13 @@ struct Address {
     sockaddr_storage address{};
     socklen_t size;
 };
+
+std::string stripBrackets(View host) {
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        return std::string(host.substr(1, host.size() - 2));
+    }
+    return std::string(host);
+}
 
 std::vector<Address> resolve(const std::string& host, std::uint16_t port) {
     addrinfo hints{};
@@ -52,17 +61,32 @@ public:
     ~Tcp() override { if (socket_ >= 0) ::close(socket_); }
     int fd() const noexcept override { return socket_; }
 
+    static int openSocket(int family) {
+#ifdef __linux__
+        return ::socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#else
+        const int fd = ::socket(family, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || flags < 0 ||
+            ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+#endif
+    }
+
     bool start(const Address& item) {
         auto addr = reinterpret_cast<const sockaddr*>(&item.address);
-        socket_ = ::socket(addr->sa_family, SOCK_STREAM, 0);
+        socket_ = openSocket(addr->sa_family);
         if (socket_ < 0) return false;
-        if (fcntl(socket_, F_SETFD, FD_CLOEXEC) < 0) return false;
-        if (fcntl(socket_, F_SETFL, O_NONBLOCK) < 0) return false;
 #ifdef SO_NOSIGPIPE
         int yes = 1;
-        if (setsockopt(socket_, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes))) return false;
+        if (::setsockopt(socket_, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes)) != 0) return false;
 #endif
-        return ::connect(socket_, addr, item.size) == 0 || errno == EINPROGRESS;
+        return ::connect(socket_, addr, item.size) == 0 ||
+               errno == EINPROGRESS || errno == EINTR;
     }
 
     bool connected() const {
@@ -113,7 +137,7 @@ struct Client::State : std::enable_shared_from_this<State> {
     EventLoop::TimerId timer = 0;
     std::uint64_t epoch = 0;
     Done done;
-    Listener listener;
+    std::shared_ptr<Listener> listener;
     std::optional<detail::HttpDecoder> http;
     detail::WsDecoder ws;
     std::string key, output;
@@ -155,7 +179,7 @@ struct Client::State : std::enable_shared_from_this<State> {
         auto notify = std::move(listener);
         stop();
         if (completion) completion({}, error);
-        if (notify) notify(Event::Error, std::move(error));
+        if (notify) (*notify)(Event::Error, std::move(error));
     }
 
     void deadline(int timeout) {
@@ -211,20 +235,23 @@ struct Client::State : std::enable_shared_from_this<State> {
     }
 #endif
 
+    bool canStart(int timeout) const {
+        return !done && !listener && timeout > 0 && (stream || pool);
+    }
+
     bool start(const Request& request, Done callback, Listener events, int timeout) {
-        if (done || listener || timeout <= 0 || (!stream && !pool)) return false;
+        if (!canStart(timeout)) return false;
         try {
             key = events ? detail::nonce() : std::string{};
             output = detail::requestBytes(request, authority, key, limits.maxQueued);
             http.emplace(limits.maxBody, request.method == "HEAD", bool(events));
             done = std::move(callback);
-            listener = std::move(events);
+            if (events) listener = std::make_shared<Listener>(std::move(events));
             deadline(timeout);
-            if (stream) loop.post(resume());
-#ifndef _WIN32
-            else lookup();
-#endif
-            return true;
+            // Schedule DNS through the same gate as an existing transport.
+            if (loop.post(resume())) return true;
+            stop(true);
+            return false;
         } catch (const std::exception&) {
             stop(true);
             return false;
@@ -235,9 +262,7 @@ struct Client::State : std::enable_shared_from_this<State> {
         auto overhead = bytes.size() <= 125 ? 6u : bytes.size() <= 65535 ? 8u : 14u;
         auto room = limits.maxQueued - (output.size() - sent);
         if (room < overhead || bytes.size() > room - overhead) return false;
-        if (opcode < 8 && bytes.size() > limits.maxMessage) return false;
-        if (opcode >= 8 && bytes.size() > 125) return false;
-        return true;
+        return bytes.size() <= (opcode < 8 ? limits.maxMessage : 125u);
     }
 
     bool enqueue(unsigned opcode, View bytes) {
@@ -247,7 +272,10 @@ struct Client::State : std::enable_shared_from_this<State> {
         output += detail::maskedFrame(opcode, bytes);
         if (watch) {
             unwatch();
-            loop.post(resume());
+            if (!loop.post(resume())) {
+                stop();
+                return false;
+            }
         }
         return true;
     }
@@ -269,9 +297,9 @@ struct Client::State : std::enable_shared_from_this<State> {
             auto message = ws.next();
             if (!message) break;
             control(*message);
-            if (!closing) {
+            if (!receivedClose) {
                 auto notify = listener;
-                notify(message->event, std::move(message->payload));
+                (*notify)(message->event, std::move(message->payload));
             }
         }
     }
@@ -293,7 +321,7 @@ struct Client::State : std::enable_shared_from_this<State> {
         untimer();
         open = true;
         auto notify = listener;
-        notify(Event::Open, {});
+        (*notify)(Event::Open, {});
         if (open) messages(extra);
     }
 
@@ -328,7 +356,7 @@ struct Client::State : std::enable_shared_from_this<State> {
     void finishClose() {
         auto notify = std::move(listener);
         stop();
-        notify(Event::Close, std::move(closePayload));
+        (*notify)(Event::Close, std::move(closePayload));
     }
 
     Mask transferOnce() {
@@ -349,7 +377,7 @@ struct Client::State : std::enable_shared_from_this<State> {
             Mask blocked = transferOnce();
             if (hasAny(blocked)) return wait(blocked);
         }
-        if (id == epoch) loop.post(resume());
+        if (id == epoch && !loop.post(resume())) fail("Event loop stopped");
     }
 
     void pump() {
@@ -357,6 +385,7 @@ struct Client::State : std::enable_shared_from_this<State> {
         auto id = epoch;
         try {
 #ifndef _WIN32
+            if (!stream) return lookup();
             if (!connected()) return;
 #endif
             drive(id);
@@ -374,10 +403,12 @@ Client::Client(EventLoop& loop, ThreadPool& pool, std::string host, std::uint16_
     (void)port;
     throw std::runtime_error("Supply a Transport on Windows");
 #else
-    if (host.empty() || !port) throw std::invalid_argument("Missing TCP endpoint");
-    if (host.find(':') != std::string::npos) state_->authority = "[" + host + "]";
+    auto bareHost = stripBrackets(host);
+    if (bareHost.empty() || !port) throw std::invalid_argument("Missing TCP endpoint");
+    state_->authority =
+        bareHost.find(':') != std::string::npos ? "[" + bareHost + "]" : bareHost;
     state_->authority += ":" + std::to_string(port);
-    state_->host = std::move(host);
+    state_->host = std::move(bareHost);
     state_->port = port;
     state_->pool = &pool;
 #endif

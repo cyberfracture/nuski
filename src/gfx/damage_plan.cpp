@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/damage_plan.h"
 
 #include <algorithm>
@@ -343,7 +345,8 @@ bool DamageTracker::stateChanged(Rgba8 clearColor, unsigned width, unsigned heig
 
 bool DamageTracker::detectAtlasEpochReset(const SkylineAtlas& atlas,
                                           const AtlasEpochSnapshot& prev) const noexcept {
-    if (!hasHistory_ || prev.identity != atlas.identity()) return false;
+    if (!hasHistory_) return false;
+    if (prev.identity != atlas.identity()) return true;
     const unsigned count = atlas.pageCount();
     if (count < prev.pageEpochs.size()) return true;
     for (unsigned i = 0; i < prev.pageEpochs.size(); ++i) {

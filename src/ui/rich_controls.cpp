@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/rich_controls.h>
+#include <nuski/ui/scroll_area.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 #include <utility>
 
 namespace nuski::ui {
@@ -91,10 +95,46 @@ void drawStyledText(Painter& p, UiContext& c, RectF box, std::string_view text, 
     auto run = gfx::TextLayout::shape(text, c.glyphs.fonts, size, c.scale, bold ? 700 : 400, italic);
     auto m = c.glyphs.fonts.primary().metrics();
     float px = size * c.scale;
-    float baseline = phys.y + (phys.height + (m.ascent + m.descent) * px / m.units_per_em) * 0.5f;
+    float ascentSum = m.units_per_em ? float(m.ascent + m.descent) * px / m.units_per_em : px * 0.7f;
+    float baseline = phys.y + (phys.height + ascentSum) * 0.5f;
     p.pushClip(phys);
     c.glyphs.draw(p, run, phys.x, baseline, px, color);
     p.popClip();
+}
+
+struct SpinWheelState {
+    WeakRef<Widget> ref;
+    float accum{0.f};
+};
+
+std::unordered_map<NodeId, SpinWheelState>& spinWheelMap() {
+    thread_local std::unordered_map<NodeId, SpinWheelState> map;
+    return map;
+}
+
+void clearSpinWheel(NodeId id) {
+    auto& map = spinWheelMap();
+    map.erase(id);
+    std::erase_if(map, [](const auto& kv) { return !kv.second.ref.alive(); });
+}
+
+float& spinWheelAccum(SpinBox& spin) {
+    auto& map = spinWheelMap();
+    std::erase_if(map, [](const auto& kv) { return !kv.second.ref.alive(); });
+    auto& entry = map[spin.nodeId()];
+    entry.ref = WeakRef<Widget>(spin);
+    return entry.accum;
+}
+
+bool hasScrollableAncestor(const Widget& w, float dx, float dy) {
+    for (auto* p = w.parent(); p; p = p->parent()) {
+        auto* sa = dynamic_cast<const ScrollArea*>(p);
+        if ((sa && sa->verticalPolicy != ScrollArea::ScrollPolicy::Never) ||
+            p->canConsumeScroll(dx, dy)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 class AccordionHeader final : public Button {
@@ -372,17 +412,21 @@ void SpinBox::stepBy(int steps) {
 }
 
 RectF SpinBox::decrementBounds() const noexcept {
-    float btnH = std::max(24.f, bounds.height - 4.f);
-    float btnW = std::min(kSpinBtnWidth, std::max(24.f, bounds.width * 0.25f));
-    float padX = std::min(2.f, std::max(0.f, (bounds.width - 2.f * btnW) * 0.5f));
-    return {bounds.x + padX, bounds.y + (bounds.height - btnH) * 0.5f, btnW, btnH};
+    float availW = std::isfinite(bounds.width) && bounds.width > 0.f ? bounds.width : 0.f;
+    float availH = std::isfinite(bounds.height) && bounds.height > 0.f ? bounds.height : 0.f;
+    float btnH = std::min(availH, std::max(24.f, availH - 4.f));
+    float btnW = std::min(availW * 0.5f, std::min(kSpinBtnWidth, std::max(24.f, availW * 0.25f)));
+    float padX = std::min(2.f, std::max(0.f, (availW - 2.f * btnW) * 0.5f));
+    return {bounds.x + padX, bounds.y + (availH - btnH) * 0.5f, btnW, btnH};
 }
 
 RectF SpinBox::incrementBounds() const noexcept {
-    float btnH = std::max(24.f, bounds.height - 4.f);
-    float btnW = std::min(kSpinBtnWidth, std::max(24.f, bounds.width * 0.25f));
-    float padX = std::min(2.f, std::max(0.f, (bounds.width - 2.f * btnW) * 0.5f));
-    return {bounds.right() - btnW - padX, bounds.y + (bounds.height - btnH) * 0.5f, btnW, btnH};
+    float availW = std::isfinite(bounds.width) && bounds.width > 0.f ? bounds.width : 0.f;
+    float availH = std::isfinite(bounds.height) && bounds.height > 0.f ? bounds.height : 0.f;
+    float btnH = std::min(availH, std::max(24.f, availH - 4.f));
+    float btnW = std::min(availW * 0.5f, std::min(kSpinBtnWidth, std::max(24.f, availW * 0.25f)));
+    float padX = std::min(2.f, std::max(0.f, (availW - 2.f * btnW) * 0.5f));
+    return {bounds.x + availW - btnW - padX, bounds.y + (availH - btnH) * 0.5f, btnW, btnH};
 }
 
 SpinBox::Part SpinBox::partAt(float x, float y) const noexcept {
@@ -398,7 +442,8 @@ SizeF SpinBox::measure(float, float) {
 
 window::CursorShape SpinBox::cursorShape() const {
     if (!interactive()) return window::CursorShape::Default;
-    return hoveredPart_ != Part::None ? window::CursorShape::Pointer : window::CursorShape::Default;
+    return hovered && hoveredPart_ != Part::None ? window::CursorShape::Pointer
+                                                 : window::CursorShape::Default;
 }
 
 void SpinBox::paintButton(Painter& p, UiContext& c, RectF box, Part part, IconMask& mask,
@@ -445,19 +490,27 @@ bool SpinBox::onMove(const PointerMoveEvent& e, UiContext&) {
     return prev != hoveredPart_;
 }
 
-bool SpinBox::canConsumeScroll(float, float dy) const {
+bool SpinBox::canConsumeScroll(float dx, float dy) const {
+    if (!std::isfinite(dy) || dy == 0.f) return false;
+    if (!states.focused && hasScrollableAncestor(*this, dx, dy)) return false;
     if (dy < 0.f) return value_ < max;
-    if (dy > 0.f) return value_ > min;
-    return false;
+    return value_ > min;
 }
 
 bool SpinBox::onScroll(const ScrollEvent& e, UiContext&) {
-    int dir = e.deltaY < 0.f ? 1 : (e.deltaY > 0.f ? -1 : 0);
-    if (dir == 0) return false;
-    const double delta = (step > 0.0 && std::isfinite(step) ? step : 1.0) * double(dir);
-    const double target = clampValue(value_ + delta);
-    if (target == value_) return false;
-    setValue(target);
+    if (!std::isfinite(e.deltaY) || e.deltaY == 0.f) return false;
+    if (!canConsumeScroll(e.deltaX, e.deltaY)) {
+        clearSpinWheel(nodeId());
+        return false;
+    }
+    constexpr float kWheelThreshold = 12.f;
+    float& accum = spinWheelAccum(*this);
+    if (accum * e.deltaY < 0.f) accum = 0.f;
+    accum += e.deltaY;
+    const int steps = static_cast<int>(-accum / kWheelThreshold);
+    if (steps == 0) return true;
+    accum += float(steps) * kWheelThreshold;
+    stepBy(steps);
     return true;
 }
 
@@ -472,6 +525,7 @@ bool SpinBox::onKey(const KeyEvent& e, UiContext&) {
 }
 
 void SpinBox::onCancel() {
+    clearSpinWheel(nodeId());
     hoveredPart_ = Part::None;
     pressedPart_ = Part::None;
     Widget::onCancel();
@@ -507,7 +561,11 @@ Breadcrumb::Breadcrumb() : FlexBox(Direction::Row, 2.f, 0.f) {
 }
 
 void Breadcrumb::setItems(std::vector<std::string> items) {
-    while (!children().empty()) take(*children().back());
+    if (auto* c = contextPtr()) {
+        while (!children().empty()) c->retireLater(take(*children().back()));
+    } else {
+        while (!children().empty()) take(*children().back());
+    }
     items_ = std::move(items);
     std::string prefix = semanticId.empty() ? std::string("breadcrumb") : semanticId;
     for (std::size_t i = 0; i < items_.size(); ++i) {

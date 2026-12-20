@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include <algorithm>
@@ -27,6 +29,8 @@ struct ReactiveNode {
     virtual void flushNotify() = 0;
 
     bool queued = false;
+    std::uint64_t lastFlushId = 0;
+    std::size_t flushVisits = 0;
 };
 
 class ReactiveScheduler {
@@ -84,6 +88,8 @@ public:
             return;
         }
         flushing_ = true;
+        const std::uint64_t flushId = ++flushId_;
+        const std::uint64_t startEpoch = dirtyEpoch_;
         struct FlushGuard {
             ReactiveScheduler& self;
             bool committed = false;
@@ -96,6 +102,7 @@ public:
         } guard{*this};
 
         while (auto node = popLowestDepth()) {
+            checkFlushLimit(*node, flushId, startEpoch);
             node->flushNotify();
         }
         guard.committed = true;
@@ -103,6 +110,22 @@ public:
 
 private:
     static constexpr std::size_t kEmptyDepth = std::numeric_limits<std::size_t>::max();
+    static constexpr std::size_t kMaxNodeFlushesPerFlush = 1024;
+    static constexpr std::size_t kMaxFlushWaves = 4096;
+
+    void checkFlushLimit(ReactiveNode& node, std::uint64_t flushId,
+                         std::uint64_t startEpoch) const {
+        if (dirtyEpoch_ - startEpoch > kMaxFlushWaves) {
+            throw std::logic_error("Reactive cycle detected");
+        }
+        if (node.lastFlushId != flushId) {
+            node.lastFlushId = flushId;
+            node.flushVisits = 0;
+        }
+        if (++node.flushVisits > kMaxNodeFlushesPerFlush) {
+            throw std::logic_error("Reactive cycle detected");
+        }
+    }
 
     struct Bucket {
         std::vector<std::weak_ptr<ReactiveNode>> items;
@@ -159,6 +182,7 @@ private:
     std::size_t batchDepth_ = 0;
     bool flushing_ = false;
     std::uint64_t dirtyEpoch_ = 0;
+    std::uint64_t flushId_ = 0;
     std::size_t pendingCount_ = 0;
     std::size_t minDepth_ = kEmptyDepth;
     std::size_t maxDepth_ = 0;
@@ -419,7 +443,7 @@ class Computed {
         }
 
         bool depsNeedUpdate() {
-            bool changed = !initialized;
+            bool changed = !value;
             for (auto& dep : deps) {
                 dep.pendingVersion = dep.refreshAndVersion();
                 if (dep.pendingVersion != dep.lastVersion) {
@@ -445,14 +469,14 @@ class Computed {
                 return false;
             }
             T next = compute();
-            commitDepVersions();
-            dirty = false;
-            const bool changed = !initialized || !(*value == next);
+            const bool changed = !value || !(*value == next);
             if (changed) {
                 value.emplace(std::move(next));
-                initialized = true;
                 ++version;
             }
+            // A throwing emplace leaves value empty. Retry before committing the inputs.
+            commitDepVersions();
+            dirty = false;
             return changed;
         }
 
@@ -460,8 +484,8 @@ class Computed {
             if (evaluating) {
                 throw std::logic_error("Reactive cycle detected");
             }
-            const bool wasInitialized = initialized;
-            if (dirty || !initialized) {
+            const bool wasInitialized = value.has_value();
+            if (dirty || !value) {
                 evaluate();
                 if (!wasInitialized && !queued) {
                     notifiedVersion = version;
@@ -471,7 +495,7 @@ class Computed {
         }
 
         void emitIfChanged() {
-            if (!initialized || version == notifiedVersion || !onChanged.active()) {
+            if (!value || version == notifiedVersion || !onChanged.active()) {
                 return;
             }
             notifiedVersion = version;
@@ -482,7 +506,7 @@ class Computed {
             if (!onChanged.active()) {
                 return;
             }
-            if (dirty || !initialized) {
+            if (dirty || !value) {
                 evaluate();
             }
             emitIfChanged();
@@ -491,6 +515,9 @@ class Computed {
         template<class... Args>
         ScopedConnection subscribe(Args&&... args) {
             if (!onChanged.active()) {
+                if (value && dirty) {
+                    evaluate();
+                }
                 notifiedVersion = version;
             }
             return onChanged.subscribe(std::forward<Args>(args)...);
@@ -503,7 +530,6 @@ class Computed {
         std::uint64_t version = 0;
         std::uint64_t notifiedVersion = 0;
         std::uint64_t lastDirtyEpoch = 0;
-        bool initialized = false;
         bool dirty = true;
         bool evaluating = false;
         bool alive = true;

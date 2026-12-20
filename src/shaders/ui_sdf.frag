@@ -1,4 +1,6 @@
 #version 450
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #define NUSKI_SDF_SHADER 1
 #include "../../include/nuski/gfx/sdf_common.h"
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include <nuski/ui/a11y_observer.h>
@@ -229,6 +231,8 @@ public:
     Animator* animator();
     std::uint64_t layoutRevision{};
     std::uint64_t retainedHits{};
+    double lastMeasureArrangeUs{0.0};
+    double lastPaintTreeUs{0.0};
     mutable std::uint64_t shapeMisses{};
     mutable std::uint64_t ellipsizeMisses{};
     std::uint64_t layoutEpoch() const noexcept { return layoutEpoch_; }
@@ -289,6 +293,18 @@ private:
     void invalidateRetained() noexcept;
     void pruneA11yObservers();
     friend class Widget;
+    friend class OverlayStack;
+    friend class Breadcrumb;
+    std::uint64_t focusEpoch() const noexcept { return focusEpoch_; }
+    bool isBlurring() const noexcept { return blurring_; }
+    void retireLater(std::unique_ptr<Widget> w);
+    void registerTransientOverlay(Widget& stack, Widget& layer);
+    void dismissTransientOverlays(Widget& root);
+    bool hasInvalidPointerState(Widget& root) const;
+    bool validatePointerState(Widget& root);
+    bool handlePressedButton(Widget& root, const PointerButtonEvent& e);
+    bool handleReleasedButton(Widget& root, const PointerButtonEvent& e);
+    PointerButtonEvent normalizeClickEvent(const PointerButtonEvent& e, Widget* hit);
     std::uint32_t registerFrameId(NodeId node, std::string_view name);
     void deliverA11yBatch(const detail::QueuedA11yBatch&);
     void dispatchA11yUpdates(detail::QueuedA11yBatch);
@@ -318,8 +334,20 @@ private:
     std::unique_ptr<Animator> animator_;
     EventLoop* animatorLoop_{};
     window::CursorShape lastCursor_{window::CursorShape::Default};
+    struct TransientOverlay {
+        WeakRef<Widget> stack;
+        WeakRef<Widget> layer;
+    };
     WeakRef<Widget> focus_, hover_, capture_;
+    std::optional<window::MouseButton> captureButton_;
+    WeakRef<Widget> lastClickTarget_;
+    std::optional<window::MouseButton> lastClickButton_;
+    std::uint64_t focusEpoch_{0};
+    bool focusTransitioning_{false};
+    bool blurring_{false};
     std::vector<WeakRef<Widget>> deferred_;
+    std::vector<std::unique_ptr<Widget>> retired_;
+    std::vector<TransientOverlay> transientOverlays_;
     std::map<std::pair<Key, std::uint8_t>, std::function<void()>> shortcuts_;
     std::string clipboard_;
     std::uint64_t previousLayout_{}, layoutEpoch_{};

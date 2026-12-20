@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/app_chrome.h>
 
 #include <algorithm>
@@ -36,8 +38,9 @@ std::string menuEntryLabel(const Action& action) {
 }
 
 std::string fallbackGlyph(const Action& action) {
-    if (!action.label.empty()) return action.label.substr(0, 1);
-    return "*";
+    if (action.label.empty()) return "*";
+    const std::size_t end = gfx::nextGraphemeCluster(action.label, 0);
+    return end > 0 ? action.label.substr(0, end) : std::string("*");
 }
 
 WeakRef<ActionRegistry> weakRegistry(ActionRegistry* registry) {

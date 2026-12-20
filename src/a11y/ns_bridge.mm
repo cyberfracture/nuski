@@ -1,11 +1,57 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #import <AppKit/AppKit.h>
 #include <nuski/a11y/ns_bridge.h>
+#include <nuski/gfx/text_layout.h>
 using namespace nuski;
 using namespace nuski::a11y;
 using Action = ui::SemanticAction;
 
+static std::string sanitizeUtf8(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t pos = 0; pos < s.size();) {
+        auto [cp, next] = gfx::decodeUtf8(s, pos);
+        if (cp == 0 || cp == 0xfffd)
+            out.append("\xEF\xBF\xBD");
+        else
+            out.append(s.substr(pos, next - pos));
+        pos = next;
+    }
+    return out;
+}
+
 static NSString* nsString(std::string_view s) {
-    return [[NSString alloc] initWithBytes:s.data() length:s.size() encoding:NSUTF8StringEncoding];
+    if (s.empty())
+        return @"";
+    NSString* str = [[NSString alloc] initWithBytes:s.data()
+                                             length:s.size()
+                                           encoding:NSUTF8StringEncoding];
+    if (str)
+        return str;
+    auto clean = sanitizeUtf8(s);
+    str = [[NSString alloc] initWithBytes:clean.data()
+                                   length:clean.size()
+                                 encoding:NSUTF8StringEncoding];
+    return str ? str : @"";
+}
+
+static bool nodeValueChanged(const ui::A11yNode& prev, const ui::A11yNode& next) noexcept {
+    if (password(prev) != password(next) || visibleValue(prev) != visibleValue(next))
+        return true;
+    if (prev.range != next.range)
+        return true;
+    return prev.states.checked != next.states.checked ||
+           prev.states.selected != next.states.selected;
+}
+
+static bool nodeSelectionChanged(const ui::A11yNode& prev, const ui::A11yNode& next) noexcept {
+    if (!next.text || password(next))
+        return false;
+    if (!prev.text || password(prev))
+        return true;
+    return prev.text->caretByte != next.text->caretByte ||
+           prev.text->anchorByte != next.text->anchorByte;
 }
 @interface NuskiSemanticElement : NSAccessibilityElement {
   @public
@@ -93,6 +139,8 @@ static NSString* nsString(std::string_view s) {
 }
 - (NSRect)accessibilityFrame {
     NSView* view = self.view;
+    if (!view || !view.window)
+        return NSZeroRect;
     NSRect frame = NSZeroRect;
     adapter.invoke([&](auto& a) {
         auto p = a.provider(nodeId);
@@ -144,18 +192,22 @@ struct NsBridge::Impl {
                 [children addObject:elements[@(id)]];
         element.accessibilityChildren = children;
     }
-    void notify(const ui::SemanticDelta& delta) {
-        for (auto& n : delta.upserts) {
-            auto e = elements[@(n.id)];
-            if (!e)
-                continue;
+    void notifyUpsert(NuskiSemanticElement* e, const ui::A11yNode& n, const Snapshot& old) {
+        const auto* prev = old ? old->find(n.id) : nullptr;
+        if (!prev)
+            return;
+        if (nodeValueChanged(*prev, n))
             NSAccessibilityPostNotification(e, NSAccessibilityValueChangedNotification);
-            if (n.text)
-                NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
+        if (nodeSelectionChanged(*prev, n))
+            NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
+    }
+    void notify(const ui::SemanticDelta& delta, const Snapshot& old) {
+        for (auto& n : delta.upserts) {
+            if (auto e = elements[@(n.id)])
+                notifyUpsert(e, n, old);
         }
         if (delta.focusedId) {
-            auto e = elements[@(*delta.focusedId)];
-            if (e)
+            if (auto e = elements[@(*delta.focusedId)])
                 NSAccessibilityPostNotification(e, NSAccessibilityFocusedUIElementChangedNotification);
         }
         if (!delta.announcements.empty())
@@ -168,7 +220,7 @@ struct NsBridge::Impl {
             return;
         for (auto& a : delta.announcements) {
             NSString* message = nsString(a.title + " " + a.detail);
-            if (!message)
+            if (message.length == 0)
                 continue;
             auto priority = a.polite ? NSAccessibilityPriorityMedium : NSAccessibilityPriorityHigh;
             NSAccessibilityPostNotificationWithUserInfo(
@@ -187,9 +239,20 @@ struct NsBridge::Impl {
     }
     void remove(NSNumber* key) {
         auto e = elements[key];
+        if (!e)
+            return;
         e->adapter = {};
+        e.accessibilityParent = nil;
+        e.accessibilityChildren = @[];
+        e.view = nil;
         NSAccessibilityPostNotification(e, NSAccessibilityUIElementDestroyedNotification);
         [elements removeObjectForKey:key];
+    }
+    void clearAll() {
+        for (NSNumber* key in [elements.allKeys copy]) {
+            remove(key);
+        }
+        view.accessibilityChildren = @[];
     }
 };
 NsBridge::NsBridge(EventLoop& loop, ui::SemanticActionDispatcher d, void* view)
@@ -197,7 +260,7 @@ NsBridge::NsBridge(EventLoop& loop, ui::SemanticActionDispatcher d, void* view)
 }
 NsBridge::~NsBridge() {
     detachLifetime();
-    impl_->view.accessibilityChildren = @[];
+    impl_->clearAll();
 }
 void* NsBridge::rootElement() const {
     auto s = snapshot();
@@ -221,7 +284,7 @@ void NsBridge::onSnapshot(const Snapshot& s, const ui::SemanticDelta* delta) {
     auto root = p.elements[@(s->rootId)];
     p.view.accessibilityChildren = root ? @[ root ] : @[];
     if (delta)
-        p.notify(*delta);
+        p.notify(*delta, old);
     NSView* view = p.view;
     if (view && (!old || old->layoutRevision != s->layoutRevision))
         NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification);

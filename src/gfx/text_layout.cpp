@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/text_layout.h>
 
 #include <algorithm>
@@ -42,7 +44,9 @@ Utf8Scalar decodeMultibyte(std::string_view text, size_t at, unsigned length) no
 }
 
 bool isHardBreak(char32_t cp) noexcept {
-    return cp == U'\n' || cp == U'\r' || cp == 0x85 || cp == 0x2028 || cp == 0x2029;
+    if (cp == U'\n' || cp == U'\r' || cp == 0x0b || cp == 0x0c) return true;
+    if (cp == 0x85 || cp == 0x2028 || cp == 0x2029) return true;
+    return bidiClass(cp) == BidiClass::B;
 }
 
 std::string_view firstLine(std::string_view text) noexcept {
@@ -76,12 +80,13 @@ bool isIgnoredForCoverage(char32_t cp, bool skipSoftHyphen) noexcept {
 }
 
 bool isStrippedBeforeShaping(char32_t cp, bool skipSoftHyphen) noexcept {
-    if (isVariationOrTag(cp) || isFormatControl(cp)) return true;
+    if (isFormatControl(cp)) return true;
     return skipSoftHyphen && cp == 0x00ad;
 }
 
 bool isBreakSpace(char32_t cp) noexcept {
-    return cp == U' ' || cp == U'\t' || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x3000;
+    return cp == U' ' || cp == U'\t' || (cp >= 0x2000 && cp <= 0x200a && cp != 0x2007) ||
+           cp == 0x3000;
 }
 
 double pixelsPerUnit(const FontFace& font, double size, double scale) noexcept {
@@ -377,8 +382,9 @@ PreparedInput prepareItemInput(const BidiParagraph& bidi, std::span<const Cluste
             const char32_t rawCp = bidi.chars[idx].codepoint;
             if (isStrippedBeforeShaping(rawCp, skipSoftHyphen)) continue;
             const char32_t cp = mirroredCodepoint(face, rawCp, item.level);
-            const bool extend = !isJoinControl(cp) &&
-                                graphemeBreakClass(cp) == GraphemeBreakClass::Extend;
+            const bool extend = (!isJoinControl(cp) &&
+                                 graphemeBreakClass(cp) == GraphemeBreakClass::Extend) ||
+                                isVariationOrTag(cp);
             if (extend && face.glyphId(cp) == 0) continue;
             out.cps.push_back(cp);
             out.cluster_indices.push_back(ci);
@@ -564,15 +570,17 @@ void distributeGlyphAdvances(std::span<const ShapedItemGlyph> glyphs, size_t clB
     }
 }
 
-void shiftRunRight(ShapedRun& out, int64_t delta) noexcept {
+void shiftRunRight(ShapedRun& out, int64_t delta, std::span<int64_t> logicalCarets) noexcept {
     for (auto& cl : out.clusters) {
         cl.x0_26_6 += delta;
         cl.x1_26_6 += delta;
     }
     for (auto& st : out.stops) st.x_26_6 += delta;
+    for (auto& x : logicalCarets) x += delta;
 }
 
-void shiftTrailingEdge(ShapedRun& out, int64_t oldWidth, int64_t delta) noexcept {
+void shiftTrailingEdge(ShapedRun& out, int64_t oldWidth, int64_t delta,
+                       std::span<int64_t> logicalCarets) noexcept {
     if (delta == 0) return;
     for (auto& cl : out.clusters) {
         if (cl.x0_26_6 == oldWidth) cl.x0_26_6 += delta;
@@ -580,6 +588,9 @@ void shiftTrailingEdge(ShapedRun& out, int64_t oldWidth, int64_t delta) noexcept
     }
     for (auto& st : out.stops) {
         if (st.x_26_6 == oldWidth) st.x_26_6 += delta;
+    }
+    for (auto& x : logicalCarets) {
+        if (x == oldWidth) x += delta;
     }
 }
 
@@ -593,11 +604,12 @@ bool matchesEdgeStop(const CaretStop& st, size_t byte, int64_t x) noexcept {
     return st.byte == byte && st.x_26_6 == x;
 }
 
-void insertHyphenLeft(ShapedRun& out, const ShapedGlyph& hyp, size_t lineByteLen) {
+void insertHyphenLeft(ShapedRun& out, const ShapedGlyph& hyp, size_t lineByteLen,
+                      std::span<int64_t> logicalCarets) {
     const int64_t adv = hyp.advance_26_6;
     out.glyphs.insert(out.glyphs.begin(), hyp);
     out.width_26_6 += adv;
-    shiftRunRight(out, adv);
+    shiftRunRight(out, adv, logicalCarets);
     if (!out.clusters.empty() &&
         matchesZeroWidthCluster(out.clusters.front(), hyp.cluster_byte, lineByteLen, adv)) {
         out.clusters.front().x0_26_6 = 0;
@@ -611,9 +623,11 @@ void insertHyphenLeft(ShapedRun& out, const ShapedGlyph& hyp, size_t lineByteLen
         out.stops.insert(out.stops.begin(),
                          {lineByteLen, 0, 0, out.base_level, CaretAffinity::Upstream});
     }
+    logicalCarets.back() = 0;
 }
 
-void insertHyphenRight(ShapedRun& out, const ShapedGlyph& hyp, size_t lineByteLen) {
+void insertHyphenRight(ShapedRun& out, const ShapedGlyph& hyp, size_t lineByteLen,
+                       std::span<int64_t> logicalCarets) {
     const int64_t x0 = out.width_26_6;
     const int64_t adv = hyp.advance_26_6;
     out.glyphs.push_back(hyp);
@@ -631,10 +645,12 @@ void insertHyphenRight(ShapedRun& out, const ShapedGlyph& hyp, size_t lineByteLe
         const uint32_t runId = out.clusters.empty() ? 0 : out.clusters.back().run;
         out.stops.push_back({lineByteLen, x0 + adv, runId, out.base_level, CaretAffinity::Upstream});
     }
+    logicalCarets.back() = x0 + adv;
 }
 
 void appendHyphenToRun(ShapedRun& out, const FontSource& fonts, double pxSize, double scale,
-                       const TextShapeParams& params, size_t clusterByte, size_t lineByteLen) {
+                       const TextShapeParams& params, size_t clusterByte, size_t lineByteLen,
+                       std::span<int64_t> logicalCarets) {
     const uint32_t faceId = fonts.resolveChar(U'-');
     const auto& face = fonts.face(faceId);
     const uint16_t glyph = face.glyphId(U'-');
@@ -656,7 +672,7 @@ void appendHyphenToRun(ShapedRun& out, const FontSource& fonts, double pxSize, d
                                                  toFixed(factor * pair.first_x));
         out.glyphs.back().offset_y = narrowFixed(int64_t(out.glyphs.back().offset_y) +
                                                  toFixed(factor * pair.first_y));
-        shiftTrailingEdge(out, out.width_26_6, delta);
+        shiftTrailingEdge(out, out.width_26_6, delta, logicalCarets);
         out.width_26_6 += delta;
         advUnits += pair.second_advance;
         offX += pair.second_x;
@@ -667,28 +683,33 @@ void appendHyphenToRun(ShapedRun& out, const FontSource& fonts, double pxSize, d
                           narrowFixed(toFixed(factor * double(offX))),
                           narrowFixed(toFixed(factor * double(offY)))};
     if (out.isRtl()) {
-        insertHyphenLeft(out, hyp, lineByteLen);
+        insertHyphenLeft(out, hyp, lineByteLen, logicalCarets);
     } else {
-        insertHyphenRight(out, hyp, lineByteLen);
+        insertHyphenRight(out, hyp, lineByteLen, logicalCarets);
     }
 }
 
 void emitVisualClustersAndStops(ShapedRun& out, std::span<const ClusterInfo> clusters,
                                 size_t clBegin, size_t clEnd, size_t lineBaseByte,
                                 std::span<const int64_t> clusterAdv, uint32_t runIdx,
-                                uint8_t level, int64_t& penX) {
+                                uint8_t level, int64_t& penX, std::span<int64_t> logicalCarets,
+                                size_t lineClBegin, size_t lineClEnd) {
     const bool rtl = (level & 1u) != 0;
     const size_t count = clEnd - clBegin;
+    const size_t endCaret = lineClEnd - lineClBegin;
     if (count == 0) return;
     if (!rtl) {
         for (size_t k = 0; k < count; ++k) {
-            const auto& cl = clusters[clBegin + k];
+            const size_t clusterIdx = clBegin + k;
+            const auto& cl = clusters[clusterIdx];
             const size_t sByte = cl.start_byte - lineBaseByte;
             const size_t eByte = cl.end_byte - lineBaseByte;
             const int64_t x0 = penX;
             const int64_t x1 = penX + clusterAdv[k];
             out.clusters.push_back({sByte, eByte, x0, x1, runIdx, level});
             out.stops.push_back({sByte, x0, runIdx, level, CaretAffinity::Downstream});
+            logicalCarets[clusterIdx - lineClBegin] = x0;
+            if (clusterIdx + 1 == lineClEnd) logicalCarets[endCaret] = x1;
             penX = x1;
         }
         const size_t endByte = clusters[clEnd - 1].end_byte - lineBaseByte;
@@ -698,29 +719,33 @@ void emitVisualClustersAndStops(ShapedRun& out, std::span<const ClusterInfo> clu
     const size_t firstVisualEnd = clusters[clEnd - 1].end_byte - lineBaseByte;
     out.stops.push_back({firstVisualEnd, penX, runIdx, level, CaretAffinity::Upstream});
     for (size_t rev = count; rev-- > 0;) {
-        const auto& cl = clusters[clBegin + rev];
+        const size_t clusterIdx = clBegin + rev;
+        const auto& cl = clusters[clusterIdx];
         const size_t sByte = cl.start_byte - lineBaseByte;
         const size_t eByte = cl.end_byte - lineBaseByte;
         const int64_t x0 = penX;
         const int64_t x1 = penX + clusterAdv[rev];
         out.clusters.push_back({sByte, eByte, x0, x1, runIdx, level});
+        logicalCarets[clusterIdx - lineClBegin] = x1;
+        if (clusterIdx + 1 == lineClEnd) logicalCarets[endCaret] = x0;
         penX = x1;
         out.stops.push_back({sByte, x1, runIdx, level, CaretAffinity::Downstream});
     }
 }
 
 void buildLogicalCarets(ShapedRun& out, std::span<const ClusterInfo> clusters, size_t clBegin,
-                        size_t clEnd, size_t lineBaseByte, size_t lineByteLen) {
+                        size_t clEnd, size_t lineBaseByte, size_t lineByteLen,
+                        std::span<const int64_t> logicalCarets) {
     out.carets.clear();
     out.carets.reserve((clEnd - clBegin) + 1);
     out.monotonic_carets = true;
     for (size_t ci = clBegin; ci < clEnd; ++ci) {
         const size_t relByte = clusters[ci].start_byte - lineBaseByte;
-        const int64_t x = out.caretX26_6(relByte, CaretAffinity::Downstream);
+        const int64_t x = logicalCarets[ci - clBegin];
         if (!out.carets.empty() && x < out.carets.back().x_26_6) out.monotonic_carets = false;
         out.carets.push_back({relByte, x});
     }
-    const int64_t endX = out.caretX26_6(lineByteLen, CaretAffinity::Upstream);
+    const int64_t endX = logicalCarets[clEnd - clBegin];
     if (!out.carets.empty() && endX < out.carets.back().x_26_6) out.monotonic_carets = false;
     out.carets.push_back({lineByteLen, endX});
 }
@@ -729,7 +754,7 @@ size_t clusterForCharStart(std::span<const ClusterInfo> clusters, size_t clBegin
                            size_t charIdx) noexcept {
     auto it = std::lower_bound(clusters.begin() + static_cast<std::ptrdiff_t>(clBegin),
                                clusters.begin() + static_cast<std::ptrdiff_t>(clEnd), charIdx,
-                               [](const ClusterInfo& cl, size_t idx) { return cl.char_end <= idx; });
+                               [](const ClusterInfo& cl, size_t idx) { return cl.char_start < idx; });
     return static_cast<size_t>(it - clusters.begin());
 }
 
@@ -737,7 +762,8 @@ void emitVisualBidiRun(ShapedRun& out, const BidiParagraph& bidi,
                        std::span<const ClusterInfo> clusters, size_t lineClBegin,
                        size_t lineClEnd, size_t lineBaseByte, const BidiRun& visRun,
                        uint32_t runIdx, const FontSource& fonts, double pxSize, double scale,
-                       const TextShapeParams& params, bool skipSoftHyphen, int64_t& penX) {
+                       const TextShapeParams& params, bool skipSoftHyphen, int64_t& penX,
+                       std::span<int64_t> logicalCarets) {
     const size_t runClBegin = clusterForCharStart(clusters, lineClBegin, lineClEnd, visRun.start_index);
     const size_t runClEnd = clusterForCharStart(clusters, runClBegin, lineClEnd, visRun.end_index);
     if (runClBegin >= runClEnd) return;
@@ -759,7 +785,7 @@ void emitVisualBidiRun(ShapedRun& out, const BidiParagraph& bidi,
         }
     }
     emitVisualClustersAndStops(out, clusters, runClBegin, runClEnd, lineBaseByte, clusterAdv,
-                               runIdx, visRun.level, penX);
+                               runIdx, visRun.level, penX, logicalCarets, lineClBegin, lineClEnd);
 }
 
 ShapedRun shapeLineSlice(const BidiParagraph& bidi, std::span<const ClusterInfo> clusters,
@@ -780,17 +806,19 @@ ShapedRun shapeLineSlice(const BidiParagraph& bidi, std::span<const ClusterInfo>
     const size_t charEnd = clusters[clEnd - 1].char_end;
     const auto visualLine = reorderBidiLine(bidi, charStart, charEnd);
 
+    std::vector<int64_t> logicalCarets(clEnd - clBegin + 1, 0);
     int64_t penX = 0;
     for (size_t r = 0; r < visualLine.visual_runs.size(); ++r) {
         emitVisualBidiRun(out, bidi, clusters, clBegin, clEnd, lineBaseByte,
                           visualLine.visual_runs[r], static_cast<uint32_t>(r), fonts, pxSize,
-                          scale, params, skipSoftHyphen, penX);
+                          scale, params, skipSoftHyphen, penX, logicalCarets);
     }
     if (addHyphen) {
         const size_t lastClusterRel = clusters[clEnd - 1].start_byte - lineBaseByte;
-        appendHyphenToRun(out, fonts, pxSize, scale, params, lastClusterRel, lineByteLen);
+        appendHyphenToRun(out, fonts, pxSize, scale, params, lastClusterRel, lineByteLen,
+                          logicalCarets);
     }
-    buildLogicalCarets(out, clusters, clBegin, clEnd, lineBaseByte, lineByteLen);
+    buildLogicalCarets(out, clusters, clBegin, clEnd, lineBaseByte, lineByteLen, logicalCarets);
     return out;
 }
 
@@ -954,6 +982,10 @@ struct LineScanState {
     std::optional<LineBreakDecision> best;
 };
 
+bool isMandatoryMidBreak(size_t j, size_t count, LineBreakOpportunity op) noexcept {
+    return j + 1 < count && op == LineBreakOpportunity::Mandatory;
+}
+
 std::optional<LineBreakDecision> scanWrapCluster(std::span<const ClusterInfo> clusters,
                                                  std::span<const WrapClusterMetrics> metrics,
                                                  size_t start, size_t j, const WrapConfig& cfg,
@@ -975,6 +1007,10 @@ std::optional<LineBreakDecision> scanWrapCluster(std::span<const ClusterInfo> cl
         st.has_visible = true;
         st.last_vis_idx = j;
         st.visible_w = st.total_w;
+    }
+    if (isMandatoryMidBreak(j, clusters.size(), m.break_after)) {
+        const size_t visEnd = trimTrailingSpaces(clusters, start, j + 1);
+        return LineBreakDecision{visEnd, j + 1, false};
     }
     if (st.has_visible) {
         considerBreakCandidate(clusters, metrics, j, start, st.visible_w, st.last_vis_idx, cfg,
@@ -1024,7 +1060,12 @@ WrappedLine makeWrappedLine(const BidiParagraph& bidi, std::span<const ClusterIn
 }
 
 bool isUnconstrained(double maxWidth) noexcept {
-    return !(maxWidth > 0 && std::isfinite(maxWidth));
+    return std::isinf(maxWidth) && maxWidth > 0.0;
+}
+
+double normalizedWrapWidth(double maxWidth) noexcept {
+    if (isUnconstrained(maxWidth)) return maxWidth;
+    return (maxWidth > 0.0 && std::isfinite(maxWidth)) ? maxWidth : 0.0;
 }
 
 std::vector<std::pair<size_t, size_t>> splitHardParagraphs(std::string_view utf8) {
@@ -1119,6 +1160,44 @@ CaretStop hitTestClusterSpan(const VisualCluster& vc, double x) noexcept {
                      : CaretStop{vc.end_byte, vc.x0_26_6, vc.run, vc.level, CaretAffinity::Upstream};
 }
 
+bool visualEndpointsMonotonic(std::span<const VisualCluster> clusters) noexcept {
+    for (size_t i = 0; i < clusters.size(); ++i) {
+        const auto& cl = clusters[i];
+        if (cl.x1_26_6 < cl.x0_26_6) return false;
+        if (i == 0) continue;
+        if (cl.x0_26_6 < clusters[i - 1].x0_26_6) return false;
+        if (cl.x1_26_6 < clusters[i - 1].x1_26_6) return false;
+    }
+    return true;
+}
+
+CaretStop visualEdgeStop(const VisualCluster& vc, bool highEdge) noexcept {
+    const int64_t x = highEdge ? vc.x1_26_6 : vc.x0_26_6;
+    const bool rtl = (vc.level & 1u) != 0;
+    if (!rtl) {
+        if (highEdge) return {vc.end_byte, x, vc.run, vc.level, CaretAffinity::Upstream};
+        return {vc.start_byte, x, vc.run, vc.level, CaretAffinity::Downstream};
+    }
+    if (highEdge) return {vc.start_byte, x, vc.run, vc.level, CaretAffinity::Downstream};
+    return {vc.end_byte, x, vc.run, vc.level, CaretAffinity::Upstream};
+}
+
+CaretStop nearestVisualClusterEdge(std::span<const VisualCluster> clusters, double x) noexcept {
+    CaretStop best = visualEdgeStop(clusters.front(), false);
+    double bestDist = std::numeric_limits<double>::infinity();
+    for (const auto& cl : clusters) {
+        for (size_t edge = 0; edge < 2; ++edge) {
+            const auto stop = visualEdgeStop(cl, edge != 0);
+            const double dist = std::abs(x - double(stop.x_26_6) / 64.0);
+            if (dist <= bestDist) {
+                best = stop;
+                bestDist = dist;
+            }
+        }
+    }
+    return best;
+}
+
 std::optional<size_t> findExactStopIndex(std::span<const CaretStop> stops, size_t byte,
                                          const CaretAffinity* affinity) noexcept {
     if (affinity) {
@@ -1201,7 +1280,7 @@ std::string ellipsizeImpl(std::string_view utf8, const FontSource& fonts, double
 
 ParagraphLayout wrapImpl(std::string_view utf8, const FontSource& fonts, double pxSize,
                          double maxWidth, double scale, const TextShapeParams& params) {
-    const WrapConfig cfg{fonts, pxSize, maxWidth, scale, params};
+    const WrapConfig cfg{fonts, pxSize, normalizedWrapWidth(maxWidth), scale, params};
     ParagraphLayout layout;
     const auto& primary = fonts.primary();
     const double pf = pixelsPerUnit(primary, pxSize, scale);
@@ -1245,7 +1324,9 @@ CaretStop ShapedRun::hitTestStop(double x) const noexcept {
     }
     if (x == std::numeric_limits<double>::infinity()) return stops.back();
     if (!std::isfinite(x)) return stops.front();
-    if (clusters.empty() || x <= double(clusters.front().x0_26_6) / 64.0) return stops.front();
+    if (clusters.empty()) return stops.front();
+    if (!visualEndpointsMonotonic(clusters)) return nearestVisualClusterEdge(clusters, x);
+    if (x <= double(clusters.front().x0_26_6) / 64.0) return stops.front();
     if (x >= double(clusters.back().x1_26_6) / 64.0) return stops.back();
 
     auto it = std::upper_bound(clusters.begin(), clusters.end(), x,

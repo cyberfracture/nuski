@@ -29,4 +29,11 @@ if(NUSKI_BUILD_TESTS)
   add_test(NAME gallery_apex_headless_audit
     COMMAND nuski_gallery_apex --headless-audit
       --export-pdf "${CMAKE_CURRENT_BINARY_DIR}/apex_showcase_test.pdf")
+  if(Python3_FOUND)
+    add_test(NAME test_nuski_mcp
+      COMMAND "${Python3_EXECUTABLE}" -m unittest "${CMAKE_SOURCE_DIR}/tests/test_nuski_mcp.py")
+    set_tests_properties(test_nuski_mcp PROPERTIES
+      WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+      ENVIRONMENT "NUSKI_APEX_BIN=$<TARGET_FILE:nuski_gallery_apex>")
+  endif()
 endif()

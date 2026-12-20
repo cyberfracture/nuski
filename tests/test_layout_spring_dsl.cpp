@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/animation.h>
 #include <nuski/ui/dsl.h>
 #include <nuski/ui/layout.h>
@@ -1169,6 +1171,174 @@ void testContainerQueryHeightBreakpointWithUnboundedHeight(gfx::FontFace face) {
     check(!tallMedium.visible);
 }
 
+void testDslCheckBoxTwoWayAndConcepts(gfx::FontFace face) {
+    static_assert(dsl::BindableReadOnly<CheckBox, bool>);
+    static_assert(dsl::BindableTwoWay<CheckBox, bool>);
+    static_assert(!dsl::BindableReadOnly<CheckBox, std::string>);
+    static_assert(!dsl::BindableTwoWay<CheckBox, std::string>);
+    static_assert(dsl::BindableReadOnly<Label, std::string>);
+    static_assert(dsl::BindableReadOnly<Label, int>);
+    static_assert(!dsl::BindableTwoWay<Label, std::string>);
+    static_assert(!dsl::BindableReadOnly<FlexBox, bool>);
+
+    Scene s(face);
+    Observable<bool> flag(false);
+    const Observable<bool>& constFlag = flag;
+    auto inverted = makeComputed([&] { return !flag.get(); }, flag);
+
+    CheckBox* cbDirect = nullptr;
+    CheckBox* cbExplicit = nullptr;
+    CheckBox* cbConst = nullptr;
+    CheckBox* cbComputed = nullptr;
+    std::vector<bool> observedChanges;
+
+    s.root.add(dsl::col(
+        dsl::checkbox("Direct")
+            .ref(cbDirect)
+            .bind(flag)
+            .onChange([&](bool v) { observedChanges.push_back(v); }),
+        dsl::checkbox("Explicit").ref(cbExplicit).bindTwoWay(flag),
+        dsl::checkbox("Const").ref(cbConst).bind(constFlag),
+        dsl::checkbox("Inverted").ref(cbComputed).bind(inverted)
+    ).gap(6.f));
+
+    s.frame(320.f, 240.f);
+    check(!cbDirect->states.checked);
+    check(!cbExplicit->states.checked);
+    check(!cbConst->states.checked);
+    check(cbComputed->states.checked);
+    check(observedChanges.empty());
+
+    // Click CheckBox -> updates Observable -> propagates to peers & Computed.
+    s.click(*cbDirect);
+    check(flag.get());
+    check(cbDirect->states.checked);
+    check(cbExplicit->states.checked);
+    check(cbConst->states.checked);
+    check(!cbComputed->states.checked);
+    check(observedChanges.size() == 1);
+    check(observedChanges.back() == true);
+
+    // Programmatic CheckBox::setChecked on bindTwoWay peer propagates back to Observable.
+    cbExplicit->setChecked(false);
+    check(!flag.get());
+    check(!cbDirect->states.checked);
+    check(!cbConst->states.checked);
+    check(cbComputed->states.checked);
+    check(observedChanges.size() == 2);
+    check(observedChanges.back() == false);
+
+    // Read-only const binding does NOT reverse-write to Observable.
+    cbConst->setChecked(true);
+    check(!flag.get());
+
+    // Observable::set updates every bound CheckBox.
+    flag.set(true);
+    check(cbDirect->states.checked);
+    check(cbExplicit->states.checked);
+    check(cbConst->states.checked);
+    check(!cbComputed->states.checked);
+}
+
+void testDslDuplicateKeyReconciliationAndTypeSafety(gfx::FontFace face) {
+    Scene s(face);
+    auto& box = s.root.emplace<FlexBox>(Direction::Column, 4.f);
+    dsl::KeyedReconciler<std::string> reconciler;
+
+    int labelCreates = 0;
+    int labelUpdates = 0;
+    auto keyFn = [](const TodoItem& item) { return item.id; };
+    auto createLabel = [&](const TodoItem& item) {
+        ++labelCreates;
+        return dsl::label(item.title).id("dup/" + item.id);
+    };
+    auto updateLabel = [&](Label& lbl, const TodoItem& item) {
+        ++labelUpdates;
+        lbl.accessibleName = item.title;
+    };
+
+    // Duplicate keys on initial reconcile: first occurrence wins, duplicates reported cleanly.
+    const std::vector<TodoItem> initial{
+        {"a", "Alpha1"}, {"b", "Beta1"}, {"a", "AlphaDup"}, {"b", "BetaDup"}};
+    reconciler.reconcile(box, initial, keyFn, createLabel, updateLabel);
+    check(reconciler.hadDuplicateKeys());
+    check(reconciler.duplicateKeyCount() == 2);
+    check(reconciler.size() == 2);
+    check(labelCreates == 2);
+    check(box.children().size() == 2);
+    check(box.children()[0]->accessibleName == "Alpha1");
+    check(box.children()[1]->accessibleName == "Beta1");
+
+    Widget* ptrA = box.children()[0].get();
+    Widget* ptrB = box.children()[1].get();
+    const NodeId idA = ptrA->nodeId();
+    const NodeId idB = ptrB->nodeId();
+
+    // Repeated duplicate update in same unique order updates in place without corrupting children.
+    const std::vector<TodoItem> dupUpdate{
+        {"a", "Alpha2"}, {"a", "AlphaIgnored"}, {"b", "Beta2"}};
+    reconciler.reconcile(box, dupUpdate, keyFn, createLabel, updateLabel);
+    check(reconciler.hadDuplicateKeys());
+    check(reconciler.duplicateKeyCount() == 1);
+    check(labelCreates == 2);
+    check(labelUpdates == 2);
+    check(box.children().size() == 2);
+    check(box.children()[0].get() == ptrA);
+    check(box.children()[0]->nodeId() == idA);
+    check(box.children()[0]->accessibleName == "Alpha2");
+    check(box.children()[1].get() == ptrB);
+    check(box.children()[1]->nodeId() == idB);
+    check(box.children()[1]->accessibleName == "Beta2");
+
+    // Clean unique update clears duplicate count and preserves surviving pointers.
+    const std::vector<TodoItem> cleanUpdate{
+        {"b", "Beta3"}, {"c", "Gamma"}, {"a", "Alpha3"}};
+    reconciler.reconcile(box, cleanUpdate, keyFn, createLabel, updateLabel);
+    check(!reconciler.hadDuplicateKeys());
+    check(reconciler.duplicateKeyCount() == 0);
+    check(reconciler.size() == 3);
+    check(box.children().size() == 3);
+    check(box.children()[0].get() == ptrB);
+    check(box.children()[0]->accessibleName == "Beta3");
+    check(box.children()[1]->accessibleName == "Gamma");
+    check(box.children()[2].get() == ptrA);
+    check(box.children()[2]->accessibleName == "Alpha3");
+
+    // Reconciling a different CreatedW type for existing keys must safely replace without UB cast.
+    int buttonCreates = 0;
+    const std::vector<TodoItem> buttonItems{{"a", "BtnA"}, {"b", "BtnB"}};
+    reconciler.reconcile(
+        box, buttonItems, keyFn,
+        [&](const TodoItem& item) {
+            ++buttonCreates;
+            return dsl::button(item.title).id("btn/" + item.id);
+        },
+        [](Button& btn, const TodoItem& item) { btn.accessibleName = item.title; });
+    check(buttonCreates == 2);
+    check(box.children().size() == 2);
+    check(dynamic_cast<Button*>(box.children()[0].get()) != nullptr);
+    check(dynamic_cast<Button*>(box.children()[1].get()) != nullptr);
+    check(box.children()[0]->accessibleName == "BtnA");
+    check(box.children()[1]->accessibleName == "BtnB");
+
+    // Reactive dsl::forEach with duplicate keys keeps child list consistent.
+    Observable<std::vector<TodoItem>> reactiveItems({{"x", "X1"}, {"x", "X2"}, {"y", "Y1"}});
+    FlexBox* listBox = nullptr;
+    s.root.add(dsl::forEach(
+        reactiveItems,
+        [](const TodoItem& item) { return item.id; },
+        [](const TodoItem& item) { return dsl::label(item.title); },
+        [](Label& lbl, const TodoItem& item) { lbl.accessibleName = item.title; }
+    ).ref(listBox));
+    check(listBox->children().size() == 2);
+    Widget* ptrX = listBox->children()[0].get();
+    check(ptrX->accessibleName == "X1");
+    reactiveItems.set({{"y", "Y2"}, {"x", "X3"}});
+    check(listBox->children().size() == 2);
+    check(listBox->children()[1].get() == ptrX);
+    check(listBox->children()[1]->accessibleName == "X3");
+}
+
 } // namespace
 
 int main() {
@@ -1188,7 +1358,8 @@ int main() {
                           testFlipAnimatorNaturalCompletionOnDoneReset,
                           testDslBuildersAndFluentSetters, testDslReactiveBindings,
                           testDslForEachKeyedReconciliation, testDslForEachExternalDestroyAndTake,
-                          testDslTwoWayReverseBindingLifetime})
+                          testDslTwoWayReverseBindingLifetime, testDslCheckBoxTwoWayAndConcepts,
+                          testDslDuplicateKeyReconciliationAndTypeSafety})
             test(*face);
     } catch (const std::exception& e) {
         std::cerr << "test_layout_spring_dsl failed at " << e.what() << '\n';

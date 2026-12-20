@@ -6,24 +6,26 @@
 
 **The Zero-Dependency, GPU-First C++20 Native Desktop Application & UI Framework**
 
-*Sub-millisecond 1080p rendering · Single-binary deployment · Zero MOC · Zero QML/JS VM · Zero 3rd-party libraries*
+*Sub-millisecond 1080p microbenchmarks · Single-binary deployment · Zero MOC · Zero QML/JS VM · Zero 3rd-party C/C++ libraries*
 
 <p align="center">
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++20" />
-  <img src="https://img.shields.io/badge/3rd--Party%20Deps-0%20Libraries-00E5FF?style=for-the-badge&labelColor=0F172A" alt="Zero Dependencies" />
+  <img src="https://img.shields.io/badge/3rd--Party%20C%2FC%2B%2B-0%20Libraries-00E5FF?style=for-the-badge&labelColor=0F172A" alt="Zero 3rd-Party C/C++ Libraries" />
   <img src="https://img.shields.io/badge/Minimal%20Binary-777%20KiB-10B981?style=for-the-badge&labelColor=0F172A" alt="Minimal Binary 777 KiB" />
   <img src="https://img.shields.io/badge/Full%20Stack-2.1%20MiB-06B6D4?style=for-the-badge&labelColor=0F172A" alt="Full Stack 2.1 MiB" />
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/1080p%20CPU-2%2C097%20FPS-8B5CF6?style=flat-square&labelColor=0F172A" alt="1080p CPU 2097 FPS" />
-  <img src="https://img.shields.io/badge/5%25%20Damage-11%2C221%20FPS-0EA5E9?style=flat-square&labelColor=0F172A" alt="5% Damage 11221 FPS" />
+  <img src="https://img.shields.io/badge/5%25%20Damage-10%2C872%20FPS-0EA5E9?style=flat-square&labelColor=0F172A" alt="5% Damage 10872 FPS" />
   <img src="https://img.shields.io/badge/100K%20List-41%2C380%20FPS-10B981?style=flat-square&labelColor=0F172A" alt="100K List 41380 FPS" />
-  <img src="https://img.shields.io/badge/CTest%20Sanitize-30%2F30%20Passing-22C55E?style=flat-square&labelColor=0F172A" alt="30/30 CTest Passing" />
+  <img src="https://img.shields.io/badge/CTest%20Sanitize-43%2F43%20Passing-22C55E?style=flat-square&labelColor=0F172A" alt="43/43 CTest Passing" />
   <img src="https://img.shields.io/badge/Complexity-Max%20CCN%2010%20(0%20Violations)-3B82F6?style=flat-square&labelColor=0F172A" alt="Max CCN 10" />
   <img src="https://img.shields.io/badge/Platforms-Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-334155?style=flat-square&labelColor=0F172A" alt="Linux Windows macOS" />
-  <img src="https://img.shields.io/badge/License-Proprietary-EF4444?style=flat-square&labelColor=0F172A" alt="Proprietary License" />
+  <img src="https://img.shields.io/badge/License-GPLv3%20%7C%20Commercial-22C55E?style=flat-square&labelColor=0F172A" alt="GPLv3 or Commercial License" />
 </p>
+
+<sub>*Measurements and badges below reflect recorded Linux x86_64 `-O3 -flto` development builds and synthetic microbenchmarks (`bench_nuski`); results vary by hardware, OS, drivers, and workload and are not contractual warranties.*</sub>
 
 <br />
 
@@ -37,12 +39,51 @@
 
 Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/Electron runtimes, meta-object preprocessors (`moc`), embedded JavaScript engines, and dozens of third-party C libraries (`ICU`, `HarfBuzz`, `FreeType`, `Skia`, `OpenSSL`, `SQLite`, `libdbus`) — or give up rich layout, complex scripts, accessibility, vector export, and developer ergonomics.
 
-**Nuski refuses that trade-off.** Every single subsystem — from the 1-draw-call Vulkan/Metal/D3D12 SDF renderer and AVX2 software rasterizer to the OpenType/BiDi text shaper, pure C++20 D-Bus AT-SPI2/UIA/Cocoa accessibility bridges, recursive IDE docking workspace, 2D CSS Grid, spring/FLIP animation engine, Canvas2D/charts/vector PDF 1.4 writer, durable CRC32C WAL store, async HTTP/WebSocket/TLS stack, and built-in F12 DevTools HUD — is engineered from first principles in **pure standard C++20** with **zero third-party libraries**.
+**Nuski refuses that trade-off.** Every core subsystem — from the 1-draw-call Vulkan/Metal/D3D12 SDF renderer and AVX2 software rasterizer to the OpenType/BiDi text shaper, pure C++20 D-Bus AT-SPI2/UIA/Cocoa accessibility bridges, recursive IDE docking workspace, 2D CSS Grid, spring/FLIP animation engine, Canvas2D/charts/vector PDF 1.4 writer, durable CRC32C WAL store, non-blocking HTTP/WebSocket stack (with pluggable TLS transport), and built-in F12 DevTools HUD — is written in **standard C++20** with **zero bundled third-party C/C++ framework libraries** (using platform OS APIs/runtime loaders and derived Unicode/CLDR data documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
-- **Tiny, self-contained binaries**: **777 KiB** stripped for a full native GPU+UI app (`nuski_minimal`), **2.1 MiB** stripped for the entire 14-module flagship workbench (`nuski_gallery_apex`).
-- **Bit-exact rendering across CPU & GPU**: identical 256-entry stem-darkening LUT and SDF coverage math across scalar, SSE2, AVX2, NEON, Vulkan 1.1, Metal, and Direct3D 12.
-- **Built for both humans and autonomous agents**: native F12 live inspector HUD, strictly read-only passive audits, and deterministic NDJSON-RPC 2.0 automation with zero-flakiness headless virtual clocks.
-- **Relentless engineering discipline**: **0 compiler warnings** (`-Wall -Wextra -Wpedantic`, `/W4`), **30/30 ASan + UBSan + LSan suites passing** (including live hardware Vulkan parity and 288/288 theme/DPI/viewport audit matrix), and **6,358 functions verified at cyclomatic complexity ≤ 10 (0 violations)**.
+- **Tiny, self-contained binaries (Linux x86_64 Release LTO)**: **777 KiB** stripped for a minimal native GPU+UI app (`nuski_minimal`), **2.1 MiB** stripped for the 14-module flagship workbench (`nuski_gallery_apex`).
+- **Tested rendering parity across CPU & GPU paths**: shared 256-entry stem-darkening LUT and SDF coverage math tested across scalar, SSE2, AVX2, NEON, Vulkan 1.1, Metal, and Direct3D 12 configurations.
+- **Built for both humans and autonomous agents**: native F12 live inspector HUD, read-only passive audits, and deterministic NDJSON-RPC 2.0 automation with headless virtual clocks.
+- **Engineering discipline**: builds with **0 warnings** (`-Wall -Wextra -Wpedantic`, `/W4`), **43/43 ASan + UBSan + LSan suites passing** on the recorded test matrix (including hardware Vulkan parity and 288-combo theme/DPI/viewport audit matrix), and **7,748 functions verified at cyclomatic complexity ≤ 10 (0 violations)**.
+
+---
+
+## 5-Minute Quickstart (Human & AI-Agent Friendly)
+
+### 1. Consume via CMake `FetchContent` or Installed SDK
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(Nuski
+  GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
+  GIT_TAG        v0.1.0
+)
+set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(Nuski)
+
+add_executable(my_app main.cpp)
+target_link_libraries(my_app PRIVATE Nuski::ui Nuski::gpu)
+```
+
+Or against an installed Nuski prefix: `find_package(Nuski REQUIRED COMPONENTS ui gpu)`.
+
+### 2. Scaffold an App, Query Exact APIs, or Drive via MCP
+
+```sh
+# Scaffold a clean MIT-0 starter app or custom Widget subclass
+python3 scripts/nuski_scaffold.py new-app my_app --out ./my_app
+python3 scripts/nuski_scaffold.py new-widget StatusCard --out ./my_app/widgets
+
+# Zero-hallucination API symbol lookup (used by coding agents)
+python3 scripts/nuski_api.py --symbol dsl::col
+python3 scripts/nuski_api.py --signals ToggleSwitch
+
+# Launch the 5-tool pure-stdlib MCP server for headless visual & accessibility QA
+python3 scripts/nuski_mcp.py --binary ./build/sanitize/nuski_gallery_apex
+```
+
+For AI coding assistants (Cursor, Claude Code, Codex, Antigravity, Copilot), point your agent at [llms.txt](llms.txt) and [docs/agent-quickstart.md](docs/agent-quickstart.md).
 
 ---
 
@@ -62,29 +103,31 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 
 | Dimension | **Nuski** | **Qt 6 (Widgets / Quick)** |
 | --- | --- | --- |
-| **Minimal App Footprint (Stripped)** | **777 KiB** single static binary (`nuski_minimal`) | **50–150+ MiB** with Qt shared libs, plugins & ICU data |
-| **Full Workbench Footprint (Stripped)** | **2.1 MiB** (`nuski_gallery_apex` — all 14 modules linked) | **120–250+ MiB** (Widgets/Quick + Charts + PDF + WebSockets + SQL) |
-| **Third-Party Libraries** | **0** (`DT_NEEDED`: `libstdc++`, `libm`, `libgcc_s`, `libc` only) | **20+** (`ICU`, `HarfBuzz`, `FreeType`, `OpenSSL`, `PCRE2`, `SQLite`, `libdbus`, ...) |
+| **Minimal App Footprint (Stripped)** | **777 KiB** Linux x86_64 static binary (`nuski_minimal`) | Typically **50–150+ MiB** in bundled deployments with Qt shared libs, plugins & ICU data |
+| **Full Workbench Footprint (Stripped)** | **2.1 MiB** Linux x86_64 (`nuski_gallery_apex` — all 14 modules) | Typically **120–250+ MiB** with bundled Widgets/Quick + Charts + PDF + WebSockets + SQL |
+| **Bundled 3rd-Party C/C++ Libraries** | **0** (`DT_NEEDED`: `libstdc++`, `libm`, `libgcc_s`, `libc` only; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) | Commonly bundles external libs (`ICU`, `HarfBuzz`, `FreeType`, `OpenSSL`, `PCRE2`, `SQLite`, `libdbus`, ...) |
 | **Language & Build Pipeline** | **Pure standard C++20** — zero `moc`, zero QML/JS VM, zero custom codegen | Requires `moc` / `rcc` / `uic` codegen + QML/JS runtime for modern UIs |
 | **Declarative UI Ergonomics** | Macro-free **`nuski::ui::dsl`** (`dsl::col`, `dsl::grid`, `dsl::forEach` keyed reconciliation, lifetime-safe two-way reactive bindings) | Separate QML scripting language + C++/JS bridge boundary |
 | **Reactive Dataflow** | O(n + D) depth-bucket `thread_local` `ReactiveScheduler` + `Observable<T>` / `Computed<T>` / `ReactiveBatch` (10k diamond nodes in **6.4 ms**) | Dynamic meta-object signals/slots or QML property bindings |
 | **GPU Rendering Pipeline** | **Single-draw-call SDF + atlas** across Vulkan 1.1 (with scissor damage & validated pipeline cache), Metal, and Direct3D 12 | Multi-pass RHI / Qt Quick Scene Graph or QPainter backing store |
-| **CPU Fallback & Determinism** | Tile-binned 64×64 dirty-damage **AVX2 / SSE2 / NEON** rasterizer — **2,097 FPS** full 1080p, **11,221 FPS** at 5% damage, bit-exact across SIMD tiers | `QRasterPaintEngine` (single-threaded CPU rasterizer) |
+| **CPU Fallback & Determinism** | Tile-binned 64×64 dirty-damage **AVX2 / SSE2 / NEON** rasterizer — **2,097 FPS** full 1080p, **10,872 FPS** at 5% dirty-tile incremental (**11,221 FPS** at 5.9% dirty area in microbenchmarks), tested parity across SIMD tiers | `QRasterPaintEngine` (single-threaded CPU rasterizer) |
 | **Typography & World Scripts** | Built-in TTF/TTC/CFF/Variable (`fvar`/`avar`/`gvar`) & Color (`COLRv0`/`CBDT`/`sbix`) fonts, UAX #9 BiDi, UAX #14 line break, UAX #29 graphemes, OpenType GSUB/GPOS, Arabic/Indic/Thai shaping | Delegates to external `HarfBuzz` + `FreeType` + `ICU` |
 | **Internationalization (`i18n`)** | Opt-in `Nuski::i18n` with **82 CLDR plural rule locales**, exact `DecimalOperand` parsing, and JSON catalogs — **0 ICU dependency** | External `lupdate`/`lrelease` `.qm` workflow + ICU runtime |
 | **Native Accessibility** | Opt-in `Nuski::a11y`: **pure C++20 Unix-socket D-Bus wire codec + Linux AT-SPI2 (zero `libdbus`)**, hand-written Win32 UIA COM providers, macOS `NSAccessibilityElement` | External `libdbus` + platform accessibility plugin DLLs |
 | **Layout & Motion** | Full **2D CSS Grid** (`MinMax`, spans, named areas, RTL), non-cyclic **Container Queries**, analytical **3-regime Springs**, and reentrancy-safe **FLIP** transitions | `QGridLayout` / `QBoxLayout` or QML anchors + basic easing animations |
-| **IDE Docking & Multi-Window** | Opt-in `Nuski::dock` recursive `Split`/`Tabs` `DockWorkspace` with live drag-drop & versioned JSON persistence; native `xdg_popup`/XCB/Win32/Cocoa popups | `QDockWidget` (rigid outer dock areas; commercial/3rd-party libs needed for full IDE docking) |
+| **IDE Docking & Multi-Window** | Opt-in `Nuski::dock` recursive `Split`/`Tabs` `DockWorkspace` with live drag-drop & versioned JSON persistence; native `xdg_popup`/XCB/Win32/Cocoa popups | `QDockWidget` (outer dock areas; add-ons such as KDDockWidgets or Qt-ADS needed for full IDE docking) |
 | **2D Vector, Charts & PDF** | Opt-in `Nuski::canvas` (`Canvas2D`, TinySVG `<clipPath>`, 100k-pt M4/LTTB `ChartView` at **478 FPS**, QOI & Baseline JPEG) + `Nuski::pdf` (**Vector PDF 1.4**) | Separate add-on modules (`QtCharts`/`QtGraphs`, `QtSvg`, `QtPdf`) |
-| **Embedded Store & Networking** | Opt-in `Nuski::store` (durable **CRC32C WAL + COW MVCC + reactive live queries**) + `Nuski::net` (non-blocking HTTP/1.1, full-duplex WebSocket, OS-native TLS) | `QtSql` (requires SQLite/DB drivers) + `QtNetwork` (OpenSSL plugin) |
+| **Embedded Store & Networking** | Opt-in `Nuski::store` (durable **CRC32C WAL + COW MVCC + reactive live queries**) + `Nuski::net` (non-blocking HTTP/1.1, full-duplex WebSocket, pluggable TLS stream transport) | `QtSql` (requires SQLite/DB drivers) + `QtNetwork` (OpenSSL plugin) |
 | **Live DevTools & Automated QA** | Built-in **F12 `DevToolsInspector` HUD** (Tree/Contrast/Perf), **strictly read-only `auditPassive()`**, WCAG rendered-pixel contrast auditor, headless virtual-clock **NDJSON-RPC 2.0** | External GammaRay / Squish / manual screenshot tests |
-| **Code Quality & Maintainability** | **6,358 functions, max cyclomatic complexity 10 (0 violations)**, 100% ASan + UBSan + LSan clean | Multi-million-line legacy codebase with complex macro internals |
+| **Code Quality & Maintainability** | **7,748 functions, max cyclomatic complexity 10 (0 violations)**, ASan + UBSan + LSan clean on test matrix | Broad, mature C++ framework with meta-object tooling & extensive ecosystem |
+
+<sub>*Qt is a registered trademark of The Qt Company Ltd. Nuski figures reflect stripped Linux x86_64 Release LTO builds (`bench_nuski`, `nuski_minimal`, `nuski_gallery_apex`) and are provided for informational comparison only, not as guaranteed specifications or warranties.*</sub>
 
 ---
 
 ## Verified Release LTO Benchmarks
 
-Measured on idle CPU with `./build/release/bench_nuski` (`-O3 -flto`, 8-thread `ThreadPool` where noted, 25 iterations p50):
+> **Measurement Note:** The figures below come from synthetic development microbenchmarks (`./build/release/bench_nuski`, Linux x86_64 `-O3 -flto`, 8-thread `ThreadPool` where noted, 25 iterations p50). Throughput ("FPS") is calculated directly from measured per-operation times and does not represent sustained display refresh rates. Actual performance varies by hardware, drivers, compiler, OS, and application workload; no minimum performance is guaranteed.
 
 | Benchmark | Measured p50 | Effective Throughput / Details |
 | --- | ---: | --- |
@@ -111,7 +154,7 @@ Measured on idle CPU with `./build/release/bench_nuski` (`-O3 -flto`, 8-thread `
   <img src="docs/assets/nuski-architecture.jpg" alt="Nuski Engine Architecture — Acyclic Modular CMake Libraries" width="100%" />
 </p>
 
-Nuski is strictly organized into **acyclic static CMake libraries** — applications link only what they actually use, keeping minimal builds under **800 KiB** while letting flagship apps opt into every power module.
+Nuski is strictly organized into **acyclic static CMake libraries** — applications link only what they actually use, keeping stripped Linux x86_64 minimal builds small (`777 KiB` observed; `1.5 MiB` CI size budget) while letting flagship apps opt into every power module.
 
 ```mermaid
 flowchart TB
@@ -181,7 +224,7 @@ flowchart TB
 | **`Nuski::pdf`** | Pure C++20 Vector PDF 1.4 export (`PdfWriter` implementing `gfx::VectorSink`, vector paths, gradients, text, Flate streams) |
 | **`Nuski::devtools`** | Live F12 `DevToolsInspector` overlay HUD (Semantic Tree, Contrast Audits, Live Perf Counters) ignored by host layout/hit-testing |
 | **`Nuski::store`** | Durable CRC32C write-ahead log (WAL), copy-on-write MVCC snapshots, prefix scans, reactive cross-loop `watchPrefix` live queries |
-| **`Nuski::net`** | Non-blocking `EventLoop`-integrated HTTP/1.1 client, full-duplex RFC 6455 WebSocket client, OS-native TLS transport |
+| **`Nuski::net`** | Non-blocking `EventLoop`-integrated HTTP/1.1 client, full-duplex RFC 6455 WebSocket client, pluggable TLS stream transport |
 
 ### Strict Runtime Dependency Contract (Linux)
 
@@ -268,6 +311,29 @@ cmake --build --preset release --parallel 6
 
 ---
 
-## License
+## Licensing & Pricing
 
-**Proprietary — All Rights Reserved.** No permission is granted to any person or entity to use, copy, modify, or distribute this software without prior express written permission from the copyright holder. See [LICENSE](LICENSE).
+**Copyright (c) 2026 Cyber System Technologies LLC**
+
+Nuski is **dual-licensed** under **GNU GPLv3 (`GPL-3.0-only`)** and the **Nuski Commercial License (`LicenseRef-Nuski-Commercial`)**. *This section is a non-binding summary; all commercial orders are governed strictly by [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md).*
+
+- **Open-Source Track (`GPL-3.0-only`) — $0:** Evaluate Nuski privately or distribute GPLv3-compliant applications (free or paid) with full access to all 14 modules. See [LICENSE](LICENSE).
+- **Commercial Track (`LicenseRef-Nuski-Commercial`):** Distribute closed-source / proprietary applications incorporating `Nuski::*` without GPLv3 copyleft obligations — zero known runtime DRM or telemetry, zero royalties, explicit narrow patent license (EULA §3) across all paid tiers, and AI assistants / CI runners never consume Developer seats. Annual tiers are **1-year prepaid terms that do not auto-renew by default**.
+
+| Tier | Price (USD) | Eligibility | Covered Versions & Deliverables |
+| --- | ---: | --- | --- |
+| **Community** | **$0** | GPLv3-compliant use & distribution | All 14 modules (`GPL-3.0-only`) |
+| **Founding Indie** | **$100** one-time | 1 natural person (or their 1-person LLC), `< $200k` business revenue (unrelated W-2 excluded) | Perpetual for **all generally available `0.x` & `1.x` releases** (non-assignable) |
+| **Studio** | **$700 / year** | 1 named legal entity, up to 5 Developers, `< $2M` revenue | Releases **on/before purchase + during paid term**, with perpetual fallback |
+| **Business** | **$2,500 / year** | 1 named legal entity, up to 20 Developers, `< $10M` revenue | Studio + formal B2B invoice & **Commercial License Entitlement Certificate** |
+| **Enterprise** | **From $10,000 / year** | Larger orgs, Affiliates, or OEM/SDK scope | Custom MSA, PO/wire, W-9/notice packet, optional capped indemnity & LTS/SLA |
+
+- **Self-serve checkout (Stripe):** [https://cyberfracture.com/nuski/license](https://cyberfracture.com/nuski/license)
+- **Commercial summary & binding EULA:** [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) · [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md) · Enterprise inquiries: `licensing@cyberfracture.com`
+- **Starter & DX carve-outs:** `examples/minimal_starter/**` and README/doc code snippets are `MIT-0`, and standalone DX tooling (`scripts/nuski_api.py`, `scripts/nuski_mcp.py`, `scripts/nuski_scaffold.py`) is `MIT`. See [LICENSING.md](LICENSING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+> **As-Is & No Active Support Commitment:** Community and self-serve Commercial licenses (Founding Indie, Studio, Business) are provided **"AS IS"**, without warranty of any kind and with no guaranteed support, response time, or SLA (subject to mandatory consumer law where applicable). Optional paid maintenance and SLAs are contracted separately for Enterprise customers — see [SUPPORT.md](SUPPORT.md).
+
+## Contributing
+
+External pull requests are **welcome**! Because Nuski is dual-licensed, PRs require signing [ICLA v1.0](CLA.md) (plus [CCLA v1.0](CORPORATE-CLA.md) for employer-owned work). You retain copyright, and Section 5 of the CLA commits Cyber System Technologies LLC to publish accepted framework contributions included in general releases under `GPL-3.0-only`. At the Company's sole discretion, eligible individual contributors landing non-trivial technical PRs may be awarded a complimentary personal Founding Indie license. See [CONTRIBUTING.md](CONTRIBUTING.md).

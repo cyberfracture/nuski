@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/atlas.h"
 
 #include <algorithm>
@@ -20,6 +22,17 @@ std::uint64_t nextPageEpoch() noexcept {
 
 AtlasRect rectAt(unsigned x, unsigned y, unsigned width, unsigned height) {
     return {std::uint16_t(x), std::uint16_t(y), std::uint16_t(width), std::uint16_t(height)};
+}
+
+template <class PageT>
+bool canFitAtSize(const PageT& page, unsigned width, unsigned height, unsigned limit) {
+    const unsigned bucket = (height + 5u) & ~3u;
+    const unsigned gutterWidth = width + 2u;
+    if (gutterWidth > limit || bucket > limit) return false;
+    for (const auto& shelf : page.shelves) {
+        if (shelf.height == bucket && shelf.nextX + gutterWidth <= limit) return true;
+    }
+    return page.nextY + bucket <= limit;
 }
 
 bool validWriteBuffer(AtlasRect r, unsigned channels, std::size_t dataSize, std::size_t& stride) {
@@ -143,6 +156,7 @@ std::optional<AtlasRegion> SkylineAtlas::placeExisting(unsigned width, unsigned 
         if (!page.fences.empty()) continue;
         if (growPages) {
             if (!page.readFences.empty() || page.size == maxSize) continue;
+            if (!canFitAtSize(page, width, height, maxSize)) continue;
             grow(page);
         }
         if (auto rect = page.place(width, height)) {

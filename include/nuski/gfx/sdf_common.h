@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifndef NUSKI_GFX_SDF_COMMON_H
 #define NUSKI_GFX_SDF_COMMON_H
 
@@ -41,7 +43,9 @@ namespace nuski::gfx::sdf {
 #endif
 
 NUSKI_SDF_INLINE float sdfClamp(float x, float low, float high) {
-    return NUSKI_SDF_MIN(NUSKI_SDF_MAX(x, low), high);
+    if (!(x >= low)) return low;
+    if (x > high) return high;
+    return x;
 }
 
 NUSKI_SDF_INLINE float sdRoundedBox(float x, float y, float halfWidth, float halfHeight,

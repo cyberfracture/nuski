@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/ot_shaper.h>
 #include <nuski/gfx/text_layout.h>
 
@@ -58,15 +60,19 @@ const IndicScript* indic(uint32_t script) {
 
 bool between(char32_t cp, char32_t a, char32_t b) { return cp >= a && cp <= b; }
 
-uint32_t detect(char32_t cp) {
-    for (auto& s : scripts)
-        if (between(cp, s.block, s.block + 127)) return s.modern;
+uint32_t detectNonIndic(char32_t cp) {
     if (between(cp, 0x700, 0x74f) || between(cp, 0x860, 0x86f)) return otTag("syrc");
     if (between(cp, 0x7c0, 0x7ff)) return otTag("nko ");
     if (between(cp, 0x600, 0x6ff) || between(cp, 0x750, 0x8ff)) return otTag("arab");
     if (between(cp, 0xe00, 0xe7f)) return otTag("thai");
     if (between(cp, U'A', U'z')) return otTag("latn");
     return dflt;
+}
+
+uint32_t detect(char32_t cp) {
+    for (auto& s : scripts)
+        if (between(cp, s.block, s.block + 127)) return s.modern;
+    return detectNonIndic(cp);
 }
 
 bool joining(uint32_t script) {
@@ -225,6 +231,11 @@ Join joinType(char32_t cp) {
     return None;
 }
 
+void joinAlaph(Glyph& current, Join state) {
+    if (state == Right) current.form = otTag("fin2");
+    if (state == Dalath) current.form = otTag("fin3");
+}
+
 void joinPair(Glyph& prev, Glyph& current, Join state, Join type) {
     if (type == None) return;
     if (state == Alaph && prev.form == otTag("fin2")) prev.form = otTag("med2");
@@ -233,8 +244,7 @@ void joinPair(Glyph& prev, Glyph& current, Join state, Join type) {
         prev.form = prev.form == otTag("fina") ? otTag("medi") : otTag("init");
         current.form = otTag("fina");
     } else if (type == Alaph) {
-        if (state == Right) current.form = otTag("fin2");
-        if (state == Dalath) current.form = otTag("fin3");
+        joinAlaph(current, state);
     }
 }
 
@@ -319,6 +329,10 @@ void addGlyph(Buffer& b, const FontFace& face, char32_t cp, size_t cluster) {
     g.cluster = cluster;
 }
 
+bool canSplitThaiSaraAm(const FontFace& face, char32_t cp) {
+    return cp == 0xe33 && face.glyphId(0xe4d) && face.glyphId(0xe32);
+}
+
 void append(Buffer& b, const FontFace& face, char32_t cp, size_t cluster) {
     // Canonically split two-part vowels before classifying matras.
     struct Split { char32_t cp, left, right; };
@@ -334,7 +348,7 @@ void append(Buffer& b, const FontFace& face, char32_t cp, size_t cluster) {
         cp = part.right;
         break;
     }
-    if (cp == 0xe33) {
+    if (canSplitThaiSaraAm(face, cp)) {
         addGlyph(b, face, 0xe4d, cluster);
         size_t i = b.size() - 1;
         while (i && between(b[i - 1].cp, 0xe48, 0xe4b)) {
@@ -394,7 +408,7 @@ struct Engine {
             spend();
             i = back ? i - 1 : i + 1;
             if (i >= b.size()) return b.size();
-            if (b[i].cp != 0x200d && !f.ignores(face, b[i])) return i;
+            if (!f.ignores(face, b[i])) return i;
         }
     }
     uint16_t checked(uint16_t glyph) const {
@@ -430,17 +444,23 @@ struct Engine {
     void run(uint32_t tag, const std::vector<Step>& steps);
     bool apply(size_t index, size_t at, unsigned depth, size_t& resume);
     bool dispatch(Call& c);
+    bool unwrapExtendedCall(Call& c) const;
+    bool prepareCoverage(Call& c, bool contextual) const;
     bool single(Call&);
     bool multiple(Call&);
     bool alternate(Call&);
     bool ligature(Call&);
     bool combine(Call&, Bytes);
+    bool collectLigaturePositions(Call&, Bytes, size_t, Positions&);
+    Positions ligatureProvenance(const Positions&);
+    void eraseLigatureTail(const Positions&, size_t);
     bool reverse(Call&);
     bool context(Call&);
     bool chain(Call&);
     bool contextual(Call&, bool);
     bool rules(Call&, Bytes, bool);
     bool rule(Call&, Bytes, bool);
+    bool matchRuleBody(Call&, Cursor&, bool, size_t&, Positions&, size_t&);
     bool records(Call&, Cursor&, Positions&, size_t);
     bool sequence(Call&, Cursor&, size_t, size_t&, size_t, Positions*);
     bool matches(Call&, size_t, size_t, uint16_t);
@@ -496,25 +516,34 @@ bool Engine::apply(size_t index, size_t at, unsigned depth, size_t& resume) {
     return false;
 }
 
+bool Engine::unwrapExtendedCall(Call& c) const {
+    if (c.type != (pos ? 9 : 7)) return true;
+    if (c.t.u16(0) != 1) return false;
+    c.type = c.t.u16(2);
+    c.t = c.t.tail(c.t.u32(4));
+    return true;
+}
+
+bool Engine::prepareCoverage(Call& c, bool contextual) const {
+    if (contextual) return true;
+    auto index = coverage(child(c.t, 2), b[c.at].glyph_id);
+    if (!index) return false;
+    c.index = *index;
+    return true;
+}
+
 bool Engine::dispatch(Call& c) {
     using Handler = bool (Engine::*)(Call&);
     static constexpr Handler sub[]{nullptr, &Engine::single, &Engine::multiple, &Engine::alternate,
         &Engine::ligature, &Engine::context, &Engine::chain, nullptr, &Engine::reverse};
     static constexpr Handler positioning[]{nullptr, &Engine::position, &Engine::pair, &Engine::cursive,
         &Engine::mark, &Engine::mark, &Engine::mark, &Engine::context, &Engine::chain, nullptr};
-    if (c.type == (pos ? 9 : 7)) {
-        if (c.t.u16(0) != 1) return false;
-        c.type = c.t.u16(2);
-        c.t = c.t.tail(c.t.u32(4));
-    }
+    if (!unwrapExtendedCall(c)) return false;
     auto handlers = pos ? std::span<const Handler>(positioning) : std::span<const Handler>(sub);
     if (c.type >= handlers.size() || !handlers[c.type]) return false;
     auto handler = handlers[c.type];
-    if (handler != &Engine::context && handler != &Engine::chain) {
-        auto index = coverage(child(c.t, 2), b[c.at].glyph_id);
-        if (!index) return false;
-        c.index = *index;
-    }
+    const bool contextual = handler == &Engine::context || handler == &Engine::chain;
+    if (!prepareCoverage(c, contextual)) return false;
     return (this->*handler)(c);
 }
 
@@ -550,15 +579,16 @@ bool Engine::alternate(Call& c) {
     return true;
 }
 
-bool Engine::combine(Call& c, Bytes lig) {
-    size_t count = lig.u16(2);
-    if (count < 2) return false;
-    Positions p{c.at};
+bool Engine::collectLigaturePositions(Call& c, Bytes lig, size_t count, Positions& p) {
     for (size_t j = 1; j < count; ++j) {
         size_t k = next(p.back(), c.filter);
         if (k == b.size() || b[k].glyph_id != lig.u16(2 + 2 * j)) return false;
         p.push_back(k);
     }
+    return true;
+}
+
+Positions Engine::ligatureProvenance(const Positions& p) {
     Positions provenance;
     ++serial;
     for (size_t i = 0; i < p.size(); ++i) {
@@ -572,16 +602,29 @@ bool Engine::combine(Call& c, Bytes lig) {
             b[k].ligature = serial;
         }
     }
-    auto& first = b[c.at];
-    first.glyph_id = checked(lig.u16(0));
-    first.components = std::move(provenance);
-    first.ligature = serial;
-    c.resume = p.back() + 2 - count;
+    return provenance;
+}
+
+void Engine::eraseLigatureTail(const Positions& p, size_t count) {
     for (size_t j = count - 1; j; --j) {
         spend(b.size() - p[j]);
         b.erase(b.begin() + p[j]);
         changed(p[j], 0);
     }
+}
+
+bool Engine::combine(Call& c, Bytes lig) {
+    size_t count = lig.u16(2);
+    if (count < 2) return false;
+    Positions p{c.at};
+    if (!collectLigaturePositions(c, lig, count, p)) return false;
+    auto provenance = ligatureProvenance(p);
+    auto& first = b[c.at];
+    first.glyph_id = checked(lig.u16(0));
+    first.components = std::move(provenance);
+    first.ligature = serial;
+    c.resume = p.back() + 2 - count;
+    eraseLigatureTail(p, count);
     return true;
 }
 
@@ -595,16 +638,23 @@ bool Engine::ligature(Call& c) {
     return false;
 }
 
+bool usesCoverageKey(const Call& c, bool pos) {
+    return c.t.u16(0) == 3 || (!pos && c.type == 8);
+}
+
+bool classKeyMatches(const Call& c, bool pos, size_t group, uint16_t glyph, uint16_t key) {
+    const bool chaining = c.type == (pos ? 8 : 6);
+    const size_t field = chaining ? 4 + group * 2 : 4;
+    if (group != 1 && !c.t.u16(field)) return key == 0;
+    return glyphClassValue(child(c.t, field), glyph) == key;
+}
+
 // Groups 0, 1 and 2 denote backtrack (nearest first), input and lookahead.
 bool Engine::matches(Call& c, size_t group, size_t at, uint16_t key) {
     auto glyph = b[at].glyph_id;
-    if ((!pos && c.type == 8) || c.t.u16(0) == 3)
-        return key && coverage(c.t.tail(key), glyph).has_value();
+    if (usesCoverageKey(c, pos)) return key && coverage(c.t.tail(key), glyph).has_value();
     if (c.t.u16(0) == 1) return glyph == key;
-    bool chaining = c.type == (pos ? 8 : 6);
-    size_t field = chaining ? 4 + group * 2 : 4;
-    if (group != 1 && !c.t.u16(field)) return key == 0;
-    return glyphClassValue(child(c.t, field), glyph) == key;
+    return classKeyMatches(c, pos, group, glyph, key);
 }
 
 bool Engine::sequence(Call& c, Cursor& r, size_t group, size_t& at, size_t count, Positions* input) {
@@ -643,20 +693,27 @@ bool Engine::records(Call& c, Cursor& r, Positions& input, size_t count) {
     return true;
 }
 
+bool Engine::matchRuleBody(Call& c, Cursor& r, bool chaining, size_t& end, Positions& input,
+                           size_t& actions) {
+    const size_t count = r.u16();
+    actions = chaining ? 0 : r.u16();
+    if (!count) return false;
+    if (c.t.u16(0) == 3 && !matches(c, 1, c.at, r.u16())) return false;
+    input.push_back(c.at);
+    if (!sequence(c, r, 1, end, count - 1, &input)) return false;
+    if (!chaining) return true;
+    if (!sequence(c, r, 2, end, r.u16(), nullptr)) return false;
+    actions = r.u16();
+    return true;
+}
+
 bool Engine::rule(Call& c, Bytes rule, bool chaining) {
     Cursor r(rule);
     size_t back = c.at, end = c.at;
     if (chaining && !sequence(c, r, 0, back, r.u16(), nullptr)) return false;
-    size_t count = r.u16();
-    size_t actions = chaining ? 0 : r.u16();
-    if (!count) return false;
-    if (c.t.u16(0) == 3 && !matches(c, 1, c.at, r.u16())) return false;
-    Positions input{c.at};
-    if (!sequence(c, r, 1, end, count - 1, &input)) return false;
-    if (chaining) {
-        if (!sequence(c, r, 2, end, r.u16(), nullptr)) return false;
-        actions = r.u16();
-    }
+    Positions input;
+    size_t actions = 0;
+    if (!matchRuleBody(c, r, chaining, end, input, actions)) return false;
     return records(c, r, input, actions);
 }
 
@@ -712,21 +769,20 @@ bool Engine::position(Call& c) {
     return true;
 }
 
-std::optional<Bytes> pairRecord(Call& c, uint16_t left, uint16_t right, size_t stride) {
-    if (c.t.u16(0) == 1) {
-        auto set = indexed(c.t, 8, c.index);
-        size_t lo = 0, hi = set.u16(0);
-        while (lo < hi) {
-            size_t mid = (lo + hi) / 2;
-            size_t at = 2 + (stride + 2) * mid;
-            auto id = set.u16(at);
-            if (id == right) return set.slice(at + 2, stride);
-            if (id < right) lo = mid + 1;
-            else hi = mid;
-        }
-        return {};
+std::optional<Bytes> pairSetRecord(Bytes set, uint16_t right, size_t stride) {
+    size_t lo = 0, hi = set.u16(0);
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        size_t at = 2 + (stride + 2) * mid;
+        auto id = set.u16(at);
+        if (id == right) return set.slice(at + 2, stride);
+        if (id < right) lo = mid + 1;
+        else hi = mid;
     }
-    if (c.t.u16(0) != 2) return {};
+    return {};
+}
+
+std::optional<Bytes> pairClassRecord(Call& c, uint16_t left, uint16_t right, size_t stride) {
     size_t row = glyphClassValue(child(c.t, 8), left), col = glyphClassValue(child(c.t, 10), right);
     size_t cols = c.t.u16(14);
     if (row >= c.t.u16(12) || col >= cols) return {};
@@ -734,6 +790,12 @@ std::optional<Bytes> pairRecord(Call& c, uint16_t left, uint16_t right, size_t s
     auto data = c.t.tail(16);
     if (stride && index >= data.size() / stride) throw InvalidFont{};
     return data.slice(index * stride, stride);
+}
+
+std::optional<Bytes> pairRecord(Call& c, uint16_t left, uint16_t right, size_t stride) {
+    if (c.t.u16(0) == 1) return pairSetRecord(indexed(c.t, 8, c.index), right, stride);
+    if (c.t.u16(0) != 2) return {};
+    return pairClassRecord(c, left, right, stride);
 }
 
 bool Engine::pair(Call& c) {
@@ -833,29 +895,44 @@ size_t componentRow(Bytes bases, const Glyph& g, const Glyph& parent) {
     return g.ligature && g.ligature == parent.ligature ? std::min(last, g.component) : last;
 }
 
+struct MarkTarget {
+    Bytes marks, bases;
+    size_t parent{}, classes{}, cls{};
+};
+
+std::optional<MarkTarget> markTarget(const Call& c, const Buffer& b, size_t parentAt) {
+    auto parent = coverage(child(c.t, 4), b[parentAt].glyph_id);
+    if (!parent) return {};
+    auto marks = child(c.t, 8), bases = child(c.t, 10);
+    if (c.index >= marks.u16(0) || *parent >= bases.u16(0)) return {};
+    const size_t classes = c.t.u16(6), cls = marks.u16(2 + 4 * c.index);
+    if (cls >= classes || classes > 4096) return {};
+    return MarkTarget{marks, bases, *parent, classes, cls};
+}
+
+void attachMark(Glyph& g, size_t parent, FontPoint target, FontPoint origin) {
+    g.parent = parent;
+    g.attached_mark = true;
+    g.offset_x = int64_t(target.x - origin.x);
+    g.offset_y = int64_t(target.y - origin.y);
+}
+
 bool Engine::mark(Call& c) {
     if (c.t.u16(0) != 1) return false;
     auto i = markParent(c);
     if (i == b.size()) return false;
-    auto parent = coverage(child(c.t, 4), b[i].glyph_id);
-    if (!parent) return false;
-    auto marks = child(c.t, 8), bases = child(c.t, 10);
-    if (c.index >= marks.u16(0) || *parent >= bases.u16(0)) return false;
-    size_t classes = c.t.u16(6), cls = marks.u16(2 + 4 * c.index);
-    if (cls >= classes || classes > 4096) return false;
-    size_t row = *parent;
+    auto target = markTarget(c, b, i);
+    if (!target) return false;
+    size_t row = target->parent;
+    auto bases = target->bases;
     if (c.type == 5) {
         bases = indexed(bases, 0, row);
         row = componentRow(bases, b[c.at], b[i]);
     }
-    size_t field = 2 + 2 * (row * classes + cls);
+    size_t field = 2 + 2 * (row * target->classes + target->cls);
     if (!bases.u16(field)) return false;
-    auto target = anchor(bases, field), origin = anchor(marks, 4 + 4 * c.index);
-    auto& g = b[c.at];
-    g.parent = i;
-    g.attached_mark = true;
-    g.offset_x = int64_t(target.x - origin.x);
-    g.offset_y = int64_t(target.y - origin.y);
+    auto point = anchor(bases, field), origin = anchor(target->marks, 4 + 4 * c.index);
+    attachMark(b[c.at], i, point, origin);
     return true;
 }
 

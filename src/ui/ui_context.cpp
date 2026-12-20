@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/controls.h>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <type_traits>
 #include <typeinfo>
@@ -124,6 +127,27 @@ bool textFitsBox(RectF box, const gfx::ShapedRun& run, const gfx::FontMetrics& m
     return lineH <= box.height;
 }
 
+bool usableMaskImage(const std::optional<gfx::MaskImage>& image) noexcept {
+    return image && image->width != 0 && image->height != 0;
+}
+
+std::string iconMaskKey(const std::string& key, bool provider, unsigned px) {
+    if (!provider) return key;
+    return key + "@" + std::to_string(px);
+}
+
+float textAscentSum(const gfx::FontMetrics& m, float px) noexcept {
+    if (!m.units_per_em) return px * 0.7f;
+    return float(m.ascent + m.descent) * px / m.units_per_em;
+}
+
+void drawTextRun(Painter& p, GlyphAtlasCache& glyphs, RectF clip, const gfx::ShapedRun& run,
+                 float x, float baseline, float px, Color color, bool needClip) {
+    if (needClip) p.pushClip(clip);
+    glyphs.draw(p, run, x, baseline, px, color);
+    if (needClip) p.popClip();
+}
+
 enum class RetainedKind : std::uint8_t { FlexBox, Label, Button };
 
 struct AtlasSnapshot {
@@ -141,6 +165,7 @@ struct RetainedNode {
     Widget* parent{};
     std::size_t childCount{};
     std::uint64_t structureVersion{};
+    bool sensitiveData{};
     RetainedKind kind{RetainedKind::FlexBox};
     SemanticRole role{SemanticRole::Panel};
     SemanticStates states{};
@@ -303,6 +328,7 @@ void captureCommonFields(Widget& w, RetainedKind kind, std::uint64_t version, bo
     node.parent = w.parent();
     node.childCount = w.children().size();
     node.structureVersion = version;
+    node.sensitiveData = w.sensitiveData;
     node.kind = kind;
     node.role = w.role;
     node.states = w.states;
@@ -364,8 +390,9 @@ bool matchesIdentity(const Widget& w, std::uint64_t version, const RetainedNode&
 
 bool matchesCommonFlags(const Widget& w, const RetainedNode& snap) noexcept {
     return w.layoutDirection == snap.layoutDirection && w.isDevToolsOverlay == snap.overlay &&
-           w.role == snap.role && w.visible == snap.visible && w.hovered == snap.hovered &&
-           w.allowElide == snap.allowElide && sameStates(w.states, snap.states);
+           w.sensitiveData == snap.sensitiveData && w.role == snap.role && w.visible == snap.visible &&
+           w.hovered == snap.hovered && w.allowElide == snap.allowElide &&
+           sameStates(w.states, snap.states);
 }
 
 bool matchesWidgetFields(const Widget& w, const RetainedNode& snap) noexcept {
@@ -381,6 +408,47 @@ bool canCaptureRetained(bool tooltipReady, float w, float h, std::size_t primCou
 
 float sanitizeScale(float factor) noexcept {
     return std::isfinite(factor) && factor > 0 ? factor : 1.f;
+}
+
+float sanitizeDimension(float v) noexcept {
+    return std::isfinite(v) && v > 0.f ? v : 0.f;
+}
+
+bool isFiniteRect(RectF b) noexcept {
+    return std::isfinite(b.x) && std::isfinite(b.y) && std::isfinite(b.width) && std::isfinite(b.height);
+}
+
+bool validTargetInScope(const Widget* w, const Widget& scope) {
+    return w && w->interactive() && w->within(scope);
+}
+
+bool validPressTarget(const Widget* hit, const Widget* scopeBefore, const Widget* scopeAfter) {
+    if (!hit || !hit->interactive() || !scopeAfter) return false;
+    if (hit->within(*scopeAfter)) return true;
+    return scopeBefore == scopeAfter && hit == scopeAfter->parent();
+}
+
+bool canReceiveFocus(const Widget* w) {
+    return w && w->states.focusable && w->interactive();
+}
+
+Widget* findFocusableAncestor(Widget* w) {
+    while (w && !canReceiveFocus(w))
+        w = w->parent();
+    return w;
+}
+
+struct ScopedFlag {
+    bool& flag;
+    bool prev;
+    explicit ScopedFlag(bool& f) noexcept : flag(f), prev(std::exchange(f, true)) {}
+    ~ScopedFlag() { flag = prev; }
+    ScopedFlag(const ScopedFlag&) = delete;
+    ScopedFlag& operator=(const ScopedFlag&) = delete;
+};
+
+double elapsedMicroseconds(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
 }
 
 std::size_t widgetTextBytes(const Widget& w) noexcept {
@@ -445,13 +513,15 @@ void IconMask::setProvider(std::string baseKey, Provider provider) {
 
 bool IconMask::draw(Painter& p, UiContext& c, RectF box, Color color) {
     const auto phys = c.physical(box);
-    const unsigned px = std::max(8L, std::lround(std::min(phys.width, phys.height)));
+    if (!isFiniteRect(phys) || phys.empty()) return false;
+    const unsigned px = static_cast<unsigned>(
+        std::clamp(std::lround(std::min(phys.width, phys.height)), 8L, 1024L));
     if (provider_ && cachedPx_ != px) {
         image_ = provider_(px);
         cachedPx_ = px;
     }
-    if (!image_) return false;
-    auto region = c.glyphs.mask(provider_ ? key_ + "@" + std::to_string(px) : key_, *image_);
+    if (!usableMaskImage(image_)) return false;
+    auto region = c.glyphs.mask(iconMaskKey(key_, static_cast<bool>(provider_), px), *image_);
     if (!region) return false;
     float x = std::round(phys.x + (phys.width - image_->width) * 0.5f);
     float y = std::round(phys.y + (phys.height - image_->height) * 0.5f);
@@ -661,10 +731,12 @@ RectF UiContext::physical(RectF b) const {
 }
 
 void UiContext::fill(Painter& p, RectF b, Color color, float radius) const {
+    if (!isFiniteRect(b) || b.empty()) return;
     p.fillRoundedRect(physical(b), gfx::CornerRadii::uniform(radius * scale), rgba(color));
 }
 
 void UiContext::outline(Painter& p, RectF b, Color color, float radius, float width) const {
+    if (!isFiniteRect(b) || b.empty()) return;
     p.strokeRoundedRect(physical(b), gfx::CornerRadii::uniform(radius * scale), width * scale, rgba(color));
 }
 
@@ -732,7 +804,7 @@ gfx::ParagraphLayout UiContext::wrapText(std::string_view s, float size, float m
 bool UiContext::text(Painter& p, RectF box, std::string_view s, Color color, float size, bool centered,
                      bool ellipsis) {
     auto b = physical(box);
-    if (b.empty()) return !s.empty();
+    if (!isFiniteRect(b) || b.empty()) return !s.empty();
     const auto* run = &shapeCached(s, size);
     bool clipped = run->width() > double(b.width) + 0.5;
     if (clipped && ellipsis) {
@@ -741,12 +813,11 @@ bool UiContext::text(Painter& p, RectF box, std::string_view s, Color color, flo
     }
     auto m = glyphs.fonts.primary().metrics();
     float px = size * scale;
-    float baseline = b.y + (b.height + (m.ascent + m.descent) * px / m.units_per_em) * 0.5f;
+    float ascentSum = textAscentSum(m, px);
+    float baseline = b.y + (b.height + ascentSum) * 0.5f;
     float x = centered ? b.x + (b.width - float(run->width())) * 0.5f : b.x;
     bool needClip = clipped || !textFitsBox(b, *run, m, px);
-    if (needClip) p.pushClip(b);
-    glyphs.draw(p, *run, x, baseline, px, color);
-    if (needClip) p.popClip();
+    drawTextRun(p, glyphs, b, *run, x, baseline, px, color, needClip);
     return clipped;
 }
 
@@ -768,6 +839,28 @@ void UiContext::releaseFlexScratch() noexcept {
 bool UiContext::hasInvalidFocus(Widget& root) const {
     auto* active = focused();
     return active && (!active->interactive() || !active->within(*root.focusScope()));
+}
+
+bool UiContext::hasInvalidPointerState(Widget& root) const {
+    auto* scope = root.focusScope();
+    auto* cap = captured();
+    if (cap && (!cap->interactive() || !cap->within(*scope))) return true;
+    auto* hov = hovered();
+    return hov && (!hov->interactive() || !hov->within(*scope));
+}
+
+bool UiContext::validatePointerState(Widget& root) {
+    auto* scope = root.focusScope();
+    bool cleared = false;
+    if (auto* cap = captured(); cap && (!cap->interactive() || !cap->within(*scope))) {
+        cancelCapture();
+        cleared = true;
+    }
+    if (auto* hov = hovered(); hov && (!hov->interactive() || !hov->within(*scope))) {
+        hover(nullptr);
+        cleared = true;
+    }
+    return cleared;
 }
 
 bool UiContext::matchesRetainedViewport(const Widget& root, float w, float h,
@@ -849,7 +942,7 @@ bool UiContext::tryReplayRetained(Widget& root, gfx::DrawList& list, float w, fl
     if (!canCheckRetained(root, w, h, nextScale)) return false;
     std::size_t idx = 0;
     if (!verifyRetainedSubtree(root, idx) || idx != retainedFrame_->nodes.size()) return false;
-    if (hasInvalidFocus(root)) return false;
+    if (hasInvalidFocus(root) || hasInvalidPointerState(root)) return false;
     scale = nextScale;
     ++layoutEpoch_;
     for (const auto& node : retainedFrame_->nodes) {
@@ -917,21 +1010,29 @@ std::uint32_t UiContext::registerFrameId(NodeId node, std::string_view name) {
 
 void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h, float factor) {
     flushDeferred();
+    w = sanitizeDimension(w);
+    h = sanitizeDimension(h);
     const float nextScale = sanitizeScale(factor);
+    const auto replayStart = std::chrono::steady_clock::now();
     if (tryReplayRetained(root, list, w, h, nextScale)) {
+        lastMeasureArrangeUs = 0.0;
+        lastPaintTreeUs = elapsedMicroseconds(replayStart);
         syncA11yTree(root, true);
         return;
     }
     scale = nextScale;
     ++layoutEpoch_;
     root.bind(contextCell_);
+    const auto measureStart = std::chrono::steady_clock::now();
     root.measureCached(w, h);
     root.arrange({0, 0, w, h});
+    lastMeasureArrangeUs = elapsedMicroseconds(measureStart);
     auto hash = layoutHash(root, std::bit_cast<std::uint32_t>(scale));
     if (hash != previousLayout_) ++layoutRevision;
     previousLayout_ = hash;
     const bool focusCleared = hasInvalidFocus(root);
     if (focusCleared) focus(nullptr);
+    const bool pointerCleared = validatePointerState(root);
     syncCursor();
     const auto allocFailuresBefore = glyphs.allocationFailures;
     const auto missingBefore = glyphs.missingGlyphs;
@@ -942,10 +1043,12 @@ void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h,
     frameKeys_.clear();
     nextFrameId_ = 1;
     Painter p(list);
+    const auto paintStart = std::chrono::steady_clock::now();
     fill(p, root.bounds, theme.window);
     root.paintTree(p, *this);
     paintTooltip(p, w, h);
-    if (shouldInvalidateRetained(focusCleared, allocFailuresBefore, evictionsBefore,
+    lastPaintTreeUs = elapsedMicroseconds(paintStart);
+    if (shouldInvalidateRetained(focusCleared || pointerCleared, allocFailuresBefore, evictionsBefore,
                                  epochsBefore, glyphs, sprites)) {
         invalidateRetained();
     } else {
@@ -982,7 +1085,7 @@ void UiContext::scheduleTooltip(Widget* target) {
 }
 
 void UiContext::paintTooltip(Painter& p, float w, float h) {
-    if (!tooltipReady_) return;
+    if (!tooltipReady_ || w <= 0.f || h <= 0.f) return;
     auto* tip = hovered();
     if (!tip || !tip->interactive()) return;
     auto label = tooltipText(*tip);
@@ -1008,12 +1111,45 @@ void UiContext::destroyLater(Widget& w) {
     syncCursor();
 }
 
+void UiContext::retireLater(std::unique_ptr<Widget> w) {
+    if (!w) return;
+    w->visible = false;
+    if (focused() && focused()->within(*w)) focus(nullptr);
+    if (captured() && captured()->within(*w)) cancelCapture();
+    if (hovered() && hovered()->within(*w)) hover(nullptr);
+    retired_.push_back(std::move(w));
+    syncCursor();
+}
+
 void UiContext::flushDeferred() {
     auto pending = std::exchange(deferred_, {});
     for (auto ref : pending)
         ref.invoke([](Widget& w) {
             if (auto parent = w.parent()) parent->take(w);
         });
+    auto retired = std::exchange(retired_, {});
+    retired.clear();
+}
+
+void UiContext::registerTransientOverlay(Widget& stack, Widget& layer) {
+    std::erase_if(transientOverlays_, [](const TransientOverlay& entry) {
+        return !entry.stack.alive() || !entry.layer.alive();
+    });
+    transientOverlays_.push_back({WeakRef<Widget>(stack), WeakRef<Widget>(layer)});
+}
+
+void UiContext::dismissTransientOverlays(Widget& root) {
+    std::erase_if(transientOverlays_, [](const TransientOverlay& entry) {
+        return !entry.stack.alive() || !entry.layer.alive();
+    });
+    const auto snapshot = transientOverlays_;
+    for (auto it = snapshot.rbegin(); it != snapshot.rend(); ++it) {
+        auto* stackW = observe(it->stack);
+        auto* layerW = observe(it->layer);
+        if (!stackW || !layerW || !stackW->within(root)) continue;
+        auto* stack = dynamic_cast<OverlayStack*>(stackW);
+        if (stack && stack->top() == layerW) stack->close(*this);
+    }
 }
 
 Widget* UiContext::focused() const {
@@ -1027,13 +1163,23 @@ Widget* UiContext::captured() const {
 }
 
 void UiContext::focus(Widget* target) {
-    if (target == focused()) return;
-    if (target && (!target->states.focusable || !target->interactive())) return;
-    auto previous = std::exchange(focus_, weak(target));
-    previous.invoke([](Widget& w) {
-        w.states.focused = false;
-        w.onFocus(false);
-    });
+    if (target == focused()) {
+        if (focusTransitioning_) ++focusEpoch_;
+        return;
+    }
+    if (target && !canReceiveFocus(target)) return;
+    const auto epoch = ++focusEpoch_;
+    auto targetRef = weak(target);
+    auto previous = std::exchange(focus_, {});
+    {
+        ScopedFlag transitioning(focusTransitioning_);
+        previous.invoke([](Widget& w) {
+            w.states.focused = false;
+            w.onFocus(false);
+        });
+    }
+    if (focusEpoch_ != epoch || !canReceiveFocus(observe(targetRef))) return;
+    focus_ = targetRef;
     focus_.invoke([](Widget& w) {
         w.states.focused = true;
         w.onFocus(true);
@@ -1049,6 +1195,7 @@ void UiContext::hover(Widget* target) {
 }
 
 void UiContext::cancelCapture() {
+    captureButton_.reset();
     auto old = std::exchange(capture_, {});
     old.invoke([](Widget& w) { w.onCancel(); });
     if (old.alive()) syncCursor();
@@ -1123,9 +1270,12 @@ bool UiContext::handlePlatform(Widget&, const window::ThemeChangedEvent& e) {
 
 bool UiContext::handlePlatform(Widget&, const window::WindowStateEvent& e) {
     if (!e.minimized) return false;
-    bool changed = hovered() != nullptr || tooltipReady_ || tooltipTimer_ != 0;
+    bool changed = captured() != nullptr || focused() != nullptr || hovered() != nullptr ||
+                   tooltipReady_ || tooltipTimer_ != 0;
+    cancelCapture();
     hover(nullptr);
     cancelTooltip();
+    focus(nullptr);
     return changed;
 }
 
@@ -1133,36 +1283,80 @@ bool UiContext::handlePlatform(Widget& root, const window::FileDropEvent& e) {
     return bubble(root.hitTest(e.x, e.y), [&](Widget& w) { return w.onFileDrop(e, *this); }) != nullptr;
 }
 
-bool UiContext::handle(Widget& root, const PointerButtonEvent& e) {
-    cancelTooltip();
+PointerButtonEvent UiContext::normalizeClickEvent(const PointerButtonEvent& e, Widget* hit) {
+    PointerButtonEvent ev = e;
+    const bool mismatch = lastClickButton_.has_value() && *lastClickButton_ == ev.button &&
+                          observe(lastClickTarget_) != hit;
+    if (ev.clickCount > 1 && mismatch) ev.clickCount = 1;
+    lastClickTarget_ = weak(hit);
+    lastClickButton_ = ev.button;
+    return ev;
+}
+
+bool UiContext::handlePressedButton(Widget& root, const PointerButtonEvent& e) {
+    if (captured() && captureButton_.has_value() && *captureButton_ != e.button) return false;
+    auto* scopeBefore = root.focusScope();
+    auto* hit = root.hitTest(e.x, e.y);
+    auto hitRef = weak(hit);
+    hover(hit);
+    cancelCapture();
+    focus(findFocusableAncestor(observe(hitRef)));
+    hit = observe(hitRef);
+    if (!validPressTarget(hit, scopeBefore, root.focusScope())) {
+        if (!hit) lastClickTarget_ = {};
+        return false;
+    }
+    const auto ev = normalizeClickEvent(e, hit);
+    auto* used = bubble(hit, [&](Widget& w) { return w.onPointer(ev, *this); });
+    if (validTargetInScope(used, *root.focusScope())) {
+        capture_ = weak(used);
+        captureButton_ = ev.button;
+    }
+    return used != nullptr;
+}
+
+bool UiContext::handleReleasedButton(Widget& root, const PointerButtonEvent& e) {
+    if (auto* cap = captured()) {
+        if (captureButton_.has_value() && *captureButton_ != e.button) return false;
+        capture_ = {};
+        captureButton_.reset();
+        auto* hit = root.hitTest(e.x, e.y);
+        if (hovered() == cap && hit != cap) hover(nullptr);
+        return bubble(cap, [&](Widget& w) { return w.onPointer(e, *this); }) != nullptr;
+    }
     auto* hit = root.hitTest(e.x, e.y);
     hover(hit);
-    if (e.pressed) {
+    return bubble(hit, [&](Widget& w) { return w.onPointer(e, *this); }) != nullptr;
+}
+
+bool UiContext::handle(Widget& root, const PointerButtonEvent& e) {
+    cancelTooltip();
+    if (auto* cap = captured(); cap && !validTargetInScope(cap, *root.focusScope())) {
         cancelCapture();
-        auto* next = hit;
-        while (next && !next->states.focusable)
-            next = next->parent();
-        focus(next);
-    } else if (captured()) {
-        hit = captured();
-        capture_ = {};
     }
-    auto* used = bubble(hit, [&](Widget& w) { return w.onPointer(e, *this); });
-    if (e.pressed && used && used->interactive() && used->within(*root.focusScope())) capture_ = weak(used);
-    return used;
+    return e.pressed ? handlePressedButton(root, e) : handleReleasedButton(root, e);
 }
 
 bool UiContext::handle(Widget& root, const PointerMoveEvent& e) {
-    auto* hit = root.hitTest(e.x, e.y);
-    bool changed = hit != hovered();
-    hover(hit);
     // A native leave is not a drag motion or a text selection endpoint.
     if (e.x == -1e9f && e.y == -1e9f) {
+        hover(nullptr);
         cancelCapture();
         return true;
     }
-    auto* target = captured() ? captured() : hit;
-    return bubble(target, [&](Widget& w) { return w.onMove(e, *this); }) || changed;
+    if (auto* cap = captured()) {
+        if (!validTargetInScope(cap, *root.focusScope())) {
+            cancelCapture();
+        } else {
+            if (hovered() && hovered() != cap) hover(nullptr);
+            cancelTooltip();
+            return bubble(cap, [&](Widget& w) { return w.onMove(e, *this); }) != nullptr;
+        }
+    }
+    auto* hit = root.hitTest(e.x, e.y);
+    bool changed = hit != hovered();
+    hover(hit);
+    return bubble(hit, [&](Widget& w) { return w.onMove(e, *this); }) || changed;
 }
 
 bool UiContext::handle(Widget& root, const ScrollEvent& e) {
@@ -1195,11 +1389,15 @@ bool UiContext::handle(Widget& root, const window::ImePreeditEvent& e) {
     return w && w->within(*root.focusScope()) && w->interactive() && w->onPreedit(e, *this);
 }
 
-bool UiContext::handle(Widget&, const window::FocusEvent& e) {
+bool UiContext::handle(Widget& root, const window::FocusEvent& e) {
     if (e.focused) return false;
+    ScopedFlag guard(blurring_);
     cancelCapture();
     hover(nullptr);
+    cancelTooltip();
     focus(nullptr);
+    lastClickTarget_ = {};
+    dismissTransientOverlays(root);
     return true;
 }
 } // namespace nuski::ui

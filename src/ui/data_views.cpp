@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/data_views.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <utility>
 
 namespace nuski::ui {
@@ -74,6 +77,42 @@ std::optional<std::size_t> computeTableTarget(std::size_t selected, std::size_t 
     return std::nullopt;
 }
 
+void fnv1aByte(std::uint64_t& hash, unsigned char byte) noexcept {
+    hash = (hash ^ byte) * 1099511628211ull;
+}
+
+void fnv1aText(std::uint64_t& hash, std::string_view text) noexcept {
+    for (unsigned char ch : text) fnv1aByte(hash, ch);
+}
+
+std::string formatRowKey(std::uint64_t hash) {
+    char out[21]{};
+    std::snprintf(out, sizeof(out), "row:%016llx", static_cast<unsigned long long>(hash));
+    return out;
+}
+
+void paintTreeRowBackground(Painter& p, UiContext& c, RectF box, bool selected, bool hot) {
+    if (selected) {
+        c.fill(p, inset(box, 2.f, 1.f), c.theme.selection, 5.f);
+    } else if (hot) {
+        c.fill(p, inset(box, 2.f, 1.f), c.theme.surfaceHover, 5.f);
+    }
+}
+
+void paintTreeRowText(Painter& p, UiContext& c, const TreeView::FlatRow& row, RectF box,
+                      float textX, float availW, Color fg, bool selected, const ThemeTokens& t) {
+    if (!row.detail.empty() && availW > 80.f) {
+        float detailW = std::min(availW * 0.4f, c.width(row.detail, 12.f) + 6.f);
+        c.text(p, {textX, box.y, std::max(0.f, availW - detailW - 6.f), box.height},
+               row.label, fg, 13.f, false, true);
+        Color detailFg = selected ? fg : t.textSecondary;
+        c.text(p, {box.right() - detailW - 8.f, box.y, detailW, box.height},
+               row.detail, detailFg, 12.f, false, true);
+        return;
+    }
+    c.text(p, {textX, box.y, availW, box.height}, row.label, fg, 13.f, false, true);
+}
+
 } // namespace
 
 // --- TableView ---
@@ -107,12 +146,14 @@ void TableView::setColumns(std::vector<Column> columns) {
     }
     resizingCol_ = kNone;
     hoverResizeCol_ = kNone;
+    paintedRowHashes_.clear();
     ++modelRevision_;
     rebuildOffsets();
 }
 
 void TableView::setVirtualModel(std::size_t rowCount, CellProvider provider) {
     ownedRows_.clear();
+    paintedRowHashes_.clear();
     rowCount_ = rowCount;
     provider_ = std::move(provider);
     if (selectedRow_ >= rowCount_) selectedRow_ = kNone;
@@ -124,6 +165,7 @@ void TableView::setVirtualModel(std::size_t rowCount, CellProvider provider) {
 
 void TableView::setRows(std::vector<std::vector<std::string>> rows) {
     ownedRows_ = std::move(rows);
+    paintedRowHashes_.clear();
     rowCount_ = ownedRows_.size();
     provider_ = [this](std::size_t row, std::size_t col) -> std::string {
         if (row >= ownedRows_.size() || col >= ownedRows_[row].size()) return {};
@@ -134,6 +176,55 @@ void TableView::setRows(std::vector<std::vector<std::string>> rows) {
     ++modelRevision_;
     clampScroll();
     syncValueString();
+}
+
+void TableView::setRowKeyProvider(RowKeyProvider provider) {
+    rowKeyProvider_ = std::move(provider);
+    ++modelRevision_;
+}
+
+std::string TableView::keyCellText(std::size_t row, std::size_t col) const {
+    if (row < ownedRows_.size()) {
+        const auto& cells = ownedRows_[row];
+        return col < cells.size() ? cells[col] : std::string{};
+    }
+    auto provider = provider_;
+    if (!provider) return {};
+    try {
+        return provider(row, col);
+    } catch (...) {
+        return {};
+    }
+}
+
+std::string TableView::contentRowKey(std::size_t row) const {
+    if (row >= ownedRows_.size()) {
+        if (auto it = paintedRowHashes_.find(row); it != paintedRowHashes_.end()) {
+            return formatRowKey(it->second);
+        }
+    }
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto count = std::min<std::size_t>(columns_.size(), 16);
+    for (std::size_t col = 0; col < count; ++col) {
+        if (col != 0) fnv1aByte(hash, 0x1fu);
+        fnv1aText(hash, keyCellText(row, col));
+    }
+    return formatRowKey(hash);
+}
+
+std::string TableView::rowKey(std::size_t row) const {
+    if (row >= rowCount_) return {};
+    auto provider = rowKeyProvider_;
+    if (provider) {
+        std::string provided;
+        try {
+            provided = provider(row);
+        } catch (...) {
+            provided.clear();
+        }
+        if (!provided.empty()) return provided;
+    }
+    return contentRowKey(row);
 }
 
 void TableView::syncValueString() {
@@ -317,16 +408,18 @@ void TableView::arrange(RectF box) {
 
 window::CursorShape TableView::cursorShape() const {
     if (!interactive()) return window::CursorShape::Default;
-    if (resizingCol_ != kNone || hoverResizeCol_ != kNone) return window::CursorShape::ResizeEW;
-    if (hoveredHeader_ != kNone && hoveredHeader_ < columns_.size() && columns_[hoveredHeader_].sortable)
-        return window::CursorShape::Pointer;
-    return hoveredRow_ != kNone ? window::CursorShape::Pointer : window::CursorShape::Default;
+    if (resizingCol_ != kNone) return window::CursorShape::ResizeEW;
+    if (!hovered) return window::CursorShape::Default;
+    if (hoverResizeCol_ != kNone) return window::CursorShape::ResizeEW;
+    const bool sortHdr = hoveredHeader_ < columns_.size() && columns_[hoveredHeader_].sortable;
+    return sortHdr || hoveredRow_ != kNone ? window::CursorShape::Pointer
+                                           : window::CursorShape::Default;
 }
 
 void TableView::paintHeaderCell(Painter& p, UiContext& c, std::size_t col) {
     const auto& t = c.theme;
     RectF cell = headerCellBounds(col);
-    if (col == hoveredHeader_ && columns_[col].sortable) c.fill(p, cell, t.surfaceHover);
+    if (hovered && col == hoveredHeader_ && columns_[col].sortable) c.fill(p, cell, t.surfaceHover);
     bool showSort = sortColumn_ == col && sortOrder_ != SortOrder::None;
     RectF textBox = inset(cell, 10.f, 0.f);
     if (showSort) textBox.width = std::max(0.f, textBox.width - 20.f);
@@ -371,18 +464,23 @@ bool TableView::paintRow(Painter& p, UiContext& c, std::size_t row, std::size_t 
     bool hot = hovered && row == hoveredRow_;
     c.fill(p, rbox, tableRowBg(t, selected, hot, row));
     Color fg = tableRowFg(t, selected);
+    std::uint64_t rowHash = 14695981039346656037ull;
     for (std::size_t col = colLo; col < colHi; ++col) {
         if (col >= columns_.size() || col + 1 >= colOffsets_.size()) return false;
         RectF cell{bounds.x + colOffsets_[col] - scrollX_, rbox.y, columns_[col].width, kRowHeight};
         std::string txt;
         if (!fetchCellText(row, col, txt)) return false;
+        if (col != colLo) fnv1aByte(rowHash, 0x1fu);
+        fnv1aText(rowHash, txt);
         c.text(p, inset(cell, 10.f, 0.f), txt, fg, 13.f, false, true);
     }
+    if (ownedRows_.empty()) paintedRowHashes_[row] = rowHash;
     c.fill(p, {rbox.x, rbox.bottom() - 1.f, rbox.width, 1.f}, t.divider);
     return true;
 }
 
 void TableView::paintBody(Painter& p, UiContext& c) {
+    paintedRowHashes_.clear();
     float bodyH = std::max(0.f, bounds.height - kHeaderHeight);
     if (bodyH <= 0.f) return;
     RectF body{bounds.x, bounds.y + kHeaderHeight, bounds.width, bodyH};
@@ -425,8 +523,9 @@ bool TableView::handleBodyClick(const PointerButtonEvent& e) {
     std::size_t row = rowAt(e.x, e.y);
     if (row == kNone) return false;
     WeakRef<TableView> self(*this);
+    const std::uint64_t revision = modelRevision_;
     selectRow(row);
-    if (!self.alive()) return true;
+    if (!self.alive() || modelRevision_ != revision) return true;
     if (e.clickCount >= 2) rowActivated.emit(row);
     return true;
 }
@@ -659,7 +758,8 @@ void TreeView::arrange(RectF box) {
 
 window::CursorShape TreeView::cursorShape() const {
     if (!interactive()) return window::CursorShape::Default;
-    return hoveredRow_ != kNone ? window::CursorShape::Pointer : window::CursorShape::Default;
+    return hovered && hoveredRow_ != kNone ? window::CursorShape::Pointer
+                                           : window::CursorShape::Default;
 }
 
 void TreeView::paintIndentGuides(Painter& p, UiContext& c, const FlatRow& row, RectF box) const {
@@ -673,30 +773,18 @@ void TreeView::paintRow(Painter& p, UiContext& c, std::size_t index) {
     const auto& t = c.theme;
     const auto& row = flat_[index];
     RectF box = rowBounds(index);
-    bool selected = row.id == selectedId_;
-    if (selected)
-        c.fill(p, inset(box, 2.f, 1.f), t.selection, 5.f);
-    else if (hovered && index == hoveredRow_)
-        c.fill(p, inset(box, 2.f, 1.f), t.surfaceHover, 5.f);
+    const bool selected = row.id == selectedId_;
+    paintTreeRowBackground(p, c, box, selected, hovered && index == hoveredRow_);
     paintIndentGuides(p, c, row, box);
-    Color fg = selected ? ensureContrast(t.onSelection, t.selection) : t.text;
+    const Color fg = selected ? ensureContrast(t.onSelection, t.selection) : t.text;
     RectF chev = chevronBounds(index);
     if (row.hasChildren) {
         auto& mask = row.expanded ? chevronDownMask_ : chevronRightMask_;
         mask.draw(p, c, inset(chev, 5.f, 5.f), fg);
     }
-    float textX = chev.right() + 4.f;
-    float availW = std::max(0.f, box.right() - textX - 8.f);
-    if (!row.detail.empty() && availW > 80.f) {
-        float detailW = std::min(availW * 0.4f, c.width(row.detail, 12.f) + 6.f);
-        c.text(p, {textX, box.y, std::max(0.f, availW - detailW - 6.f), box.height},
-               row.label, fg, 13.f, false, true);
-        Color detailFg = selected ? fg : t.textSecondary;
-        c.text(p, {box.right() - detailW - 8.f, box.y, detailW, box.height},
-               row.detail, detailFg, 12.f, false, true);
-    } else {
-        c.text(p, {textX, box.y, availW, box.height}, row.label, fg, 13.f, false, true);
-    }
+    const float textX = chev.right() + 4.f;
+    const float availW = std::max(0.f, box.right() - textX - 8.f);
+    paintTreeRowText(p, c, row, box, textX, availW, fg, selected, t);
 }
 
 void TreeView::paint(Painter& p, UiContext& c) {

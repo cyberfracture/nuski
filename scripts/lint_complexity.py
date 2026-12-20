@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 """Enforce a cyclomatic complexity limit of 10 on all Nuski C++, ObjC++, and Python code."""
 
 import argparse

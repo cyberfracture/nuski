@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 cmake_minimum_required(VERSION 3.24)
 project(Nuski VERSION 0.1.0 LANGUAGES C CXX)
 
@@ -51,8 +53,6 @@ if(Python3_FOUND AND NUSKI_IS_TOP_LEVEL)
   set(nuski_lint_py_default "${Python3_EXECUTABLE}")
   if(EXISTS "${CMAKE_SOURCE_DIR}/build/lint-venv/bin/python")
     set(nuski_lint_py_default "${CMAKE_SOURCE_DIR}/build/lint-venv/bin/python")
-  elseif(EXISTS "${CMAKE_SOURCE_DIR}/../linkula/build/lint-venv/bin/python")
-    set(nuski_lint_py_default "${CMAKE_SOURCE_DIR}/../linkula/build/lint-venv/bin/python")
   endif()
   set(NUSKI_LINT_PYTHON "${nuski_lint_py_default}" CACHE FILEPATH "Python interpreter with lizard==1.24.1")
   add_custom_target(complexity-lint
@@ -250,6 +250,16 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
     "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfigVersion.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Nuski")
+  install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSING.md"
+    "${CMAKE_CURRENT_SOURCE_DIR}/COMMERCIAL-LICENSE.md"
+    "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/Nuski")
+  install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/Unicode-3.0.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/LicenseRef-Nuski-Commercial.txt"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/Nuski/LICENSES")
 endif()
 
 if(NUSKI_BUILD_TESTS)

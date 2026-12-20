@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/agent/agent_bridge.h>
 #include <nuski/core/fs.h>
 #include <nuski/ui/controls.h>
@@ -6,11 +8,13 @@
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/virtual_list.h>
 
+#include <climits>
 #include <cmath>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <sstream>
+#include <unordered_set>
 
 namespace {
 using namespace nuski;
@@ -954,12 +958,535 @@ void a11yMultiObserverCoexistence(gfx::FontFace font) {
     context.setAccessibilityObserver(nullptr);
     CHECK(context.accessibilityObserver() == nullptr);
 }
+
+const AuditViolation* findViolation(const AuditReport& report, std::string_view audit,
+                                    std::string_view semanticId = {}) {
+    for (const auto& issue : report.violations) {
+        if (issue.audit != audit) continue;
+        if (semanticId.empty() || issue.semanticId == semanticId) return &issue;
+    }
+    return nullptr;
+}
+
+void viewportPixelCapRejection(gfx::FontFace font) {
+    UiContext context(font);
+    Button btn("Cap");
+    btn.semanticId = "cap/btn";
+    bool ctorThrew = false;
+    try {
+        AgentBridge oversized(btn, context, 8192, 4096);
+        (void)oversized;
+    } catch (const std::invalid_argument&) {
+        ctorThrew = true;
+    }
+    CHECK(ctorThrew);
+
+    AgentBridge bridge(btn, context, 200, 100);
+    CHECK(bridge.settle());
+    const auto digest0 = bridge.frameDigest();
+    CHECK(bridge.hasCoherentPixels());
+
+    rejected(bridge, "view.configure", {{"width", 4097}, {"height", 4096}, {"scale", 1}},
+             "Invalid params");
+    rejected(bridge, "view.configure", {{"width", 4096}, {"height", 4096}, {"scale", 2}},
+             "Invalid params");
+    CHECK(bridge.frameDigest() == digest0);
+    CHECK(bridge.hasCoherentPixels());
+
+    auto ok = call(bridge, "view.configure", {{"width", 320}, {"height", 160}, {"scale", 2}});
+    CHECK(get(ok, "physicalWidth") == Json(640));
+    CHECK(get(ok, "physicalHeight") == Json(320));
+}
+
+void artifactRootConfinement(gfx::FontFace font) {
+    UiContext context(font);
+    Button btn("Shot");
+    btn.semanticId = "shot/btn";
+    AgentBridge bridge(btn, context, 160, 60);
+
+    Scratch rootDir;
+    Scratch outsideDir;
+    CHECK(fs::create_directories(rootDir.path / "sub"));
+    CHECK(fs::create_directories(outsideDir.path));
+    bridge.setArtifactRoot(rootDir.path);
+    CHECK(bridge.hasArtifactRoot());
+
+    call(bridge, "frame.screenshot", {{"path", "ok.png"}});
+    CHECK(fs::exists(rootDir.path / "ok.png"));
+    CHECK(bridge.screenshot("sub/nested.png"));
+    CHECK(fs::exists(rootDir.path / "sub/nested.png"));
+
+    rejected(bridge, "frame.screenshot", {{"path", (rootDir.path / "abs.png").string()}},
+             "Invalid params");
+    rejected(bridge, "frame.screenshot", {{"path", "../escape.png"}}, "Invalid params");
+    rejected(bridge, "frame.screenshot", {{"path", "sub/../../escape.png"}}, "Invalid params");
+    rejected(bridge, "frame.screenshot", {{"path", "."}}, "Invalid params");
+    CHECK(!bridge.screenshot(std::string("nul\0byte.png", 12)));
+
+#ifndef _WIN32
+    fs::create_directory_symlink(outsideDir.path, rootDir.path / "link_dir");
+    fs::create_symlink(outsideDir.path / "stolen.png", rootDir.path / "link_file.png");
+    rejected(bridge, "frame.screenshot", {{"path", "link_dir/out.png"}}, "Invalid params");
+    rejected(bridge, "frame.screenshot", {{"path", "link_file.png"}}, "Invalid params");
+    CHECK(!bridge.screenshot("link_dir/direct.png"));
+    CHECK(!fs::exists(outsideDir.path / "out.png"));
+    CHECK(!fs::exists(outsideDir.path / "stolen.png"));
+#endif
+}
+
+class CustomPasswordWidget : public Widget {
+public:
+    CustomPasswordWidget() : Widget(SemanticRole::TextInput, "PIN") { states.focusable = true; }
+    std::optional<A11yTextInfo> semanticTextInfo() const override {
+        return A11yTextInfo{0, 0, value.size(), true, false, false};
+    }
+};
+
+void unconditionalPasswordFloor(gfx::FontFace font) {
+    UiContext context(font);
+    FlexBox root(Direction::Column, 4.f);
+    root.semanticId = "auth/root";
+    auto& pwd = root.emplace<LineEdit>("TopSecret99!");
+    pwd.semanticId = "auth/pwd";
+    pwd.passwordMode = true;
+    pwd.select(1, 5);
+    auto& pin = root.emplace<CustomPasswordWidget>();
+    pin.semanticId = "auth/pin";
+    pin.value = "PinCode4242";
+    auto& bad = root.emplace<Label>("Contains TopSecret99!");
+    bad.semanticId = "auth/leak-TopSecret99!";
+    bad.preferred = {30.f, 24.f};
+
+    AgentBridge bridge(root, context, 240, 120, false);
+    auto queried = call(bridge, "tree.query");
+    const auto serialized = queried.serialize();
+    CHECK(serialized.find("TopSecret99!") == std::string::npos);
+    CHECK(serialized.find("PinCode4242") == std::string::npos);
+
+    auto pwdNodes = as<Array>(get(call(bridge, "tree.query", {{"id", "auth/pwd"}}), "nodes"));
+    CHECK(pwdNodes.size() == 1);
+    const auto& pwdObj = as<Object>(pwdNodes.front());
+    CHECK(!pwdObj.contains("value"));
+    CHECK(!pwdObj.contains("anchor"));
+    CHECK(!pwdObj.contains("cursor"));
+
+    auto pinNodes = as<Array>(get(call(bridge, "tree.query", {{"id", "auth/pin"}}), "nodes"));
+    CHECK(pinNodes.size() == 1);
+    CHECK(!as<Object>(pinNodes.front()).contains("value"));
+    CHECK(as<Array>(get(call(bridge, "tree.query", {{"text", "TopSecret"}}), "nodes")).empty());
+
+    auto updates = call(bridge, "a11y.pollUpdates");
+    CHECK(updates.serialize().find("TopSecret99!") == std::string::npos);
+    CHECK(updates.serialize().find("PinCode4242") == std::string::npos);
+    const auto* pwdUpd = findA11yUpdate(as<Array>(get(updates, "updates")), "Created", "auth/pwd");
+    CHECK(pwdUpd != nullptr && !pwdUpd->contains("value"));
+
+    auto auditRes = call(bridge, "audit.run");
+    CHECK(auditRes.serialize().find("TopSecret99!") == std::string::npos);
+    CHECK(bridge.settle());
+    auto passiveRes = call(bridge, "audit.passive");
+    CHECK(passiveRes.serialize().find("TopSecret99!") == std::string::npos);
+}
+
+void removedPasswordUpdates(gfx::FontFace font) {
+    UiContext context(font);
+    FlexBox root(Direction::Column);
+    auto& pwd = root.emplace<LineEdit>("HiddenText");
+    pwd.semanticId = "auth/password";
+    pwd.passwordMode = true;
+    AgentBridge bridge(root, context, 240, 120, false);
+    call(bridge, "a11y.pollUpdates");
+
+    // A password field can appear and disappear entirely between polls.
+    auto& pin = root.emplace<CustomPasswordWidget>();
+    pin.semanticId = "auth/pin";
+    pin.value = "HiddenPin";
+    CHECK(bridge.settle());
+    (void)root.take(pin);
+    (void)root.take(pwd);
+    auto& plain = root.emplace<LineEdit>("Public");
+    plain.semanticId = "auth/password";
+
+    const auto response = call(bridge, "a11y.pollUpdates");
+    const auto& updates = as<Array>(get(response, "updates"));
+    for (auto id : {"auth/password", "auth/pin"}) {
+        const auto* removed = findA11yUpdate(updates, "Removed", id);
+        CHECK(removed != nullptr);
+        CHECK(!removed->contains("value"));
+    }
+    CHECK(response.serialize().find("Hidden") == std::string::npos);
+    const auto* created = findA11yUpdate(updates, "Created", "auth/password");
+    CHECK(created != nullptr);
+    CHECK(created->at("value") == Json("Public"));
+}
+
+void removedPasswordCopies(gfx::FontFace font) {
+    UiContext context(font);
+    FlexBox root(Direction::Column);
+    const std::string secret = "RemovedPass42!";
+    auto& pwd = root.emplace<LineEdit>(secret);
+    pwd.passwordMode = true;
+    root.emplace<Label>("Copied " + secret).semanticId = "auth/copy";
+    AgentBridge bridge(root, context, 240, 120, false);
+    call(bridge, "a11y.pollUpdates");
+    context.announce("Saved " + secret, "Details " + secret);
+    CHECK(bridge.settle());
+    root.take(pwd).reset();
+
+    const auto tree = call(bridge, "tree.query", {{"id", "auth/copy"}});
+    const auto& nodes = as<Array>(get(tree, "nodes"));
+    CHECK(nodes.size() == 1);
+    CHECK(get(nodes.front(), "name") == Json("[redacted]"));
+    CHECK(tree.serialize().find(secret) == std::string::npos);
+    const auto poll = call(bridge, "a11y.pollUpdates");
+    const auto* ann = findA11yUpdate(as<Array>(get(poll, "updates")), "Announcement", "");
+    CHECK(ann != nullptr);
+    CHECK(ann->at("name") == Json("[redacted]"));
+    CHECK(ann->at("value") == Json("[redacted]"));
+    CHECK(poll.serialize().find(secret) == std::string::npos);
+
+    root.emplace<Button>("A").semanticId = secret;
+    root.emplace<Button>("B").semanticId = secret;
+    const auto error = bridge.handleRequest(
+        request("input.click", {{"id", secret}, {"diagnostics", true}}));
+    CHECK(get(get(error, "error"), "message") == Json("AMBIGUOUS_ID"));
+    CHECK(error.serialize().find(secret) == std::string::npos);
+}
+
+void sessionHelloAndDetailedFailure(gfx::FontFace font) {
+    HeadlessEventLoop loop;
+    UiContext context(font, themeTokens(), &loop);
+    Widget root;
+    root.semanticId = "hello/root";
+    auto& dupA = root.emplace<Button>("A");
+    dupA.semanticId = "dup";
+    auto& dupB = root.emplace<Button>("B");
+    dupB.semanticId = "dup";
+    auto& target = root.emplace<Button>("Target");
+    target.semanticId = "hello/target";
+    auto& cover = root.emplace<Widget>();
+    cover.semanticId = "hello/cover";
+
+    AgentBridge bridge(root, context, 240, 80, true);
+    CHECK(bridge.settle());
+    auto hello = call(bridge, "session.hello");
+    CHECK(get(hello, "protocolVersion") == Json(2));
+    CHECK(get(hello, "clock") == Json("virtual"));
+    CHECK(get(hello, "renderer") == Json("software"));
+    CHECK(get(hello, "artifactRootConfigured") == Json(false));
+    CHECK(get(get(hello, "redaction"), "redactValues") == Json(true));
+    CHECK(get(get(hello, "redaction"), "passwordFloor") == Json(true));
+    CHECK(as<std::int64_t>(get(hello, "snapshotRevision")) >= 1);
+    CHECK(!as<Array>(get(hello, "capabilities")).empty());
+
+    Scratch tmp;
+    bridge.setArtifactRoot(tmp.path);
+    CHECK(get(call(bridge, "session.hello"), "artifactRootConfigured") == Json(true));
+
+    // Legacy call preserves exact error.data shape (layoutRevision only).
+    auto legacyErr = bridge.handleRequest(request("input.click", {{"id", "hello/target"}}));
+    const auto& legacyData = as<Object>(get(get(legacyErr, "error"), "data"));
+    CHECK(get(get(legacyErr, "error"), "message") == Json("OCCLUDED"));
+    CHECK(legacyData.size() == 1 && legacyData.contains("layoutRevision"));
+
+    // Extended diagnostics surface structured occludedBy / matches / reason.
+    auto diagOcc = bridge.handleRequest(
+        request("input.click", {{"id", "hello/target"}, {"diagnostics", true}}));
+    const auto& occData = as<Object>(get(get(diagOcc, "error"), "data"));
+    CHECK(get(occData.at("occludedBy"), "semanticId") == Json("hello/cover"));
+    CHECK(occData.contains("probedPoint"));
+
+    auto diagDup = bridge.handleRequest(
+        request("input.click", {{"id", "dup"}, {"diagnostics", true}}));
+    CHECK(get(get(diagDup, "error"), "message") == Json("AMBIGUOUS_ID"));
+    CHECK(as<Array>(get(get(get(diagDup, "error"), "data"), "matches")).size() == 2);
+
+    auto diagMiss = bridge.handleRequest(
+        request("input.click", {{"id", "missing"}, {"diagnostics", true}}));
+    CHECK(get(get(diagMiss, "error"), "data").getIf<Object>()->at("reason") == Json("not_found"));
+}
+
+void enrichedAuditsAndSemanticIdOptions(gfx::FontFace font) {
+    UiContext context(font);
+    context.theme.window = {255, 255, 255};
+    context.theme.text = {230, 230, 230};
+    Widget root;
+    root.semanticId = "enr/root";
+    auto& a = root.emplace<Button>("A");
+    a.semanticId = "enr/a";
+    auto& b = root.emplace<Label>("Low contrast");
+    b.semanticId = "enr/b";
+
+    AgentBridge bridge(root, context, 200, 50, false);
+    const auto report = bridge.audit();
+    const auto* overlap = findViolation(report, "SiblingOverlap", "enr/b");
+    CHECK(overlap != nullptr);
+    CHECK(overlap->relatedNodeId == a.nodeId());
+    CHECK(overlap->relatedSemanticId == "enr/a");
+    CHECK(overlap->hintCode == "SIBLING_OVERLAP");
+    CHECK(overlap->details.contains("overflowX"));
+
+    const auto* contrastIssue = findViolation(report, "DrawListWcagContrast", "enr/b");
+    CHECK(contrastIssue != nullptr);
+    CHECK(contrastIssue->hintCode == "CONTRAST_LOW");
+    CHECK(contrastIssue->details.contains("inkHex"));
+    CHECK(contrastIssue->details.contains("bgHex"));
+    CHECK(contrastIssue->details.contains("bgProvenance"));
+
+    // Strict semantic IDs + duplicate semantic IDs + custom minTargetSizePx.
+    context.theme.text = {16, 16, 16};
+    FlexBox form(Direction::Column, 6.f);
+    form.semanticId = "form/root";
+    auto& anon = form.emplace<Button>("Anon");
+    anon.preferred = {30.f, 30.f};
+    auto& dup1 = form.emplace<Button>("First");
+    dup1.semanticId = "form/dup";
+    dup1.preferred = {30.f, 30.f};
+    auto& dup2 = form.emplace<Button>("Second");
+    dup2.semanticId = "form/dup";
+    dup2.preferred = {30.f, 30.f};
+
+    AgentBridge formBridge(form, context, 240, 160, false);
+    CHECK(formBridge.settle());
+    clean(formBridge);
+
+    AuditOptions strictOpts{true, true, 36.0};
+    const auto strictActive = formBridge.audit(strictOpts);
+    CHECK(findViolation(strictActive, "MissingSemanticId") != nullptr);
+    const auto* dupIssue = findViolation(strictActive, "DuplicateSemanticId", "form/dup");
+    CHECK(dupIssue != nullptr && dupIssue->relatedNodeId == dup1.nodeId());
+    CHECK(findViolation(strictActive, "MinTargetSize", "form/dup") != nullptr);
+
+    auto rpcPassive = call(formBridge, "audit.passive",
+                           {{"strictSemanticIds", true},
+                            {"checkDuplicateSemanticIds", true},
+                            {"minTargetSizePx", 36}});
+    CHECK(get(rpcPassive, "passed") == Json(false));
+    const auto& rpcViolations = as<Array>(get(rpcPassive, "violations"));
+    CHECK(rpcViolations.size() >= 3);
+    std::unordered_set<std::string> audits;
+    for (const auto& issue : rpcViolations) audits.insert(as<std::string>(get(issue, "audit")));
+    CHECK(audits.contains("MissingSemanticId"));
+    CHECK(audits.contains("DuplicateSemanticId"));
+    CHECK(audits.contains("MinTargetSize"));
+}
+
+void coherentPixelsAndIncompleteAudit(gfx::FontFace font) {
+    UiContext context(font);
+    context.theme.window = {0, 0, 0, 0};
+    context.theme.text = {16, 16, 16};
+    Label label("TransparentBg");
+    label.semanticId = "coh/label";
+
+    AgentBridge bridge(label, context, 180, 40, false);
+    CHECK(!bridge.hasCoherentPixels());
+    const auto initial = bridge.auditPassive();
+    CHECK(!initial.passed && initial.incomplete && initial.incompleteReason == "no_rendered_frame");
+
+    // Refresh without present leaves pixels incoherent; transparent window needs pixel fallback.
+    call(bridge, "tree.query");
+    CHECK(!bridge.hasCoherentPixels());
+    CHECK(get(call(bridge, "session.hello"), "hasCoherentPixels") == Json(false));
+    const auto incoherent = bridge.auditPassive();
+    CHECK(!incoherent.passed && incoherent.incomplete);
+    CHECK(incoherent.incompleteReason == "coherent_pixels_unavailable");
+
+    CHECK(bridge.settle());
+    CHECK(bridge.hasCoherentPixels());
+    CHECK(bridge.drawRevision() == bridge.pixelRevision());
+
+    // Oversized contrast canvas (> 16 Mi pixels) marks report.incomplete instead of silently passing.
+    gfx::DrawList frame;
+    context.RenderFrame(label, frame, 180.f, 40.f, 1.f);
+    auto snap = context.semanticSnapshot();
+    CHECK(snap != nullptr);
+    const auto hugeReport = auditPassive(frame, *snap, {}, 5000, 5000, &context);
+    CHECK(!hugeReport.passed && hugeReport.incomplete);
+    CHECK(hugeReport.incompleteReason == "contrast_pixel_budget_exceeded");
+    const auto pixelsOnly = auditPassive(frame, *snap, {}, 5000, 5000);
+    CHECK(!pixelsOnly.passed && pixelsOnly.incomplete);
+    CHECK(pixelsOnly.incompleteReason == "contrast_pixel_budget_exceeded");
+}
+
+void contrastPixelBudget(gfx::FontFace font) {
+    UiContext context(font);
+    context.theme.window = {255, 255, 255, 255};
+    gfx::DrawList frame;
+    gfx::Painter painter(frame);
+    painter.drawGlyph({0, 1, 1, 1}, gfx::AtlasRegion{{0, 0, 1, 1}}, {0, 0, 0, 255});
+
+    const auto huge = auditPassive(frame, {}, {}, UINT_MAX, 1, &context);
+    CHECK(huge.incomplete && huge.incompleteReason == "contrast_pixel_budget_exceeded");
+    CHECK(auditPassive(frame, {}, {}, 4096, 4096, &context).passed);
+    // Exactly at the limit the pixel-only path still requires a framebuffer.
+    const auto exact = auditPassive(frame, {}, {}, 4096, 4096);
+    CHECK(exact.incomplete && exact.incompleteReason == "coherent_pixels_unavailable");
+    for (auto* ctx : {&context, static_cast<UiContext*>(nullptr)}) {
+        const auto over = auditPassive(frame, {}, {}, 4096, 4097, ctx);
+        CHECK(over.incomplete && over.incompleteReason == "contrast_pixel_budget_exceeded");
+        const auto empty = auditPassive(frame, {}, {}, 0, 1, ctx);
+        CHECK(empty.incompleteReason == "coherent_pixels_unavailable");
+        CHECK(auditPassive(frame, {}, {}, 1, 0, ctx).incompleteReason == empty.incompleteReason);
+    }
+}
+
+void blackOnWhitePixelContrast(gfx::FontFace font) {
+    UiContext context(font);
+    context.theme.window = {0, 0, 0, 0};
+    gfx::DrawList frame;
+    gfx::Painter painter(frame);
+    painter.drawGlyph({0, 1, 1, 1}, gfx::AtlasRegion{{0, 0, 1, 1}}, {0, 0, 0, 255});
+    // The ring contains black ink above the glyph and pure white below it.
+    std::vector<std::uint8_t> pixels{0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255};
+    CHECK(auditPassive(frame, {}, pixels, 1, 3, &context).passed);
+    CHECK(auditPassive(frame, {}, pixels, 1, 3).passed);
+    pixels[8] = pixels[9] = pixels[10] = 0;
+    const auto low = auditPassive(frame, {}, pixels, 1, 3, &context);
+    violation(low, "DrawListWcagContrast", "");
+}
+
+class ThrowingPaint : public Widget {
+public:
+    struct PaintFailure {};
+    bool fail{};
+    void paint(Painter& p, UiContext& c) override {
+        c.fill(p, bounds, {255, 255, 255});
+        if (fail) throw PaintFailure{};
+    }
+};
+
+void failedPaintInvalidatesFrame(gfx::FontFace font) {
+    UiContext context(font);
+    ThrowingPaint root;
+    AgentBridge bridge(root, context, 120, 60);
+    CHECK(bridge.settle());
+    CHECK(bridge.hasCoherentPixels());
+    const auto before = bridge.drawRevision();
+    root.fail = true;
+    try {
+        bridge.settle();
+        CHECK(false);
+    } catch (const ThrowingPaint::PaintFailure&) {
+    }
+    CHECK(bridge.drawRevision() == before + 1);
+    CHECK(bridge.pixelRevision() == before);
+    CHECK(!bridge.hasCoherentPixels());
+    CHECK(bridge.snapshotRevision() == 0);
+    const auto failed = bridge.auditPassive();
+    CHECK(failed.incomplete && !failed.passed);
+    root.fail = false;
+    CHECK(bridge.settle());
+    CHECK(bridge.hasCoherentPixels());
+    CHECK(bridge.auditPassive().passed);
+}
+
+void sharedContextSnapshotIsolation(gfx::FontFace font) {
+    UiContext context(font);
+    Button first("First");
+    first.semanticId = "first";
+    Button second("Second");
+    second.semanticId = "second";
+    AgentBridge a(first, context, 160, 60);
+    AgentBridge b(second, context, 160, 16);
+    CHECK(a.settle());
+    CHECK(a.auditPassive().passed);
+    const auto revision = a.snapshotRevision();
+    CHECK(b.settle());
+    violation(b.auditPassive(), "MinTargetSize", "second");
+    CHECK(b.snapshotRevision() != revision);
+    const auto hello = call(a, "session.hello");
+    CHECK(as<std::int64_t>(get(hello, "snapshotRevision")) == static_cast<std::int64_t>(revision));
+    CHECK(get(hello, "hasCoherentPixels") == Json(a.hasCoherentPixels()));
+    const auto isolated = a.auditPassive();
+    CHECK(a.snapshotRevision() == revision);
+    CHECK(!isolated.passed && isolated.incomplete);
+    CHECK(isolated.incompleteReason == "snapshot_generation_mismatch");
+    CHECK(isolated.violations.empty());
+    CHECK(a.settle());
+    CHECK(a.auditPassive().passed);
+}
+
+class SelfMutatingScrollControl : public Button {
+public:
+    explicit SelfMutatingScrollControl(int& calls) : Button("ScrollMut"), calls_(calls) {}
+    int& calls_;
+    Widget* container{};
+    Widget* victim{};
+    bool onScroll(const ScrollEvent&, UiContext&) override {
+        ++calls_;
+        if (container && victim) {
+            auto* v = victim;
+            victim = nullptr;
+            (void)container->take(*v);
+        }
+        if (container) {
+            auto* c = container;
+            container = nullptr;
+            (void)c->take(*this);
+        }
+        return false;
+    }
+};
+
+class SelfMutatingFocusButton : public Button {
+public:
+    explicit SelfMutatingFocusButton(int& calls) : Button("FocusMut"), calls_(calls) {}
+    int& calls_;
+    Widget* container{};
+    Widget* victim{};
+    void onFocus(bool focused) override {
+        if (!focused || !container) return;
+        ++calls_;
+        if (victim) {
+            auto* v = victim;
+            victim = nullptr;
+            (void)container->take(*v);
+        }
+        auto* c = container;
+        container = nullptr;
+        (void)c->take(*this);
+    }
+};
+
+void activeAuditCallbackMutationSafety(gfx::FontFace font) {
+    UiContext context(font);
+    int scrollCalls = 0;
+    int focusCalls = 0;
+    ScrollArea scroll;
+    scroll.semanticId = "mut/scroll";
+    auto& col = scroll.emplace<FlexBox>(Direction::Column, 4.f);
+    col.semanticId = "mut/col";
+    auto& scrollMut = col.emplace<SelfMutatingScrollControl>(scrollCalls);
+    scrollMut.semanticId = "mut/scroll-btn";
+    auto& scrollVictim = col.emplace<Button>("ScrollVictim");
+    scrollVictim.semanticId = "mut/scroll-victim";
+    scrollMut.container = &col;
+    scrollMut.victim = &scrollVictim;
+
+    auto& focusMut = col.emplace<SelfMutatingFocusButton>(focusCalls);
+    focusMut.semanticId = "mut/focus-btn";
+    auto& focusVictim = col.emplace<Button>("FocusVictim");
+    focusVictim.semanticId = "mut/focus-victim";
+    focusMut.container = &col;
+    focusMut.victim = &focusVictim;
+    col.emplace<Widget>().preferred.height = 300.f;
+
+    AgentBridge bridge(scroll, context, 240, 120, false);
+    (void)bridge.audit();
+    CHECK(scrollCalls == 1);
+    CHECK(focusCalls == 1);
+    CHECK(col.find("mut/scroll-btn") == nullptr);
+    CHECK(col.find("mut/scroll-victim") == nullptr);
+    CHECK(col.find("mut/focus-btn") == nullptr);
+    CHECK(col.find("mut/focus-victim") == nullptr);
+    CHECK(col.children().size() == 1);
+}
 } // namespace
 
 int main() {
     try {
         auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT).value();
-        for (auto test : {semantics, editing, virtualRows, frame, stdio, socketRoundTrip, overlapAndHit,
+        for (auto test : {semantics, editing, virtualRows, frame, stdio, overlapAndHit,
                           clipping, truncation, contrastAudit, ownership, contrastTranslucentAndClip,
                           tofuAndTargetSize, focusTraversalAndPreservation, configureAndInput,
                           clockWaitPerfAndOversizedStdio, luminanceLutAccuracy, contrastUniformFastPath,
@@ -968,7 +1495,13 @@ int main() {
                           a11ySemanticIdAlignmentAndVirtualList,
                           tableTreeScrollAdvancesRevision, tableColumnResizeAdvancesRevision,
                           dataViewModelRevisionAdvancesRevision,
-                          a11yMultiObserverCoexistence})
+                          a11yMultiObserverCoexistence, viewportPixelCapRejection,
+                          artifactRootConfinement, unconditionalPasswordFloor, removedPasswordUpdates,
+                          removedPasswordCopies, sessionHelloAndDetailedFailure,
+                          enrichedAuditsAndSemanticIdOptions, coherentPixelsAndIncompleteAudit,
+                          contrastPixelBudget, blackOnWhitePixelContrast,
+                          failedPaintInvalidatesFrame, sharedContextSnapshotIsolation,
+                          activeAuditCallbackMutationSafety, socketRoundTrip})
             test(font);
         return 0;
     } catch (const std::exception& error) {

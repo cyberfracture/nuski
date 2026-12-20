@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/draw_list.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -35,6 +38,19 @@ std::uint64_t hashClipKey(std::uint16_t parent, const ClipRect& clip) {
     h *= 0xff51afd7ed558ccdull;
     h ^= h >> 33;
     return h;
+}
+
+float sanitizeFinite(float value) noexcept {
+    return std::isfinite(value) ? value : 0.0f;
+}
+
+void sanitizePrimParams(DrawPrim& prim) noexcept {
+    prim.p0 = sanitizeFinite(prim.p0);
+    prim.p1 = sanitizeFinite(prim.p1);
+    prim.p2 = sanitizeFinite(prim.p2);
+    prim.p3 = sanitizeFinite(prim.p3);
+    prim.aux0 = sanitizeFinite(prim.aux0);
+    prim.aux1 = sanitizeFinite(prim.aux1);
 }
 
 std::size_t nextTableSize(std::size_t minEntries) {
@@ -145,6 +161,7 @@ void DrawList::append(DrawPrim prim) {
     if (clip == emptyClip) return;
     const RectF box{prim.x0, prim.y0, prim.x1 - prim.x0, prim.y1 - prim.y0};
     if (!finiteBox(box) || box.intersected(clipBounds(clip)).empty()) return;
+    sanitizePrimParams(prim);
     prim.clip_id = clip;
     prims_.push_back(prim);
 }

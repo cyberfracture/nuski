@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/desktop_controls.h>
 
 #include <algorithm>
@@ -24,6 +26,14 @@ std::uint64_t allocateTrackKey() noexcept {
     return counter.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
+std::string trimNumberZeros(std::string out) {
+    if (out.find('.') != std::string::npos) {
+        while (!out.empty() && out.back() == '0') out.pop_back();
+        if (!out.empty() && out.back() == '.') out.pop_back();
+    }
+    return out == "-0" ? std::string("0") : out;
+}
+
 std::string formatNumber(float value) {
     if (!std::isfinite(value)) return "0";
     if (std::abs(value) < 1e-6f) value = 0.f;
@@ -31,11 +41,12 @@ std::string formatNumber(float value) {
     int len = std::snprintf(buf, sizeof(buf), "%.4f", double(value));
     if (len <= 0) return "0";
     std::string out(buf, static_cast<std::size_t>(std::min<int>(len, int(sizeof(buf) - 1))));
-    if (out.find('.') != std::string::npos) {
-        while (!out.empty() && out.back() == '0') out.pop_back();
-        if (!out.empty() && out.back() == '.') out.pop_back();
-    }
-    return out == "-0" ? std::string("0") : out;
+    return trimNumberZeros(std::move(out));
+}
+
+bool indeterminateAnimationSuppressed(bool widgetReducedMotion, const UiContext& c,
+                                      const Animator* anim) noexcept {
+    return widgetReducedMotion || c.reducedMotion || !anim;
 }
 
 Color severityAccent(const ThemeTokens& t, ToastSeverity severity) {
@@ -333,7 +344,7 @@ void ProgressBar::syncIndeterminate(UiContext& c) {
         return;
     }
     auto* anim = c.animator();
-    if (reducedMotion || c.reducedMotion || !anim) {
+    if (indeterminateAnimationSuppressed(reducedMotion, c, anim)) {
         stopAnimation(&c);
         phase_ = 0.5f;
         return;
@@ -569,15 +580,16 @@ Widget* Splitter::hitTest(float x, float y) {
 
 window::CursorShape Splitter::cursorShape() const {
     if (!interactive()) return window::CursorShape::Default;
-    if (!dragging_ && !overDivider_) return window::CursorShape::Default;
+    if (!dragging_ && !(hovered && overDivider_)) return window::CursorShape::Default;
     return direction == Direction::Row ? window::CursorShape::ResizeEW : window::CursorShape::ResizeNS;
 }
 
 void Splitter::paint(Painter& p, UiContext& c) {
     const auto& t = c.theme;
     auto div = dividerBounds();
-    if (dragging_ || overDivider_) c.fill(p, div, t.surfaceHover, 2);
-    Color grip = dragging_ ? t.accent : (overDivider_ ? t.borderStrong : t.divider);
+    const bool hot = hovered && overDivider_;
+    if (dragging_ || hot) c.fill(p, div, t.surfaceHover, 2);
+    Color grip = dragging_ ? t.accent : (hot ? t.borderStrong : t.divider);
     if (direction == Direction::Row) {
         float h = std::min(36.f, std::max(8.f, div.height * 0.35f));
         c.fill(p, {div.x + (div.width - 2.f) * 0.5f, div.y + (div.height - h) * 0.5f, 2.f, h}, grip, 1);
@@ -700,14 +712,19 @@ void ToastHost::cancelEntry(Entry& entry, UiContext* c) {
 }
 
 void ToastHost::syncValueString() {
-    Widget::value = entries_.empty() ? std::string{} : entries_.back().card->accessibleName;
+    Widget::value.clear();
+    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+        if (it->card.invoke([this](Widget& w) { Widget::value = w.accessibleName; })) return;
+    }
 }
 
 void ToastHost::updateCardProgress(std::uint64_t id, float value) {
     for (auto& entry : entries_) {
         if (entry.id != id) continue;
         entry.progress = std::clamp(value, 0.f, 1.f);
-        if (auto* card = dynamic_cast<ToastCard*>(entry.card)) card->setProgress(entry.progress);
+        entry.card.invoke([prog = entry.progress](Widget& w) {
+            if (auto* card = dynamic_cast<ToastCard*>(&w)) card->setProgress(prog);
+        });
         if (!bounds.empty()) arrange(bounds);
         if (auto* c = contextPtr(); c && c->window) c->window->requestFrame();
         return;
@@ -727,7 +744,9 @@ void ToastHost::activateEntry(Entry& entry, UiContext& c) {
     auto* anim = c.animator();
     if (reducedMotion || c.reducedMotion || !anim) {
         entry.progress = 1.f;
-        if (auto* card = dynamic_cast<ToastCard*>(entry.card)) card->setProgress(1.f);
+        entry.card.invoke([](Widget& w) {
+            if (auto* card = dynamic_cast<ToastCard*>(&w)) card->setProgress(1.f);
+        });
         return;
     }
     anim->tween(
@@ -746,7 +765,7 @@ std::uint64_t ToastHost::show(std::string title, std::string body, int durationM
     std::uint64_t id = ++nextId_;
     auto& card = emplace<ToastCard>(std::move(title), std::move(body), severity);
     card.semanticId = (semanticId.empty() ? std::string("toast") : semanticId) + "/" + std::to_string(id);
-    entries_.push_back(Entry{id, &card, durationMs, 0, allocateTrackKey(), 0.f, false});
+    entries_.push_back(Entry{id, WeakRef<Widget>(card), durationMs, 0, allocateTrackKey(), 0.f, false});
     if (auto* c = contextPtr()) {
         activateEntry(entries_.back(), *c);
         c->announce(card.accessibleName, card.value, severity != ToastSeverity::Error);
@@ -763,7 +782,9 @@ bool ToastHost::dismiss(std::uint64_t id) {
     Entry removed = *it;
     entries_.erase(it);
     cancelEntry(removed, contextPtr());
-    if (removed.card) take(*removed.card);
+    removed.card.invoke([this](Widget& w) {
+        if (w.parent() == this) take(w);
+    });
     syncValueString();
     if (!bounds.empty()) arrange(bounds);
     if (auto* c = contextPtr(); c && c->window) c->window->requestFrame();
@@ -775,7 +796,9 @@ void ToastHost::clear() {
     auto pending = std::exchange(entries_, {});
     for (auto& entry : pending) {
         cancelEntry(entry, c);
-        if (entry.card) take(*entry.card);
+        entry.card.invoke([this](Widget& w) {
+            if (w.parent() == this) take(w);
+        });
     }
     syncValueString();
 }
@@ -797,7 +820,8 @@ void ToastHost::arrange(RectF box) {
     float maxCardW = std::min(kToastMaxWidth, std::max(0.f, box.width - 2.f * kToastMargin));
     float y = box.bottom() - kToastMargin;
     for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
-        auto* card = it->card;
+        Widget* card = nullptr;
+        it->card.invoke([&card](Widget& w) { card = &w; });
         if (!card || !card->visible) continue;
         auto sz = card->measureCached(maxCardW, box.height);
         float w = std::min(maxCardW, sz.width);

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/desktop_controls.h>
 #include <nuski/ui/rich_controls.h>
 #include <nuski/ui/text_controls.h>

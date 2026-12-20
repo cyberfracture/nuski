@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/agent/audits.h>
 #include <nuski/gfx/software_backend.h>
 #include <nuski/ui/controls.h>
@@ -7,7 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <set>
+#include <cstdio>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +24,74 @@ using gfx::SoftwareBackend;
 
 double area(RectF box) {
     return box.empty() ? 0 : double(box.width) * box.height;
+}
+
+std::string formatHexColor(Color c) {
+    char buf[16];
+    if (c.a == 255) {
+        std::snprintf(buf, sizeof(buf), "#%02x%02x%02x", c.r, c.g, c.b);
+    } else {
+        std::snprintf(buf, sizeof(buf), "#%02x%02x%02x%02x", c.r, c.g, c.b, c.a);
+    }
+    return buf;
+}
+
+void markIncomplete(AuditReport& report, std::string_view reason) {
+    report.incomplete = true;
+    if (report.incompleteReason.empty()) report.incompleteReason = std::string(reason);
+}
+
+bool isGeneratedSemanticId(std::string_view id) noexcept {
+    if (id.empty()) return true;
+    const auto slash = id.rfind('/');
+    const auto tail = slash == std::string_view::npos ? id : id.substr(slash + 1);
+    if (tail.size() < 2 || tail[0] != '@') return false;
+    for (std::size_t i = 1; i < tail.size(); ++i) {
+        if (tail[i] < '0' || tail[i] > '9') return false;
+    }
+    return true;
+}
+
+struct SemanticIdFirst {
+    NodeId nodeId{kInvalidNodeId};
+    RectF bounds{};
+};
+
+using SemanticIdMap = std::unordered_map<std::string, SemanticIdFirst>;
+
+void checkStrictSemanticId(NodeId nodeId, std::string_view semanticId, RectF bounds,
+                           bool isInteractive, bool isExplicit, const AuditOptions& options,
+                           AuditReport& report) {
+    if (!options.strictSemanticIds || !isInteractive || isExplicit) return;
+    report.violations.push_back(AuditViolation{
+        .audit = "MissingSemanticId",
+        .semanticId = std::string(semanticId),
+        .message = "Interactive control is missing an explicit semanticId",
+        .nodeId = nodeId,
+        .bounds = bounds,
+        .hintCode = "SEMANTIC_ID_MISSING",
+        .hint = "Set a stable domain-specific widget.semanticId on every interactive control.",
+    });
+}
+
+void checkDuplicateSemanticId(NodeId nodeId, std::string_view semanticId, RectF bounds,
+                              bool isExplicit, const AuditOptions& options, SemanticIdMap& seen,
+                              AuditReport& report) {
+    if (!options.checkDuplicateSemanticIds || !isExplicit || semanticId.empty()) return;
+    auto [it, inserted] = seen.emplace(std::string(semanticId), SemanticIdFirst{nodeId, bounds});
+    if (inserted) return;
+    report.violations.push_back(AuditViolation{
+        .audit = "DuplicateSemanticId",
+        .semanticId = std::string(semanticId),
+        .message = "Duplicate semanticId shared by multiple nodes",
+        .nodeId = nodeId,
+        .bounds = bounds,
+        .relatedNodeId = it->second.nodeId,
+        .relatedSemanticId = std::string(semanticId),
+        .relatedBounds = it->second.bounds,
+        .hintCode = "SEMANTIC_ID_DUPLICATE",
+        .hint = "Assign a unique semanticId to each visible widget or include a stable item suffix.",
+    });
 }
 
 bool interactiveRole(SemanticRole role) {
@@ -70,11 +140,28 @@ void siblings(Widget& parent, AuditReport& report) {
     for (auto& child : parent.children()) {
         if (!child->visible || child->isDevToolsOverlay || child->clippedBounds.empty()) continue;
         for (auto* other : seen) {
-            double overlap = area(child->clippedBounds.intersected(other->clippedBounds));
-            if (overlap > 0)
-                report.violations.push_back({"SiblingOverlap", child->semanticId,
-                                             "Overlaps " + other->semanticId, overlap, 0,
-                                             child->nodeId(), child->clippedBounds});
+            const auto inter = child->clippedBounds.intersected(other->clippedBounds);
+            const double overlap = area(inter);
+            if (overlap > 0) {
+                report.violations.push_back(AuditViolation{
+                    .audit = "SiblingOverlap",
+                    .semanticId = child->semanticId,
+                    .message = "Overlaps " + other->semanticId,
+                    .actual = overlap,
+                    .required = 0.0,
+                    .nodeId = child->nodeId(),
+                    .bounds = child->clippedBounds,
+                    .relatedNodeId = other->nodeId(),
+                    .relatedSemanticId = other->semanticId,
+                    .relatedBounds = other->clippedBounds,
+                    .hintCode = "SIBLING_OVERLAP",
+                    .hint = "Separate sibling bounds using layout spacing or place overlays in OverlayStack.",
+                    .details = core::JsonValue::Object{
+                        {"overflowX", double(inter.width)},
+                        {"overflowY", double(inter.height)},
+                    },
+                });
+            }
         }
         seen.push_back(child.get());
     }
@@ -108,6 +195,15 @@ void restoreHover(Widget& root, UiContext& context, Widget* saved) {
     if (root.hitTest(cx, cy) == saved) context.dispatch(root, PointerMoveEvent{cx, cy});
 }
 
+struct ScrollProbeMeta {
+    NodeId widgetNodeId{kInvalidNodeId};
+    std::string widgetSemanticId{};
+    RectF widgetBounds{};
+    NodeId ownerNodeId{kInvalidNodeId};
+    std::string ownerSemanticId{};
+    RectF ownerBounds{};
+};
+
 void probeScroll(Widget& root, UiContext& context, Widget& w, ScrollArea& owner,
                  ScrollEvent event, AuditReport& report) {
     const float before = owner.offset();
@@ -115,23 +211,57 @@ void probeScroll(Widget& root, UiContext& context, Widget& w, ScrollArea& owner,
     if (ownsWheel(w, event.deltaY)) return;
     auto* hovered = context.hovered();
     WeakRef<Widget> savedHover = hovered ? WeakRef<Widget>(*hovered) : WeakRef<Widget>{};
+    WeakRef<Widget> rootRef(root);
+    WeakRef<Widget> ownerRef(owner);
+    const ScrollProbeMeta meta{w.nodeId(), w.semanticId, w.clippedBounds,
+                               owner.nodeId(), owner.semanticId, owner.clippedBounds};
     context.dispatch(root, event);
-    const float delta = owner.offset() - before;
-    owner.scrollTo(before);
-    restoreHover(root, context, resolveWeak(savedHover));
-    if (delta * event.deltaY <= 0)
-        report.violations.push_back({"ScrollOwnership", w.semanticId,
-                                     "Wheel did not move " + owner.semanticId, delta, event.deltaY,
-                                     w.nodeId(), w.clippedBounds});
+    auto* aliveOwner = dynamic_cast<ScrollArea*>(resolveWeak(ownerRef));
+    float delta = 0.f;
+    if (aliveOwner) {
+        delta = aliveOwner->offset() - before;
+        aliveOwner->scrollTo(before);
+    }
+    if (auto* aliveRoot = resolveWeak(rootRef)) {
+        restoreHover(*aliveRoot, context, resolveWeak(savedHover));
+    }
+    if (!aliveOwner || delta * event.deltaY > 0) return;
+    report.violations.push_back(AuditViolation{
+        .audit = "ScrollOwnership",
+        .semanticId = meta.widgetSemanticId,
+        .message = "Wheel did not move " + meta.ownerSemanticId,
+        .actual = delta,
+        .required = event.deltaY,
+        .nodeId = meta.widgetNodeId,
+        .bounds = meta.widgetBounds,
+        .relatedNodeId = meta.ownerNodeId,
+        .relatedSemanticId = meta.ownerSemanticId,
+        .relatedBounds = meta.ownerBounds,
+        .hintCode = "SCROLL_OWNERSHIP",
+        .hint = "Return false from onScroll when wheel deltas are unused, or override canConsumeScroll.",
+    });
 }
 
-void checkMinTargetSize(const Widget& w, AuditReport& report) {
-    if (!targetSizedControl(w)) return;
-    if (w.bounds.width >= 24.f && w.bounds.height >= 24.f) return;
-    double actual = std::min(double(w.bounds.width), double(w.bounds.height));
-    report.violations.push_back({"MinTargetSize", w.semanticId,
-                                 "Interactive target below 24x24 logical pixels", actual, 24.0,
-                                 w.nodeId(), w.bounds});
+void checkMinTargetSize(const Widget& w, const AuditOptions& options, AuditReport& report) {
+    const double minTarget = options.minTargetSizePx;
+    if (!targetSizedControl(w) || !std::isfinite(minTarget) || minTarget <= 0.0) return;
+    if (double(w.bounds.width) >= minTarget && double(w.bounds.height) >= minTarget) return;
+    const double actual = std::min(double(w.bounds.width), double(w.bounds.height));
+    report.violations.push_back(AuditViolation{
+        .audit = "MinTargetSize",
+        .semanticId = w.semanticId,
+        .message = "Interactive target below minimum logical pixels",
+        .actual = actual,
+        .required = minTarget,
+        .nodeId = w.nodeId(),
+        .bounds = w.bounds,
+        .hintCode = "TARGET_TOO_SMALL",
+        .hint = "Increase preferred or minSize so width and height meet the minimum target size.",
+        .details = core::JsonValue::Object{
+            {"width", double(w.bounds.width)},
+            {"height", double(w.bounds.height)},
+        },
+    });
 }
 
 bool centerOccluded(const Widget& w, const Widget* hit) {
@@ -139,25 +269,67 @@ bool centerOccluded(const Widget& w, const Widget* hit) {
     return !(containerHitRole(w.role) && hit && hit->within(w));
 }
 
-void checkControl(Widget& root, UiContext& context, Widget& w, AuditReport& report) {
-    checkMinTargetSize(w, report);
+void reportControlOcclusion(const Widget& w, const Widget* hit, ScrollEvent center,
+                            RectF clipped, AuditReport& report) {
+    report.violations.push_back(AuditViolation{
+        .audit = "HitTargetOcclusion",
+        .semanticId = w.semanticId,
+        .message = "Center hits another widget",
+        .actual = 0.0,
+        .required = 0.0,
+        .nodeId = w.nodeId(),
+        .bounds = clipped,
+        .relatedNodeId = hit ? hit->nodeId() : kInvalidNodeId,
+        .relatedSemanticId = hit ? std::string(hit->semanticId) : std::string{},
+        .relatedBounds = hit ? hit->clippedBounds : RectF{},
+        .hintCode = "HIT_TARGET_OCCLUDED",
+        .hint = "Remove or reposition the overlapping widget, or disable hit testing on decorative overlays.",
+        .details = core::JsonValue::Object{
+            {"worstX", double(center.x)},
+            {"worstY", double(center.y)},
+        },
+    });
+}
+
+void checkControlClipping(const Widget& w, const ScrollArea* owner, RectF clipped,
+                          AuditReport& report) {
+    if (owner || area(w.bounds) <= 0) return;
+    const double fraction = area(clipped) / area(w.bounds);
+    if (fraction >= 0.95) return;
+    report.violations.push_back(AuditViolation{
+        .audit = "UnintendedClipping",
+        .semanticId = w.semanticId,
+        .message = "Visible fraction below minimum",
+        .actual = fraction,
+        .required = 0.95,
+        .nodeId = w.nodeId(),
+        .bounds = clipped,
+        .relatedBounds = w.bounds,
+        .hintCode = "CLIPPED_CONTROL",
+        .hint = "Expand the container, enable flexShrink or wrapping, or place the control in a ScrollArea.",
+        .details = core::JsonValue::Object{
+            {"width", double(w.bounds.width)},
+            {"height", double(w.bounds.height)},
+            {"overflowX", std::max(0.0, double(w.bounds.width - clipped.width))},
+            {"overflowY", std::max(0.0, double(w.bounds.height - clipped.height))},
+        },
+    });
+}
+
+void checkControl(Widget& root, UiContext& context, Widget& w, const AuditOptions& options,
+                  AuditReport& report) {
+    checkMinTargetSize(w, options, report);
     auto* owner = scrollParent(w);
-    auto b = w.clippedBounds;
-    if (!owner && area(w.bounds) > 0) {
-        double fraction = area(b) / area(w.bounds);
-        if (fraction < 0.95)
-            report.violations.push_back({"UnintendedClipping", w.semanticId,
-                                         "Visible fraction below minimum", fraction, 0.95,
-                                         w.nodeId(), b});
-    }
+    const auto b = w.clippedBounds;
+    checkControlClipping(w, owner, b, report);
     if (b.empty() || !w.within(*root.focusScope())) return;
     ScrollEvent center{b.x + b.width / 2, b.y + b.height / 2};
     auto* hit = root.hitTest(center.x, center.y);
-    if (centerOccluded(w, hit))
-        report.violations.push_back({"HitTargetOcclusion", w.semanticId,
-                                     "Center hits another widget", 0, 0, w.nodeId(), b});
-    else if (owner && hit == &w)
+    if (centerOccluded(w, hit)) {
+        reportControlOcclusion(w, hit, center, b, report);
+    } else if (owner && hit == &w) {
         probeScroll(root, context, w, *owner, center, report);
+    }
 }
 
 // Rebuild the exact clip chain in a small framebuffer aligned to the region.
@@ -277,12 +449,31 @@ struct ContrastCanvas {
     unsigned cw{};
     unsigned ch{};
     BgState state{BgState::Transparent};
+    std::string_view bgProvenance{"transparent_clear"};
     std::uint32_t uniformPixel{};
     std::vector<std::uint8_t> bg{};
     DrawList tileList{};
     SoftwareBackend tile{};
     std::vector<std::size_t> pending{};
     ContrastMemo memo{};
+};
+
+struct ContrastSample {
+    double ratio{21.0};
+    std::uint32_t bgPremul{};
+    float physX{};
+    float physY{};
+    bool hasWorst{false};
+
+    void consider(double r, std::uint32_t bg, float x, float y) noexcept {
+        if (!hasWorst || r < ratio) {
+            ratio = r;
+            bgPremul = bg;
+            physX = x;
+            physY = y;
+            hasWorst = true;
+        }
+    }
 };
 
 int clipEdge(float value, unsigned limit) {
@@ -363,6 +554,7 @@ void materializeBg(ContrastCanvas& cc) {
     else
         fillPixelSpan(cc.bg.data(), pixels, cc.uniformPixel);
     cc.state = BgState::Materialized;
+    cc.bgProvenance = "composited_drawlist";
 }
 
 void fillBgBox(ContrastCanvas& cc, PixelBox localBox, std::uint32_t rgba) {
@@ -569,15 +761,15 @@ std::uint8_t sampleR8Bilinear(std::span<const std::uint8_t> pixels, unsigned siz
                     lerpByte(pixels[row1 + x0], pixels[row1 + x1], u), v);
 }
 
-double sampleGlyphNearest(const DrawPrim& glyph, const GlyphSampleBox& box,
-                          std::span<const std::uint8_t> pagePixels, unsigned pageSize,
-                          RectF region, Color ink, ContrastCanvas& cc) {
+ContrastSample sampleGlyphNearest(const DrawPrim& glyph, const GlyphSampleBox& box,
+                                  std::span<const std::uint8_t> pagePixels, unsigned pageSize,
+                                  RectF region, Color ink, ContrastCanvas& cc) {
     const auto rx = static_cast<std::size_t>(region.x - cc.canvas.x);
     const auto ry = static_cast<std::size_t>(region.y - cc.canvas.y);
     const float maxTex = float(pageSize - 1);
     const float uSpan = glyph.p2 - glyph.p0;
     const float vSpan = glyph.p3 - glyph.p1;
-    double minimum = 21;
+    ContrastSample best;
     for (int y = box.top; y < box.bottom; ++y) {
         const float ty = (glyph.p1 + ((float(y) + 0.5f - box.gy0) / box.gh) * vSpan) *
                          gfx::SkylineAtlas::maxSize;
@@ -589,21 +781,22 @@ double sampleGlyphNearest(const DrawPrim& glyph, const GlyphSampleBox& box,
             const float tx = (glyph.p0 + ((float(x) + 0.5f - box.gx0) / box.gw) * uSpan) *
                              gfx::SkylineAtlas::maxSize;
             if (!std::isfinite(tx) || atlasRow[unsigned(std::clamp(tx, 0.0f, maxTex))] == 0) continue;
-            minimum = std::min(minimum,
-                               cc.memo.evaluate(glyph.fill_rgba, ink, packPixel(bgRow + std::size_t(x) * 4)));
+            const auto bg = packPixel(bgRow + std::size_t(x) * 4);
+            best.consider(cc.memo.evaluate(glyph.fill_rgba, ink, bg), bg,
+                          region.x + float(x), region.y + float(y));
         }
     }
-    return minimum;
+    return best;
 }
 
-double sampleGlyphBilinear(const DrawPrim& glyph, const GlyphSampleBox& box,
-                           std::span<const std::uint8_t> pagePixels, unsigned pageSize,
-                           RectF region, Color ink, ContrastCanvas& cc) {
+ContrastSample sampleGlyphBilinear(const DrawPrim& glyph, const GlyphSampleBox& box,
+                                   std::span<const std::uint8_t> pagePixels, unsigned pageSize,
+                                   RectF region, Color ink, ContrastCanvas& cc) {
     const auto rx = static_cast<std::size_t>(region.x - cc.canvas.x);
     const auto ry = static_cast<std::size_t>(region.y - cc.canvas.y);
     const float uSpan = glyph.p2 - glyph.p0;
     const float vSpan = glyph.p3 - glyph.p1;
-    double minimum = 21;
+    ContrastSample best;
     for (int y = box.top; y < box.bottom; ++y) {
         const float ty = (glyph.p1 + ((float(y) + 0.5f - box.gy0) / box.gh) * vSpan) *
                          gfx::SkylineAtlas::maxSize;
@@ -612,11 +805,12 @@ double sampleGlyphBilinear(const DrawPrim& glyph, const GlyphSampleBox& box,
             const float tx = (glyph.p0 + ((float(x) + 0.5f - box.gx0) / box.gw) * uSpan) *
                              gfx::SkylineAtlas::maxSize;
             if (sampleR8Bilinear(pagePixels, pageSize, tx, ty) == 0) continue;
-            minimum = std::min(minimum,
-                               cc.memo.evaluate(glyph.fill_rgba, ink, packPixel(bgRow + std::size_t(x) * 4)));
+            const auto bg = packPixel(bgRow + std::size_t(x) * 4);
+            best.consider(cc.memo.evaluate(glyph.fill_rgba, ink, bg), bg,
+                          region.x + float(x), region.y + float(y));
         }
     }
-    return minimum;
+    return best;
 }
 
 bool hasCoveredPixelDirect(const DrawPrim& glyph, const GlyphSampleBox& box,
@@ -673,47 +867,48 @@ bool glyphHasCoveredPixel(const DrawList& frame, const DrawPrim& glyph, const Ui
     return !box.empty() && hasCoveredPixelDirect(glyph, box, pagePixels, pageSize);
 }
 
-double minimumRatioOnBg(const ContrastCanvas& cc, RectF region, std::uint32_t inkPremul,
-                        Color ink, ContrastMemo& memo) {
+ContrastSample minimumRatioOnBg(const ContrastCanvas& cc, RectF region, std::uint32_t inkPremul,
+                                Color ink, ContrastMemo& memo) {
     const auto rx = static_cast<std::size_t>(region.x - cc.canvas.x);
     const auto ry = static_cast<std::size_t>(region.y - cc.canvas.y);
     const auto mw = cc.tile.width();
     const auto mh = cc.tile.height();
     const auto mp = cc.tile.pixels();
-    double minimum = 21;
+    ContrastSample best;
     for (unsigned y = 0; y < mh; ++y) {
         const std::size_t bgRow = (ry + y) * cc.cw + rx;
         const std::size_t mRow = std::size_t(y) * mw;
         for (unsigned x = 0; x < mw; ++x) {
             if (!mp[(mRow + x) * 4 + 3]) continue;
-            const auto* p = cc.bg.data() + (bgRow + x) * 4;
-            minimum = std::min(minimum, memo.evaluate(inkPremul, ink, packPixel(p)));
+            const auto bg = packPixel(cc.bg.data() + (bgRow + x) * 4);
+            best.consider(memo.evaluate(inkPremul, ink, bg), bg,
+                          region.x + float(x), region.y + float(y));
         }
     }
-    return minimum;
+    return best;
 }
 
-double sampleGlyphOnBg(const DrawList& frame, DrawPrim glyph, const UiContext& context, RectF viewport,
-                       ContrastCanvas& cc) {
+ContrastSample sampleGlyphOnBg(const DrawList& frame, DrawPrim glyph, const UiContext& context,
+                               RectF viewport, ContrastCanvas& cc) {
     const auto region =
         pixelBounds(boxOf(glyph).intersected(frame.clipBounds(glyph.clip_id)).intersected(viewport));
-    if (region.empty()) return 21;
+    if (region.empty()) return {};
     const std::uint32_t inkPremul = glyph.fill_rgba;
     const auto ink = Color::fromPremultipliedRgba8(inkPremul);
     const auto& atlas = context.glyphs.atlas;
     if (canDirectSampleGlyph(frame, glyph, atlas, region)) {
         const auto pagePixels = atlas.pagePixels(glyph.atlas_page);
         const unsigned pageSize = atlas.pageSize(glyph.atlas_page);
-        if (pageSize == 0 || pagePixels.size() < std::size_t(pageSize) * pageSize) return 21;
+        if (pageSize == 0 || pagePixels.size() < std::size_t(pageSize) * pageSize) return {};
         const auto box = computeGlyphSampleBox(frame, glyph, region);
-        if (box.empty()) return 21;
+        if (box.empty()) return {};
         return (glyph.flags & gfx::Bilinear) != 0
                    ? sampleGlyphBilinear(glyph, box, pagePixels, pageSize, region, ink, cc)
                    : sampleGlyphNearest(glyph, box, pagePixels, pageSize, region, ink, cc);
     }
     if (!cc.tile.resize(unsigned(region.width), unsigned(region.height),
                         gfx::FramebufferFormat::RGBA8))
-        return 0;
+        return ContrastSample{0.0, 0u, region.x, region.y, true};
     // Coverage determines where to sample. WCAG compares the intended ink
     // (including its opacity) rather than the antialiased edge color.
     cc.tileList.clear();
@@ -822,11 +1017,13 @@ void collectExcludedNodes(const Widget& w, TargetIndex& targets) {
 }
 
 struct ScopedHideDevToolsOverlays {
-    std::vector<Widget*> hidden;
+    std::vector<WeakRef<Widget>> hidden;
 
     ScopedHideDevToolsOverlays(Widget& root, TargetIndex& targets) { hideChildren(root, targets); }
     ~ScopedHideDevToolsOverlays() {
-        for (auto* w : hidden) w->visible = true;
+        for (auto& ref : hidden) {
+            if (auto* w = resolveWeak(ref)) w->visible = true;
+        }
     }
     ScopedHideDevToolsOverlays(const ScopedHideDevToolsOverlays&) = delete;
     ScopedHideDevToolsOverlays& operator=(const ScopedHideDevToolsOverlays&) = delete;
@@ -838,7 +1035,7 @@ private:
                 collectExcludedNodes(*child, targets);
                 if (child->visible) {
                     child->visible = false;
-                    hidden.push_back(child.get());
+                    hidden.emplace_back(*child);
                 }
                 continue;
             }
@@ -868,20 +1065,61 @@ void registerText(const Widget& w, TargetIndex& targets, const UiContext& contex
     }
 }
 
-void walk(Widget& root, UiContext& context, Widget& w, TargetIndex& targets, AuditReport& report) {
+void checkActiveTruncation(const Widget& w, AuditReport& report) {
+    if (!w.textTruncated || w.allowElide) return;
+    report.violations.push_back(AuditViolation{
+        .audit = "SilentTruncation",
+        .semanticId = w.semanticId,
+        .message = "Text elided without permission",
+        .nodeId = w.nodeId(),
+        .bounds = w.clippedBounds,
+        .hintCode = "TEXT_TRUNCATED",
+        .hint = "Widen the widget, enable wrapping, or set allowElide = true if truncation is intentional.",
+        .details = core::JsonValue::Object{
+            {"width", double(w.clippedBounds.width)},
+            {"height", double(w.clippedBounds.height)},
+        },
+    });
+}
+
+void walk(Widget& root, UiContext& context, Widget& w, TargetIndex& targets,
+          const AuditOptions& options, SemanticIdMap& seenIds, AuditReport& report);
+
+void walkChildren(WeakRef<Widget> rootRef, UiContext& context, Widget& parent,
+                  TargetIndex& targets, const AuditOptions& options, SemanticIdMap& seenIds,
+                  AuditReport& report) {
+    std::vector<WeakRef<Widget>> childRefs;
+    childRefs.reserve(parent.children().size());
+    for (auto& child : parent.children()) childRefs.emplace_back(*child);
+    for (auto& childRef : childRefs) {
+        auto* aliveRoot = resolveWeak(rootRef);
+        auto* child = resolveWeak(childRef);
+        if (aliveRoot && child) walk(*aliveRoot, context, *child, targets, options, seenIds, report);
+    }
+}
+
+void walk(Widget& root, UiContext& context, Widget& w, TargetIndex& targets,
+          const AuditOptions& options, SemanticIdMap& seenIds, AuditReport& report) {
     if (!w.visible) return;
     if (w.isDevToolsOverlay) {
         collectExcludedNodes(w, targets);
         return;
     }
-    if (control(w) && w.interactive()) checkControl(root, context, w, report);
-    if (w.clippedBounds.empty()) return;
-    if (w.textTruncated && !w.allowElide)
-        report.violations.push_back({"SilentTruncation", w.semanticId, "Text elided without permission",
-                                     0, 0, w.nodeId(), w.clippedBounds});
-    registerText(w, targets, context);
-    siblings(w, report);
-    for (auto& child : w.children()) walk(root, context, *child, targets, report);
+    WeakRef<Widget> rootRef(root);
+    WeakRef<Widget> selfRef(w);
+    const bool interactiveCtrl = control(w) && w.interactive();
+    checkStrictSemanticId(w.nodeId(), w.semanticId, w.bounds, interactiveCtrl,
+                          !w.semanticId.empty(), options, report);
+    checkDuplicateSemanticId(w.nodeId(), w.semanticId, w.bounds, !w.semanticId.empty(),
+                             options, seenIds, report);
+    if (interactiveCtrl) checkControl(root, context, w, options, report);
+    auto* aliveRoot = resolveWeak(rootRef);
+    auto* aliveSelf = resolveWeak(selfRef);
+    if (!aliveRoot || !aliveSelf || aliveSelf->clippedBounds.empty()) return;
+    checkActiveTruncation(*aliveSelf, report);
+    registerText(*aliveSelf, targets, context);
+    siblings(*aliveSelf, report);
+    walkChildren(rootRef, context, *aliveSelf, targets, options, seenIds, report);
 }
 
 size_t lastGlyphIndex(const DrawList& frame) {
@@ -889,6 +1127,33 @@ size_t lastGlyphIndex(const DrawList& frame) {
     for (size_t i = prims.size(); i-- > 0;)
         if (isTextGlyph(prims[i])) return i + 1;
     return 0;
+}
+
+AuditViolation makeContrastViolation(const ResolvedTarget& target, double ratio, double minimum,
+                                     std::uint32_t inkPremul, std::uint32_t bgPremul,
+                                     std::string_view provenance, float physX, float physY,
+                                     float scale) {
+    const float inv = (std::isfinite(scale) && scale > 0.f) ? 1.f / scale : 1.f;
+    const auto ink = Color::fromPremultipliedRgba8(inkPremul);
+    const auto bg = Color::fromRgba8(gfx::Rgba8::unpack(bgPremul).unpremultiply().pack());
+    return AuditViolation{
+        .audit = "DrawListWcagContrast",
+        .semanticId = std::string(target.semanticId),
+        .message = "Insufficient contrast against rendered background",
+        .actual = ratio,
+        .required = minimum,
+        .nodeId = target.nodeId,
+        .bounds = target.logicalBounds,
+        .hintCode = "CONTRAST_LOW",
+        .hint = "Increase foreground/background luminance contrast to meet WCAG AA (4.5:1 normal text, 3.0:1 large text/icons).",
+        .details = core::JsonValue::Object{
+            {"inkHex", formatHexColor(ink)},
+            {"bgHex", formatHexColor(bg)},
+            {"bgProvenance", std::string(provenance)},
+            {"worstX", double(physX * inv)},
+            {"worstY", double(physY * inv)},
+        },
+    };
 }
 
 void checkGlyphUniform(const DrawList& frame, const DrawPrim& prim, const UiContext& context,
@@ -903,10 +1168,13 @@ void checkGlyphUniform(const DrawList& frame, const DrawPrim& prim, const UiCont
     const double minimum = target.largeOrIcon || icon ? 3.0 : 4.5;
     if (ratio >= minimum) return;
     if (!glyphHasCoveredPixel(frame, prim, context, viewport, cc)) return;
-    if (failed.insert(target.nodeId, prim.semantic_id))
-        report.violations.push_back({"DrawListWcagContrast", std::string(target.semanticId),
-                                     "Insufficient contrast against rendered background", ratio, minimum,
-                                     target.nodeId, target.logicalBounds});
+    if (failed.insert(target.nodeId, prim.semantic_id)) {
+        const float cx = (prim.x0 + prim.x1) * 0.5f;
+        const float cy = (prim.y0 + prim.y1) * 0.5f;
+        report.violations.push_back(makeContrastViolation(
+            target, ratio, minimum, prim.fill_rgba, cc.uniformPixel, cc.bgProvenance, cx, cy,
+            context.scale));
+    }
 }
 
 void checkGlyphContrast(const DrawList& frame, const DrawPrim& prim, const UiContext& context,
@@ -920,11 +1188,12 @@ void checkGlyphContrast(const DrawList& frame, const DrawPrim& prim, const UiCon
     if (target.skip || failed.contains(target.nodeId, prim.semantic_id)) return;
     const bool icon = !(prim.flags & gfx::StemDarkening);
     const double minimum = target.largeOrIcon || icon ? 3.0 : 4.5;
-    const double ratio = sampleGlyphOnBg(frame, prim, context, viewport, cc);
-    if (ratio < minimum && failed.insert(target.nodeId, prim.semantic_id))
-        report.violations.push_back({"DrawListWcagContrast", std::string(target.semanticId),
-                                     "Insufficient contrast against rendered background", ratio, minimum,
-                                     target.nodeId, target.logicalBounds});
+    const auto sample = sampleGlyphOnBg(frame, prim, context, viewport, cc);
+    if (sample.ratio < minimum && failed.insert(target.nodeId, prim.semantic_id)) {
+        report.violations.push_back(makeContrastViolation(
+            target, sample.ratio, minimum, prim.fill_rgba, sample.bgPremul, cc.bgProvenance,
+            sample.physX, sample.physY, context.scale));
+    }
 }
 
 void recordBackgroundPrim(const DrawList& frame, std::size_t idx, ContrastCanvas& cc) {
@@ -933,6 +1202,7 @@ void recordBackgroundPrim(const DrawList& frame, std::size_t idx, ContrastCanvas
     if (isFullCanvasOpaqueRect(frame, prim, cc.canvas)) {
         cc.pending.clear();
         cc.state = BgState::UniformColor;
+        cc.bgProvenance = "uniform_fill";
         cc.uniformPixel = prim.fill_rgba;
         return;
     }
@@ -949,6 +1219,7 @@ void seedDefaultBg(ContrastCanvas& cc, const UiContext& context) noexcept {
     if (cc.state != BgState::Transparent || context.theme.window.a == 0) return;
     cc.uniformPixel = UiContext::rgba(context.theme.window).premultiply().pack();
     cc.state = BgState::UniformColor;
+    cc.bgProvenance = "theme_window";
 }
 
 bool hasMatchingPixels(std::span<const std::uint8_t> rgbaPixels, unsigned pxWidth,
@@ -961,13 +1232,17 @@ bool hasMatchingPixels(std::span<const std::uint8_t> rgbaPixels, unsigned pxWidt
 void evaluateContrastGlyph(const DrawList& frame, const DrawPrim& prim, const UiContext& context,
                            RectF viewport, const TargetIndex& targets, ContrastCanvas& cc,
                            std::span<const std::uint8_t> rgbaPixels, unsigned pxWidth,
-                           unsigned pxHeight, FailedKeys& failed, AuditReport& report) {
-    if (cc.state == BgState::Transparent && cc.pending.empty() && !rgbaPixels.empty()) {
+                           unsigned pxHeight, bool allowPixelFallback, FailedKeys& failed,
+                           AuditReport& report) {
+    if (cc.state == BgState::Transparent && cc.pending.empty() && allowPixelFallback) {
         seedDefaultBg(cc, context);
-        if (cc.state == BgState::Transparent &&
-            hasMatchingPixels(rgbaPixels, pxWidth, pxHeight, cc)) {
-            checkPixelGlyphContrast(frame, prim, rgbaPixels, pxWidth, pxHeight, viewport,
-                                    context.scale, targets, cc.memo, failed, report, &context);
+        if (cc.state == BgState::Transparent) {
+            if (hasMatchingPixels(rgbaPixels, pxWidth, pxHeight, cc)) {
+                checkPixelGlyphContrast(frame, prim, rgbaPixels, pxWidth, pxHeight, viewport,
+                                        context.scale, targets, cc.memo, failed, report, &context);
+            } else {
+                markIncomplete(report, "coherent_pixels_unavailable");
+            }
             return;
         }
     }
@@ -975,17 +1250,30 @@ void evaluateContrastGlyph(const DrawList& frame, const DrawPrim& prim, const Ui
     checkGlyphContrast(frame, prim, context, viewport, targets, cc, failed, report);
 }
 
+bool validContrastDimensions(double w, double h) {
+    return std::isfinite(w) && std::isfinite(h) && w >= 0.0 && h >= 0.0;
+}
+
+bool withinContrastBudget(double w, double h, AuditReport& report) {
+    constexpr double kMaxContrastPixels = 16.0 * 1024 * 1024;
+    if (!validContrastDimensions(w, h) || w > kMaxContrastPixels ||
+        h > kMaxContrastPixels || w * h > kMaxContrastPixels) {
+        markIncomplete(report, "contrast_pixel_budget_exceeded");
+        return false;
+    }
+    return true;
+}
+
 void checkContrast(const DrawList& frame, const UiContext& context, RectF viewport,
                    const TargetIndex& targets, AuditReport& report,
                    std::span<const std::uint8_t> rgbaPixels = {},
-                   unsigned pxWidth = 0, unsigned pxHeight = 0) {
+                   unsigned pxWidth = 0, unsigned pxHeight = 0,
+                   bool allowPixelFallback = false) {
     const size_t limit = lastGlyphIndex(frame);
-    auto canvas = pixelBounds(viewport);
-    if (limit == 0 || canvas.empty()) return;
-    constexpr unsigned maxPixels = 64 * 1024 * 1024;
-    const auto cw = static_cast<unsigned>(canvas.width), ch = static_cast<unsigned>(canvas.height);
-    if (cw > maxPixels / ch) return;
-    ContrastCanvas cc{canvas, cw, ch};
+    const auto canvas = pixelBounds(viewport);
+    if (limit == 0 || !withinContrastBudget(canvas.width, canvas.height, report)) return;
+    if (canvas.empty()) return;
+    ContrastCanvas cc{canvas, static_cast<unsigned>(canvas.width), static_cast<unsigned>(canvas.height)};
     FailedKeys failed;
     const auto prims = frame.prims();
     for (size_t i = 0; i < limit; ++i) {
@@ -993,51 +1281,93 @@ void checkContrast(const DrawList& frame, const UiContext& context, RectF viewpo
             recordBackgroundPrim(frame, i, cc);
         } else {
             evaluateContrastGlyph(frame, prims[i], context, viewport, targets, cc, rgbaPixels,
-                                  pxWidth, pxHeight, failed, report);
+                                  pxWidth, pxHeight, allowPixelFallback, failed, report);
         }
     }
 }
 
 void checkMissingGlyphs(const Widget& root, const UiContext& context, AuditReport& report) {
-    if (context.glyphs.missingGlyphs > 0)
-        report.violations.push_back({"MissingGlyphTofu", root.semanticId,
-                                     "Rendered frame contains missing glyphs",
-                                     double(context.glyphs.missingGlyphs), 0,
-                                     root.nodeId(), root.bounds});
+    if (context.glyphs.missingGlyphs == 0) return;
+    report.violations.push_back(AuditViolation{
+        .audit = "MissingGlyphTofu",
+        .semanticId = root.semanticId,
+        .message = "Rendered frame contains missing glyphs",
+        .actual = double(context.glyphs.missingGlyphs),
+        .required = 0.0,
+        .nodeId = root.nodeId(),
+        .bounds = root.bounds,
+        .hintCode = "MISSING_GLYPH",
+        .hint = "Register a fallback font covering the missing codepoints via UiContext::addFallbackFont.",
+    });
 }
 
-void collectFocusable(Widget& w, std::vector<Widget*>& out) {
+void collectFocusable(Widget& w, std::vector<WeakRef<Widget>>& out) {
     if (!w.visible || w.isDevToolsOverlay || !w.states.enabled) return;
-    if (w.states.focusable && w.interactive()) out.push_back(&w);
+    if (w.states.focusable && w.interactive()) out.emplace_back(w);
     for (auto& child : w.children()) collectFocusable(*child, out);
+}
+
+WeakRef<Widget> weakOf(Widget* w) {
+    return w ? WeakRef<Widget>(*w) : WeakRef<Widget>{};
+}
+
+void reportFocusEscape(const Widget& current, AuditReport& report) {
+    report.violations.push_back(AuditViolation{
+        .audit = "FocusTraversal",
+        .semanticId = current.semanticId,
+        .message = "Focus escaped active focus scope",
+        .nodeId = current.nodeId(),
+        .bounds = current.bounds,
+        .hintCode = "FOCUS_ESCAPED_SCOPE",
+        .hint = "Ensure modal or focus-scoped containers trap Tab traversal within focusScope().",
+    });
+}
+
+void reportUnreachableFocus(const Widget& target, AuditReport& report) {
+    report.violations.push_back(AuditViolation{
+        .audit = "FocusTraversal",
+        .semanticId = target.semanticId,
+        .message = "Focusable control unreachable via Tab traversal",
+        .nodeId = target.nodeId(),
+        .bounds = target.bounds,
+        .hintCode = "FOCUS_UNREACHABLE",
+        .hint = "Verify focusable controls do not redirect focus away during onFocus or block Tab traversal.",
+    });
+}
+
+bool stepFocusTraversal(WeakRef<Widget> scopeRef, UiContext& context,
+                        std::unordered_set<NodeId>& visited, AuditReport& report) {
+    auto* aliveScope = resolveWeak(scopeRef);
+    if (!aliveScope) return false;
+    context.traverse(*aliveScope, false);
+    aliveScope = resolveWeak(scopeRef);
+    auto* current = context.focused();
+    if (!current || !aliveScope) return true;
+    if (!current->within(*aliveScope)) {
+        reportFocusEscape(*current, report);
+        return false;
+    }
+    visited.insert(current->nodeId());
+    return true;
 }
 
 void checkFocusTraversal(Widget& root, UiContext& context, AuditReport& report) {
     auto* scope = root.focusScope();
-    std::vector<Widget*> expected;
+    if (!scope) return;
+    std::vector<WeakRef<Widget>> expected;
     collectFocusable(*scope, expected);
     if (expected.empty()) return;
-    auto* original = context.focused();
-    WeakRef<Widget> saved = original ? WeakRef<Widget>(*original) : WeakRef<Widget>{};
-    std::set<Widget*> visited;
+    WeakRef<Widget> scopeRef(*scope);
+    WeakRef<Widget> saved = weakOf(context.focused());
+    std::unordered_set<NodeId> visited;
     for (size_t step = 0; step < expected.size() + 1; ++step) {
-        context.traverse(*scope, false);
-        auto* current = context.focused();
-        if (!current) continue;
-        if (!current->within(*scope)) {
-            report.violations.push_back({"FocusTraversal", current->semanticId,
-                                         "Focus escaped active focus scope", 0, 0,
-                                         current->nodeId(), current->bounds});
-            break;
-        }
-        visited.insert(current);
+        if (!stepFocusTraversal(scopeRef, context, visited, report)) break;
     }
     context.focus(resolveWeak(saved));
-    for (auto* target : expected)
-        if (!visited.contains(target))
-            report.violations.push_back({"FocusTraversal", target->semanticId,
-                                         "Focusable control unreachable via Tab traversal", 0, 0,
-                                         target->nodeId(), target->bounds});
+    for (auto& ref : expected) {
+        auto* target = resolveWeak(ref);
+        if (target && !visited.contains(target->nodeId())) reportUnreachableFocus(*target, report);
+    }
 }
 
 // --- Passive read-only audit helpers ---
@@ -1100,34 +1430,91 @@ void checkPassiveSiblings(const A11yNode& parent, const SnapshotMap& byId, Audit
         if (it == byId.end() || it->second->clippedBounds.empty()) continue;
         const auto* child = it->second;
         for (const auto* other : seen) {
-            const double overlap = area(child->clippedBounds.intersected(other->clippedBounds));
-            if (overlap > 0.0)
-                report.violations.push_back({"SiblingOverlap", child->semanticId,
-                                             "Overlaps " + other->semanticId, overlap, 0.0,
-                                             child->id, child->clippedBounds});
+            const auto inter = child->clippedBounds.intersected(other->clippedBounds);
+            const double overlap = area(inter);
+            if (overlap > 0.0) {
+                report.violations.push_back(AuditViolation{
+                    .audit = "SiblingOverlap",
+                    .semanticId = child->semanticId,
+                    .message = "Overlaps " + other->semanticId,
+                    .actual = overlap,
+                    .required = 0.0,
+                    .nodeId = child->id,
+                    .bounds = child->clippedBounds,
+                    .relatedNodeId = other->id,
+                    .relatedSemanticId = other->semanticId,
+                    .relatedBounds = other->clippedBounds,
+                    .hintCode = "SIBLING_OVERLAP",
+                    .hint = "Separate sibling bounds using layout spacing or place overlays in OverlayStack.",
+                    .details = core::JsonValue::Object{
+                        {"overflowX", double(inter.width)},
+                        {"overflowY", double(inter.height)},
+                    },
+                });
+            }
         }
         seen.push_back(child);
     }
 }
 
-void checkPassiveMinTargetSize(const A11yNode& node, AuditReport& report) {
-    if (isVirtualNodeId(node.id) || excludedTargetRole(node.role)) return;
-    if (node.bounds.width >= 24.f && node.bounds.height >= 24.f) return;
+void checkPassiveMinTargetSize(const A11yNode& node, const AuditOptions& options,
+                               AuditReport& report) {
+    const double minTarget = options.minTargetSizePx;
+    if (isVirtualNodeId(node.id) || excludedTargetRole(node.role) ||
+        !std::isfinite(minTarget) || minTarget <= 0.0)
+        return;
+    if (double(node.bounds.width) >= minTarget && double(node.bounds.height) >= minTarget) return;
     const double actual = std::min(double(node.bounds.width), double(node.bounds.height));
-    report.violations.push_back({"MinTargetSize", node.semanticId,
-                                 "Interactive target below 24x24 logical pixels", actual, 24.0,
-                                 node.id, node.bounds});
+    report.violations.push_back(AuditViolation{
+        .audit = "MinTargetSize",
+        .semanticId = node.semanticId,
+        .message = "Interactive target below minimum logical pixels",
+        .actual = actual,
+        .required = minTarget,
+        .nodeId = node.id,
+        .bounds = node.bounds,
+        .hintCode = "TARGET_TOO_SMALL",
+        .hint = "Increase preferred or minSize so width and height meet the minimum target size.",
+        .details = core::JsonValue::Object{
+            {"width", double(node.bounds.width)},
+            {"height", double(node.bounds.height)},
+        },
+    });
 }
 
-void checkPassiveNodeGeometry(const A11yNode& node, const SnapshotMap& byId, AuditReport& report) {
+void checkPassiveNodeGeometry(const A11yNode& node, const SnapshotMap& byId,
+                              const AuditOptions& options, SemanticIdMap& seenIds,
+                              AuditReport& report) {
+    const bool isExplicit = !isGeneratedSemanticId(node.semanticId);
+    const bool isInteractive =
+        node.states.enabled && passiveControl(node) && !isVirtualNodeId(node.id);
+    checkStrictSemanticId(node.id, node.semanticId, node.bounds, isInteractive, isExplicit,
+                          options, report);
+    checkDuplicateSemanticId(node.id, node.semanticId, node.bounds, isExplicit, options, seenIds,
+                             report);
     if (!node.states.enabled || !passiveControl(node)) return;
-    checkPassiveMinTargetSize(node, report);
+    checkPassiveMinTargetSize(node, options, report);
     if (hasScrollableAncestor(node, byId) || area(node.bounds) <= 0.0) return;
     const double fraction = area(node.clippedBounds) / area(node.bounds);
-    if (fraction < 0.95)
-        report.violations.push_back({"UnintendedClipping", node.semanticId,
-                                     "Visible fraction below minimum", fraction, 0.95,
-                                     node.id, node.clippedBounds});
+    if (fraction >= 0.95) return;
+    report.violations.push_back(AuditViolation{
+        .audit = "UnintendedClipping",
+        .semanticId = node.semanticId,
+        .message = "Visible fraction below minimum",
+        .actual = fraction,
+        .required = 0.95,
+        .nodeId = node.id,
+        .bounds = node.clippedBounds,
+        .relatedBounds = node.bounds,
+        .hintCode = "CLIPPED_CONTROL",
+        .hint = "Expand the container, enable flexShrink or wrapping, or place the control in a ScrollArea.",
+        .details = core::JsonValue::Object{
+            {"width", double(node.bounds.width)},
+            {"height", double(node.bounds.height)},
+            {"overflowX", std::max(0.0, double(node.bounds.width - node.clippedBounds.width))},
+            {"overflowY", std::max(0.0, double(node.bounds.height - node.clippedBounds.height))},
+        },
+    });
 }
 
 void populatePassiveTargets(const SemanticSnapshot& snapshot, float scale, TargetIndex& targets) {
@@ -1176,50 +1563,62 @@ bool isNonScrollableLabel(NodeId nodeId, const SnapshotMap& byId) noexcept {
 void checkPassiveTextOverflow(const DrawList& frame, const TargetIndex& targets,
                               const SnapshotMap& byId, float scale, const UiContext* context,
                               AuditReport& report) {
+    const float inv = (std::isfinite(scale) && scale > 0.f) ? 1.f / scale : 1.f;
     FailedKeys reported;
     for (const auto& prim : frame.prims()) {
         if (!glyphOverflowsClip(prim, frame)) continue;
         const auto target = resolveGlyphTarget(prim, targets, context, scale);
         if (target.skip || reported.contains(target.nodeId, prim.semantic_id)) continue;
         if (!isNonScrollableLabel(target.nodeId, byId)) continue;
-        if (reported.insert(target.nodeId, prim.semantic_id))
-            report.violations.push_back({"SilentTruncation", std::string(target.semanticId),
-                                         "Text glyphs overflow clip bounds", 0, 0,
-                                         target.nodeId, target.logicalBounds});
+        if (reported.insert(target.nodeId, prim.semantic_id)) {
+            const auto box = boxOf(prim);
+            const auto clip = frame.clipBounds(prim.clip_id);
+            report.violations.push_back(AuditViolation{
+                .audit = "SilentTruncation",
+                .semanticId = std::string(target.semanticId),
+                .message = "Text glyphs overflow clip bounds",
+                .nodeId = target.nodeId,
+                .bounds = target.logicalBounds,
+                .hintCode = "TEXT_OVERFLOW",
+                .hint = "Widen the label or container, enable wrapping, or place the label in a ScrollArea.",
+                .details = core::JsonValue::Object{
+                    {"overflowX", std::max(0.0, double((box.right() - clip.right()) * inv))},
+                    {"overflowY", std::max(0.0, double((box.bottom() - clip.bottom()) * inv))},
+                    {"width", double(target.logicalBounds.width)},
+                    {"height", double(target.logicalBounds.height)},
+                },
+            });
+        }
     }
 }
 
 struct RingContrast {
-    double minNonInk{21.0};
-    double minAll{21.0};
-    bool hasNonInk{false};
-    bool hasAny{false};
+    ContrastSample nonInk{};
+    ContrastSample all{};
 
-    void sample(std::uint32_t bgPremul, std::uint32_t inkPremul, Color ink, ContrastMemo& memo) {
+    void sample(std::uint32_t bgPremul, float x, float y, std::uint32_t inkPremul, Color ink,
+                ContrastMemo& memo) {
         const double r = memo.evaluate(inkPremul, ink, bgPremul);
-        minAll = std::min(minAll, r);
-        hasAny = true;
-        if (bgPremul != inkPremul) {
-            minNonInk = std::min(minNonInk, r);
-            hasNonInk = true;
-        }
+        all.consider(r, bgPremul, x, y);
+        if (bgPremul != inkPremul) nonInk.consider(r, bgPremul, x, y);
     }
 
-    double result() const noexcept { return hasNonInk ? minNonInk : minAll; }
+    bool hasAny() const noexcept { return all.hasWorst; }
+    ContrastSample result() const noexcept { return nonInk.hasWorst ? nonInk : all; }
 };
 
 void sampleRowRing(std::span<const std::uint8_t> rgba, unsigned width, int y, int x0, int x1,
                    std::uint32_t inkPremul, Color ink, ContrastMemo& memo, RingContrast& out) {
     const auto* row = rgba.data() + std::size_t(y) * width * 4;
     for (int x = x0; x < x1; ++x)
-        out.sample(packPixel(row + std::size_t(x) * 4), inkPremul, ink, memo);
+        out.sample(packPixel(row + std::size_t(x) * 4), float(x), float(y), inkPremul, ink, memo);
 }
 
 void sampleColRing(std::span<const std::uint8_t> rgba, unsigned width, int x, int y0, int y1,
                    std::uint32_t inkPremul, Color ink, ContrastMemo& memo, RingContrast& out) {
     for (int y = y0; y < y1; ++y)
         out.sample(packPixel(rgba.data() + (std::size_t(y) * width + std::size_t(x)) * 4),
-                   inkPremul, ink, memo);
+                   float(x), float(y), inkPremul, ink, memo);
 }
 
 void sampleFallbackRing(std::span<const std::uint8_t> rgba, unsigned width, PixelBox box,
@@ -1228,19 +1627,20 @@ void sampleFallbackRing(std::span<const std::uint8_t> rgba, unsigned width, Pixe
     if (box.x1 < int(width)) sampleColRing(rgba, width, box.x1, box.y0, box.y1, inkPremul, ink, memo, ring);
 }
 
-double sampleGlyphFromPixels(std::span<const std::uint8_t> rgba, unsigned width, unsigned height,
-                             RectF region, const DrawPrim& prim, ContrastMemo& memo) {
+ContrastSample sampleGlyphFromPixels(std::span<const std::uint8_t> rgba, unsigned width,
+                                     unsigned height, RectF region, const DrawPrim& prim,
+                                     ContrastMemo& memo) {
     const PixelBox box{std::clamp(int(region.x), 0, int(width)),
                        std::clamp(int(region.y), 0, int(height)),
                        std::clamp(int(region.right()), 0, int(width)),
                        std::clamp(int(region.bottom()), 0, int(height))};
-    if (box.empty()) return 21.0;
+    if (box.empty()) return {};
     const Color ink = Color::fromPremultipliedRgba8(prim.fill_rgba);
     RingContrast ring;
     if (box.y0 > 0) sampleRowRing(rgba, width, box.y0 - 1, box.x0, box.x1, prim.fill_rgba, ink, memo, ring);
     if (box.y1 < int(height)) sampleRowRing(rgba, width, box.y1, box.x0, box.x1, prim.fill_rgba, ink, memo, ring);
-    if (!ring.hasAny) sampleFallbackRing(rgba, width, box, prim.fill_rgba, ink, memo, ring);
-    return ring.hasAny ? ring.result() : 21.0;
+    if (!ring.hasAny()) sampleFallbackRing(rgba, width, box, prim.fill_rgba, ink, memo, ring);
+    return ring.hasAny() ? ring.result() : ContrastSample{};
 }
 
 void checkPixelGlyphContrast(const DrawList& frame, const DrawPrim& prim,
@@ -1255,18 +1655,23 @@ void checkPixelGlyphContrast(const DrawList& frame, const DrawPrim& prim,
     if (target.skip || failed.contains(target.nodeId, prim.semantic_id)) return;
     const bool icon = !(prim.flags & gfx::StemDarkening);
     const double minimum = target.largeOrIcon || icon ? 3.0 : 4.5;
-    const double ratio = sampleGlyphFromPixels(rgbaPixels, width, height, region, prim, memo);
-    if (ratio < minimum && failed.insert(target.nodeId, prim.semantic_id))
-        report.violations.push_back({"DrawListWcagContrast", std::string(target.semanticId),
-                                     "Insufficient contrast against rendered background", ratio, minimum,
-                                     target.nodeId, target.logicalBounds});
+    const auto sample = sampleGlyphFromPixels(rgbaPixels, width, height, region, prim, memo);
+    if (sample.ratio < minimum && failed.insert(target.nodeId, prim.semantic_id)) {
+        report.violations.push_back(makeContrastViolation(
+            target, sample.ratio, minimum, prim.fill_rgba, sample.bgPremul, "framebuffer_ring",
+            sample.physX, sample.physY, scale));
+    }
 }
 
 void checkContrastFromPixels(const DrawList& frame, std::span<const std::uint8_t> rgbaPixels,
                              unsigned width, unsigned height, float scale,
                              const TargetIndex& targets, AuditReport& report) {
+    if (!withinContrastBudget(width, height, report)) return;
     const std::size_t need = std::size_t(width) * height * 4;
-    if (width == 0 || height == 0 || rgbaPixels.size() < need) return;
+    if (width == 0 || height == 0 || rgbaPixels.size() < need) {
+        if (lastGlyphIndex(frame) > 0) markIncomplete(report, "coherent_pixels_unavailable");
+        return;
+    }
     const RectF viewport{0.f, 0.f, float(width), float(height)};
     ContrastMemo memo;
     FailedKeys failed;
@@ -1276,9 +1681,283 @@ void checkContrastFromPixels(const DrawList& frame, std::span<const std::uint8_t
                                     targets, memo, failed, report);
     }
 }
+
 bool finiteBounds(RectF b) noexcept {
     return !b.empty() && std::isfinite(b.x) && std::isfinite(b.y) &&
            std::isfinite(b.width) && std::isfinite(b.height);
+}
+
+core::JsonValue::Object boundsToJson(RectF b) {
+    return core::JsonValue::Object{
+        {"x", double(b.x)},
+        {"y", double(b.y)},
+        {"width", double(b.width)},
+        {"height", double(b.height)},
+    };
+}
+
+void appendViolationExtras(core::JsonValue::Object& obj, const AuditViolation& issue) {
+    if (issue.relatedNodeId != ui::kInvalidNodeId)
+        obj["relatedNodeId"] = std::to_string(issue.relatedNodeId);
+    if (!issue.relatedSemanticId.empty()) obj["relatedSemanticId"] = issue.relatedSemanticId;
+    if (finiteBounds(issue.relatedBounds)) obj["relatedBounds"] = boundsToJson(issue.relatedBounds);
+    if (!issue.hintCode.empty()) obj["hintCode"] = issue.hintCode;
+    if (!issue.hint.empty()) obj["hint"] = issue.hint;
+    if (!issue.details.empty()) obj["details"] = issue.details;
+}
+
+core::JsonValue::Object violationToJson(const AuditViolation& issue) {
+    core::JsonValue::Object obj{
+        {"audit", issue.audit},
+        {"semanticId", issue.semanticId},
+        {"message", issue.message},
+        {"actual", issue.actual},
+        {"required", issue.required},
+    };
+    if (issue.nodeId != ui::kInvalidNodeId) obj["nodeId"] = std::to_string(issue.nodeId);
+    if (finiteBounds(issue.bounds)) obj["bounds"] = boundsToJson(issue.bounds);
+    appendViolationExtras(obj, issue);
+    return obj;
+}
+
+struct SweepStateGuard {
+    explicit SweepStateGuard(UiContext& c)
+        : context(c), theme(c.theme), direction(c.baseDirection), scale(c.scale),
+          missingGlyphs(c.glyphs.missingGlyphs) {}
+    ~SweepStateGuard() {
+        context.theme = theme;
+        context.baseDirection = direction;
+        context.scale = scale;
+        context.glyphs.missingGlyphs = missingGlyphs;
+    }
+    SweepStateGuard(const SweepStateGuard&) = delete;
+    SweepStateGuard& operator=(const SweepStateGuard&) = delete;
+
+    UiContext& context;
+    ThemeTokens theme;
+    LayoutDirection direction;
+    float scale;
+    std::uint64_t missingGlyphs;
+};
+
+struct SweepEnvironment {
+    Widget& root;
+    UiContext& context;
+    const SweepConfig& config;
+    DrawList frame;
+};
+
+template<class T>
+std::vector<T> sweepValues(const std::vector<T>& values, const T& fallback) {
+    if (values.empty()) return {fallback};
+    return values;
+}
+
+std::vector<unsigned> sweepWidths(const SweepConfig& config) {
+    auto widths = sweepValues(config.widths, 1280u);
+    std::sort(widths.begin(), widths.end(), [](unsigned a, unsigned b) { return a > b; });
+    return widths;
+}
+
+float normalizedSweepScale(float scale) noexcept {
+    return std::isfinite(scale) && scale > 0.f ? scale : 1.f;
+}
+
+std::vector<float> sweepScales(const SweepConfig& config) {
+    auto scales = sweepValues(config.scales, 1.0f);
+    for (float& scale : scales) scale = normalizedSweepScale(scale);
+    return scales;
+}
+
+bool exceedsSweepPixelBudget(unsigned width, unsigned height, float scale) noexcept {
+    constexpr long double maxPixels = 16.0L * 1024.0L * 1024.0L;
+    const long double physicalWidth = static_cast<long double>(width) * scale;
+    const long double physicalHeight = static_cast<long double>(height) * scale;
+    return physicalWidth * physicalHeight > maxPixels;
+}
+
+AuditReport pixelBudgetReport() {
+    AuditReport report;
+    report.passed = false;
+    report.incomplete = true;
+    report.incompleteReason = "contrast_pixel_budget_exceeded";
+    return report;
+}
+
+AuditReport renderSweepFrame(SweepEnvironment& env, unsigned width, float scale, Theme theme,
+                             LayoutDirection direction) {
+    auto& context = env.context;
+    context.theme = themeTokens(theme);
+    context.baseDirection = direction;
+    const auto missingBefore = context.glyphs.missingGlyphs;
+    context.RenderFrame(env.root, env.frame, float(width), float(env.config.height), scale);
+    const auto missingAfter = context.glyphs.missingGlyphs;
+    context.glyphs.missingGlyphs = missingAfter - missingBefore;
+    auto report = runAudits(env.root, context, env.frame, env.config.auditOptions);
+    context.glyphs.missingGlyphs = missingAfter;
+    return report;
+}
+
+AuditReport evaluateSweepConfig(SweepEnvironment& env, unsigned width, float scale, Theme theme,
+                                LayoutDirection direction) {
+    scale = normalizedSweepScale(scale);
+    if (exceedsSweepPixelBudget(width, env.config.height, scale)) return pixelBudgetReport();
+    return renderSweepFrame(env, width, scale, theme, direction);
+}
+
+std::optional<AuditViolation> firstViolation(const AuditReport& report) {
+    if (report.violations.empty()) return std::nullopt;
+    return report.violations.front();
+}
+
+struct BreakingProbe {
+    unsigned width{};
+    std::optional<AuditViolation> culprit;
+};
+
+struct BreakpointCache {
+    std::optional<unsigned> passingWidth;
+    bool evaluated{false};
+    std::optional<BreakingProbe> probe;
+};
+
+BreakingProbe probeBreakingWidth(SweepEnvironment& env, unsigned lo, unsigned hi, float scale,
+                                 Theme theme, LayoutDirection direction,
+                                 const AuditReport& initialFailure) {
+    auto culprit = firstViolation(initialFailure);
+    for (unsigned step = 0; step < 16 && hi - lo > 1; ++step) {
+        const unsigned mid = lo + (hi - lo) / 2;
+        auto report = renderSweepFrame(env, mid, scale, theme, direction);
+        if (report.passed) {
+            hi = mid;
+        } else {
+            lo = mid;
+            culprit = firstViolation(report);
+        }
+    }
+    return {lo, std::move(culprit)};
+}
+
+std::optional<BreakingProbe> findBreakingWidth(SweepEnvironment& env, unsigned failing,
+                                               unsigned passing, float scale, Theme theme,
+                                               LayoutDirection direction,
+                                               const AuditReport& initialFailure) {
+    if (!env.config.shrinkBreakingWidth || passing <= failing) return std::nullopt;
+    unsigned lo = failing;
+    const AuditReport* lowerFailure = &initialFailure;
+    AuditReport floorFailure;
+    if (failing < env.config.minShrinkWidth) {
+        if (passing <= env.config.minShrinkWidth) return std::nullopt;
+        floorFailure = renderSweepFrame(env, env.config.minShrinkWidth, scale, theme, direction);
+        if (floorFailure.passed) return std::nullopt;
+        lo = env.config.minShrinkWidth;
+        lowerFailure = &floorFailure;
+    }
+    return probeBreakingWidth(env, lo, passing, scale, theme, direction, *lowerFailure);
+}
+
+void resetBreakpointCache(BreakpointCache& cache, unsigned passing) {
+    if (cache.passingWidth && *cache.passingWidth == passing) return;
+    cache.passingWidth = passing;
+    cache.evaluated = false;
+    cache.probe.reset();
+}
+
+const std::optional<BreakingProbe>& cachedBreakingWidth(SweepEnvironment& env,
+                                                        BreakpointCache& cache,
+                                                        unsigned failing,
+                                                        unsigned passing,
+                                                        float scale,
+                                                        Theme theme,
+                                                        LayoutDirection direction,
+                                                        const AuditReport& initialFailure) {
+    resetBreakpointCache(cache, passing);
+    if (!cache.evaluated) {
+        cache.probe = findBreakingWidth(env, failing, passing, scale, theme, direction,
+                                        initialFailure);
+        cache.evaluated = true;
+    }
+    return cache.probe;
+}
+
+void notePassingWidth(std::optional<unsigned>& narrowest, unsigned width) {
+    if (!narrowest || width < *narrowest) narrowest = width;
+}
+
+SweepFailure makeSweepFailure(unsigned width, unsigned height, float scale, Theme theme,
+                              LayoutDirection direction, AuditReport report) {
+    return SweepFailure{width, height, scale, theme, direction, std::move(report), std::nullopt,
+                        std::nullopt};
+}
+
+void evaluateWidthSlice(SweepEnvironment& env, const std::vector<unsigned>& widths, float scale,
+                        Theme theme, LayoutDirection direction, std::size_t cap,
+                        SweepReport& output) {
+    std::optional<unsigned> narrowestPassing;
+    BreakpointCache breakpoints;
+    for (unsigned width : widths) {
+        if (output.configsEvaluated >= cap) return;
+        auto audit = evaluateSweepConfig(env, width, scale, theme, direction);
+        ++output.configsEvaluated;
+        if (audit.passed) {
+            notePassingWidth(narrowestPassing, width);
+            continue;
+        }
+        auto failure = makeSweepFailure(width, env.config.height, scale, theme, direction,
+                                        std::move(audit));
+        if (narrowestPassing) {
+            const auto& probe = cachedBreakingWidth(env, breakpoints, width, *narrowestPassing,
+                                                    scale, theme, direction, failure.report);
+            if (probe) {
+                failure.breakingWidth = probe->width;
+                failure.culprit = probe->culprit;
+            }
+        }
+        output.failures.push_back(std::move(failure));
+    }
+}
+
+void evaluateCombinations(SweepEnvironment& env, const std::vector<unsigned>& widths,
+                          const std::vector<float>& scales, const std::vector<Theme>& themes,
+                          const std::vector<LayoutDirection>& directions, std::size_t cap,
+                          SweepReport& output) {
+    for (float scale : scales) {
+        for (Theme theme : themes) {
+            for (LayoutDirection direction : directions) {
+                if (output.configsEvaluated >= cap) return;
+                evaluateWidthSlice(env, widths, scale, theme, direction, cap, output);
+            }
+        }
+    }
+}
+
+std::string_view sweepThemeName(Theme theme) {
+    static constexpr std::array names{"System", "Midnight", "Graphite", "Nord", "SolarizedDark",
+                                      "Daylight", "Paper", "Sage", "Amber"};
+    const auto index = static_cast<std::size_t>(theme);
+    if (index >= names.size()) return "Unknown";
+    return names[index];
+}
+
+std::string_view sweepDirectionName(LayoutDirection direction) {
+    static constexpr std::array names{"Inherit", "Ltr", "Rtl"};
+    const auto index = static_cast<std::size_t>(direction);
+    if (index >= names.size()) return "Unknown";
+    return names[index];
+}
+
+core::JsonValue::Object sweepFailureToJson(const SweepFailure& failure) {
+    core::JsonValue::Object obj{
+        {"width", static_cast<std::int64_t>(failure.width)},
+        {"height", static_cast<std::int64_t>(failure.height)},
+        {"scale", double(failure.scale)},
+        {"theme", sweepThemeName(failure.theme)},
+        {"direction", sweepDirectionName(failure.direction)},
+    };
+    if (failure.breakingWidth) obj["breakingWidth"] = static_cast<std::int64_t>(*failure.breakingWidth);
+    if (failure.culprit) obj["culprit"] = violationToJson(*failure.culprit);
+    obj["report"] = failure.report.toJson();
+    return obj;
 }
 } // namespace
 
@@ -1287,12 +1966,14 @@ AuditReport auditPassive(const gfx::DrawList& frame,
                          std::span<const std::uint8_t> rgbaPixels,
                          unsigned width,
                          unsigned height,
-                         const ui::UiContext* context) {
+                         const ui::UiContext* context,
+                         const AuditOptions& options) {
     AuditReport report;
     const auto byId = buildSnapshotMap(snapshot);
     const float scale = inferScale(snapshot, width, context);
+    SemanticIdMap seenIds;
     for (const auto& node : snapshot.nodes) {
-        checkPassiveNodeGeometry(node, byId, report);
+        checkPassiveNodeGeometry(node, byId, options, seenIds, report);
         checkPassiveSiblings(node, byId, report);
     }
     TargetIndex targets;
@@ -1300,46 +1981,93 @@ AuditReport auditPassive(const gfx::DrawList& frame,
     markLargeTextTargets(frame, byId, scale, context, targets);
     checkPassiveTextOverflow(frame, targets, byId, scale, context, report);
     const RectF viewport{0.f, 0.f, float(width), float(height)};
-    if (context) {
-        checkContrast(frame, *context, viewport, targets, report, rgbaPixels, width, height);
+    if (context && width != 0 && height != 0) {
+        checkContrast(frame, *context, viewport, targets, report, rgbaPixels, width, height, true);
     } else {
         checkContrastFromPixels(frame, rgbaPixels, width, height, scale, targets, report);
     }
-    report.passed = report.violations.empty();
+    report.passed = report.violations.empty() && !report.incomplete;
+    return report;
+}
+
+AuditReport auditPassive(const gfx::DrawList& frame,
+                         const ui::SemanticSnapshot& snapshot,
+                         std::span<const std::uint8_t> rgbaPixels,
+                         unsigned width,
+                         unsigned height,
+                         const ui::UiContext* context) {
+    return auditPassive(frame, snapshot, rgbaPixels, width, height, context, AuditOptions{});
+}
+
+AuditReport runAudits(ui::Widget& root,
+                      ui::UiContext& context,
+                      const gfx::DrawList& frame,
+                      const AuditOptions& options) {
+    AuditReport report;
+    TargetIndex targets;
+    SemanticIdMap seenIds;
+    WeakRef<Widget> rootRef(root);
+    {
+        ScopedHideDevToolsOverlays hideOverlays(root, targets);
+        walk(root, context, root, targets, options, seenIds, report);
+        targets.finalize();
+        if (auto* aliveRoot = resolveWeak(rootRef)) {
+            checkMissingGlyphs(*aliveRoot, context, report);
+            checkFocusTraversal(*aliveRoot, context, report);
+        }
+    }
+    if (auto* aliveRoot = resolveWeak(rootRef)) {
+        checkContrast(frame, context, context.physical(aliveRoot->bounds), targets, report);
+    }
+    report.passed = report.violations.empty() && !report.incomplete;
     return report;
 }
 
 AuditReport runAudits(ui::Widget& root, ui::UiContext& context, const gfx::DrawList& frame) {
-    AuditReport report;
-    TargetIndex targets;
-    {
-        ScopedHideDevToolsOverlays hideOverlays(root, targets);
-        walk(root, context, root, targets, report);
-        targets.finalize();
-        checkMissingGlyphs(root, context, report);
-        checkFocusTraversal(root, context, report);
-    }
-    checkContrast(frame, context, context.physical(root.bounds), targets, report);
-    report.passed = report.violations.empty();
-    return report;
+    return runAudits(root, context, frame, AuditOptions{});
+}
+
+SweepReport runAuditSweep(ui::Widget& root, ui::UiContext& context, const SweepConfig& config) {
+    const SweepStateGuard guard(context);
+    const auto widths = sweepWidths(config);
+    const auto scales = sweepScales(config);
+    const auto themes = sweepValues(config.themes, Theme::Daylight);
+    const auto directions = sweepValues(config.directions, LayoutDirection::Ltr);
+    const std::size_t cap = std::min<std::size_t>(config.maxConfigs, 32);
+    const long double combinations = static_cast<long double>(widths.size()) * scales.size() *
+                                     themes.size() * directions.size();
+
+    SweepReport output;
+    output.truncated = combinations > static_cast<long double>(cap);
+    SweepEnvironment env{root, context, config, DrawList{}};
+    evaluateCombinations(env, widths, scales, themes, directions, cap, output);
+    output.passed = output.failures.empty();
+    return output;
 }
 
 core::JsonValue AuditReport::toJson() const {
     using Json = core::JsonValue;
     Json::Array issues;
-    for (const auto& issue : violations) {
-        Json::Object obj{{"audit", issue.audit}, {"semanticId", issue.semanticId},
-                         {"message", issue.message}, {"actual", issue.actual},
-                         {"required", issue.required}};
-        if (issue.nodeId != ui::kInvalidNodeId) obj["nodeId"] = std::to_string(issue.nodeId);
-        if (finiteBounds(issue.bounds)) {
-            obj["bounds"] = Json::Object{{"x", double(issue.bounds.x)},
-                                         {"y", double(issue.bounds.y)},
-                                         {"width", double(issue.bounds.width)},
-                                         {"height", double(issue.bounds.height)}};
-        }
-        issues.emplace_back(std::move(obj));
+    issues.reserve(violations.size());
+    for (const auto& issue : violations) issues.emplace_back(violationToJson(issue));
+    Json::Object result{{"passed", passed}, {"violations", std::move(issues)}};
+    if (incomplete) {
+        result["incomplete"] = true;
+        if (!incompleteReason.empty()) result["incompleteReason"] = incompleteReason;
     }
-    return Json::Object{{"passed", passed}, {"violations", std::move(issues)}};
+    return result;
+}
+
+core::JsonValue SweepReport::toJson() const {
+    using Json = core::JsonValue;
+    Json::Array items;
+    items.reserve(failures.size());
+    for (const auto& failure : failures) items.emplace_back(sweepFailureToJson(failure));
+    return Json::Object{
+        {"passed", passed},
+        {"configsEvaluated", static_cast<std::int64_t>(configsEvaluated)},
+        {"truncated", truncated},
+        {"failures", std::move(items)},
+    };
 }
 } // namespace nuski::agent

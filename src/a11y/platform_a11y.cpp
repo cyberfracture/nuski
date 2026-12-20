@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/a11y/platform_a11y.h>
 #ifdef __linux__
 #include <nuski/a11y/atspi_bridge.h>

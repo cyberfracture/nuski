@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/bidi.h>
 #include <nuski/gfx/text_layout.h>
 
@@ -36,11 +38,11 @@ constexpr std::array<uint8_t, 23> kClassFlags{{
     kFlagNeutralIsolate,                                                // S
     kFlagNeutralIsolate | kFlagL1Reset,                                 // WS
     kFlagNeutralIsolate,                                                // ON
-    kFlagRemovedX9 | kFlagExplicitEmbed,                                // LRE
-    kFlagRemovedX9 | kFlagExplicitEmbed,                                // LRO
-    kFlagRemovedX9 | kFlagExplicitEmbed,                                // RLE
-    kFlagRemovedX9 | kFlagExplicitEmbed,                                // RLO
-    kFlagRemovedX9 | kFlagExplicitEmbed,                                // PDF
+    kFlagRemovedX9 | kFlagExplicitEmbed | kFlagL1Reset,                 // LRE
+    kFlagRemovedX9 | kFlagExplicitEmbed | kFlagL1Reset,                 // LRO
+    kFlagRemovedX9 | kFlagExplicitEmbed | kFlagL1Reset,                 // RLE
+    kFlagRemovedX9 | kFlagExplicitEmbed | kFlagL1Reset,                 // RLO
+    kFlagRemovedX9 | kFlagExplicitEmbed | kFlagL1Reset,                 // PDF
     kFlagIsolateInit | kFlagNeutralIsolate | kFlagL1Reset,              // LRI
     kFlagIsolateInit | kFlagNeutralIsolate | kFlagL1Reset,              // RLI
     kFlagIsolateInit | kFlagNeutralIsolate | kFlagL1Reset,              // FSI
@@ -108,6 +110,40 @@ uint8_t detectFirstStrong(std::span<const BidiCodepoint> chars, size_t start,
         if (r >= 0) return static_cast<uint8_t>(r);
     }
     return 0;
+}
+
+struct FsiScanFrame {
+    size_t index{};
+    bool fsi{};
+    bool resolved{};
+};
+
+void noteFsiStrong(std::vector<uint8_t>& directions, std::vector<FsiScanFrame>& isolates,
+                   BidiClass c) {
+    if (isolates.empty() || !isolates.back().fsi || isolates.back().resolved) return;
+    if (c != BidiClass::L && !isStrongRtl(c)) return;
+    directions[isolates.back().index] = isStrongRtl(c) ? 1 : 0;
+    isolates.back().resolved = true;
+}
+
+// Resolve every FSI in one forward scan. Only a strong type in the innermost
+// isolate can resolve that isolate; strong types inside nested isolates cannot.
+std::vector<uint8_t> precomputeFsiDirections(std::span<const BidiCodepoint> chars) {
+    std::vector<uint8_t> directions(chars.size(), 0);
+    std::vector<FsiScanFrame> isolates;
+    for (size_t i = 0; i < chars.size(); ++i) {
+        const auto c = chars[i].orig_class;
+        if (isIsolateInitiator(c)) {
+            isolates.push_back({i, c == BidiClass::FSI, false});
+            continue;
+        }
+        if (c == BidiClass::PDI) {
+            if (!isolates.empty()) isolates.pop_back();
+            continue;
+        }
+        noteFsiStrong(directions, isolates, c);
+    }
+    return directions;
 }
 
 struct StatusEntry {
@@ -190,27 +226,29 @@ void stepExplicitEmbedding(ExplicitState& state, BidiClass orig, uint8_t& level)
     level = state.top().level;
 }
 
-void stepExplicitIsolate(ExplicitState& state, std::span<const BidiCodepoint> chars, size_t idx,
-                         uint8_t& level) noexcept {
+void stepExplicitIsolate(ExplicitState& state, std::span<const BidiCodepoint> chars,
+                         std::span<const uint8_t> fsi_directions, size_t idx,
+                         uint8_t& level, BidiClass& type) noexcept {
     const auto orig = chars[idx].orig_class;
     if (orig == BidiClass::PDI) {
         popIsolate(state);
-        level = state.top().level;
+        applyStatusOverride(state, level, type);
         return;
     }
-    level = state.top().level;
+    applyStatusOverride(state, level, type);
     const bool rtl = (orig == BidiClass::RLI) ||
-                     (orig == BidiClass::FSI && detectFirstStrong(chars, idx + 1, true) == 1);
+                     (orig == BidiClass::FSI && fsi_directions[idx] == 1);
     pushIsolate(state, rtl ? nextOddLevel(state.top().level) : nextEvenLevel(state.top().level));
 }
 
-void stepExplicitChar(ExplicitState& state, std::span<const BidiCodepoint> chars, size_t idx,
+void stepExplicitChar(ExplicitState& state, std::span<const BidiCodepoint> chars,
+                      std::span<const uint8_t> fsi_directions, size_t idx,
                       uint8_t base_level, uint8_t& level, BidiClass& type) noexcept {
     const auto orig = chars[idx].orig_class;
     if (isExplicitEmbed(orig)) {
         stepExplicitEmbedding(state, orig, level);
     } else if (isIsolateInitiator(orig) || orig == BidiClass::PDI) {
-        stepExplicitIsolate(state, chars, idx, level);
+        stepExplicitIsolate(state, chars, fsi_directions, idx, level, type);
     } else if (orig == BidiClass::B) {
         state.reset(base_level);
         level = base_level;
@@ -222,11 +260,12 @@ void stepExplicitChar(ExplicitState& state, std::span<const BidiCodepoint> chars
 }
 
 void resolveExplicitLevels(std::span<BidiCodepoint> chars, uint8_t base_level,
-                           std::vector<BidiClass>& types) noexcept {
+                           std::vector<BidiClass>& types,
+                           std::span<const uint8_t> fsi_directions) noexcept {
     ExplicitState state;
     state.reset(base_level);
     for (size_t i = 0; i < chars.size(); ++i) {
-        stepExplicitChar(state, chars, i, base_level, chars[i].level, types[i]);
+        stepExplicitChar(state, chars, fsi_directions, i, base_level, chars[i].level, types[i]);
     }
 }
 
@@ -571,7 +610,8 @@ BidiParagraph resolveParagraphChars(std::vector<BidiCodepoint> chars, size_t sta
     std::vector<BidiClass> types(para.chars.size());
     for (size_t i = 0; i < para.chars.size(); ++i) types[i] = para.chars[i].orig_class;
 
-    resolveExplicitLevels(para.chars, para.base_level, types);
+    const auto fsiDirections = precomputeFsiDirections(para.chars);
+    resolveExplicitLevels(para.chars, para.base_level, types, fsiDirections);
     for (const auto& seq : buildIsolatingRunSequences(para.chars, para.base_level)) {
         applyW1(seq, types);
         applyW2W3(seq, types);

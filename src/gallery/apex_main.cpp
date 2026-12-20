@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/a11y/platform_a11y.h>
 #include <nuski/agent/agent_bridge.h>
+#include <nuski/agent/live_session.h>
+#include <nuski/agent/trace_runner.h>
 #include <nuski/canvas/canvas2d.h>
 #include <nuski/canvas/chart_view.h>
 #include <nuski/core/cli.h>
@@ -715,6 +719,7 @@ private:
         for (std::size_t i = 0; i < kNoteDisplayRows; ++i) {
             noteRows_[i] = &listCard.emplace<Label>("", 13.f, true);
             noteRows_[i]->semanticId = "store/note_row_" + std::to_string(i);
+            noteRows_[i]->sensitiveData = true;
             noteRows_[i]->allowElide = true;
         }
         return panel;
@@ -959,6 +964,66 @@ int runHeadlessAudit(ApexShowcase& app, agent::AgentBridge& bridge,
     return passed ? 0 : 1;
 }
 
+std::optional<std::filesystem::path> prepareArtifactRoot(const CliResult& args,
+                                                         const ScopedTempDir& tempDir) {
+    const auto configured = args.value("artifact-root");
+    if (configured && configured->empty()) {
+        std::cerr << "Artifact root must not be empty; omit --artifact-root to use a private temporary directory\n";
+        return std::nullopt;
+    }
+    auto root = configured ? std::filesystem::path(std::string(*configured))
+                           : tempDir.path() / "artifacts";
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    if (ec) {
+        std::cerr << "Unable to create artifact root: " << ec.message() << '\n';
+        return std::nullopt;
+    }
+    if (!configured) {
+        std::filesystem::permissions(root, std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::replace, ec);
+        if (ec) {
+            std::cerr << "Unable to secure artifact root: " << ec.message() << '\n';
+            return std::nullopt;
+        }
+    }
+    return root;
+}
+
+bool configureArtifactRoot(agent::AgentBridge& bridge, const CliResult& args,
+                           const ScopedTempDir& tempDir) {
+    const auto root = prepareArtifactRoot(args, tempDir);
+    if (!root) return false;
+    bridge.setArtifactRoot(*root);
+    return true;
+}
+
+int runAgentStdio(agent::AgentBridge& bridge, ApexShowcase& app, bool settled) {
+    if (!settled) std::cerr << "Initial agent frame did not settle\n";
+    else bridge.serveStdio(std::cin, std::cout);
+    app.unbind();
+    return settled ? 0 : 1;
+}
+
+int runReplayTrace(agent::AgentBridge& bridge, ApexShowcase& app, std::string_view tracePath) {
+    const auto report = agent::replayTraceFile(bridge, std::filesystem::path(std::string(tracePath)));
+    std::cout << report.toJson().serialize() << std::endl;
+    app.unbind();
+    return report.passed ? 0 : 1;
+}
+
+int runBatchReports(ApexShowcase& app, UiContext& ctx, agent::AgentBridge& bridge,
+                    const ScopedTempDir& tempDir, const CliResult& args, bool settled) {
+    PdfExportReport pdfReport;
+    if (auto pdfPath = args.value("export-pdf")) {
+        pdfReport = exportShowcasePdf(app.root, ctx, std::filesystem::path(*pdfPath));
+    }
+
+    if (args.has("headless-audit")) return runHeadlessAudit(app, bridge, tempDir, settled, pdfReport);
+    std::cout << Json(Json::Object{{"pdfExport", pdfReportToJson(pdfReport)}}).serialize() << std::endl;
+    return (settled && pdfReport.passed) ? 0 : 1;
+}
+
 int runBatch(gfx::FontFace face, const CliResult& args) {
     ScopedTempDir tempDir;
     HeadlessEventLoop loop;
@@ -971,21 +1036,18 @@ int runBatch(gfx::FontFace face, const CliResult& args) {
     app.bind(ctx);
 
     agent::AgentBridge bridge(app.root, ctx, kWidth, kHeight);
+    const auto tracePath = args.value("replay-trace");
+    const bool agentMode = args.has("agent-stdio") || tracePath.has_value();
+    if (agentMode && !configureArtifactRoot(bridge, args, tempDir)) {
+        app.unbind();
+        return 1;
+    }
     const bool settled = bridge.settle();
 
-    PdfExportReport pdfReport;
-    if (auto pdfPath = args.value("export-pdf")) {
-        pdfReport = exportShowcasePdf(app.root, ctx, std::filesystem::path(*pdfPath));
-    }
+    if (args.has("agent-stdio")) return runAgentStdio(bridge, app, settled);
+    if (tracePath) return runReplayTrace(bridge, app, *tracePath);
 
-    int exitCode = 0;
-    if (args.has("headless-audit")) {
-        exitCode = runHeadlessAudit(app, bridge, tempDir, settled, pdfReport);
-    } else {
-        std::cout << Json(Json::Object{{"pdfExport", pdfReportToJson(pdfReport)}}).serialize()
-                  << std::endl;
-        exitCode = (settled && pdfReport.passed) ? 0 : 1;
-    }
+    const int exitCode = runBatchReports(app, ctx, bridge, tempDir, args, settled);
     app.unbind();
     return exitCode;
 }
@@ -1032,7 +1094,38 @@ void dispatchNativeEvent(const window::InputEvent& event, window::WindowManager&
     }
 }
 
-int runNative(gfx::FontFace face) {
+std::unique_ptr<agent::LiveAgentSession> startLiveAgentSession(
+    EventLoop& loop, ApexShowcase& app, UiContext& ctx, window::Window* win,
+    const CliResult& args, const ScopedTempDir& tempDir, bool& ok) {
+    ok = true;
+    const auto customPath = args.value("agent-socket-path");
+    if (!args.has("agent-socket") && !customPath) return {};
+    if (customPath && customPath->empty()) {
+        std::cerr << "Agent socket path must not be empty\n";
+        ok = false;
+        return {};
+    }
+    const auto artifactRoot = prepareArtifactRoot(args, tempDir);
+    if (!artifactRoot) {
+        ok = false;
+        return {};
+    }
+    agent::LiveSessionOptions opts;
+    opts.socketPath = customPath ? std::filesystem::path(std::string(*customPath))
+                                 : agent::defaultAgentSocketPath("apex");
+    opts.artifactRoot = *artifactRoot;
+    auto session = std::make_unique<agent::LiveAgentSession>(loop, app.root, ctx, win, std::move(opts));
+    std::string err;
+    if (!session->start(&err)) {
+        std::cerr << "Unable to start live agent session: " << err << '\n';
+        ok = false;
+        return {};
+    }
+    std::cerr << "Live agent socket listening at " << session->socketPath().string() << '\n';
+    return session;
+}
+
+int runNative(gfx::FontFace face, const CliResult& args) {
     ScopedTempDir tempDir;
     EventLoop loop;
     window::WindowManager wm(loop);
@@ -1075,9 +1168,20 @@ int runNative(gfx::FontFace face) {
         ctx.dispatch(app.root, e);
     });
 
+    bool liveOk = true;
+    auto liveSession = startLiveAgentSession(loop, app, ctx, win, args, tempDir, liveOk);
+    if (!liveOk) {
+        ctx.removeSemanticSnapshotObserver(&a11yBridge);
+        app.unbind();
+        ctx.window = nullptr;
+        ctx.presenter = nullptr;
+        return 1;
+    }
+
     win->show();
     loop.run();
 
+    if (liveSession) liveSession->stop();
     if (auto* live = wm.get(handle)) {
         live->setPlatformEventCallback({});
         live->setEventCallback({});
@@ -1091,18 +1195,21 @@ int runNative(gfx::FontFace face) {
 
 int printUsage(bool help) {
     auto& out = help ? std::cout : std::cerr;
-    out << "nuski_gallery_apex [--headless-audit] [--export-pdf PATH] [--help] [--version]\n";
+    out << "nuski_gallery_apex [--headless-audit] [--export-pdf PATH] "
+           "[--agent-stdio] [--agent-socket] [--agent-socket-path PATH] "
+           "[--artifact-root DIR] [--replay-trace PATH] [--help] [--version]\n";
     return help ? 0 : 2;
 }
 
 int runApp(const CliResult& args) {
-    const bool batch = args.has("headless-audit") || args.has("export-pdf");
+    const bool batch = args.has("headless-audit") || args.has("export-pdf") ||
+                       args.has("agent-stdio") || args.has("replay-trace");
     auto font = loadFont(batch);
     if (!font) {
         std::cerr << "No usable font found\n";
         return 1;
     }
-    return batch ? runBatch(std::move(*font), args) : runNative(std::move(*font));
+    return batch ? runBatch(std::move(*font), args) : runNative(std::move(*font), args);
 }
 
 } // namespace
@@ -1110,7 +1217,12 @@ int runApp(const CliResult& args) {
 int main(int argc, char** argv) {
     nuski::CliParser parser;
     parser.addFlag("headless-audit");
+    parser.addFlag("agent-stdio");
+    parser.addFlag("agent-socket");
+    parser.addOption("agent-socket-path");
     parser.addOption("export-pdf");
+    parser.addOption("artifact-root");
+    parser.addOption("replay-trace");
     const auto args = parser.parse(argc, argv);
     if (!args || !args.positionals.empty() || args.helpRequested()) {
         return printUsage(args.helpRequested());

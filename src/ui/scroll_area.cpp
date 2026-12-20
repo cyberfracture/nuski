@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/scroll_area.h>
 
 namespace nuski::ui {
@@ -12,6 +14,41 @@ bool axisHasRoom(float delta, float offset, float maxOffset) {
     if (delta > 0.f) return offset < maxOffset;
     if (delta < 0.f) return offset > 0.f;
     return false;
+}
+
+float finiteNonNeg(float v) noexcept {
+    return std::isfinite(v) && v > 0.f ? v : 0.f;
+}
+
+void forwardResidualScroll(Widget* start, const ScrollEvent& residual, UiContext& c) {
+    auto* p = start;
+    while (p) {
+        WeakRef<Widget> next = p->parent() ? WeakRef<Widget>(*p->parent()) : WeakRef<Widget>{};
+        if (p->interactive() && p->onScroll(residual, c)) return;
+        Widget* resolved = nullptr;
+        next.invoke([&](Widget& w) { resolved = &w; });
+        p = resolved;
+    }
+}
+
+bool resolveScrollDeltas(const ScrollEvent& e, float maxX, float& dx, float& dy) noexcept {
+    dx = std::isfinite(e.deltaX) ? e.deltaX : 0.f;
+    dy = std::isfinite(e.deltaY) ? e.deltaY : 0.f;
+    if ((e.mods & window::ModShift) && dx == 0.f && dy != 0.f) {
+        if (maxX <= 0.f) return false;
+        dx = dy;
+        dy = 0.f;
+    }
+    return true;
+}
+
+void chainUnconsumedAxis(Widget* parent, const ScrollEvent& e, float remX, float remY, UiContext& c) {
+    if (remX == 0.f && remY == 0.f) return;
+    ScrollEvent residual = e;
+    residual.deltaX = remX;
+    residual.deltaY = remY;
+    if (remY == 0.f) residual.mods &= static_cast<std::uint8_t>(~window::ModShift);
+    forwardResidualScroll(parent, residual, c);
 }
 } // namespace
 
@@ -55,12 +92,15 @@ float ScrollArea::trackWidth() const {
 }
 
 SizeF ScrollArea::measure(float w, float h) {
-    return sized({w, std::min(h, contentHeight(w, h))});
+    const float natW = std::isfinite(w) ? finiteNonNeg(w) : finiteNonNeg(contentWidth(w, h));
+    const float ch = finiteNonNeg(contentHeight(w, h));
+    const float natH = std::isfinite(h) ? std::min(finiteNonNeg(h), ch) : ch;
+    return sized({natW, natH});
 }
 
 void ScrollArea::measureExtents(float width, float height) {
-    extent_ = verticalPolicy == ScrollPolicy::Never ? 0.f : contentHeight(width, height);
-    extentX_ = horizontalPolicy == ScrollPolicy::Never ? 0.f : contentWidth(width, height);
+    extent_ = verticalPolicy == ScrollPolicy::Never ? 0.f : finiteNonNeg(contentHeight(width, height));
+    extentX_ = horizontalPolicy == ScrollPolicy::Never ? 0.f : finiteNonNeg(contentWidth(width, height));
 }
 
 void ScrollArea::arrange(RectF b) {
@@ -136,17 +176,14 @@ bool ScrollArea::canConsumeScroll(float dx, float dy) const {
     return axisHasRoom(dx, offsetX_, maximumX()) || axisHasRoom(dy, offset_, maximum());
 }
 
-bool ScrollArea::onScroll(const ScrollEvent& e, UiContext&) {
-    float dx = e.deltaX;
-    float dy = e.deltaY;
-    if ((e.mods & window::ModShift) && dx == 0.f && dy != 0.f && maximumX() > 0.f) {
-        dx = dy;
-        dy = 0.f;
-    }
-    bool moved = false;
-    if (dx != 0.f) moved |= scrollToX(offsetX_ + dx);
-    if (dy != 0.f) moved |= scrollTo(offset_ + dy);
-    return moved;
+bool ScrollArea::onScroll(const ScrollEvent& e, UiContext& c) {
+    float dx = 0.f, dy = 0.f;
+    if (!resolveScrollDeltas(e, maximumX(), dx, dy)) return false;
+    const bool movedX = dx != 0.f && scrollToX(offsetX_ + dx);
+    const bool movedY = dy != 0.f && scrollTo(offset_ + dy);
+    if (!movedX && !movedY) return false;
+    chainUnconsumedAxis(parent(), e, movedX ? 0.f : dx, movedY ? 0.f : dy, c);
+    return true;
 }
 
 bool ScrollArea::onKey(const KeyEvent& e, UiContext&) {

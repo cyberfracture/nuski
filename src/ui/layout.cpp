@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/layout.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
 #include <span>
+#include <stdexcept>
 
 namespace nuski::ui {
 namespace {
@@ -34,6 +37,17 @@ float clampAxis(float value, float low, float high) {
     float lo = low > 0.f ? low : 0.f;
     float hi = high >= lo ? high : lo;
     return std::min(hi, std::max(lo, value));
+}
+
+float sanitizeNonNeg(float value) noexcept {
+    return std::isfinite(value) && value > 0.f ? value : 0.f;
+}
+
+float clampSafe(float value, float lo, float hi) noexcept {
+    if (!std::isfinite(lo)) lo = 0.f;
+    if (!std::isfinite(hi) || hi < lo) return lo;
+    if (!std::isfinite(value)) return lo;
+    return std::clamp(value, lo, hi);
 }
 
 float cellMin(const detail::FlexCell& cell, Axes axes) {
@@ -68,89 +82,146 @@ void buildLines(const FlexBox& box, Axes axes, SizeF space, detail::FlexScratchF
     for (auto& child : box.children()) {
         if (!child->visible) continue;
         auto s = child->measureCached(space.width, space.height);
+        s.width = sanitizeNonNeg(s.width);
+        s.height = sanitizeNonNeg(s.height);
         appendFlexCell(frame, {child.get(), axes.main(s), axes.cross(s)}, box.gap, box.wrap, availMain);
     }
 }
 
-float activeGrowWeight(std::span<detail::FlexCell> cells, std::vector<std::uint8_t>& frozen, Axes axes) {
+template <bool Grow>
+float flexDistributionFactor(const detail::FlexCell& cell) noexcept {
+    if constexpr (Grow) {
+        return cell.item->flexGrow;
+    } else {
+        return cell.item->flexShrink;
+    }
+}
+
+template <bool Grow>
+float flexDistributionLimit(const detail::FlexCell& cell, Axes axes) {
+    if constexpr (Grow) {
+        return cellMax(cell, axes);
+    } else {
+        return cellMin(cell, axes);
+    }
+}
+
+template <bool Grow>
+bool atFlexDistributionLimit(const detail::FlexCell& cell, Axes axes) {
+    const float limit = flexDistributionLimit<Grow>(cell, axes);
+    if constexpr (Grow) {
+        return cell.length >= limit;
+    } else {
+        return cell.length <= limit;
+    }
+}
+
+template <bool Grow>
+float activeDistributionWeight(std::span<detail::FlexCell> cells,
+                               std::vector<std::uint8_t>& frozen, Axes axes) {
     float weight = 0.f;
     for (size_t i = 0; i < cells.size(); ++i) {
         const auto& cell = cells[i];
-        if (frozen[i] || cell.item->flexGrow <= 0.f || cell.length >= cellMax(cell, axes))
+        const float factor = flexDistributionFactor<Grow>(cell);
+        if (frozen[i] || factor <= 0.f || atFlexDistributionLimit<Grow>(cell, axes)) {
             frozen[i] = 1;
-        else
-            weight += cell.item->flexGrow;
+        } else if constexpr (Grow) {
+            weight += factor;
+        } else {
+            weight += factor * cell.length;
+        }
     }
     return weight;
 }
 
-float distributeGrow(detail::FlexScratchFrame& frame, detail::FlexLine& line, float extra, Axes axes) {
+template <bool Grow>
+float distributionDelta(const detail::FlexCell& cell, float amount, float weight) {
+    if constexpr (Grow) {
+        return amount * cell.item->flexGrow / weight;
+    } else {
+        return amount * cell.item->flexShrink * cell.length / weight;
+    }
+}
+
+template <bool Grow>
+bool reachesDistributionLimit(const detail::FlexCell& cell, float limit, float delta) {
+    if constexpr (Grow) {
+        return cell.length + delta >= limit;
+    } else {
+        return cell.length - delta <= limit;
+    }
+}
+
+template <bool Grow>
+float clampToDistributionLimit(detail::FlexCell& cell, float limit) {
+    float used = 0.f;
+    if constexpr (Grow) {
+        used = limit - cell.length;
+    } else {
+        used = cell.length - limit;
+    }
+    cell.length = limit;
+    return used;
+}
+
+template <bool Grow>
+void applyDistributionDelta(detail::FlexCell& cell, float delta) {
+    if constexpr (Grow) {
+        cell.length += delta;
+    } else {
+        cell.length -= delta;
+    }
+}
+
+struct DistributionPass {
+    float used{};
+    bool clamped{};
+};
+
+template <bool Grow>
+DistributionPass distributePass(std::span<detail::FlexCell> cells,
+                                std::vector<std::uint8_t>& frozen, Axes axes,
+                                float amount, float weight) {
+    DistributionPass pass;
+    for (size_t i = 0; i < cells.size(); ++i) {
+        if (frozen[i]) continue;
+        auto& cell = cells[i];
+        const float limit = flexDistributionLimit<Grow>(cell, axes);
+        const float delta = distributionDelta<Grow>(cell, amount, weight);
+        if (reachesDistributionLimit<Grow>(cell, limit, delta)) {
+            pass.used += clampToDistributionLimit<Grow>(cell, limit);
+            frozen[i] = 1;
+            pass.clamped = true;
+        } else {
+            applyDistributionDelta<Grow>(cell, delta);
+            pass.used += delta;
+        }
+    }
+    return pass;
+}
+
+template <bool Grow>
+float distributeAmount(detail::FlexScratchFrame& frame, detail::FlexLine& line, float amount,
+                       Axes axes) {
+    if (!std::isfinite(amount) || amount <= 0.f) return 0.f;
     auto cells = std::span<detail::FlexCell>(frame.cells).subspan(line.first, line.count);
     frame.frozen.assign(line.count, 0);
-    while (extra > 0.f) {
-        float weight = activeGrowWeight(cells, frame.frozen, axes);
-        if (weight <= 0.f) return extra;
-        float used = 0.f;
-        bool clamped = false;
-        for (size_t i = 0; i < cells.size(); ++i) {
-            if (frame.frozen[i]) continue;
-            auto& cell = cells[i];
-            float limit = cellMax(cell, axes);
-            float share = extra * cell.item->flexGrow / weight;
-            if (cell.length + share >= limit) {
-                used += limit - cell.length;
-                cell.length = limit;
-                frame.frozen[i] = 1;
-                clamped = true;
-            } else {
-                cell.length += share;
-                used += share;
-            }
-        }
-        if (!clamped) return 0.f;
-        extra = std::max(0.f, extra - used);
+    while (amount > 0.f) {
+        const float weight = activeDistributionWeight<Grow>(cells, frame.frozen, axes);
+        if (!std::isfinite(weight) || weight <= 0.f) return amount;
+        const auto pass = distributePass<Grow>(cells, frame.frozen, axes, amount, weight);
+        if (!pass.clamped) return 0.f;
+        amount = std::max(0.f, amount - pass.used);
     }
     return 0.f;
 }
 
-float activeShrinkWeight(std::span<detail::FlexCell> cells, std::vector<std::uint8_t>& frozen, Axes axes) {
-    float weight = 0.f;
-    for (size_t i = 0; i < cells.size(); ++i) {
-        const auto& cell = cells[i];
-        if (frozen[i] || cell.item->flexShrink <= 0.f || cell.length <= cellMin(cell, axes))
-            frozen[i] = 1;
-        else
-            weight += cell.item->flexShrink * cell.length;
-    }
-    return weight;
+float distributeGrow(detail::FlexScratchFrame& frame, detail::FlexLine& line, float extra, Axes axes) {
+    return distributeAmount<true>(frame, line, extra, axes);
 }
 
 void distributeShrink(detail::FlexScratchFrame& frame, detail::FlexLine& line, float deficit, Axes axes) {
-    auto cells = std::span<detail::FlexCell>(frame.cells).subspan(line.first, line.count);
-    frame.frozen.assign(line.count, 0);
-    while (deficit > 0.f) {
-        float weight = activeShrinkWeight(cells, frame.frozen, axes);
-        if (weight <= 0.f) return;
-        float used = 0.f;
-        bool clamped = false;
-        for (size_t i = 0; i < cells.size(); ++i) {
-            if (frame.frozen[i]) continue;
-            auto& cell = cells[i];
-            float limit = cellMin(cell, axes);
-            float cut = deficit * cell.item->flexShrink * cell.length / weight;
-            if (cell.length - cut <= limit) {
-                used += cell.length - limit;
-                cell.length = limit;
-                frame.frozen[i] = 1;
-                clamped = true;
-            } else {
-                cell.length -= cut;
-                used += cut;
-            }
-        }
-        if (!clamped) return;
-        deficit = std::max(0.f, deficit - used);
-    }
+    (void)distributeAmount<false>(frame, line, deficit, axes);
 }
 
 float distribute(detail::FlexScratchFrame& frame, detail::FlexLine& line, float extra, Axes axes) {
@@ -231,6 +302,22 @@ void recordAreaCell(std::unordered_map<std::string, RawAreaBounds>& raw, std::st
     ++b.count;
 }
 
+std::size_t checkedGridAdd(std::size_t a, std::size_t b, const char* message) {
+    if (a > std::numeric_limits<std::size_t>::max() - b) throw std::overflow_error(message);
+    return a + b;
+}
+
+std::size_t checkedGridMul(std::size_t a, std::size_t b, const char* message) {
+    if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+        throw std::overflow_error(message);
+    }
+    return a * b;
+}
+
+bool columnSpanWithin(std::size_t c, std::size_t cs, std::size_t cols) noexcept {
+    return cs <= cols && c <= cols - cs;
+}
+
 struct GridOccupancy {
     std::size_t cols{1};
     std::size_t rows{0};
@@ -238,13 +325,14 @@ struct GridOccupancy {
 
     void ensureRows(std::size_t needed) {
         if (needed <= rows) return;
+        cells.resize(checkedGridMul(needed, cols, "Grid occupancy row size overflow"), 0);
         rows = needed;
-        cells.resize(rows * cols, 0);
     }
 
     void ensureCols(std::size_t needed) {
         if (needed <= cols) return;
-        std::vector<std::uint8_t> grown(rows * needed, 0);
+        std::vector<std::uint8_t> grown(
+            checkedGridMul(rows, needed, "Grid occupancy column size overflow"), 0);
         for (std::size_t r = 0; r < rows; ++r) {
             std::copy_n(cells.data() + r * cols, cols, grown.data() + r * needed);
         }
@@ -253,10 +341,11 @@ struct GridOccupancy {
     }
 
     bool isFree(std::size_t r, std::size_t c, std::size_t rs, std::size_t cs) const {
-        if (c + cs > cols) return false;
+        if (!columnSpanWithin(c, cs, cols)) return false;
+        (void)checkedGridAdd(r, rs, "Grid row range overflow");
         for (std::size_t dr = 0; dr < rs; ++dr) {
             const std::size_t rowIdx = r + dr;
-            if (rowIdx >= rows) continue;
+            if (rowIdx >= rows) break;
             for (std::size_t dc = 0; dc < cs; ++dc) {
                 if (cells[rowIdx * cols + c + dc]) return false;
             }
@@ -265,10 +354,13 @@ struct GridOccupancy {
     }
 
     void occupy(std::size_t r, std::size_t c, std::size_t rs, std::size_t cs) {
-        ensureRows(r + rs);
+        ensureRows(checkedGridAdd(r, rs, "Grid row range overflow"));
+        const std::size_t colEnd = checkedGridAdd(c, cs, "Grid column range overflow");
+        const std::size_t writeEnd = std::min(colEnd, cols);
         for (std::size_t dr = 0; dr < rs; ++dr) {
-            for (std::size_t dc = 0; dc < cs; ++dc) {
-                if (c + dc < cols) cells[(r + dr) * cols + c + dc] = 1;
+            const std::size_t rowIdx = r + dr;
+            for (std::size_t col = c; col < writeEnd; ++col) {
+                cells[rowIdx * cols + col] = 1;
             }
         }
     }
@@ -276,8 +368,11 @@ struct GridOccupancy {
 
 std::optional<std::size_t> findRowFreeCol(const GridOccupancy& occ, std::size_t r,
                                           std::size_t rs, std::size_t cs) {
-    for (std::size_t c = 0; c + cs <= occ.cols; ++c) {
+    if (cs > occ.cols) return std::nullopt;
+    const std::size_t limit = occ.cols - cs;
+    for (std::size_t c = 0;; ++c) {
         if (occ.isFree(r, c, rs, cs)) return c;
+        if (c == limit) break;
     }
     return std::nullopt;
 }
@@ -291,7 +386,7 @@ std::size_t findColFreeRow(const GridOccupancy& occ, std::size_t c,
 
 void advanceAutoCursor(std::size_t cols, std::size_t cs, std::size_t& r, std::size_t& c) {
     ++c;
-    if (c + cs > cols) {
+    if (!columnSpanWithin(c, cs, cols)) {
         c = 0;
         ++r;
     }
@@ -299,7 +394,7 @@ void advanceAutoCursor(std::size_t cols, std::size_t cs, std::size_t& r, std::si
 
 void findAutoSlot(const GridOccupancy& occ, std::size_t rs, std::size_t cs,
                   std::size_t& r, std::size_t& c) {
-    if (c + cs > occ.cols) {
+    if (!columnSpanWithin(c, cs, occ.cols)) {
         c = 0;
         ++r;
     }
@@ -539,6 +634,11 @@ struct ResolvedGridSpec {
     std::size_t colSpan{1};
 };
 
+void validateGridSpecRange(const ResolvedGridSpec& spec) {
+    if (spec.row) (void)checkedGridAdd(*spec.row, spec.rowSpan, "Grid row range overflow");
+    if (spec.col) (void)checkedGridAdd(*spec.col, spec.colSpan, "Grid column range overflow");
+}
+
 bool isBetterBreakpoint(const ContainerBreakpoint& cand, const ContainerBreakpoint& best) noexcept {
     if (cand.minWidth != best.minWidth) return cand.minWidth > best.minWidth;
     if (cand.minHeight != best.minHeight) return cand.minHeight > best.minHeight;
@@ -571,12 +671,68 @@ struct ScopedBoolFlag {
 };
 
 RectF position(RectF area, SizeF size, std::optional<RectF> anchor) {
-    float w = std::clamp(size.width, 0.f, area.width), h = std::clamp(size.height, 0.f, area.height);
-    if (!anchor) return {area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h};
+    const float aw = sanitizeNonNeg(area.width);
+    const float ah = sanitizeNonNeg(area.height);
+    const float ax = std::isfinite(area.x) ? area.x : 0.f;
+    const float ay = std::isfinite(area.y) ? area.y : 0.f;
+    const float w = clampSafe(size.width, 0.f, aw);
+    const float h = clampSafe(size.height, 0.f, ah);
+    if (!anchor) return {ax + (aw - w) / 2, ay + (ah - h) / 2, w, h};
     float x = anchor->x, y = anchor->bottom();
-    if (x + w > area.right()) x = anchor->right() - w;
-    if (y + h > area.bottom()) y = anchor->y - h;
-    return {std::clamp(x, area.x, area.right() - w), std::clamp(y, area.y, area.bottom() - h), w, h};
+    if (x + w > ax + aw) x = anchor->right() - w;
+    if (y + h > ay + ah) y = anchor->y - h;
+    return {clampSafe(x, ax, (ax + aw) - w), clampSafe(y, ay, (ay + ah) - h), w, h};
+}
+
+template <class Ref>
+Widget* attachedOverlayChild(const Ref& childRef, const Widget* owner) {
+    Widget* child = nullptr;
+    childRef.invoke([&](Widget& w) {
+        if (w.parent() == owner) child = &w;
+    });
+    return child;
+}
+
+template <class Layers>
+RectF overlayChildBox(RectF area, Widget* child, const Widget* owner, const Layers& layers) {
+    RectF box = area;
+    for (const auto& layer : layers) {
+        layer.widget.invoke([&](Widget& w) {
+            if (&w == child && w.parent() == owner) {
+                box = position(area, w.measureCached(area.width, area.height), layer.anchor);
+            }
+        });
+    }
+    return box;
+}
+
+template <class Layers>
+void pruneOverlayLayers(Layers& layers, const Widget* owner) {
+    std::erase_if(layers, [owner](const auto& layer) {
+        bool attached = false;
+        layer.widget.invoke([&](const Widget& w) { attached = (w.parent() == owner); });
+        return !attached;
+    });
+}
+
+template <class Layers>
+const typename Layers::value_type* topVisibleLayer(const Layers& layers, const Widget* owner) {
+    for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
+        bool ok = false;
+        it->widget.invoke([&](const Widget& w) { ok = (w.parent() == owner && w.visible); });
+        if (ok) return &(*it);
+    }
+    return nullptr;
+}
+
+template <class Layers>
+std::size_t findTopLayerIndex(const Layers& layers) {
+    for (std::size_t i = layers.size(); i > 0; --i) {
+        bool vis = false;
+        layers[i - 1].widget.invoke([&](const Widget& w) { vis = w.visible; });
+        if (vis) return i - 1;
+    }
+    return layers.size() - 1;
 }
 template <class PlacedVec>
 void placeDefiniteItems(const std::vector<ResolvedGridSpec>& specs, GridOccupancy& occ,
@@ -601,7 +757,7 @@ void placeRowLockedItems(const std::vector<ResolvedGridSpec>& specs, GridOccupan
             c = *found;
         } else {
             c = occ.cols;
-            occ.ensureCols(c + s.colSpan);
+            occ.ensureCols(checkedGridAdd(c, s.colSpan, "Grid column range overflow"));
         }
         occ.occupy(r, c, s.rowSpan, s.colSpan);
         items[i] = {s.widget, r, c, s.rowSpan, s.colSpan};
@@ -625,7 +781,7 @@ void placeAutoItems(const std::vector<ResolvedGridSpec>& specs, GridOccupancy& o
             findAutoSlot(occ, s.rowSpan, s.colSpan, cursorR, cursorC);
             r = cursorR;
             c = cursorC;
-            cursorC += s.colSpan;
+            cursorC = checkedGridAdd(cursorC, s.colSpan, "Grid column range overflow");
             if (cursorC >= occ.cols) {
                 cursorC = 0;
                 ++cursorR;
@@ -637,10 +793,12 @@ void placeAutoItems(const std::vector<ResolvedGridSpec>& specs, GridOccupancy& o
 }
 
 std::size_t computeRequiredCols(const std::vector<ResolvedGridSpec>& specs,
-                                std::size_t explicitCols, std::size_t areaCols) noexcept {
+                                std::size_t explicitCols, std::size_t areaCols) {
     std::size_t cols = std::max<std::size_t>({1, explicitCols, areaCols});
     for (const auto& s : specs) {
-        const std::size_t needed = s.col.has_value() ? (*s.col + s.colSpan) : s.colSpan;
+        const std::size_t needed = s.col.has_value()
+                                       ? checkedGridAdd(*s.col, s.colSpan, "Grid column range overflow")
+                                       : s.colSpan;
         cols = std::max(cols, needed);
     }
     return cols;
@@ -786,7 +944,9 @@ void GridBox::setAreas(std::vector<std::string> areas) {
     for (const auto& [name, b] : raw) {
         const std::size_t rs = b.maxR - b.minR + 1;
         const std::size_t cs = b.maxC - b.minC + 1;
-        if (b.count == rs * cs) areas_.emplace(name, AreaRect{b.minR, b.minC, rs, cs});
+        if (b.count == checkedGridMul(rs, cs, "Grid area size overflow")) {
+            areas_.emplace(name, AreaRect{b.minR, b.minC, rs, cs});
+        }
     }
     ++configVersion_;
 }
@@ -824,8 +984,8 @@ bool GridBox::versionsMatch() const noexcept {
 }
 
 bool GridBox::metricsMatch(float w, float h) const noexcept {
-    return trackW_ == w && trackH_ == h && trackRowGap_ == effectiveRowGap() &&
-           trackColGap_ == effectiveColGap() && trackDirection_ == resolvedDirection();
+    return trackW_ == w && trackH_ == h && trackRowGap_ == sanitizeNonNeg(effectiveRowGap()) &&
+           trackColGap_ == sanitizeNonNeg(effectiveColGap()) && trackDirection_ == resolvedDirection();
 }
 
 bool GridBox::tracksValid(float w, float h) const noexcept {
@@ -848,18 +1008,22 @@ void GridBox::buildPlacementGrid() {
             } else {
                 spec.row = p.row;
                 spec.col = p.col;
-                spec.rowSpan = std::max<std::size_t>(1, p.rowSpan);
-                spec.colSpan = std::max<std::size_t>(1, p.colSpan);
+                spec.rowSpan = p.rowSpan;
+                spec.colSpan = p.colSpan;
             }
         }
+        spec.rowSpan = std::max<std::size_t>(1, spec.rowSpan);
+        spec.colSpan = std::max<std::size_t>(1, spec.colSpan);
+        validateGridSpecRange(spec);
         specs.push_back(spec);
     }
     const std::size_t numCols = computeRequiredCols(specs, columns_.size(), areaCols_);
     GridOccupancy occ{numCols, 0, {}};
-    items_.assign(specs.size(), {});
-    placeDefiniteItems(specs, occ, items_);
-    placeRowLockedItems(specs, occ, items_);
-    placeAutoItems(specs, occ, items_);
+    std::vector<PlacedItem> nextItems(specs.size());
+    placeDefiniteItems(specs, occ, nextItems);
+    placeRowLockedItems(specs, occ, nextItems);
+    placeAutoItems(specs, occ, nextItems);
+    items_ = std::move(nextItems);
     const std::size_t numRows = std::max({rows_.size(), areaRows_, occ.rows});
     buildResolvedTracks(columns_, implicitCol_, occ.cols, resolvedCols_);
     buildResolvedTracks(rows_, implicitRow_, numRows, resolvedRows_);
@@ -900,8 +1064,8 @@ void GridBox::sizeRowTracks(float h, float rowGapPx, float colGapPx) {
 }
 
 SizeF GridBox::measure(float w, float h) {
-    const float rowGapPx = effectiveRowGap();
-    const float colGapPx = effectiveColGap();
+    const float rowGapPx = sanitizeNonNeg(effectiveRowGap());
+    const float colGapPx = sanitizeNonNeg(effectiveColGap());
     buildPlacementGrid();
     sizeColumnTracks(w, h, colGapPx);
     sizeRowTracks(h, rowGapPx, colGapPx);
@@ -920,8 +1084,8 @@ SizeF GridBox::measure(float w, float h) {
 void GridBox::arrange(RectF b) {
     setBounds(b);
     if (!tracksValid(b.width, b.height)) measure(b.width, b.height);
-    const float rowGapPx = effectiveRowGap();
-    const float colGapPx = effectiveColGap();
+    const float rowGapPx = sanitizeNonNeg(effectiveRowGap());
+    const float colGapPx = sanitizeNonNeg(effectiveColGap());
     const auto colOffsets = computeTrackOffsets(widths_, colGapPx);
     const auto rowOffsets = computeTrackOffsets(heights_, rowGapPx);
     const bool rtl = resolvedDirection() == LayoutDirection::Rtl;
@@ -1033,60 +1197,89 @@ OverlayStack* OverlayStack::ancestor(Widget& w) {
 }
 
 Widget* OverlayStack::top() const {
+    const auto* layer = topVisibleLayer(layers_, this);
+    if (!layer) return nullptr;
     Widget* result{};
-    if (!layers_.empty()) layers_.back().widget.invoke([&](Widget& w) { result = &w; });
+    layer->widget.invoke([&](Widget& w) { result = &w; });
     return result;
 }
 
 Widget* OverlayStack::focusScope() {
-    return top() ? top() : this;
+    auto* active = top();
+    return active ? active : this;
 }
 
 Widget& OverlayStack::push(std::unique_ptr<Widget> child, UiContext& c, std::optional<RectF> anchor) {
+    pruneOverlayLayers(layers_, this);
     auto& w = add(std::move(child));
     auto previous = c.focused() ? WeakRef<Widget>(*c.focused()) : WeakRef<Widget>{};
     layers_.push_back({WeakRef<Widget>(w), previous, anchor});
+    if (anchor.has_value() || w.role == SemanticRole::Menu) {
+        c.registerTransientOverlay(*this, w);
+    }
     c.cancelCapture();
+    c.hover(nullptr);
+    c.cancelTooltip();
     arrange(bounds);
     if (!c.traverse(w)) c.focus(nullptr);
     return w;
 }
 
 bool OverlayStack::close(UiContext& c) {
+    pruneOverlayLayers(layers_, this);
     if (layers_.empty()) return false;
-    auto layer = layers_.back();
-    layers_.pop_back();
-    layer.widget.invoke([&](Widget& w) {
-        c.destroyLater(w);
-        w.onDismiss(c);
-    });
-    layer.previous.invoke([&](Widget& w) { c.focus(&w); });
+    const std::size_t idx = findTopLayerIndex(layers_);
+    auto layer = layers_[idx];
+    layers_.erase(layers_.begin() + static_cast<std::ptrdiff_t>(idx));
+    const std::size_t layersAfterPop = layers_.size();
+    layer.widget.invoke([&](Widget& w) { c.destroyLater(w); });
+    const auto epochBeforeDismiss = c.focusEpoch();
+    layer.widget.invoke([&](Widget& w) { w.onDismiss(c); });
+    const bool restore = !c.isBlurring() && layers_.size() == layersAfterPop &&
+                         c.focusEpoch() == epochBeforeDismiss;
+    if (restore) {
+        auto* scope = focusScope();
+        layer.previous.invoke([&](Widget& w) {
+            if (w.interactive() && w.within(*scope)) c.focus(&w);
+        });
+    }
     return true;
 }
 
 Widget* OverlayStack::hitTest(float x, float y) {
-    if (!top()) return Widget::hitTest(x, y);
+    auto* active = top();
+    if (!active) return Widget::hitTest(x, y);
     if (!visible || !contains(clippedBounds, x, y)) return nullptr;
-    if (auto* hit = top()->hitTest(x, y)) return hit;
+    if (auto* hit = active->hitTest(x, y)) return hit;
     return this;
 }
 
 void OverlayStack::arrange(RectF b) {
+    WeakRef<OverlayStack> self(*this);
     setBounds(b);
-    for (auto& child : children()) {
-        if (!child->visible) continue;
-        RectF box = b;
-        for (auto& layer : layers_)
-            layer.widget.invoke([&](Widget& w) {
-                if (&w == child.get()) box = position(b, w.measureCached(b.width, b.height), layer.anchor);
-            });
-        child->arrange(box);
+    pruneOverlayLayers(layers_, this);
+    std::vector<WeakRef<Widget>> childSnapshot;
+    childSnapshot.reserve(children().size());
+    for (auto& child : children()) childSnapshot.emplace_back(*child);
+    for (const auto& childRef : childSnapshot) {
+        if (!self.alive()) return;
+        Widget* child = attachedOverlayChild(childRef, this);
+        if (!child || !child->visible) continue;
+        const auto layerSnapshot = layers_;
+        const RectF box = overlayChildBox(b, child, this, layerSnapshot);
+        if (!self.alive()) return;
+        child = attachedOverlayChild(childRef, this);
+        if (child && child->visible) child->arrange(box);
     }
 }
 
 void OverlayStack::paintChildren(Painter& p, UiContext& c) {
+    const auto* activeLayer = topVisibleLayer(layers_, this);
+    Widget* activeTop = nullptr;
+    if (activeLayer) activeLayer->widget.invoke([&](Widget& w) { activeTop = &w; });
+    const bool drawScrim = activeLayer && !activeLayer->anchor;
     for (auto& child : children()) {
-        if (child.get() == top() && !layers_.back().anchor) c.fill(p, bounds, c.theme.scrim);
+        if (drawScrim && child.get() == activeTop) c.fill(p, bounds, c.theme.scrim);
         child->paintTree(p, c);
     }
 }

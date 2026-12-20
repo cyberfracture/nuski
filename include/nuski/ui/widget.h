@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include <nuski/core/signal.h>
@@ -122,6 +124,7 @@ public:
     SemanticRole role;
     SemanticStates states;
     bool isDevToolsOverlay{false};
+    bool sensitiveData{false};
     LayoutDirection layoutDirection{LayoutDirection::Inherit};
     bool visible{true}, hovered{}, allowElide{}, textTruncated{};
     float flexGrow{}, flexShrink{1};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -14,6 +16,9 @@
 #include <utility>
 
 namespace nuski::a11y {
+namespace dbus {
+std::vector<UnixAddress> parseUnixAddresses(std::string_view address);
+}
 namespace {
 using namespace dbus;
 using V = Value;
@@ -251,7 +256,7 @@ struct Query {
         }
         return ids;
     }
-    Args getAccessible() const {
+    Args accessibleStructure() const {
         auto& m = request.member;
         if (m == "GetChildren")
             return {children()};
@@ -259,6 +264,10 @@ struct Query {
             return {tree.reference(at(node.children, arg()))};
         if (m == "GetIndexInParent")
             return {i(tree.index(node))};
+        return {};
+    }
+    Args accessibleDetails() const {
+        auto& m = request.member;
         if (m == "GetRole")
             return {u(role(node).code)};
         if (m == "GetState")
@@ -272,6 +281,11 @@ struct Query {
         if (m == "GetRelationSet")
             return {V::array("(ua(so))")};
         return {str(role(node).name)};
+    }
+    Args getAccessible() const {
+        if (auto structure = accessibleStructure(); !structure.empty())
+            return structure;
+        return accessibleDetails();
     }
     Args actions() const {
         auto ops = operations(node);
@@ -532,24 +546,34 @@ Message error(const Message& m, std::string name) {
     reply.error = "org.freedesktop.DBus.Error." + name;
     return reply;
 }
-Message serve(Tree& tree, UiaBridge& model, const Message& m) {
+const Node* resolveNode(Tree& tree, const Message& m) {
     if (!tree.snapshot)
-        return error(m, "UnknownObject");
+        return nullptr;
     auto rootId = tree.snapshot->rootId;
     auto id = m.path == cachePath ? rootId : parsePath(m.path, rootId);
-    auto n = tree.snapshot->find(id);
+    return tree.snapshot->find(id);
+}
+const Method* findMethod(const Message& m) {
+    for (auto& method : methods) {
+        if (method.iface == m.interface && method.name == m.member)
+            return &method;
+    }
+    return nullptr;
+}
+Message invokeMethod(Query& q, const Method& method, const Message& m) {
+    if (method.in != m.signature())
+        throw InvalidArgs{};
+    return m.reply((q.*method.handle)());
+}
+Message serve(Tree& tree, UiaBridge& model, const Message& m) {
+    auto* n = resolveNode(tree, m);
     if (!n)
         return error(m, "UnknownObject");
     Query q{tree, model, *n, m, m.body};
     try {
         check(q, m.interface);
-        for (auto& method : methods) {
-            if (method.iface != m.interface || method.name != m.member)
-                continue;
-            if (method.in != m.signature())
-                throw InvalidArgs{};
-            return m.reply((q.*method.handle)());
-        }
+        if (auto* method = findMethod(m))
+            return invokeMethod(q, *method, m);
     } catch (InvalidArgs&) {
         return error(m, "InvalidArgs");
     } catch (Unknown&) {
@@ -557,22 +581,48 @@ Message serve(Tree& tree, UiaBridge& model, const Message& m) {
     return error(m, "UnknownMethod");
 }
 
-int connectBus(View address) {
-    auto parsed = parseUnixAddress(address);
+int connectOne(const UnixAddress& parsed, bool& inProgress) {
+    inProgress = false;
     sockaddr_un addr{};
-    if (!parsed || parsed->name.size() >= sizeof addr.sun_path)
+    if (parsed.name.size() >= sizeof addr.sun_path)
         return -1;
     addr.sun_family = AF_UNIX;
-    std::memcpy(addr.sun_path + parsed->abstract, parsed->name.data(), parsed->name.size());
-    auto len = offsetof(sockaddr_un, sun_path) + parsed->name.size() + 1;
+    std::memcpy(addr.sun_path + parsed.abstract, parsed.name.data(), parsed.name.size());
+    auto len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + parsed.name.size() + 1);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0)
         return -1;
-    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), len) < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
+    int rc;
+    do {
+        rc = connect(fd, reinterpret_cast<sockaddr*>(&addr), len);
+    } while (rc < 0 && errno == EINTR);
+    if (rc == 0)
+        return fd;
+    if (errno == EINPROGRESS) {
+        inProgress = true;
+        return fd;
     }
-    return fd;
+    close(fd);
+    return -1;
+}
+int connectBus(View address, bool& inProgress) {
+    inProgress = false;
+    for (const auto& candidate : parseUnixAddresses(address)) {
+        int fd = connectOne(candidate, inProgress);
+        if (fd >= 0)
+            return fd;
+    }
+    return -1;
+}
+std::string sessionBusAddress() {
+    if (const char* addr = std::getenv("DBUS_SESSION_BUS_ADDRESS"); addr && addr[0] != '\0')
+        return addr;
+    if (const char* xdg = std::getenv("XDG_RUNTIME_DIR"); xdg && xdg[0] != '\0')
+        return std::string("unix:path=") + xdg + "/bus";
+    return {};
+}
+bool isWouldBlock(int err) noexcept {
+    return err == EAGAIN || err == EWOULDBLOCK;
 }
 Message busCall(std::string method, Args args = {}) {
     return Message::call(bus, "/org/freedesktop/DBus", bus, std::move(method), std::move(args));
@@ -586,6 +636,7 @@ struct Peer {
     Bytes pending;
     std::size_t sent{};
     std::uint32_t serial{}, waiting{};
+    bool connecting{};
     bool authenticated{};
     std::function<void()> disconnected;
     std::function<void(const Message&)> received;
@@ -603,27 +654,63 @@ struct Peer {
         sent = 0;
         serial = waiting = 0;
         auth.clear();
+        connecting = false;
         authenticated = false;
     }
-    void attach(int socket) {
-        fd = socket;
+    void startAuth() {
         readWatch = loop.addFdWatch(fd, true, [this] { readReady(); });
         queue(externalAuth(geteuid()));
     }
-    void flush() {
+    void completeConnect() {
+        if (writeWatch)
+            loop.removeFdWatch(std::exchange(writeWatch, 0));
+        int err = 0;
+        socklen_t len = sizeof(err);
+        if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err != 0) {
+            disconnected();
+            return;
+        }
+        connecting = false;
+        startAuth();
+    }
+    void attach(int socket, bool pendingConnect = false) {
+        fd = socket;
+        connecting = pendingConnect;
+        if (connecting) {
+            writeWatch = loop.addFdWatch(fd, false, [this] { completeConnect(); });
+            return;
+        }
+        startAuth();
+    }
+    void armWriteWatch() {
+        if (!writeWatch)
+            writeWatch = loop.addFdWatch(fd, false, [this] { flush(); });
+    }
+    enum class FlushState { Complete, Blocked, Failed };
+    FlushState flushPending() {
         while (sent < pending.size()) {
             auto n = send(fd, pending.data() + sent, pending.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
             if (n > 0) {
                 sent += n;
                 continue;
             }
-            if (n < 0 && errno == EINTR)
+            if (n == 0)
+                return FlushState::Failed;
+            if (errno == EINTR)
                 continue;
-            if (n < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
-                if (!writeWatch)
-                    writeWatch = loop.addFdWatch(fd, false, [this] { flush(); });
-                return;
-            }
+            return isWouldBlock(errno) ? FlushState::Blocked : FlushState::Failed;
+        }
+        return FlushState::Complete;
+    }
+    void flush() {
+        if (fd < 0 || connecting)
+            return;
+        const auto state = flushPending();
+        if (state == FlushState::Blocked) {
+            armWriteWatch();
+            return;
+        }
+        if (state == FlushState::Failed) {
             disconnected();
             return;
         }
@@ -653,7 +740,7 @@ struct Peer {
         if (expect)
             waiting = serial;
         queue(frame);
-        return true;
+        return fd >= 0;
     }
     bool authorize(std::span<const std::uint8_t>& data) {
         while (!data.empty()) {
@@ -667,10 +754,11 @@ struct Peer {
                 return false;
             authenticated = true;
             queue(beginSession);
-            transmit(busCall("Hello"), true);
-            break;
+            if (fd < 0)
+                return false;
+            return transmit(busCall("Hello"), true);
         }
-        return true;
+        return fd >= 0;
     }
     bool consume(std::span<const std::uint8_t> data) {
         if (!authenticated && !authorize(data))
@@ -685,16 +773,20 @@ struct Peer {
         }
         return true;
     }
+    void failIfOpen() {
+        if (fd >= 0)
+            disconnected();
+    }
     void readReady() {
         std::uint8_t buf[16384];
         for (int j = 0; j < 32 && fd >= 0; ++j) {
             auto n = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
             if (n < 0 && errno == EINTR)
                 continue;
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            if (n < 0 && isWouldBlock(errno))
                 return;
             if (n <= 0 || !consume({buf, static_cast<std::size_t>(n)})) {
-                disconnected();
+                failIfOpen();
                 return;
             }
         }
@@ -735,10 +827,12 @@ struct Events {
         msg.type = Type::Signal;
         peer.transmit(std::move(msg));
     }
-    void changes(const Node& old, const Node& n) {
+    void stateChanges(const Node& old, const Node& n) {
         for (auto st : states)
             if (old.states.*st.flag != n.states.*st.flag)
                 emit(n.id, "StateChanged", st.name, n.states.*st.flag, i(0));
+    }
+    void propertyChanges(const Node& old, const Node& n) {
         if (old.name != n.name)
             emit(n.id, "PropertyChange", "accessible-name", 0, str(n.name));
         if (old.description != n.description)
@@ -746,6 +840,10 @@ struct Events {
         if (visibleValue(old) != visibleValue(n) || old.range != n.range)
             emit(n.id, "PropertyChange", "accessible-value", 0,
                  n.range && !password(n) ? V::real(n.range->value) : str(visibleValue(n)));
+    }
+    void changes(const Node& old, const Node& n) {
+        stateChanges(old, n);
+        propertyChanges(old, n);
         if (caret(old) != caret(n))
             emit(n.id, "TextCaretMoved", "", caret(n), i(0));
     }
@@ -789,6 +887,7 @@ struct AtspiBridge::Impl {
     Stage stage{Stage::Hello};
     int injected{-1};
     bool live{};
+    unsigned retryAttempts_{0};
     EventLoop::TimerId retry{};
     Impl(EventLoop& l, ui::SemanticActionDispatcher dispatch)
         : loop(l), model(l, std::move(dispatch)), session(l), access(l) {
@@ -798,6 +897,7 @@ struct AtspiBridge::Impl {
     }
     ~Impl() { stop(); }
     void disconnect() {
+        constexpr unsigned kMaxRetryAttempts = 5;
         stage = Stage::Hello;
         session.reset();
         access.reset();
@@ -807,28 +907,47 @@ struct AtspiBridge::Impl {
         tree.desktop = ref(registry, root);
         if (injected >= 0)
             close(std::exchange(injected, -1));
-        if (live && !retry)
-            retry = loop.addTimer(1000, false, [this] {
+        if (live && !retry && retryAttempts_ < kMaxRetryAttempts) {
+            const int delayMs = 1000 << retryAttempts_;
+            ++retryAttempts_;
+            retry = loop.addTimer(delayMs, false, [this] {
                 retry = 0;
                 openSession();
             });
+        }
     }
     void stop() {
         live = false;
+        retryAttempts_ = 0;
         if (retry)
             loop.cancelTimer(std::exchange(retry, 0));
         disconnect();
     }
-    bool openSession() {
-        auto addr = std::getenv("DBUS_SESSION_BUS_ADDRESS");
-        if (!addr)
+    bool openAccessDirect(View addr) {
+        bool inProgress = false;
+        int fd = connectBus(addr, inProgress);
+        if (fd < 0)
             return false;
-        int fd = connectBus(addr);
+        stage = Stage::Connecting;
+        model.onSnapshot(tree.snapshot, nullptr);
+        access.attach(fd, inProgress);
+        return access.fd >= 0;
+    }
+    bool openSession() {
+        if (const char* atspi = std::getenv("AT_SPI_BUS_ADDRESS"); atspi && atspi[0] != '\0') {
+            if (openAccessDirect(atspi))
+                return true;
+        }
+        auto addr = sessionBusAddress();
+        if (addr.empty())
+            return false;
+        bool inProgress = false;
+        int fd = connectBus(addr, inProgress);
         if (fd < 0) {
             disconnect();
             return false;
         }
-        session.attach(fd);
+        session.attach(fd, inProgress);
         return session.fd >= 0;
     }
     void monitor() {
@@ -841,6 +960,7 @@ struct AtspiBridge::Impl {
     }
     void enable(bool on) {
         if (!on) {
+            retryAttempts_ = 0;
             access.reset();
             stage = Stage::Dormant;
             session.waiting = 0;
@@ -857,32 +977,41 @@ struct AtspiBridge::Impl {
     void address(const Message& m) {
         if (!correct(m, "s"))
             return disconnect();
-        int fd = injected >= 0 ? std::exchange(injected, -1) : connectBus(m.body.front().string);
+        bool inProgress = false;
+        int fd = injected >= 0 ? std::exchange(injected, -1) : connectBus(m.body.front().string, inProgress);
         if (fd < 0)
             return disconnect();
         stage = Stage::Connecting;
         model.onSnapshot(tree.snapshot, nullptr);
-        access.attach(fd);
+        access.attach(fd, inProgress);
     }
-    void sessionMessage(const Message& m) {
-        if (m.type == Type::Signal) {
-            if (auto state = statusUpdate(m))
-                enable(*state);
-            return;
-        }
-        if (!response(session, m))
-            return;
-        if (stage == Stage::Hello) {
-            if (!correct(m, "s"))
-                return disconnect();
-            return monitor();
-        }
-        if (stage == Stage::Address)
-            return address(m);
+    void sessionSignal(const Message& m) {
+        if (auto state = statusUpdate(m))
+            enable(*state);
+    }
+    void helloReply(const Message& m) {
+        if (!correct(m, "s"))
+            return disconnect();
+        monitor();
+    }
+    void statusReply(const Message& m) {
         if (stage != Stage::Status || !correct(m, "v"))
             return enable(false);
         auto& v = m.body.front().items.front();
         enable(v.signature == "b" && v.bits);
+    }
+    void sessionMessage(const Message& m) {
+        if (m.type == Type::Signal) {
+            sessionSignal(m);
+            return;
+        }
+        if (!response(session, m))
+            return;
+        if (stage == Stage::Hello)
+            return helloReply(m);
+        if (stage == Stage::Address)
+            return address(m);
+        statusReply(m);
     }
     void accessMessage(const Message& m) {
         if (m.type == Type::Call) {
@@ -902,6 +1031,7 @@ struct AtspiBridge::Impl {
         } else if (stage == Stage::Embed && correct(m, "(so)")) {
             tree.desktop = m.body.front();
             stage = Stage::Ready;
+            retryAttempts_ = 0;
         } else
             disconnect();
     }

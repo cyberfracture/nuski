@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/kit.h>
 
 namespace nuski::ui {
@@ -45,7 +47,7 @@ public:
 private:
     void paintLabels(Painter& p, UiContext& c, Color color) {
         float reserve = (badge.empty() ? 0 : 32) + (dirty ? 14 : 0);
-        RectF label{bounds.x + 44, bounds.y, bounds.width - 50 - reserve, bounds.height};
+        RectF label{bounds.x + 44, bounds.y, std::max(0.f, bounds.width - 50.f - reserve), bounds.height};
         if (!caption.empty()) {
             label.y += (label.height - 38) / 2;
             label.height = 20;

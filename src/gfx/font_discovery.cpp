@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/font.h>
 
 #include <algorithm>
@@ -20,38 +22,58 @@ constexpr uint32_t max_entries = 65536;
 constexpr uint32_t max_string = 16384;
 constexpr std::string_view cache_magic = "NUSKIFT2";
 
+#if defined(_WIN32)
+Path environment(const wchar_t* name) {
+#if defined(_MSC_VER)
+    wchar_t* buf = nullptr;
+    std::size_t len = 0;
+    if (_wdupenv_s(&buf, &len, name) != 0 || buf == nullptr) return {};
+    Path result = *buf ? Path(buf) : Path{};
+    std::free(buf);
+    return result;
+#else
+    const wchar_t* value = _wgetenv(name);
+    return value && *value ? Path(value) : Path{};
+#endif
+}
+#else
 Path environment(const char* name) {
     auto value = std::getenv(name);
     return value && *value ? Path(value) : Path{};
 }
+#endif
 
 Path under(const Path& root, const Path& relative) {
     if (root.empty()) return {};
     return root / relative;
 }
 
+#if !defined(_WIN32)
 [[maybe_unused]] Path xdg(const char* variable, const Path& fallback) {
     auto value = environment(variable);
     return value.is_absolute() ? value : fallback;
 }
+#endif
 
 std::vector<Path> fontRoots() {
 #if defined(_WIN32)
-    return {under(environment("WINDIR"), "Fonts"),
-            under(environment("LOCALAPPDATA"), "Microsoft/Windows/Fonts")};
+    return {under(environment(L"WINDIR"), "Fonts"),
+            under(environment(L"LOCALAPPDATA"), "Microsoft/Windows/Fonts")};
 #elif defined(__APPLE__)
     return {"/System/Library/Fonts", "/Library/Fonts", "/Network/Library/Fonts",
             under(environment("HOME"), "Library/Fonts")};
 #else
     auto home = environment("HOME");
-    return {"/usr/share/fonts", "/usr/local/share/fonts", under(home, ".local/share/fonts"),
+    return {"/usr/share/fonts", "/usr/local/share/fonts",
+            "/run/host/fonts", "/run/host/user-fonts",
+            under(home, ".local/share/fonts"),
             under(xdg("XDG_DATA_HOME", {}), "fonts"), under(home, ".fonts")};
 #endif
 }
 
 Path cachePath() {
 #if defined(_WIN32)
-    auto root = environment("LOCALAPPDATA");
+    auto root = environment(L"LOCALAPPDATA");
 #elif defined(__APPLE__)
     auto root = under(environment("HOME"), "Library/Caches");
 #else
@@ -71,9 +93,38 @@ std::u8string fromBytes(std::string_view text) {
     return {text.begin(), text.end()};
 }
 
+std::string pathToCacheBytes(const Path& path) {
+#if defined(_WIN32)
+    try {
+        auto u8 = path.generic_u8string();
+        return {reinterpret_cast<const char*>(u8.data()), u8.size()};
+    } catch (const std::exception&) {
+        return {};
+    }
+#else
+    return path.generic_string();
+#endif
+}
+
+Path pathFromCacheBytes(std::string_view raw) {
+#if defined(_WIN32)
+    return Path(fromBytes(raw));
+#else
+    return Path(raw);
+#endif
+}
+
 bool isFont(const Path& path) {
-    auto ext = folded(path.extension().u8string());
-    return ext == u8".ttf" || ext == u8".otf" || ext == u8".ttc" || ext == u8".otc";
+    try {
+#if defined(_WIN32)
+        auto ext = folded(path.extension().u8string());
+#else
+        auto ext = folded(fromBytes(path.extension().native()));
+#endif
+        return ext == u8".ttf" || ext == u8".otf" || ext == u8".ttc" || ext == u8".otc";
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 struct FileStamp {
@@ -95,15 +146,30 @@ void record(std::vector<FileStamp>& items, const Path& path, bool is_font) {
     items.push_back({path, static_cast<uint64_t>(time.time_since_epoch().count()), size, is_font});
 }
 
+void visitDirectoryEntry(std::vector<FileStamp>& items, fs::recursive_directory_iterator& it) {
+    std::error_code entryErr;
+    const auto& entry = *it;
+    if (entry.is_directory(entryErr)) {
+        if (it.depth() >= 16) it.disable_recursion_pending();
+        record(items, entry.path(), false);
+        return;
+    }
+    if (!entryErr && isFont(entry.path()) && entry.is_regular_file(entryErr)) {
+        record(items, entry.path(), true);
+    }
+}
+
 void visitRoot(std::vector<FileStamp>& items, const Path& root) {
     std::error_code error;
     if (root.empty() || !fs::is_directory(root, error)) return;
     record(items, root, false);
     auto options = fs::directory_options::skip_permission_denied;
-    for (fs::recursive_directory_iterator it(root, options, error), end; it != end; it.increment(error)) {
-        const auto& entry = *it;
-        if (entry.is_directory(error)) record(items, entry.path(), false);
-        else if (isFont(entry.path()) && entry.is_regular_file(error)) record(items, entry.path(), true);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    options |= fs::directory_options::follow_directory_symlink;
+#endif
+    for (fs::recursive_directory_iterator it(root, options, error), end;
+         !error && it != end; it.increment(error)) {
+        visitDirectoryEntry(items, it);
     }
 }
 
@@ -127,7 +193,7 @@ uint64_t mixInteger(uint64_t hash, uint64_t value) {
 uint64_t fingerprint(std::span<const FileStamp> items) {
     uint64_t hash = 14695981039346656037ull;
     for (const auto& item : items) {
-        for (auto ch : item.path.generic_u8string()) hash = mix(hash, uint8_t(ch));
+        for (auto ch : pathToCacheBytes(item.path)) hash = mix(hash, uint8_t(ch));
         hash = mix(hash, item.is_font ? 1 : 0);
         hash = mixInteger(hash, item.mtime);
         hash = mixInteger(hash, item.size);
@@ -155,7 +221,7 @@ std::string readString(std::istream& stream) {
 
 SystemFont readEntry(std::istream& stream) {
     SystemFont result;
-    result.path = Path(fromBytes(readString(stream)));
+    result.path = pathFromCacheBytes(readString(stream));
     result.face_index = static_cast<uint32_t>(readInt(stream, 4));
     result.names.family = readString(stream);
     result.names.subfamily = readString(stream);
@@ -199,8 +265,8 @@ void writeString(std::ostream& stream, std::string_view value) {
 }
 
 void writeEntry(std::ostream& stream, const SystemFont& font) {
-    auto path = font.path.generic_u8string();
-    writeString(stream, {reinterpret_cast<const char*>(path.data()), path.size()});
+    auto path = pathToCacheBytes(font.path);
+    writeString(stream, path);
     writeInt(stream, font.face_index, 4);
     writeString(stream, font.names.family);
     writeString(stream, font.names.subfamily);
@@ -297,7 +363,7 @@ const SystemFont* selectFamily(std::span<const SystemFont> fonts, std::string_vi
 
 std::optional<SystemFont> fastDefaultFont(std::string_view preferred) {
 #if defined(_WIN32)
-    const Path winFonts = under(environment("WINDIR"), "Fonts");
+    const Path winFonts = under(environment(L"WINDIR"), "Fonts");
     const std::array<Path, 2> candidates{under(winFonts, "segoeui.ttf"), under(winFonts, "arial.ttf")};
 #elif defined(__APPLE__)
     const std::array<Path, 2> candidates{"/System/Library/Fonts/HelveticaNeue.ttc",
@@ -313,7 +379,6 @@ std::optional<SystemFont> fastDefaultFont(std::string_view preferred) {
     };
 #endif
     const auto want = folded(fromBytes(preferred));
-    std::optional<SystemFont> fallback;
     for (const auto& path : candidates) {
         std::error_code ec;
         if (!fs::is_regular_file(path, ec)) continue;
@@ -321,9 +386,8 @@ std::optional<SystemFont> fastDefaultFont(std::string_view preferred) {
         if (!face) continue;
         SystemFont candidate{path, 0, face->names()};
         if (want.empty() || folded(fromBytes(candidate.names.family)) == want) return candidate;
-        if (!fallback) fallback = std::move(candidate);
     }
-    return fallback;
+    return std::nullopt;
 }
 
 std::string preferredUiFamily() {
@@ -450,7 +514,7 @@ bool isBetterFace(int penalty, uint32_t index, int bestPenalty, uint32_t bestId,
     return penalty < bestPenalty || (penalty == bestPenalty && index < bestId);
 }
 
-bool tryCandidateFace(const std::vector<FontFace>& faces, uint32_t index, char32_t cp,
+bool tryCandidateFace(const std::deque<FontFace>& faces, uint32_t index, char32_t cp,
                       uint16_t weight, bool italic, uint32_t& bestId, int& bestPenalty, bool& found) {
     int penalty = matchPenalty(faces[index].names(), weight, italic);
     if (!isBetterFace(penalty, index, bestPenalty, bestId, found)) return false;
@@ -461,7 +525,7 @@ bool tryCandidateFace(const std::vector<FontFace>& faces, uint32_t index, char32
     return penalty == 0 && index == 0;
 }
 
-std::optional<uint32_t> findLoadedFace(const std::vector<FontFace>& faces, char32_t cp,
+std::optional<uint32_t> findLoadedFace(const std::deque<FontFace>& faces, char32_t cp,
                                        uint16_t weight, bool italic) {
     uint32_t bestId = 0;
     int bestPenalty = std::numeric_limits<int>::max();
@@ -489,50 +553,63 @@ FontCollection::FontCollection(FontFace primary) : revision_(nextFontCollectionR
 }
 
 FontCollection::FontCollection(const FontCollection& other)
-    : faces_(other.faces_),
-      revision_(nextFontCollectionRevision()),
-      fallback_candidates_(other.fallback_candidates_),
-      tried_candidates_(other.tried_candidates_),
-      missing_cache_(other.missing_cache_),
-      system_fallbacks_enabled_(other.system_fallbacks_enabled_),
-      system_fallbacks_discovered_(other.system_fallbacks_discovered_) {}
+    : revision_(nextFontCollectionRevision()) {
+    std::lock_guard lock(other.mutex_);
+    faces_ = other.faces_;
+    fallback_candidates_ = other.fallback_candidates_;
+    tried_candidates_ = other.tried_candidates_;
+    missing_cache_ = other.missing_cache_;
+    system_fallbacks_enabled_ = other.system_fallbacks_enabled_;
+    system_fallbacks_discovered_ = other.system_fallbacks_discovered_;
+}
 
 FontCollection::FontCollection(FontCollection&& other) noexcept
-    : faces_(std::move(other.faces_)),
-      revision_(nextFontCollectionRevision()),
-      fallback_candidates_(std::move(other.fallback_candidates_)),
-      tried_candidates_(std::move(other.tried_candidates_)),
-      missing_cache_(std::move(other.missing_cache_)),
-      system_fallbacks_enabled_(other.system_fallbacks_enabled_),
-      system_fallbacks_discovered_(other.system_fallbacks_discovered_) {}
+    : revision_(nextFontCollectionRevision()) {
+    std::lock_guard lock(other.mutex_);
+    faces_ = std::move(other.faces_);
+    fallback_candidates_ = std::move(other.fallback_candidates_);
+    tried_candidates_ = std::move(other.tried_candidates_);
+    missing_cache_ = std::move(other.missing_cache_);
+    system_fallbacks_enabled_ = other.system_fallbacks_enabled_;
+    system_fallbacks_discovered_ = other.system_fallbacks_discovered_;
+}
 
 FontCollection& FontCollection::operator=(const FontCollection& other) {
     if (this != &other) {
+        std::scoped_lock lock(mutex_, other.mutex_);
         faces_ = other.faces_;
         fallback_candidates_ = other.fallback_candidates_;
         tried_candidates_ = other.tried_candidates_;
         missing_cache_ = other.missing_cache_;
         system_fallbacks_enabled_ = other.system_fallbacks_enabled_;
         system_fallbacks_discovered_ = other.system_fallbacks_discovered_;
+        revision_ = nextFontCollectionRevision();
+    } else {
+        std::lock_guard lock(mutex_);
+        revision_ = nextFontCollectionRevision();
     }
-    revision_ = nextFontCollectionRevision();
     return *this;
 }
 
 FontCollection& FontCollection::operator=(FontCollection&& other) noexcept {
     if (this != &other) {
+        std::scoped_lock lock(mutex_, other.mutex_);
         faces_ = std::move(other.faces_);
         fallback_candidates_ = std::move(other.fallback_candidates_);
         tried_candidates_ = std::move(other.tried_candidates_);
         missing_cache_ = std::move(other.missing_cache_);
         system_fallbacks_enabled_ = other.system_fallbacks_enabled_;
         system_fallbacks_discovered_ = other.system_fallbacks_discovered_;
+        revision_ = nextFontCollectionRevision();
+    } else {
+        std::lock_guard lock(mutex_);
+        revision_ = nextFontCollectionRevision();
     }
-    revision_ = nextFontCollectionRevision();
     return *this;
 }
 
 std::uint32_t FontCollection::addFace(FontFace face) {
+    std::lock_guard lock(mutex_);
     if (faces_.size() >= std::numeric_limits<std::uint16_t>::max())
         throw std::length_error("FontCollection face limit exceeded");
     auto id = static_cast<std::uint32_t>(faces_.size());
@@ -547,6 +624,7 @@ std::uint16_t FontCollection::addFallback(FontFace face) {
 }
 
 void FontCollection::clearFallbacks() {
+    std::lock_guard lock(mutex_);
     if (faces_.size() > 1) faces_.erase(faces_.begin() + 1, faces_.end());
     fallback_candidates_.clear();
     tried_candidates_.clear();
@@ -557,12 +635,14 @@ void FontCollection::clearFallbacks() {
 }
 
 void FontCollection::setFallbackCandidates(std::vector<SystemFont> candidates) {
+    std::lock_guard lock(mutex_);
     fallback_candidates_ = std::move(candidates);
     tried_candidates_.assign(fallback_candidates_.size(), 0);
     missing_cache_.clear();
 }
 
 void FontCollection::enableSystemFallbacks() {
+    std::lock_guard lock(mutex_);
     system_fallbacks_enabled_ = true;
     system_fallbacks_discovered_ = false;
     missing_cache_.clear();
@@ -615,22 +695,27 @@ std::optional<std::uint32_t> FontCollection::resolveLazy(char32_t cp) const {
 }
 
 const FontFace& FontCollection::primary() const noexcept {
+    std::lock_guard lock(mutex_);
     return faces_[0];
 }
 
 const FontFace& FontCollection::face(std::uint32_t faceId) const noexcept {
+    std::lock_guard lock(mutex_);
     return faceId < faces_.size() ? faces_[faceId] : faces_[0];
 }
 
 std::size_t FontCollection::faceCount() const noexcept {
+    std::lock_guard lock(mutex_);
     return faces_.size();
 }
 
 std::uint64_t FontCollection::revision() const noexcept {
+    std::lock_guard lock(mutex_);
     return revision_;
 }
 
 bool FontCollection::hasGlyph(char32_t cp) const {
+    std::lock_guard lock(mutex_);
     for (const auto& f : faces_) {
         if (hasRangeHint(f.names(), cp) && f.glyphId(cp) != 0) return true;
     }
@@ -641,6 +726,7 @@ bool FontCollection::hasGlyph(char32_t cp) const {
 }
 
 std::uint32_t FontCollection::resolve(char32_t cp, std::uint16_t weight, bool italic) const {
+    std::lock_guard lock(mutex_);
     if (auto id = findLoadedFace(faces_, cp, weight, italic)) return *id;
     if (auto lazyId = resolveLazy(cp)) return *lazyId;
     return 0;

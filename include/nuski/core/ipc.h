@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include "nuski/core/json.h"
@@ -8,6 +10,15 @@
 namespace nuski::core {
 
 enum class Framing { Newline, LengthPrefixed };
+
+enum class ReceiveStatus { Ok, Timeout, Closed, TooLong };
+
+struct ReceiveResult {
+    ReceiveStatus status{ReceiveStatus::Closed};
+    std::string payload;
+    std::string error;
+    bool partial{false};
+};
 
 class LocalSocket {
 public:
@@ -27,6 +38,7 @@ public:
     // with its users. Negative timeouts wait indefinitely.
     bool send(std::string_view message, int timeoutMs = -1, std::string* error = nullptr);
     std::optional<std::string> receive(int timeoutMs = -1, std::string* error = nullptr);
+    ReceiveResult receiveResult(int timeoutMs = -1);
     bool sendJson(const JsonValue& value, int timeoutMs = -1, std::string* error = nullptr);
     std::optional<JsonValue> receiveJson(int timeoutMs = -1, std::string* error = nullptr);
 

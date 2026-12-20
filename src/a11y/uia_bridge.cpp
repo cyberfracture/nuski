@@ -1,9 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <algorithm>
 #include <cmath>
+#include <new>
+#include <utility>
 #include <nuski/a11y/uia_bridge.h>
 #include <nuski/gfx/text_layout.h>
 #ifdef _WIN32
 #include <atomic>
+#include <unordered_map>
+#include <unordered_set>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -77,15 +83,36 @@ std::u16string utf16(std::string_view s) {
 bool UiaProvider::supports(Action a) const {
     return (node.actions & ui::actionBit(a)) != 0;
 }
+#ifdef _WIN32
+namespace detail {
+void notifyUiaDelta(UiaBridge& bridge, const Snapshot& prev, const Snapshot& next,
+                    const ui::SemanticDelta& delta);
+void disconnectUiaBridge(const UiaBridge* bridge);
+} // namespace detail
+#endif
+
 UiaBridge::UiaBridge(EventLoop& loop, ui::SemanticActionDispatcher dispatcher)
     : poster_(loop.poster()), dispatcher_(std::move(dispatcher)) {
 }
 UiaBridge::~UiaBridge() {
+#ifdef _WIN32
+    detail::disconnectUiaBridge(this);
+#endif
     detachLifetime();
 }
-void UiaBridge::onSnapshot(const Snapshot& s, const ui::SemanticDelta*) {
-    std::lock_guard lock(snapshotMutex_);
-    snapshot_ = s;
+void UiaBridge::onSnapshot(const Snapshot& s, const ui::SemanticDelta* delta) {
+    Snapshot prev;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        prev = std::exchange(snapshot_, s);
+    }
+#ifdef _WIN32
+    if (delta && s)
+        detail::notifyUiaDelta(*this, prev, s, *delta);
+#else
+    (void)prev;
+    (void)delta;
+#endif
 }
 Snapshot UiaBridge::snapshot() const {
     std::lock_guard lock(snapshotMutex_);
@@ -167,10 +194,31 @@ Id navigate(const ui::SemanticSnapshot& s, const Node& n, NavigateDirection d) {
         return n.children.back();
     return 0;
 }
+std::mutex gBridgeWindowsMutex;
+std::unordered_map<const UiaBridge*, HWND> gBridgeWindows;
+
+double windowDpiScale(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd))
+        return 1.0;
+    const UINT dpi = GetDpiForWindow(hwnd);
+    return dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
+}
+
+HWND bridgeWindow(const UiaBridge* bridge) {
+    std::lock_guard lock(gBridgeWindowsMutex);
+    auto it = gBridgeWindows.find(bridge);
+    return it == gBridgeWindows.end() ? nullptr : it->second;
+}
+
 HRESULT stringProperty(VARIANT* result, const std::string& s) {
+    BSTR val = bstr(utf16(s));
+    if (!val) {
+        VariantInit(result);
+        return E_OUTOFMEMORY;
+    }
     result->vt = VT_BSTR;
-    result->bstrVal = bstr(utf16(s));
-    return result->bstrVal ? S_OK : E_OUTOFMEMORY;
+    result->bstrVal = val;
+    return S_OK;
 }
 HRESULT properties(const UiaProvider& p, PROPERTYID id, VARIANT* v) {
     auto& n = p.node;
@@ -318,6 +366,31 @@ class Provider final : public Simple,
                 return item.provider;
         return nullptr;
     }
+    HRESULT pointUnavailable(Fragment** out) const {
+        if (out)
+            *out = nullptr;
+        return out ? UIA_E_ELEMENTNOTAVAILABLE : E_POINTER;
+    }
+    bool logicalPoint(double x, double y, float& lx, float& ly) const {
+        POINT origin{};
+        if (!IsWindow(window_) || !ClientToScreen(window_, &origin))
+            return false;
+        const double scale = windowDpiScale(window_);
+        if (!std::isfinite(scale) || scale <= 0.0)
+            return false;
+        lx = static_cast<float>((x - origin.x) / scale);
+        ly = static_cast<float>((y - origin.y) / scale);
+        return true;
+    }
+    static Id hitTestNode(const Snapshot& s, float lx, float ly) {
+        Id hit{};
+        if (!s)
+            return hit;
+        for (auto& n : s->nodes)
+            if (ui::contains(n.clippedBounds, lx, ly))
+                hit = n.id;
+        return hit;
+    }
 
   public:
     Provider(WeakRef<UiaBridge> b, HWND hwnd, Id id, const ui::SemanticSnapshot& s)
@@ -375,7 +448,7 @@ class Provider final : public Simple,
         if (!out)
             return E_POINTER;
         *out = nullptr;
-        if (!current())
+        if (!current() || !IsWindow(window_))
             return UIA_E_ELEMENTNOTAVAILABLE;
         return root_ ? UiaHostProviderFromHwnd(window_, out) : S_OK;
     }
@@ -403,13 +476,17 @@ class Provider final : public Simple,
     HRESULT STDMETHODCALLTYPE get_BoundingRectangle(UiaRect* out) override {
         if (!out)
             return E_POINTER;
+        if (!IsWindow(window_))
+            return UIA_E_ELEMENTNOTAVAILABLE;
         auto p = read();
         if (!p)
             return UIA_E_ELEMENTNOTAVAILABLE;
-        auto b = p->node.bounds;
         POINT origin{};
-        ClientToScreen(window_, &origin);
-        *out = {b.x + origin.x, b.y + origin.y, b.width, b.height};
+        if (!ClientToScreen(window_, &origin))
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        const double scale = windowDpiScale(window_);
+        auto b = p->node.bounds;
+        *out = {b.x * scale + origin.x, b.y * scale + origin.y, b.width * scale, b.height * scale};
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetEmbeddedFragmentRoots(SAFEARRAY** out) override {
@@ -424,16 +501,12 @@ class Provider final : public Simple,
         return element(s, s ? s->rootId : 0, out);
     }
     HRESULT STDMETHODCALLTYPE ElementProviderFromPoint(double x, double y, Fragment** out) override {
+        float lx = 0.f;
+        float ly = 0.f;
+        if (!logicalPoint(x, y, lx, ly))
+            return pointUnavailable(out);
         auto s = current();
-        POINT origin{};
-        ClientToScreen(window_, &origin);
-        Id hit{};
-        if (s)
-            for (auto& n : s->nodes)
-                if (ui::contains(n.clippedBounds, static_cast<float>(x - origin.x),
-                                 static_cast<float>(y - origin.y)))
-                    hit = n.id;
-        return element(s, hit, out);
+        return element(s, hitTestNode(s, lx, ly), out);
     }
     HRESULT STDMETHODCALLTYPE GetFocus(Fragment** out) override {
         auto s = current();
@@ -499,12 +572,199 @@ class Provider final : public Simple,
     }
     HRESULT STDMETHODCALLTYPE ScrollIntoView() override { return act(Action::ScrollIntoView); }
 };
+void raiseAutomationEvent(UiaBridge& bridge, HWND hwnd, const ui::SemanticSnapshot& s, Id id,
+                          EVENTID eventId) {
+    if (!id || !s.find(id))
+        return;
+    auto* p = new (std::nothrow) Provider(WeakRef<UiaBridge>(bridge), hwnd, id, s);
+    if (!p)
+        return;
+    UiaRaiseAutomationEvent(static_cast<Simple*>(p), eventId);
+    p->Release();
+}
+
+void raiseStringChange(Simple* provider, PROPERTYID prop, std::string_view oldText,
+                       std::string_view newText) {
+    VARIANT oldVar{}, newVar{};
+    VariantInit(&oldVar);
+    VariantInit(&newVar);
+    if (SUCCEEDED(stringProperty(&oldVar, std::string(oldText))) &&
+        SUCCEEDED(stringProperty(&newVar, std::string(newText)))) {
+        UiaRaiseAutomationPropertyChangedEvent(provider, prop, oldVar, newVar);
+    }
+    VariantClear(&oldVar);
+    VariantClear(&newVar);
+}
+
+void raiseIntChange(Simple* provider, PROPERTYID prop, LONG oldVal, LONG newVal) {
+    VARIANT oldVar{}, newVar{};
+    VariantInit(&oldVar);
+    VariantInit(&newVar);
+    oldVar.vt = VT_I4;
+    oldVar.lVal = oldVal;
+    newVar.vt = VT_I4;
+    newVar.lVal = newVal;
+    UiaRaiseAutomationPropertyChangedEvent(provider, prop, oldVar, newVar);
+}
+
+void raiseBoolChange(Simple* provider, PROPERTYID prop, bool oldVal, bool newVal) {
+    VARIANT oldVar{}, newVar{};
+    VariantInit(&oldVar);
+    VariantInit(&newVar);
+    oldVar.vt = VT_BOOL;
+    oldVar.boolVal = oldVal ? VARIANT_TRUE : VARIANT_FALSE;
+    newVar.vt = VT_BOOL;
+    newVar.boolVal = newVal ? VARIANT_TRUE : VARIANT_FALSE;
+    UiaRaiseAutomationPropertyChangedEvent(provider, prop, oldVar, newVar);
+}
+
+void raiseDoubleChange(Simple* provider, PROPERTYID prop, double oldVal, double newVal) {
+    VARIANT oldVar{}, newVar{};
+    VariantInit(&oldVar);
+    VariantInit(&newVar);
+    oldVar.vt = VT_R8;
+    oldVar.dblVal = oldVal;
+    newVar.vt = VT_R8;
+    newVar.dblVal = newVal;
+    UiaRaiseAutomationPropertyChangedEvent(provider, prop, oldVar, newVar);
+}
+
+void raiseNodeStateProps(Simple* provider, const Node& prev, const Node& next) {
+    if (prev.states.checked != next.states.checked) {
+        raiseIntChange(provider, UIA_ToggleToggleStatePropertyId,
+                       prev.states.checked ? ToggleState_On : ToggleState_Off,
+                       next.states.checked ? ToggleState_On : ToggleState_Off);
+    }
+    if (prev.states.expanded != next.states.expanded) {
+        raiseIntChange(provider, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                       prev.states.expanded ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed,
+                       next.states.expanded ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed);
+    }
+    if (prev.states.selected != next.states.selected) {
+        raiseBoolChange(provider, UIA_SelectionItemIsSelectedPropertyId,
+                        prev.states.selected, next.states.selected);
+    }
+}
+
+void raiseValueChange(Simple* provider, const Node& prev, const Node& next) {
+    if (visibleValue(prev) == visibleValue(next))
+        return;
+    const bool scrub = password(prev) || password(next);
+    const std::string_view oldValue = scrub ? std::string_view{} : visibleValue(prev);
+    const std::string_view newValue = scrub ? std::string_view{} : visibleValue(next);
+    raiseStringChange(provider, UIA_ValueValuePropertyId, oldValue, newValue);
+}
+
+void raiseRangeChange(Simple* provider, const Node& prev, const Node& next) {
+    if (prev.range == next.range || !next.range || password(prev) || password(next))
+        return;
+    const double oldVal = prev.range ? prev.range->value : 0.0;
+    raiseDoubleChange(provider, UIA_RangeValueValuePropertyId, oldVal, next.range->value);
+}
+
+void raiseNodePropertyChanges(UiaBridge& bridge, HWND hwnd, const ui::SemanticSnapshot& s,
+                              const Node& prev, const Node& next) {
+    auto* p = new (std::nothrow) Provider(WeakRef<UiaBridge>(bridge), hwnd, next.id, s);
+    if (!p)
+        return;
+    auto* simple = static_cast<Simple*>(p);
+    if (prev.name != next.name)
+        raiseStringChange(simple, UIA_NamePropertyId, prev.name, next.name);
+    raiseValueChange(simple, prev, next);
+    raiseRangeChange(simple, prev, next);
+    raiseNodeStateProps(simple, prev, next);
+    p->Release();
+}
+
+void insertLiveParent(const ui::SemanticSnapshot& next, Id parentId, std::unordered_set<Id>& parents) {
+    if (parentId && next.find(parentId))
+        parents.insert(parentId);
+}
+
+void collectStructureParents(const Snapshot& prev, const ui::SemanticSnapshot& next,
+                             const ui::SemanticDelta& delta, std::unordered_set<Id>& parents) {
+    for (Id id : delta.removed) {
+        if (const auto* old = prev ? prev->find(id) : nullptr)
+            insertLiveParent(next, old->parentId, parents);
+    }
+    for (const auto& n : delta.upserts) {
+        const auto* old = prev ? prev->find(n.id) : nullptr;
+        if (old && old->parentId == n.parentId)
+            continue;
+        insertLiveParent(next, n.parentId, parents);
+        if (old)
+            insertLiveParent(next, old->parentId, parents);
+    }
+}
+
+void raiseStructureEvents(UiaBridge& bridge, HWND hwnd, const Snapshot& prev,
+                          const ui::SemanticSnapshot& next, const ui::SemanticDelta& delta) {
+    std::unordered_set<Id> parents;
+    collectStructureParents(prev, next, delta, parents);
+    for (Id parentId : parents) {
+        auto* p = new (std::nothrow) Provider(WeakRef<UiaBridge>(bridge), hwnd, parentId, next);
+        if (!p)
+            continue;
+        UiaRaiseStructureChangedEvent(static_cast<Simple*>(p),
+                                      StructureChangeType_ChildrenInvalidated, nullptr, 0);
+        p->Release();
+    }
+}
+
+void raiseUpsertChanges(UiaBridge& bridge, HWND hwnd, const Snapshot& prev,
+                        const ui::SemanticSnapshot& next, const ui::SemanticDelta& delta) {
+    if (!prev)
+        return;
+    for (const auto& n : delta.upserts) {
+        if (const auto* old = prev->find(n.id))
+            raiseNodePropertyChanges(bridge, hwnd, next, *old, n);
+    }
+}
+
+void raiseAnnouncements(UiaBridge& bridge, HWND hwnd, const ui::SemanticSnapshot& next,
+                        const ui::SemanticDelta& delta) {
+    for (const auto& a : delta.announcements) {
+        const Id target = a.sourceId ? a.sourceId : next.rootId;
+        raiseAutomationEvent(bridge, hwnd, next, target, UIA_LiveRegionChangedEventId);
+    }
+}
 } // namespace
+
+namespace detail {
+void notifyUiaDelta(UiaBridge& bridge, const Snapshot& prev, const Snapshot& next,
+                    const ui::SemanticDelta& delta) {
+    if (!next || !UiaClientsAreListening())
+        return;
+    HWND hwnd = bridgeWindow(&bridge);
+    if (!hwnd || !IsWindow(hwnd))
+        return;
+    raiseStructureEvents(bridge, hwnd, prev, *next, delta);
+    raiseUpsertChanges(bridge, hwnd, prev, *next, delta);
+    if (delta.focusedId)
+        raiseAutomationEvent(bridge, hwnd, *next, *delta.focusedId, UIA_AutomationFocusChangedEventId);
+    raiseAnnouncements(bridge, hwnd, *next, delta);
+}
+
+void disconnectUiaBridge(const UiaBridge* bridge) {
+    bool hadWindow = false;
+    {
+        std::lock_guard lock(gBridgeWindowsMutex);
+        hadWindow = gBridgeWindows.erase(bridge) > 0;
+    }
+    if (hadWindow)
+        UiaDisconnectAllProviders();
+}
+} // namespace detail
+
 std::intptr_t UiaBridge::getObject(void* window, std::uintptr_t wParam, std::intptr_t lParam) {
     auto s = snapshot();
-    if (static_cast<LONG>(lParam) != UiaRootObjectId || !s || !s->rootId)
-        return 0;
     auto hwnd = static_cast<HWND>(window);
+    if (static_cast<LONG>(lParam) != UiaRootObjectId || !s || !s->rootId || !IsWindow(hwnd))
+        return 0;
+    {
+        std::lock_guard lock(gBridgeWindowsMutex);
+        gBridgeWindows[this] = hwnd;
+    }
     auto p = new (std::nothrow) Provider(WeakRef<UiaBridge>(*this), hwnd, s->rootId, *s);
     if (!p)
         return 0;

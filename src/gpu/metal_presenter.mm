@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifdef __APPLE__
 #include "nuski/gpu/gpu_presenter.h"
 #import <AppKit/AppKit.h>
@@ -7,10 +9,16 @@
 #include "frame_ring.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
 namespace nuski::gpu {
+namespace detail {
+void beginGpuFrameSubmissionTracking() noexcept;
+void markGpuFrameSubmitted() noexcept;
+} // namespace detail
+
 namespace {
 bool isIntegratedDevice(id<MTLDevice> candidate) {
 #if defined(__aarch64__) || defined(__arm64__)
@@ -40,6 +48,7 @@ id<MTLLibrary> loadShaderLibrary(id<MTLDevice> device) {
 }
 
 constexpr unsigned kBufferSlots = 2;
+constexpr unsigned kMaxTextureDim = 16384;
 
 // Before commit the caller owns the permit. Afterwards only the completion
 // handler returns it, including when the GPU reports an error.
@@ -62,7 +71,7 @@ struct FramePermit {
             dispatch_semaphore_signal(completion);
         }];
         [cmd commit];
-        sem = nullptr;
+        sem = nil;
     }
 };
 
@@ -157,21 +166,29 @@ struct MetalPresenter final : detail::GpuBackend {
     UploadBuffer primBuffers[kBufferSlots];
     UploadBuffer clipBuffers[kBufferSlots];
     UploadBuffer maskStaging[kBufferSlots], spriteStaging[kBufferSlots];
-    dispatch_semaphore_t inflight = dispatch_semaphore_create(kBufferSlots);
+    dispatch_semaphore_t slotReady[kBufferSlots]{};
     FrameRing<kBufferSlots> ring;
     std::uint64_t serial{};
     id<MTLTexture> color = nil;
     id<MTLBuffer> readback = nil;
     unsigned width{}, height{}, pitch{};
     float currentScale{};
+    bool paused{};
     std::atomic_bool failed{};
     std::vector<std::uint8_t> pixels;
 
+    MetalPresenter() {
+        for (auto& sem : slotReady) sem = dispatch_semaphore_create(1);
+    }
+
     void drainAll() {
-        for (unsigned i = 0; i < kBufferSlots; ++i)
-            dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
+        for (unsigned i = 0; i < kBufferSlots; ++i) {
+            if (slotReady[i]) dispatch_semaphore_wait(slotReady[i], DISPATCH_TIME_FOREVER);
+        }
         ring.drainAll();
-        for (unsigned i = 0; i < kBufferSlots; ++i) dispatch_semaphore_signal(inflight);
+        for (unsigned i = 0; i < kBufferSlots; ++i) {
+            if (slotReady[i]) dispatch_semaphore_signal(slotReady[i]);
+        }
     }
 
     ~MetalPresenter() override {
@@ -199,14 +216,24 @@ struct MetalPresenter final : detail::GpuBackend {
             view.wantsLayer = YES;
             view.layer = layer;
         }
+        if (!layer) return false;
         layer.device = device;
         layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        return layer != nil;
+        if (CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB)) {
+            layer.colorspace = srgb;
+            CGColorSpaceRelease(srgb);
+        }
+        return true;
     }
 
-    bool initialize(const NativeSurfaceHandle& h, bool offscreen) {
-        queue = [device newCommandQueue];
-        if (!queue || (!offscreen && !attach(h))) return false;
+    bool semaphoresReady() const {
+        for (const auto& sem : slotReady) {
+            if (!sem) return false;
+        }
+        return true;
+    }
+
+    bool createPipeline() {
         id<MTLLibrary> library = loadShaderLibrary(device);
         if (!library) return false;
         auto* desc = [MTLRenderPipelineDescriptor new];
@@ -219,27 +246,35 @@ struct MetalPresenter final : detail::GpuBackend {
         attachment.destinationRGBBlendFactor = attachment.destinationAlphaBlendFactor =
             MTLBlendFactorOneMinusSourceAlpha;
         pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nullptr];
-        if (!pipeline) return false;
-        return !h.widthPx || !h.heightPx || resize(h.widthPx, h.heightPx, h.scale);
+        return pipeline != nil;
+    }
+
+    bool initialize(const NativeSurfaceHandle& h, bool offscreen) {
+        if (!device || !semaphoresReady()) return false;
+        queue = [device newCommandQueue];
+        if (!queue || (!offscreen && !attach(h))) return false;
+        if (!createPipeline()) return false;
+        if (!h.widthPx || !h.heightPx) {
+            paused = true;
+            return true;
+        }
+        return resize(h.widthPx, h.heightPx, h.scale);
+    }
+
+    static bool validDimensions(unsigned w, unsigned h) {
+        return detail::validSize(w, h) && w <= kMaxTextureDim && h <= kMaxTextureDim;
+    }
+
+    static bool validScale(float scale) {
+        return scale > 0.0f && std::isfinite(scale);
     }
 
     bool sameTarget(unsigned w, unsigned h, float scale) const {
-        if (width != w || height != h) return false;
+        if (paused || width != w || height != h) return false;
         return layer ? currentScale == scale : (color && readback);
     }
 
-    bool resize(unsigned w, unsigned h, float scale) override {
-        if (failed || !detail::validSize(w, h)) return false;
-        if (sameTarget(w, h, scale)) return true;
-        width = w;
-        height = h;
-        currentScale = scale;
-        pixels.clear();
-        if (layer) {
-            layer.contentsScale = scale;
-            layer.drawableSize = CGSizeMake(w, h);
-            return true;
-        }
+    bool recreateOffscreen(unsigned w, unsigned h) {
         drainAll();
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
                       width:w height:h mipmapped:NO];
@@ -249,6 +284,33 @@ struct MetalPresenter final : detail::GpuBackend {
         pitch = (w * 4 + 255) & ~255u;
         readback = [device newBufferWithLength:NSUInteger(pitch) * h options:MTLResourceStorageModeShared];
         return color && readback;
+    }
+
+    bool resize(unsigned w, unsigned h, float scale) override {
+        if (failed || !validScale(scale)) return false;
+        if (w == 0 || h == 0) {
+            paused = true;
+            width = 0;
+            height = 0;
+            currentScale = scale;
+            pixels.clear();
+            return true;
+        }
+        if (!validDimensions(w, h)) return false;
+        if (sameTarget(w, h, scale)) return true;
+        @autoreleasepool {
+            paused = false;
+            width = w;
+            height = h;
+            currentScale = scale;
+            pixels.clear();
+            if (layer) {
+                layer.contentsScale = scale;
+                layer.drawableSize = CGSizeMake(w, h);
+                return true;
+            }
+            return recreateOffscreen(w, h);
+        }
     }
 
     void uploadAtlases(id<MTLCommandBuffer> cmd, const detail::Frame& frame) {
@@ -288,8 +350,10 @@ struct MetalPresenter final : detail::GpuBackend {
         [encoder setFragmentTexture:masks.texture atIndex:2];
         [encoder setFragmentTexture:sprites.texture atIndex:3];
         [encoder setFragmentBytes:&push length:sizeof(push) atIndex:4];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6
-                  instanceCount:frame.prims.size()];
+        if (!frame.prims.empty()) {
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6
+                      instanceCount:frame.prims.size()];
+        }
         [encoder endEncoding];
     }
 
@@ -309,21 +373,7 @@ struct MetalPresenter final : detail::GpuBackend {
             std::memcpy(pixels.data() + y * width * 4, bytes + y * pitch, width * 4);
     }
 
-    PresentResult render(detail::Frame& frame, gfx::Rgba8 clear) {
-        FramePermit permit(inflight);
-        if (failed) return {false, false, 0, PresentStatus::Failed};
-        auto submission = ring.acquire();
-        auto drawable = [layer nextDrawable];
-        auto target = layer ? drawable.texture : color;
-        if (!target) return {false, false, 0, PresentStatus::Failed};
-        auto cmd = [queue commandBuffer];
-        if (!cmd) throw std::runtime_error("Metal command buffer unavailable");
-        uploadAtlases(cmd, frame);
-        draw(cmd, target, frame, clear);
-        if (drawable) [cmd presentDrawable:drawable];
-        else copy(cmd);
-        permit.commit(cmd, &failed);
-        submission.commit(++serial);
+    PresentResult finalizeFrame(id<MTLCommandBuffer> cmd, detail::Frame& frame) {
         if (!layer) {
             [cmd waitUntilCompleted];
             if (cmd.status != MTLCommandBufferStatusCompleted) {
@@ -342,9 +392,55 @@ struct MetalPresenter final : detail::GpuBackend {
         return {true, true, eagerDigest ? readbackDigest() : 0};
     }
 
+    id<CAMetalDrawable> acquireDrawable(bool& skipped) {
+        skipped = false;
+        if (!layer) return nil;
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        skipped = !drawable || !drawable.texture;
+        return skipped ? nil : drawable;
+    }
+
+    id<MTLTexture> targetForDrawable(id<CAMetalDrawable> drawable) const {
+        return layer ? drawable.texture : color;
+    }
+
+    void encodeFrame(id<MTLCommandBuffer> cmd, id<MTLTexture> target, detail::Frame& frame,
+                     gfx::Rgba8 clear, id<CAMetalDrawable> drawable) {
+        uploadAtlases(cmd, frame);
+        draw(cmd, target, frame, clear);
+        if (drawable) [cmd presentDrawable:drawable];
+        else copy(cmd);
+    }
+
+    PresentResult submitFrame(detail::Frame& frame, gfx::Rgba8 clear, id<MTLTexture> target,
+                              id<CAMetalDrawable> drawable, FramePermit& permit) {
+        auto submission = ring.acquire();
+        auto cmd = [queue commandBuffer];
+        if (!cmd) throw std::runtime_error("Metal command buffer unavailable");
+        encodeFrame(cmd, target, frame, clear, drawable);
+        permit.commit(cmd, &failed);
+        detail::markGpuFrameSubmitted();
+        submission.commit(++serial);
+        return finalizeFrame(cmd, frame);
+    }
+
+    PresentResult render(detail::Frame& frame, gfx::Rgba8 clear) {
+        const auto slot = ring.index();
+        FramePermit permit(slotReady[slot]);
+        if (failed) return {false, false, 0, PresentStatus::Failed};
+        bool skipped = false;
+        id<CAMetalDrawable> drawable = acquireDrawable(skipped);
+        if (skipped) return {true, true, 0, PresentStatus::Ok};
+        id<MTLTexture> target = targetForDrawable(drawable);
+        if (!target) return {false, false, 0, PresentStatus::Failed};
+        return submitFrame(frame, clear, target, drawable, permit);
+    }
+
     PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s,
                           gfx::Rgba8 clear) override {
+        detail::beginGpuFrameSubmissionTracking();
         if (failed) return {false, false, 0, PresentStatus::Failed};
+        if (paused || width == 0 || height == 0) return {true, true, 0, PresentStatus::Ok};
         @autoreleasepool {
             try {
                 detail::Frame frame(list, m, s);
@@ -377,7 +473,8 @@ GpuInfo queryGpuInfo() {
     @autoreleasepool {
         auto device = selectDevice();
         if (!device) return {};
-        return {true, device.name.UTF8String, isIntegratedDevice(device)};
+        const char* name = device.name ? device.name.UTF8String : nullptr;
+        return {true, name ? name : "", isIntegratedDevice(device)};
     }
 }
 

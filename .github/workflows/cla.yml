@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+name: CLA Assistant (ICLA v1.0)
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    types: [opened, reopened, closed, synchronize]
+
+concurrency:
+  group: cla-assistant
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  statuses: write
+
+jobs:
+  CLAAssistant:
+    # Restrict issue_comment triggers strictly to pull requests; never checkout untrusted PR head here.
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request != null &&
+       (contains(github.event.comment.body, 'I have read Nuski ICLA v1.0 and I hereby sign the CLA') ||
+        contains(github.event.comment.body, 'recheck')))
+    runs-on: ubuntu-latest
+    steps:
+      - name: CLA Assistant
+        # Pinned to full commit SHA for contributor-assistant/github-action v2.6.1
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          path-to-signatures: '.github/cla/icla-v1.0.json'
+          path-to-document: 'https://github.com/${{ github.repository }}/blob/cla-v1.0/CLA.md'
+          branch: 'cla-signatures'
+          # Founder allowlist requires signed private founder-to-LLC IP assignment; corporate PRs also require manual CCLA verification.
+          allowlist: 'masterhej'
+          remote-organization-name: ''
+          remote-repository-name: ''
+          create-file-commit-message: 'chore(cla): initialize ICLA v1.0 signature ledger'
+          signed-commit-message: 'chore(cla): record ICLA v1.0 signature for $contributorName'
+          custom-notsigned-prcomment: 'Thank you for your contribution to Nuski! Before merge, every author (including co-authors) must review `CLA.md` (ICLA v1.0) and comment: `I have read Nuski ICLA v1.0 and I hereby sign the CLA`. If this contribution is owned by an employer or other legal entity, a countersigned `CORPORATE-CLA.md` (CCLA v1.0) covering your GitHub username is ALSO required before merge.'
+          custom-pr-sign-comment: 'I have read Nuski ICLA v1.0 and I hereby sign the CLA'
+          lock-pullrequest-aftermerge: false
+          use-dco-flag: false

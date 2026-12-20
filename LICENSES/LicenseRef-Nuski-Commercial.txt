@@ -1,0 +1,24 @@
+Nuski Commercial License Reference (LicenseRef-Nuski-Commercial)
+
+Copyright (c) 2026 Cyber System Technologies LLC. All rights reserved.
+
+NOTICE: This identifier file is NOT itself a license grant.
+
+The SPDX expression "GPL-3.0-only OR LicenseRef-Nuski-Commercial" means that
+you may elect to use, modify, link, and distribute Nuski under commercial terms
+ONLY IF you have accepted the binding Nuski Commercial End-User License
+Agreement (legal/COMMERCIAL-EULA.md) under a valid paid or written Order issued
+by Cyber System Technologies LLC. Otherwise, your rights are governed solely by
+GNU General Public License v3.0 (LICENSE / GPL-3.0-only).
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, THIS SOFTWARE IS PROVIDED "AS IS"
+WITHOUT WARRANTY OF ANY KIND AND SUBJECT TO GPLv3 SECTIONS 15-16 UNLESS A
+VALID ACCEPTED NUSKI COMMERCIAL EULA APPLIES.
+
+Commercial licensing overview & checkout:
+  https://cyberfracture.com/nuski/license
+  COMMERCIAL-LICENSE.md
+  legal/COMMERCIAL-EULA.md
+
+Enterprise & licensing contact:
+  licensing@cyberfracture.com

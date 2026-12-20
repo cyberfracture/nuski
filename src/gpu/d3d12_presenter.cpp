@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifdef _WIN32
 #define NOMINMAX
 #include "nuski/gpu/gpu_presenter.h"
@@ -13,9 +15,19 @@
 #include <stdexcept>
 
 namespace nuski::gpu {
+namespace detail {
+void beginGpuFrameSubmissionTracking() noexcept;
+void markGpuFrameSubmitted() noexcept;
+} // namespace detail
+
 namespace {
 using Microsoft::WRL::ComPtr;
 using Resource = ComPtr<ID3D12Resource>;
+
+template<class T>
+void leakCom(ComPtr<T>& ptr) noexcept {
+    if (ptr) (void)ptr.Detach();
+}
 constexpr auto rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr auto bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -115,6 +127,7 @@ D3D12_TEXTURE_COPY_LOCATION imageLocation(ID3D12Resource* texture) {
 }
 
 constexpr UINT kBufferSlots = 2;
+constexpr UINT kMaxTextureDim = 16384;
 
 struct UploadBuffer {
     Resource resource;
@@ -175,16 +188,79 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
     UINT width{}, height{};
     UINT64 serial{};
     HWND hwnd{};
-    bool failed{};
+    bool failed{}, paused{}, occluded{};
 
     ~D3D12Presenter() override {
         if (!fenceEvent) return;
-        try {
-            drainAll();
-        } catch (const std::exception&) {
-            // A removed device can no longer complete queue signals.
+        if (!drainForDestroy()) {
+            leakGpuObjects();
+            return;
         }
         CloseHandle(fenceEvent);
+    }
+
+    bool deviceRemoved() const noexcept {
+        if (!device) return false;
+        return FAILED(device->GetDeviceRemovedReason()) ||
+               (fence && fence->GetCompletedValue() == UINT64_MAX);
+    }
+
+    bool waitForDestroy(UINT64 value) noexcept {
+        if (!value) return true;
+        if (fence->GetCompletedValue() < value) {
+            if (FAILED(fence->SetEventOnCompletion(value, fenceEvent))) return deviceRemoved();
+            if (WaitForSingleObject(fenceEvent, INFINITE) != WAIT_OBJECT_0) return deviceRemoved();
+        }
+        return fence->GetCompletedValue() >= value || deviceRemoved();
+    }
+
+    void drainCpuResourcesForDestroy() noexcept {
+        ring.drainAll();
+        for (auto& resources : uploads) resources.clear();
+        for (auto& resources : retired) resources.clear();
+    }
+
+    bool drainForDestroy() noexcept {
+        if (!queue || !fence) return true;
+        const UINT64 target = serial + 1;
+        const HRESULT signaled = queue->Signal(fence.Get(), target);
+        bool complete = false;
+        if (SUCCEEDED(signaled)) {
+            serial = target;
+            complete = waitForDestroy(target);
+        } else {
+            complete = deviceRemoved();
+        }
+        if (!complete) return false;
+        drainCpuResourcesForDestroy();
+        return true;
+    }
+
+    static void leakResources(std::vector<Resource>& resources) noexcept {
+        for (auto& resource : resources) leakCom(resource);
+        resources.clear();
+    }
+
+    void leakGpuObjects() noexcept {
+        for (auto& resources : uploads) leakResources(resources);
+        for (auto& resources : retired) leakResources(resources);
+        for (auto& buffer : primBuffers) leakCom(buffer.resource);
+        for (auto& buffer : clipBuffers) leakCom(buffer.resource);
+        for (auto& target : targets) leakCom(target);
+        for (auto& allocator : allocators) leakCom(allocator);
+        leakCom(masks.image);
+        leakCom(sprites.image);
+        leakCom(readback);
+        leakCom(chain);
+        leakCom(cmd);
+        leakCom(fence);
+        leakCom(queue);
+        leakCom(root);
+        leakCom(pipeline);
+        leakCom(rtv);
+        leakCom(srv);
+        leakCom(device);
+        leakCom(factory);
     }
 
     void waitForFence(UINT64 value) {
@@ -297,20 +373,17 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
             desc.SampleDesc.Count = 1;
             desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             desc.BufferCount = kBufferSlots;
+            desc.Scaling = DXGI_SCALING_NONE;
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
             ComPtr<IDXGISwapChain1> initial;
             check(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &desc, nullptr, nullptr, &initial));
+            (void)factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             check(initial.As(&chain));
         }
         for (UINT i = 0; i < kBufferSlots; ++i) check(chain->GetBuffer(i, IID_PPV_ARGS(&targets[i])));
     }
 
-    bool resize(UINT w, UINT h, float) override {
-        if (failed || !detail::validSize(w, h)) return false;
-        if (targets[0] && width == w && height == h) return true;
-        width = w;
-        height = h;
-        pixels.clear();
+    bool recreateTarget(UINT w, UINT h) {
         try {
             drainAll();
             if (hwnd) swapchain();
@@ -323,6 +396,34 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
             failed = true;
             return false;
         }
+    }
+
+    static bool validDimensions(UINT w, UINT h) {
+        return detail::validSize(w, h) && w <= kMaxTextureDim && h <= kMaxTextureDim;
+    }
+
+    bool sameTarget(UINT w, UINT h) const {
+        return !paused && targets[0] && width == w && height == h;
+    }
+
+    bool resize(UINT w, UINT h, float) override {
+        if (failed) return false;
+        if (w == 0 || h == 0) {
+            paused = true;
+            occluded = false;
+            width = 0;
+            height = 0;
+            pixels.clear();
+            return true;
+        }
+        if (!validDimensions(w, h)) return false;
+        if (sameTarget(w, h)) return true;
+        paused = false;
+        occluded = false;
+        width = w;
+        height = h;
+        pixels.clear();
+        return recreateTarget(w, h);
     }
 
     ID3D12Resource* upload(const void* src, UINT bytes, UINT rows, UINT stride, UINT pitch) {
@@ -387,7 +488,7 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         auto push = frame.push(width, height);
         cmd->SetGraphicsRoot32BitConstants(3, 4, &push, 0);
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        cmd->DrawInstanced(6, UINT(frame.prims.size()), 0, 0);
+        if (!frame.prims.empty()) cmd->DrawInstanced(6, UINT(frame.prims.size()), 0, 0);
     }
 
     void finish(ID3D12Resource* target, FrameRing<kBufferSlots>::Submission& submission) {
@@ -405,8 +506,14 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         queue->ExecuteCommandLists(1, commands);
         const HRESULT presented = chain ? chain->Present(1, 0) : S_OK;
         check(queue->Signal(fence.Get(), ++serial));
+        detail::markGpuFrameSubmitted();
         submission.commit(serial);
-        check(presented);
+        if (presented == DXGI_STATUS_OCCLUDED) {
+            occluded = true;
+        } else {
+            occluded = false;
+            check(presented);
+        }
         if (!hwnd) {
             waitForFence(serial);
             readPixels();
@@ -424,28 +531,48 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         readback->Unmap(0, &empty);
     }
 
+    bool isOccluded() {
+        if (!occluded || !chain) return false;
+        const HRESULT status = chain->Present(0, DXGI_PRESENT_TEST);
+        if (status == DXGI_STATUS_OCCLUDED) {
+            Sleep(16);
+            return true;
+        }
+        check(status);
+        occluded = false;
+        return false;
+    }
+
+    PresentResult renderFrame(detail::Frame& frame, gfx::Rgba8 clear) {
+        const auto slotIndex = ring.index();
+        waitForFence(ring.fence(slotIndex));
+        auto submission = ring.acquire();
+        uploads[slotIndex].clear();
+        retired[slotIndex].clear();
+        auto& allocator = allocators[slotIndex];
+        check(allocator->Reset());
+        check(cmd->Reset(allocator.Get(), pipeline.Get()));
+        uploadTexture(masks, frame.masks, DXGI_FORMAT_R8_UNORM, 0);
+        uploadTexture(sprites, frame.sprites, rgba, 1);
+        auto* target = targets[chain ? chain->GetCurrentBackBufferIndex() : 0].Get();
+        draw(target, frame, clear);
+        finish(target, submission);
+        frame.uploaded();
+        masks.tracker.markUploaded(frame.masks);
+        sprites.tracker.markUploaded(frame.sprites);
+        return {true, true, eagerDigest ? readbackDigest() : 0};
+    }
+
     PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s,
                           gfx::Rgba8 clear) override {
-        if (failed || !targets[0]) return {false, false, 0, PresentStatus::Failed};
+        detail::beginGpuFrameSubmissionTracking();
+        if (failed) return {false, false, 0, PresentStatus::Failed};
+        if (paused || width == 0 || height == 0) return {true, true, 0, PresentStatus::Ok};
+        if (!targets[0]) return {false, false, 0, PresentStatus::Failed};
         try {
+            if (isOccluded()) return {true, true, 0, PresentStatus::Ok};
             detail::Frame frame(list, m, s);
-            const auto slotIndex = ring.index();
-            waitForFence(ring.fence(slotIndex));
-            auto submission = ring.acquire();
-            uploads[slotIndex].clear();
-            retired[slotIndex].clear();
-            auto& allocator = allocators[slotIndex];
-            check(allocator->Reset());
-            check(cmd->Reset(allocator.Get(), pipeline.Get()));
-            uploadTexture(masks, frame.masks, DXGI_FORMAT_R8_UNORM, 0);
-            uploadTexture(sprites, frame.sprites, rgba, 1);
-            auto* target = targets[chain ? chain->GetCurrentBackBufferIndex() : 0].Get();
-            draw(target, frame, clear);
-            finish(target, submission);
-            frame.uploaded();
-            masks.tracker.markUploaded(frame.masks);
-            sprites.tracker.markUploaded(frame.sprites);
-            return {true, true, eagerDigest ? readbackDigest() : 0};
+            return renderFrame(frame, clear);
         } catch (const detail::FrameUnsupportedError&) {
             return {false, false, 0, PresentStatus::FrameUnsupported};
         } catch (const std::exception&) {
@@ -482,7 +609,11 @@ std::unique_ptr<detail::GpuBackend> detail::makeGpuBackend(const NativeSurfaceHa
     try {
         auto gpu = std::make_unique<D3D12Presenter>();
         gpu->initialize(offscreen ? nullptr : static_cast<HWND>(h.surface));
-        if (h.widthPx && h.heightPx && !gpu->resize(h.widthPx, h.heightPx, h.scale)) return {};
+        if (h.widthPx && h.heightPx) {
+            if (!gpu->resize(h.widthPx, h.heightPx, h.scale)) return {};
+        } else {
+            gpu->paused = true;
+        }
         return gpu;
     } catch (const std::exception&) {
         return {};

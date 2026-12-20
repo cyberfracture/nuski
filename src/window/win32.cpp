@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifdef _WIN32
 #define NOMINMAX
 #define NUSKI_WINDOW_BASE_ONLY
@@ -13,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <cwchar>
 #include <memory>
@@ -45,7 +48,10 @@ Key keyName(WPARAM code) {
     static constexpr auto keys = [] {
         std::array<Key, 256> table{};
         for (unsigned i = 0; i < 26; ++i) table['A' + i] = Key(unsigned(Key::A) + i);
-        for (unsigned i = 0; i < 10; ++i) table['0' + i] = Key(unsigned(Key::Digit0) + i);
+        for (unsigned i = 0; i < 10; ++i) {
+            table['0' + i] = Key(unsigned(Key::Digit0) + i);
+            table[VK_NUMPAD0 + i] = Key(unsigned(Key::Digit0) + i);
+        }
         for (unsigned i = 0; i < 12; ++i) table[VK_F1 + i] = Key(unsigned(Key::F1) + i);
         table[VK_ESCAPE] = Key::Escape;
         table[VK_RETURN] = Key::Return;
@@ -67,11 +73,84 @@ Key keyName(WPARAM code) {
 }
 
 std::uint8_t modifiers() {
-    constexpr int keys[]{VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN};
     std::uint8_t mods{};
-    for (unsigned i = 0; i < 4; ++i)
-        if (GetKeyState(keys[i]) < 0) mods |= 1u << i;
+    if (GetKeyState(VK_SHIFT) < 0) mods |= ModShift;
+    if (GetKeyState(VK_CONTROL) < 0) mods |= ModCtrl;
+    if (GetKeyState(VK_MENU) < 0) mods |= ModAlt;
+    if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) mods |= ModSuper;
+    const bool altGr = GetKeyState(VK_RMENU) < 0 && GetKeyState(VK_LCONTROL) < 0 &&
+                       GetKeyState(VK_RCONTROL) >= 0;
+    if (altGr) mods &= static_cast<std::uint8_t>(~(ModCtrl | ModAlt));
     return mods;
+}
+
+struct ClipboardGuard {
+    bool open{false};
+
+    explicit ClipboardGuard(HWND hwnd) noexcept {
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (OpenClipboard(hwnd)) {
+                open = true;
+                return;
+            }
+            if (attempt + 1 < 6) Sleep(8);
+        }
+    }
+    ~ClipboardGuard() {
+        if (open) CloseClipboard();
+    }
+    ClipboardGuard(const ClipboardGuard&) = delete;
+    ClipboardGuard& operator=(const ClipboardGuard&) = delete;
+    explicit operator bool() const noexcept { return open; }
+};
+
+struct GlobalLockGuard {
+    HGLOBAL handle{};
+    void* ptr{};
+
+    explicit GlobalLockGuard(HGLOBAL h) noexcept
+        : handle(h), ptr(h ? GlobalLock(h) : nullptr) {}
+    ~GlobalLockGuard() {
+        if (ptr) GlobalUnlock(handle);
+    }
+    GlobalLockGuard(const GlobalLockGuard&) = delete;
+    GlobalLockGuard& operator=(const GlobalLockGuard&) = delete;
+    explicit operator bool() const noexcept { return ptr != nullptr; }
+};
+
+std::string normalizeToCrlf(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r') {
+            out += "\r\n";
+            if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+        } else if (text[i] == '\n') {
+            out += "\r\n";
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
+}
+
+std::string normalizeToLf(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r') {
+            out.push_back('\n');
+            if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
+}
+
+UINT safeWindowDpi(HWND h) noexcept {
+    const UINT raw = h ? GetDpiForWindow(h) : GetDpiForSystem();
+    return raw ? raw : 96u;
 }
 
 std::wstring composition(HIMC context, DWORD kind) {
@@ -167,6 +246,7 @@ void applyDarkTitlebar(HWND hwnd, bool dark) {
 
 struct DropGuard {
     HDROP handle{};
+    explicit DropGuard(HDROP h) noexcept : handle(h) {}
     ~DropGuard() {
         if (handle) DragFinish(handle);
     }
@@ -230,6 +310,11 @@ HWND ownerHwnd(const Window* parent) noexcept {
     if (!parent || parent->surfaceHandle().kind != SurfaceKind::Win32) return nullptr;
     return static_cast<HWND>(parent->surfaceHandle().surface);
 }
+
+struct WinStyle {
+    DWORD style{};
+    DWORD extra{};
+};
 
 std::optional<std::string> shellItemPath(IShellItem* item) {
     if (!item) return std::nullopt;
@@ -332,12 +417,15 @@ class WinWindow final : public detail::HeadlessWindow {
     HWND hwnd{}, owner{};
     HCURSOR cursor{};
     wchar_t surrogate{};
+    MultiClickTracker clicks_;
     std::shared_ptr<WinSession> session_;
+    std::uint8_t heldButtons_{};
     bool trackingMouse_{};
     bool fullscreen_{};
     bool inSizeMove_{};
     bool inMenuLoop_{};
     bool modalTimerActive_{};
+    bool resizedDuringDpi_{};
     DWORD savedStyle_{};
     WINDOWPLACEMENT savedPlacement_{sizeof(WINDOWPLACEMENT)};
     static constexpr wchar_t className[] = L"Nuski.Window";
@@ -362,10 +450,13 @@ class WinWindow final : public detail::HeadlessWindow {
     void dimensions() {
         RECT area{};
         GetClientRect(hwnd, &area);
-        unsigned w = area.right, h = area.bottom;
+        const unsigned w = area.right > 0 ? unsigned(area.right) : 0u;
+        const unsigned h = area.bottom > 0 ? unsigned(area.bottom) : 0u;
         if (!w || !h) return;
-        float dpi = GetDpiForWindow(hwnd) / 96.f;
-        injectEvent(ResizeEvent{detail::pixels(w, 1 / dpi), detail::pixels(h, 1 / dpi), w, h, dpi});
+        resizedDuringDpi_ = true;
+        const float dpi = detail::validScale(float(safeWindowDpi(hwnd)) / 96.f);
+        injectEvent(ResizeEvent{detail::logicalFromPhysical(w, dpi),
+                                detail::logicalFromPhysical(h, dpi), w, h, dpi});
     }
     void ensureMouseTracking() {
         if (trackingMouse_) return;
@@ -378,26 +469,64 @@ class WinWindow final : public detail::HeadlessWindow {
         injectEvent(ScrollEvent{point.x / scale(), point.y / scale(),
             msg == WM_MOUSEHWHEEL ? d : 0, msg == WM_MOUSEWHEEL ? -d : 0, modifiers()});
     }
+    void mouseButton(unsigned n, float x, float y) {
+        constexpr MouseButton buttons[]{MouseButton::Left, MouseButton::Right, MouseButton::Middle};
+        const unsigned idx = n / 3;
+        const bool down = n % 3 != 1;
+        const auto bit = static_cast<std::uint8_t>(1u << idx);
+        if (down) {
+            if (heldButtons_ == 0) SetCapture(hwnd);
+            heldButtons_ |= bit;
+        } else {
+            heldButtons_ &= static_cast<std::uint8_t>(~bit);
+            if (heldButtons_ == 0 && GetCapture() == hwnd) ReleaseCapture();
+        }
+        const std::uint8_t count =
+            down ? clicks_.recordPress(buttons[idx], x, y, loop_->now().count()) : std::uint8_t{1};
+        injectEvent(PointerButtonEvent{x, y, buttons[idx], down, modifiers(), count});
+    }
     void mouse(UINT msg, WPARAM w, LPARAM l) {
         POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) return mouseWheel(msg, w, point);
-        float x = point.x / scale(), y = point.y / scale();
+        const float x = point.x / scale(), y = point.y / scale();
         if (msg == WM_MOUSEMOVE) {
             ensureMouseTracking();
             return injectEvent(PointerMoveEvent{x, y, modifiers()});
         }
-        constexpr MouseButton buttons[]{MouseButton::Left, MouseButton::Right, MouseButton::Middle};
-        unsigned n = msg - WM_LBUTTONDOWN;
-        if (n >= 9) return;
-        bool down = n % 3 != 1;
-        if (down) SetCapture(hwnd);
-        else ReleaseCapture();
-        injectEvent(PointerButtonEvent{x, y, buttons[n / 3], down, modifiers(), std::uint8_t(n % 3 == 2 ? 2 : 1)});
+        const unsigned n = msg - WM_LBUTTONDOWN;
+        if (n < 9) mouseButton(n, x, y);
     }
     void handleMouseLeave() {
         trackingMouse_ = false;
-        injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers()});
+        clicks_.reset();
+        if (heldButtons_ == 0 && GetCapture() != hwnd) {
+            injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers()});
+        }
         injectPlatformEvent(PointerLeaveEvent{});
+    }
+    void handleCaptureChanged(LPARAM l) {
+        if (reinterpret_cast<HWND>(l) == hwnd || heldButtons_ == 0) return;
+        heldButtons_ = 0;
+        clicks_.reset();
+        injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers()});
+    }
+    void handleCancelMode() {
+        heldButtons_ = 0;
+        clicks_.reset();
+        if (GetCapture() == hwnd) ReleaseCapture();
+        injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers()});
+    }
+    void handleGetMinMaxInfo(LPARAM l) const {
+        if (!l || !hwnd || owner || !config_.minWidth || !config_.minHeight) return;
+        const UINT dpi = safeWindowDpi(hwnd);
+        RECT r{0, 0, MulDiv(int(config_.minWidth), int(dpi), 96),
+               MulDiv(int(config_.minHeight), int(dpi), 96)};
+        const DWORD style = DWORD(GetWindowLongW(hwnd, GWL_STYLE));
+        const DWORD exStyle = DWORD(GetWindowLongW(hwnd, GWL_EXSTYLE));
+        AdjustWindowRectExForDpi(&r, style, FALSE, exStyle, dpi);
+        auto* info = reinterpret_cast<MINMAXINFO*>(l);
+        info->ptMinTrackSize.x = r.right - r.left;
+        info->ptMinTrackSize.y = r.bottom - r.top;
     }
     void handleSettingChange(LPARAM l) {
         if (!l) return;
@@ -457,9 +586,10 @@ class WinWindow final : public detail::HeadlessWindow {
     }
     void handleDpiChanged(LPARAM l) {
         auto& r = *reinterpret_cast<RECT*>(l);
+        resizedDuringDpi_ = false;
         SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        dimensions();
+        if (!resizedDuringDpi_) dimensions();
     }
     void handlePaint() {
         PAINTSTRUCT paint{};
@@ -484,17 +614,33 @@ class WinWindow final : public detail::HeadlessWindow {
         text += ch;
         injectEvent(TextInputEvent{utf8(text)});
     }
-    void ime(LPARAM flags) {
-        auto context = ImmGetContext(hwnd);
-        if (!context) return;
-        if (flags & GCS_RESULTSTR) injectEvent(TextInputEvent{utf8(composition(context, GCS_RESULTSTR))});
-        if (flags & GCS_COMPSTR) {
-            auto text = composition(context, GCS_COMPSTR);
-            auto pos = ImmGetCompositionStringW(context, GCS_CURSORPOS, nullptr, 0);
-            auto offset = unsigned(utf8(text.substr(0, std::max(0L, pos))).size());
-            injectEvent(ImePreeditEvent{utf8(text), offset, offset});
+    LRESULT ime(WPARAM w, LPARAM flags) {
+        if (flags == 0) {
+            injectEvent(ImePreeditEvent{});
+            return DefWindowProcW(hwnd, WM_IME_COMPOSITION, w, 0);
         }
-        ImmReleaseContext(hwnd, context);
+        if (auto context = ImmGetContext(hwnd)) {
+            if (flags & GCS_RESULTSTR) {
+                injectEvent(TextInputEvent{utf8(composition(context, GCS_RESULTSTR))});
+            }
+            if (flags & GCS_COMPSTR) {
+                const auto text = composition(context, GCS_COMPSTR);
+                const LONG pos = ImmGetCompositionStringW(context, GCS_CURSORPOS, nullptr, 0);
+                const std::size_t clamped =
+                    pos > 0 ? std::min<std::size_t>(std::size_t(pos), text.size()) : 0u;
+                const auto offset = unsigned(utf8(text.substr(0, clamped)).size());
+                injectEvent(ImePreeditEvent{utf8(text), offset, offset});
+            }
+            ImmReleaseContext(hwnd, context);
+        }
+        return DefWindowProcW(hwnd, WM_IME_COMPOSITION, w, flags & ~LPARAM(GCS_RESULTSTR));
+    }
+    void handleFocus(bool focused) {
+        if (!focused) {
+            surrogate = 0;
+            clicks_.reset();
+        }
+        injectEvent(FocusEvent{focused});
     }
     LRESULT platformInput(UINT msg, WPARAM w, LPARAM l) {
         if (handleModalLoop(msg)) return 0;
@@ -506,6 +652,14 @@ class WinWindow final : public detail::HeadlessWindow {
             handleMouseLeave();
             return 0;
         }
+        if (msg == WM_CAPTURECHANGED) {
+            handleCaptureChanged(l);
+            return 0;
+        }
+        if (msg == WM_CANCELMODE) {
+            handleCancelMode();
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         if (msg == WM_SETTINGCHANGE) {
             handleSettingChange(l);
             return 0;
@@ -515,9 +669,11 @@ class WinWindow final : public detail::HeadlessWindow {
     LRESULT input(UINT msg, WPARAM w, LPARAM l) {
         if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) mouse(msg, w, l);
         else if (msg == WM_CHAR) character(wchar_t(w));
-        else if (msg == WM_IME_COMPOSITION) ime(l);
-        else if (msg == WM_IME_ENDCOMPOSITION) injectEvent(ImePreeditEvent{});
-        else if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) injectEvent(FocusEvent{msg == WM_SETFOCUS});
+        else if (msg == WM_IME_COMPOSITION) return ime(w, l);
+        else if (msg == WM_IME_ENDCOMPOSITION) {
+            injectEvent(ImePreeditEvent{});
+            return DefWindowProcW(hwnd, msg, w, l);
+        } else if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) handleFocus(msg == WM_SETFOCUS);
         else return platformInput(msg, w, l);
         return 0;
     }
@@ -533,6 +689,7 @@ class WinWindow final : public detail::HeadlessWindow {
         switch (msg) {
         case WM_CLOSE: close(); break;
         case WM_SIZE: handleSize(w); break;
+        case WM_GETMINMAXINFO: handleGetMinMaxInfo(l); break;
         case WM_DPICHANGED: handleDpiChanged(l); break;
         case WM_PAINT: handlePaint(); break;
         case WM_TIMER: return handleTimer(w, l);
@@ -588,27 +745,40 @@ public:
         origin.y = client.y + std::lround(popupRect_->y * scale());
         return true;
     }
-    bool init(const PopupConfig* popup = nullptr) {
-        static const bool registered = registerClass();
-        if (!registered) return false;
-        session_ = detail::sessionFor<WinSession>(*loop_);
-        auto instance = GetModuleHandleW(nullptr);
-        DWORD style = config_.decorated ? WS_OVERLAPPEDWINDOW : WS_POPUP;
-        if (!config_.resizable) style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
-        const DWORD extra = owner ? WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE : 0;
-        const auto dpi = owner ? GetDpiForWindow(owner) : GetDpiForSystem();
-        POINT origin{CW_USEDEFAULT, CW_USEDEFAULT};
-        if (popup && !popupOrigin(*popup, origin)) return false;
-        RECT r{0, 0, MulDiv(int(logicalWidth()), dpi, 96), MulDiv(int(logicalHeight()), dpi, 96)};
-        AdjustWindowRectExForDpi(&r, style, FALSE, extra, dpi);
-        if (!CreateWindowExW(extra, className, wide(config_.title).c_str(), style, origin.x,
-            origin.y, r.right-r.left, r.bottom-r.top, owner, nullptr, instance, this)) return false;
+    WinStyle windowStyle() const {
+        WinStyle out{config_.decorated ? WS_OVERLAPPEDWINDOW : WS_POPUP,
+                     owner ? WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE : 0};
+        if (!config_.resizable) out.style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+        return out;
+    }
+    RECT initialDpiRect(const WinStyle& winStyle) const {
+        const UINT dpi = owner ? safeWindowDpi(owner) : safeWindowDpi(nullptr);
+        RECT r{0, 0, MulDiv(int(logicalWidth()), int(dpi), 96),
+               MulDiv(int(logicalHeight()), int(dpi), 96)};
+        AdjustWindowRectExForDpi(&r, winStyle.style, FALSE, winStyle.extra, dpi);
+        return r;
+    }
+    void finishCreate(HINSTANCE instance) {
         DragAcceptFiles(hwnd, TRUE);
         applyDarkTitlebar(hwnd, querySystemTheme().dark);
         dimensions();
         attach(SurfaceKind::Win32, instance, hwnd);
         setCursor(CursorShape::Default);
         if (config_.visible) show();
+    }
+    bool init(const PopupConfig* popup = nullptr) {
+        static const bool registered = registerClass();
+        if (!registered) return false;
+        session_ = detail::sessionFor<WinSession>(*loop_);
+        auto instance = GetModuleHandleW(nullptr);
+        const WinStyle winStyle = windowStyle();
+        POINT origin{CW_USEDEFAULT, CW_USEDEFAULT};
+        if (popup && !popupOrigin(*popup, origin)) return false;
+        const RECT r = initialDpiRect(winStyle);
+        if (!CreateWindowExW(winStyle.extra, className, wide(config_.title).c_str(), winStyle.style,
+                             origin.x, origin.y, r.right - r.left, r.bottom - r.top, owner, nullptr,
+                             instance, this)) return false;
+        finishCreate(instance);
         return true;
     }
     void setTitle(std::string_view text) override { SetWindowTextW(hwnd, wide(text).c_str()); }
@@ -619,18 +789,31 @@ public:
         SetCursor(cursor);
     }
     void setImeCursorRect(gfx::RectF rect) override {
+        ime_ = rect;
         auto context = ImmGetContext(hwnd);
         if (!context) return;
+        const float s = scale();
+        const LONG left = LONG(std::lround(rect.x * s));
+        const LONG top = LONG(std::lround(rect.y * s));
+        const LONG right = LONG(std::lround(rect.right() * s));
+        const LONG bottom = LONG(std::lround(rect.bottom() * s));
         COMPOSITIONFORM form{};
         form.dwStyle = CFS_POINT;
-        form.ptCurrentPos = {LONG(rect.x * scale()), LONG(rect.bottom() * scale())};
+        form.ptCurrentPos = {left, bottom};
         ImmSetCompositionWindow(context, &form);
+        CANDIDATEFORM cand{};
+        cand.dwIndex = 0;
+        cand.dwStyle = CFS_EXCLUDE;
+        cand.ptCurrentPos = {left, bottom};
+        cand.rcArea = {left, top, std::max(left + 1L, right), std::max(top + 1L, bottom)};
+        ImmSetCandidateWindow(context, &cand);
         ImmReleaseContext(hwnd, context);
     }
     void show() override {
         if (isClosed()) return;
         config_.visible = true;
         ShowWindow(hwnd, owner ? SW_SHOWNOACTIVATE : SW_SHOW);
+        notifyVisible();
         requestFrame();
     }
     void hide() override {
@@ -676,29 +859,33 @@ public:
 
     void setClipboardText(std::string_view text) override {
         if (!hwnd) return;
-        auto value = wide(text);
-        auto bytes = (value.size() + 1) * sizeof(wchar_t);
-        if (!OpenClipboard(hwnd)) return;
-        auto block = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if (auto dest = GlobalLock(block)) {
-            std::memcpy(dest, value.c_str(), bytes);
-            GlobalUnlock(block);
-            if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, block)) block = nullptr;
+        const auto value = wide(normalizeToCrlf(text));
+        const auto bytes = (value.size() + 1) * sizeof(wchar_t);
+        ClipboardGuard clip(hwnd);
+        if (!clip) return;
+        HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (!block) return;
+        bool copied = false;
+        {
+            GlobalLockGuard locked(block);
+            if (locked) {
+                std::memcpy(locked.ptr, value.c_str(), bytes);
+                copied = true;
+            }
         }
+        if (copied && EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, block)) block = nullptr;
         if (block) GlobalFree(block);
-        CloseClipboard();
     }
     std::string clipboardText() const override {
-        if (!hwnd || !OpenClipboard(hwnd)) return {};
-        auto block = GetClipboardData(CF_UNICODETEXT);
-        std::string text;
-        if (auto src = static_cast<const wchar_t*>(GlobalLock(block))) {
-            std::wstring_view view(src, GlobalSize(block) / sizeof(wchar_t));
-            text = utf8(view.substr(0, view.find(L'\0')));
-            GlobalUnlock(block);
-        }
-        CloseClipboard();
-        return text;
+        if (!hwnd) return {};
+        ClipboardGuard clip(hwnd);
+        if (!clip) return {};
+        HGLOBAL block = GetClipboardData(CF_UNICODETEXT);
+        GlobalLockGuard locked(block);
+        if (!locked) return {};
+        const auto* src = static_cast<const wchar_t*>(locked.ptr);
+        const std::wstring_view view(src, GlobalSize(block) / sizeof(wchar_t));
+        return normalizeToLf(utf8(view.substr(0, view.find(L'\0'))));
     }
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsigned w, unsigned h) override {
         return commitSoftwarePixels(bytes, w, h, {});

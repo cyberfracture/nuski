@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/core/fs.h"
 
 #include <algorithm>
@@ -19,6 +21,7 @@
 #else
 #include <fcntl.h>
 #include <pwd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -67,6 +70,48 @@ std::error_code syncFileHandle(HANDLE handle) {
     return {};
 }
 
+std::wstring normalizeWinSlashes(const Path& path) {
+    std::wstring wide = path.native();
+    std::replace(wide.begin(), wide.end(), L'/', L'\\');
+    return wide;
+}
+
+std::wstring addLongPrefix(std::wstring wide) {
+    if (wide.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + wide.substr(2);
+    return L"\\\\?\\" + wide;
+}
+
+std::wstring winLongPath(const Path& path) {
+    auto wide = normalizeWinSlashes(path);
+    if (wide.size() < 248 || wide.starts_with(L"\\\\?\\") || wide.starts_with(L"\\\\.\\")) {
+        return wide;
+    }
+    if (wide.starts_with(L"\\\\") || (wide.size() >= 2 && wide[1] == L':')) {
+        return addLongPrefix(std::move(wide));
+    }
+    std::error_code ec;
+    const auto abs = std::filesystem::absolute(path, ec);
+    return ec ? wide : addLongPrefix(normalizeWinSlashes(abs));
+}
+
+bool isRetryableMoveError(DWORD code) noexcept {
+    return code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED;
+}
+
+std::error_code moveFileWithRetry(const Path& source, const Path& destination, DWORD flags) {
+    const auto src = winLongPath(source);
+    const auto dst = winLongPath(destination);
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (MoveFileExW(src.c_str(), dst.c_str(), flags)) return {};
+        const DWORD code = GetLastError();
+        if (!isRetryableMoveError(code) || attempt == 4) {
+            return {static_cast<int>(code), std::system_category()};
+        }
+        Sleep(static_cast<DWORD>(5 * (attempt + 1)));
+    }
+    return lastError();
+}
+
 // On Windows/NTFS, unelevated processes cannot open a directory handle with
 // GENERIC_WRITE or call FlushFileBuffers on it (NTFS returns ERROR_ACCESS_DENIED).
 // AtomicFile::commit relies on MOVEFILE_WRITE_THROUGH when syncParentDir is true
@@ -77,8 +122,9 @@ std::error_code syncDirectoryHandle(const Path& directory) {
     if (auto invalid = validateDirectory(directory)) {
         return invalid;
     }
+    const auto longDir = winLongPath(directory);
     const HANDLE handle = CreateFileW(
-        directory.c_str(), GENERIC_READ | GENERIC_WRITE,
+        longDir.c_str(), GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
@@ -101,7 +147,8 @@ public:
         auto parent = destination.parent_path();
         for (int attempt = 0; attempt < 16; ++attempt) {
             path = parent / (".nuski-" + uuidV4());
-            handle = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+            const auto longTemp = winLongPath(path);
+            handle = CreateFileW(longTemp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                  FILE_ATTRIBUTE_NORMAL, nullptr);
             if (handle != INVALID_HANDLE_VALUE) return;
             error = lastError();
@@ -121,7 +168,8 @@ public:
             handle = INVALID_HANDLE_VALUE;
         }
         if (!path.empty()) {
-            DeleteFileW(path.c_str());
+            const auto longTemp = winLongPath(path);
+            DeleteFileW(longTemp.c_str());
             path.clear();
         }
     }
@@ -135,8 +183,8 @@ public:
         // durably without requiring an elevated GENERIC_WRITE directory handle.
         const DWORD flags = MOVEFILE_REPLACE_EXISTING |
                             (syncParentDir ? MOVEFILE_WRITE_THROUGH : DWORD{0});
-        if (!MoveFileExW(path.c_str(), destination.c_str(), flags)) {
-            return lastError();
+        if (auto status = moveFileWithRetry(path, destination, flags)) {
+            return status;
         }
         path.clear();
         return {};
@@ -223,6 +271,28 @@ std::error_code syncDirectoryHandle(const Path& directory) {
     return status;
 }
 
+int openTempFile(const Path& candidate) {
+    int fd = -1;
+    do {
+        fd = ::open(candidate.c_str(),
+                    O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+std::error_code preserveExistingMode(int fd, const Path& destination) {
+    struct stat info{};
+    if (::lstat(destination.c_str(), &info) != 0) {
+        return errno == ENOENT ? std::error_code{} : lastError();
+    }
+    if (!S_ISREG(info.st_mode)) {
+        return {};
+    }
+    int rc = 0;
+    do { rc = ::fchmod(fd, info.st_mode & 0777); } while (rc < 0 && errno == EINTR);
+    return rc == 0 ? std::error_code{} : lastError();
+}
+
 class TemporaryFile {
 public:
     explicit TemporaryFile(const Path& destination) {
@@ -230,7 +300,7 @@ public:
         auto parent = destination.parent_path();
         for (int attempt = 0; attempt < 16; ++attempt) {
             path = parent / (".nuski-" + uuidV4());
-            fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            fd = openTempFile(path);
             if (fd >= 0) return;
             error = lastError();
             if (error.value() != EEXIST) break;
@@ -255,6 +325,7 @@ public:
     }
 
     std::error_code finish(const Path& destination, bool syncParentDir) {
+        if (auto status = preserveExistingMode(fd, destination)) return status;
         if (auto status = syncFileHandle(fd)) return status;
         const int file = fd;
         fd = -1;

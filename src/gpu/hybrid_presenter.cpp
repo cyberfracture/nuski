@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gpu/gpu_presenter.h"
 #include "nuski/gfx/software_backend.h"
 #include "nuski/window/window.h"
@@ -60,6 +62,22 @@ std::uint64_t digest(std::span<const std::uint8_t> pixels) {
     return hash;
 }
 
+namespace {
+thread_local bool gpuFrameWasSubmitted{};
+} // namespace
+
+void beginGpuFrameSubmissionTracking() noexcept {
+    gpuFrameWasSubmitted = false;
+}
+
+void markGpuFrameSubmitted() noexcept {
+    gpuFrameWasSubmitted = true;
+}
+
+bool gpuFrameSubmitted() noexcept {
+    return gpuFrameWasSubmitted;
+}
+
 AtlasLayout::AtlasLayout(gfx::SkylineAtlas& a) : atlas(a) {
     pages = std::max(1u, a.pageCount());
     for (unsigned i = 0; i < a.pageCount(); ++i) size = std::max(size, a.pageSize(i));
@@ -106,9 +124,10 @@ void AtlasUploadTracker::markUploaded(const AtlasLayout& layout) {
 }
 
 static void pinImagePage(const gfx::DrawPrim& p, AtlasLayout& layout, std::uint64_t token) {
-    if (p.atlas_page >= layout.atlas.pageCount()) throw std::runtime_error("invalid atlas page");
+    if (p.atlas_page >= layout.atlas.pageCount())
+        throw FrameUnsupportedError("invalid atlas page");
     if (!layout.atlas.pinPageForRead(p.atlas_page, token))
-        throw std::runtime_error("atlas read pin failed");
+        throw FrameUnsupportedError("atlas read pin failed");
 }
 
 static void pinUsedPages(Frame& frame) {
@@ -133,7 +152,7 @@ static void packClips(Frame& frame, const gfx::DrawList& list) {
 Frame::Frame(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s)
     : masks(m), sprites(s), prims(list.prims().begin(), list.prims().end()) {
     if (m.format() != gfx::AtlasFormat::R8 || s.format() != gfx::AtlasFormat::RGBA8)
-        throw std::runtime_error("invalid atlas format");
+        throw FrameUnsupportedError("invalid atlas format");
     packClips(*this, list);
     static std::atomic<std::uint64_t> next{1ull << 63};
     token = next++;
@@ -178,6 +197,7 @@ class Hybrid final : public HybridPresenter {
     mutable std::optional<std::uint64_t> digest;
     bool lastUsedGpu{};
     bool softwareStale{};
+    bool paused{};
 
     bool commitSoftwareFrame() {
         if (!sink) return true;
@@ -208,7 +228,8 @@ class Hybrid final : public HybridPresenter {
     }
 
 public:
-    Hybrid(NativeSurfaceHandle h, RendererPolicy p, Window* w) : handle(h), policy(p), sink(w) {
+    Hybrid(NativeSurfaceHandle h, RendererPolicy p, Window* w)
+        : handle(h), policy(p), sink(w), paused(h.widthPx == 0 || h.heightPx == 0) {
         if (policy == RendererPolicy::GpuFirst) upgradeToGpu();
     }
 
@@ -239,24 +260,45 @@ public:
         handle.widthPx = w;
         handle.heightPx = h;
         handle.scale = scale;
+        if (w == 0 || h == 0) {
+            paused = true;
+            if (gpu) (void)gpu->resize(0, 0, scale);
+            return true;
+        }
+        if (paused) softwareStale = true;
+        paused = false;
         if (gpu && !gpu->resize(w, h, scale)) gpu.reset();
         if (!gpu) lastUsedGpu = false;
         return gpu || software.resize(w, h);
     }
 
+    void noteGpuPresented() {
+        if (!detail::gpuFrameSubmitted()) return;
+        if (sink && !lastUsedGpu) sink->discardPendingSoftwarePixels();
+        lastUsedGpu = true;
+        softwareStale = true;
+    }
+
+    std::optional<PresentResult> tryPresentGpu(const gfx::DrawList& list, gfx::SkylineAtlas& masks,
+                                               gfx::SkylineAtlas& sprites, gfx::Rgba8 clear) {
+        if (!gpu) return std::nullopt;
+        detail::beginGpuFrameSubmissionTracking();
+        auto result = gpu->present(list, masks, sprites, clear);
+        if (result.ok) {
+            noteGpuPresented();
+            return result;
+        }
+        if (result.status != PresentStatus::FrameUnsupported) gpu.reset();
+        return std::nullopt;
+    }
+
     PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& masks,
                           gfx::SkylineAtlas& sprites, gfx::Rgba8 clear) override {
         digest.reset();
-        if (gpu) {
-            auto result = gpu->present(list, masks, sprites, clear);
-            if (result.ok) {
-                if (sink && !lastUsedGpu) sink->discardPendingSoftwarePixels();
-                lastUsedGpu = true;
-                softwareStale = true;
-                return result;
-            }
-            if (result.status != PresentStatus::FrameUnsupported) gpu.reset();
+        if (paused || handle.widthPx == 0 || handle.heightPx == 0) {
+            return {true, isGpu(), 0, PresentStatus::Ok};
         }
+        if (auto result = tryPresentGpu(list, masks, sprites, clear)) return *result;
         return presentSoftware(list, masks, sprites, clear);
     }
 

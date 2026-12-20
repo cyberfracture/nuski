@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/agent/agent_bridge.h>
 #include <nuski/core/cli.h>
 #include <nuski/core/reactive.h>

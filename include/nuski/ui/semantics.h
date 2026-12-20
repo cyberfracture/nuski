@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include <nuski/ui/widget.h>
@@ -89,6 +91,9 @@ struct A11yNode {
     std::uint32_t posInSet{};
     std::uint32_t setSize{};
     std::uint32_t level{};
+    std::string rowKey;
+    bool textTruncated{false};
+    bool sensitive{false};
 };
 
 struct SemanticSnapshot {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/animation.h>
 
 #include <algorithm>
@@ -386,6 +388,7 @@ void Animator::stepTrack(std::uint64_t key, std::uint64_t instanceId, Clock::Tim
     auto sampled = sampleTrack(it->second, now);
     const bool hasTarget = it->second.hasTarget;
     WeakRef<Widget> target = it->second.target;
+    WeakRef<Animator> self(*this);
     if (sampled.done) {
         auto onUpdate = std::move(it->second.onUpdate);
         auto onDone = std::move(it->second.onDone);
@@ -396,6 +399,7 @@ void Animator::stepTrack(std::uint64_t key, std::uint64_t instanceId, Clock::Tim
     }
     auto onUpdate = it->second.onUpdate;
     callUpdate(target, hasTarget, onUpdate, sampled.value);
+    if (!self.alive()) return;
     if (hasTarget && !target.alive()) eraseIfMatch(key, instanceId);
 }
 
@@ -408,7 +412,11 @@ void Animator::tick() {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> snapshot;
     snapshot.reserve(tracks_.size());
     for (const auto& [key, track] : tracks_) snapshot.emplace_back(key, track.instanceId);
-    for (const auto& [key, id] : snapshot) stepTrack(key, id, now);
+    WeakRef<Animator> self(*this);
+    for (const auto& [key, id] : snapshot) {
+        stepTrack(key, id, now);
+        if (!self.alive()) return;
+    }
     syncTimer();
 }
 

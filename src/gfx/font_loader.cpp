@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/font.h>
 
 #include <algorithm>
@@ -21,6 +23,7 @@ constexpr size_t max_gdef_table_size = 16 * 1024 * 1024;
 constexpr size_t max_gpos_table_size = 32 * 1024 * 1024;
 constexpr size_t max_gpos_lookups = 4096;
 constexpr size_t max_gpos_subtables = 1024;
+constexpr size_t max_legacy_kern_tables = 64;
 constexpr size_t max_mark_classes = 4096;
 
 constexpr uint32_t tag(const char (&name)[5]) {
@@ -81,14 +84,34 @@ Bytes unicodeSubtable(Bytes cmap, size_t record) {
     return Bytes{};
 }
 
+void readCmapFormat4(Bytes sub, std::array<Bytes, 2>& result) {
+    const uint16_t len = sub.u16(2);
+    if (len >= 16 && sub.has(0, len)) result[0] = sub.slice(0, len);
+}
+
+void readCmapFormat12(Bytes sub, std::array<Bytes, 2>& result) {
+    if (!sub.has(0, 16)) return;
+    const uint32_t len = sub.u32(4);
+    if (len >= 16 && sub.has(0, len)) result[1] = sub.slice(0, len);
+}
+
+void tryReadCmapRecord(Bytes cmap, size_t record, std::array<Bytes, 2>& result) {
+    try {
+        auto sub = unicodeSubtable(cmap, record);
+        if (!sub.has(0, 4)) return;
+        const uint16_t format = sub.u16(0);
+        if (format == 4) readCmapFormat4(sub, result);
+        else if (format == 12) readCmapFormat12(sub, result);
+    } catch (const InvalidFont&) {
+    }
+}
+
 std::array<Bytes, 2> readCmaps(Bytes cmap) {
     std::array<Bytes, 2> result{};
-    cmap.slice(4, size_t(cmap.u16(2)) * 8);
-    for (size_t i = 0; i < cmap.u16(2); ++i) {
-        auto sub = unicodeSubtable(cmap, 4 + i * 8);
-        if (sub.size() == 0) continue;
-        if (sub.u16(0) == 4) result[0] = sub.slice(0, sub.u16(2));
-        if (sub.u16(0) == 12) result[1] = sub.slice(0, sub.u32(4));
+    if (!cmap.has(0, 4)) throw InvalidFont{};
+    const size_t count = std::min<size_t>(cmap.u16(2), (cmap.size() - 4) / 8);
+    for (size_t i = 0; i < count; ++i) {
+        tryReadCmapRecord(cmap, 4 + i * 8, result);
     }
     if (result[0].size() == 0 && result[1].size() == 0) throw InvalidFont{};
     return result;
@@ -223,10 +246,36 @@ void readOs2(Bytes table, FontNames& names, FontMetrics& metrics) {
     if (!table.has(0, 74) || (selection & 0x0080) == 0) return;
     auto asc = table.s16(68);
     auto desc = table.s16(70);
-    if (asc == 0 && desc == 0) return;
+    if (asc <= desc) return;
     metrics.ascent = asc;
     metrics.descent = desc;
     metrics.line_gap = table.s16(72);
+}
+
+void normalizeVerticalMetrics(Bytes os2, FontMetrics& metrics) {
+    if (metrics.ascent > metrics.descent) return;
+    if (os2.has(0, 74)) {
+        const int16_t asc = os2.s16(68);
+        const int16_t desc = os2.s16(70);
+        if (asc > desc) {
+            metrics.ascent = asc;
+            metrics.descent = desc;
+            metrics.line_gap = os2.s16(72);
+            return;
+        }
+    }
+    if (os2.has(0, 78)) {
+        const int32_t winAsc = os2.u16(74);
+        const int32_t winDesc = -int32_t(os2.u16(76));
+        if (winAsc <= 32767 && winDesc >= -32768 && winAsc > winDesc) {
+            metrics.ascent = static_cast<int16_t>(winAsc);
+            metrics.descent = static_cast<int16_t>(winDesc);
+            return;
+        }
+    }
+    const int32_t upem = metrics.units_per_em;
+    metrics.ascent = static_cast<int16_t>((upem * 4) / 5);
+    metrics.descent = static_cast<int16_t>(-(upem / 5));
 }
 
 FontMetrics readMetrics(const Tables& tables) {
@@ -257,27 +306,38 @@ std::vector<uint32_t> readLocations(const Tables& tables, uint16_t glyph_count) 
     return offsets;
 }
 
-int32_t kernValue(Bytes sub, uint32_t key) {
+std::optional<int16_t> kernValue(Bytes sub, uint32_t key) {
     size_t count = sub.u16(6);
     auto pairs = sub.slice(14, count * 6);
     size_t i = lowerIndex(count, key, [&](size_t n) { return pairs.u32(n * 6); });
-    if (i == count || pairs.u32(i * 6) != key) return 0;
+    if (i == count || pairs.u32(i * 6) != key) return std::nullopt;
     return pairs.s16(i * 6 + 4);
 }
 
+void applyLegacyKernSubtable(Bytes sub, uint32_t key, int64_t& value) {
+    if (!sub.has(0, 14)) return;
+    const auto coverage = sub.u16(4);
+    if ((coverage & 0xff07) != 1) return;
+    const auto adjustment = kernValue(sub, key);
+    if (!adjustment) return;
+    value = (coverage & 8) ? *adjustment : value + *adjustment;
+}
+
 int32_t legacyKern(Bytes table, uint32_t key) {
-    if (!table.size() || table.u16(0) != 0) return 0;
+    if (!table.has(0, 4) || table.u16(0) != 0) return 0;
+    const size_t count = std::min<size_t>(table.u16(2), max_legacy_kern_tables);
     size_t at = 4;
-    int32_t value = 0;
-    for (size_t i = 0; i < table.u16(2); ++i) {
-        auto sub = table.slice(at, table.u16(at + 2));
-        at += sub.size();
-        auto coverage = sub.u16(4);
-        if ((coverage & 0xff07) != 1) continue;
-        auto adjustment = kernValue(sub, key);
-        value = (coverage & 8) ? adjustment : value + adjustment;
+    int64_t value = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!table.has(at, 6)) break;
+        const size_t len = table.u16(at + 2);
+        if (len < 6 || !table.has(at, len)) break;
+        applyLegacyKernSubtable(table.slice(at, len), key, value);
+        at += len;
     }
-    return value;
+    return static_cast<int32_t>(
+        std::clamp(value, int64_t(std::numeric_limits<int32_t>::min()),
+                   int64_t(std::numeric_limits<int32_t>::max())));
 }
 
 std::optional<size_t> coverageIndex(Bytes coverage, uint16_t glyph) {
@@ -380,9 +440,11 @@ std::optional<PairAdjustment> pairPosition(Bytes sub, uint16_t left, uint16_t ri
 }
 
 std::optional<PairAdjustment> lookupPair(Bytes lookup, uint16_t left, uint16_t right) {
+    if (!lookup.has(0, 6)) return std::nullopt;
     auto type = lookup.u16(0);
     if (type != 2 && type != 9) return std::nullopt;
-    for (size_t i = 0; i < lookup.u16(4); ++i) {
+    const size_t count = std::min<size_t>(lookup.u16(4), max_gpos_subtables);
+    for (size_t i = 0; i < count; ++i) {
         auto sub = lookup.tail(lookup.u16(6 + i * 2));
         if (type == 9) {
             if (sub.u16(0) != 1 || sub.u16(2) != 2) continue;
@@ -618,8 +680,8 @@ Component readComponent(Cursor& cursor) {
     c.b = componentArg(cursor, c.flags);
     auto scale = [&] { return cursor.s16() / 16384.0; };
     if (c.flags & uniform_scale) c.xx = c.yy = scale();
-    if (c.flags & xy_scale) { c.xx = scale(); c.yy = scale(); }
-    if (c.flags & full_matrix) { c.xx = scale(); c.xy = scale(); c.yx = scale(); c.yy = scale(); }
+    else if (c.flags & xy_scale) { c.xx = scale(); c.yy = scale(); }
+    else if (c.flags & full_matrix) { c.xx = scale(); c.xy = scale(); c.yx = scale(); c.yy = scale(); }
     return c;
 }
 
@@ -807,8 +869,19 @@ struct FontFace::Data {
     }
 
     uint16_t mapCodepoint(char32_t cp) const {
-        auto glyph = map12(cmaps[1], cp);
-        if (!glyph) glyph = map4(cmaps[0], cp);
+        uint32_t glyph = 0;
+        try {
+            glyph = map12(cmaps[1], cp);
+        } catch (const InvalidFont&) {
+            glyph = 0;
+        }
+        if (!glyph) {
+            try {
+                glyph = map4(cmaps[0], cp);
+            } catch (const InvalidFont&) {
+                glyph = 0;
+            }
+        }
         return glyph < metrics.glyph_count ? static_cast<uint16_t>(glyph) : 0;
     }
 
@@ -930,6 +1003,7 @@ std::optional<FontFace> FontFace::parse(std::vector<uint8_t> bytes, uint32_t ind
         readNames(tables[Name], data->names);
         data->names.italic = (tables[Head].u16(44) & 2) != 0;
         readOs2(tables[Os2], data->names, data->metrics);
+        normalizeVerticalMetrics(tables[Os2], data->metrics);
         data->gdef_glyph_class_def = readGdefGlyphClassDef(tables[Gdef]);
         data->lookups = safeFeatureLookups(tables[Gpos], tag("kern"));
         data->mark_lookups = safeFeatureLookups(tables[Gpos], tag("mark"));
@@ -1164,10 +1238,19 @@ void inferContours(const TTOutline& shape, std::vector<FontPoint>& d, const Indi
     }
 }
 
+bool fullTupleSupport(int coord, int peak, int start, int end) {
+    if (!peak || coord == peak) return true;
+    if (start > peak || peak > end) return true;
+    return start < 0 && end > 0;
+}
+
+bool outsideTupleSupport(int coord, int start, int end) {
+    return coord <= start || coord >= end;
+}
+
 double support(int coord, int peak, int start, int end) {
-    if (!peak || coord == peak) return 1;
-    if (start > peak || peak > end || (start < 0 && end > 0)) return 1;
-    if (coord <= start || coord >= end) return 0;
+    if (fullTupleSupport(coord, peak, start, end)) return 1;
+    if (outsideTupleSupport(coord, start, end)) return 0;
     int edge = coord < peak ? start : end;
     return double(coord - edge) / (peak - edge);
 }
@@ -1218,6 +1301,21 @@ void accumulate(const TTOutline& shape, Cursor& data, const Indices& indices, do
     }
 }
 
+void accumulateVariationTuples(const TrueType& font, const TTOutline& shape, Bytes v, size_t count,
+                               std::vector<FontPoint>& sum, OutlineBudget& budget) {
+    Cursor header(v.slice(4, size_t(v.u16(2)) - 4)), data(v.tail(v.u16(2)));
+    Indices shared;
+    if (v.u16(0) & 0x8000) shared = pointNumbers(data, sum.size());
+    for (size_t t = 0; t < count; ++t) {
+        Cursor tuple(data.take(header.u16()));
+        auto flags = header.u16();
+        auto scalar = tupleScalar(font, header, flags);
+        if (!scalar) continue;
+        if (flags & 0x2000) accumulate(shape, tuple, pointNumbers(tuple, sum.size()), scalar, sum, budget);
+        else accumulate(shape, tuple, shared, scalar, sum, budget);
+    }
+}
+
 void TrueType::vary(TTOutline& shape, uint16_t glyph, unsigned depth, OutlineBudget& budget) const {
     if (axes.empty() || !gvar.size()) return;
     auto v = variationData(*this, glyph);
@@ -1226,17 +1324,7 @@ void TrueType::vary(TTOutline& shape, uint16_t glyph, unsigned depth, OutlineBud
     std::vector<FontPoint> sum(n + 4);
     size_t count = v.u16(0) & 0xfff;
     budget.consumeVariations(count * (sum.size() + axes.size()));
-    Cursor header(v.slice(4, size_t(v.u16(2)) - 4)), data(v.tail(v.u16(2)));
-    Indices shared;
-    if (v.u16(0) & 0x8000) shared = pointNumbers(data, sum.size());
-    for (size_t t = 0; t < count; ++t) {
-        Cursor tuple(data.take(header.u16()));
-        auto flags = header.u16();
-        auto scalar = tupleScalar(*this, header, flags);
-        if (!scalar) continue;
-        if (flags & 0x2000) accumulate(shape, tuple, pointNumbers(tuple, sum.size()), scalar, sum, budget);
-        else accumulate(shape, tuple, shared, scalar, sum, budget);
-    }
+    accumulateVariationTuples(*this, shape, v, count, sum, budget);
     // Component coordinates are relative to the parent. Only the outer glyph
     // uses its left phantom point as the horizontal origin.
     shape.origin_delta = depth ? 0 : sum[n].x;
@@ -1423,28 +1511,58 @@ Strike pngRecord(Bytes sub, Bytes record, uint16_t ppem) {
             record.slice(header + 4, record.u32(header)), false};
 }
 
-Strike cbdtGlyph(Bytes strike, Bytes data, uint16_t glyph, uint16_t ppem, size_t count) {
+std::optional<size_t> cbdtGlyphIndex(Bytes strike, uint16_t glyph, size_t count) {
     if (count > 65536) return {};
     size_t i = lowerIndex(count, glyph, [&](size_t j) { return strike.u16(8 * j + 2); });
     if (i == count || glyph < strike.u16(8 * i)) return {};
-    auto sub = strike.tail(strike.u32(8 * i + 4));
-    auto format = sub.u16(2);
-    if (format < 17 || format > 19) return {};
-    if (format == 19 && sub.u16(0) != 2 && sub.u16(0) != 5) return {};
-    auto record = bitmapRecord(sub, data.tail(sub.u32(4)), glyph, glyph - strike.u16(8 * i));
+    return i;
+}
+
+bool supportedCbdtFormat(Bytes sub) {
+    const auto format = sub.u16(2);
+    if (format < 17 || format > 19) return false;
+    return format != 19 || sub.u16(0) == 2 || sub.u16(0) == 5;
+}
+
+Strike cbdtGlyph(Bytes strike, Bytes data, uint16_t glyph, uint16_t ppem, size_t count) {
+    const auto i = cbdtGlyphIndex(strike, glyph, count);
+    if (!i) return {};
+    auto sub = strike.tail(strike.u32(8 * *i + 4));
+    if (!supportedCbdtFormat(sub)) return {};
+    auto record = bitmapRecord(sub, data.tail(sub.u32(4)), glyph, glyph - strike.u16(8 * *i));
     if (!record.size()) return {};
     return pngRecord(sub, record, ppem);
 }
 
+bool validCbdtTables(Bytes index, Bytes data) {
+    if (!index.size() || index.u16(0) != 3) return false;
+    return data.u16(0) == 3 && index.u32(4) <= 4096;
+}
+
+void findCbdtRecord(Bytes t, Bytes data, Bytes rec, uint16_t glyph, double size, Strike& best) {
+    if (!best.closer(rec.u8(45), size) || glyph < rec.u16(40) || glyph > rec.u16(42)) return;
+    auto index = t.slice(rec.u32(0), rec.u32(4));
+    auto candidate = cbdtGlyph(index, data, glyph, rec.u8(45), rec.u32(8));
+    if (candidate.png.size()) best = candidate;
+}
+
 void findCbdt(Bytes t, Bytes data, uint16_t glyph, double size, Strike& best) {
-    if (!t.size() || t.u16(0) != 3 || data.u16(0) != 3 || t.u32(4) > 4096) return;
+    if (!validCbdtTables(t, data)) return;
     for (size_t i = 0; i < t.u32(4); ++i) {
-        auto rec = t.slice(8 + 48 * i, 48);
-        if (!best.closer(rec.u8(45), size) || glyph < rec.u16(40) || glyph > rec.u16(42)) continue;
-        auto index = t.slice(rec.u32(0), rec.u32(4));
-        auto candidate = cbdtGlyph(index, data, glyph, rec.u8(45), rec.u32(8));
-        if (candidate.png.size()) best = candidate;
+        try {
+            findCbdtRecord(t, data, t.slice(8 + 48 * i, 48), glyph, size, best);
+        } catch (const InvalidFont&) {}
     }
+}
+} // namespace
+
+namespace {
+std::optional<BitmapStrike> decodeBitmapStrike(Strike best) {
+    if (!best.png.has(0, 24) || best.png.u32(16) > 4096 || best.png.u32(20) > 4096) return {};
+    auto image = decodePng(best.png.span());
+    if (!image) return {};
+    if (best.bottom) best.y += int(image->height);
+    return BitmapStrike{best.ppem, best.x, best.y, std::move(*image)};
 }
 } // namespace
 
@@ -1456,11 +1574,7 @@ std::optional<BitmapStrike> FontFace::bitmapStrike(uint16_t glyph, double size) 
     catch (const InvalidFont&) {}
     try { findCbdt(t[Cblc], t[Cbdt], glyph, size, best); }
     catch (const InvalidFont&) {}
-    if (!best.png.has(0, 24) || best.png.u32(16) > 4096 || best.png.u32(20) > 4096) return {};
-    auto image = decodePng(best.png.span());
-    if (!image) return {};
-    if (best.bottom) best.y += int(image->height);
-    return BitmapStrike{best.ppem, best.x, best.y, std::move(*image)};
+    return decodeBitmapStrike(best);
 }
 
 std::vector<ColorLayer> FontFace::colorLayers(uint16_t glyph, uint16_t palette) const {

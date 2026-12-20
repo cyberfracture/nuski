@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/store/store.h>
 #include <nuski/core/file_lock.h>
 #include <nuski/core/fs.h>
 
 #include <cstdio>
+#include <deque>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -10,6 +13,8 @@
 #ifdef _WIN32
 #include <io.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -92,22 +97,26 @@ struct Encoder {
     }
 };
 
-void decodeChange(Transaction& tx, U64 type, View data) {
+bool decodeChange(Transaction& tx, U64 type, View data) {
+    if (data.size() < 4) return false;
     auto size = number(data, 0);
-    check(size <= data.size() - 4);
+    if (size > data.size() - 4) return false;
     std::string key(data.substr(4, size));
     auto value = data.substr(4 + size);
     if (type == Delete) {
-        check(value.empty());
+        if (!value.empty()) return false;
         tx.erase(std::move(key));
-    } else if (type == Json) {
-        auto doc = core::JsonValue::parse(value);
-        check(doc.has_value());
-        tx.putJson(std::move(key), *doc);
-    } else {
-        check(type == Put);
-        tx.put(std::move(key), std::string(value));
+        return true;
     }
+    if (type == Json) {
+        auto doc = core::JsonValue::parse(value);
+        if (!doc.has_value()) return false;
+        tx.putJson(std::move(key), *doc);
+        return true;
+    }
+    if (type != Put) return false;
+    tx.put(std::move(key), std::string(value));
+    return true;
 }
 
 struct Recovery {
@@ -117,48 +126,95 @@ struct Recovery {
     std::size_t committed = 0;
     Transaction pending;
 
-    void validate(View frame) {
-        if (id == 1 && sequence == 0) generation = number(frame, 8, 8);
-        check(generation && generation == number(frame, 8, 8));
-        check(number(frame, 6, 2) == 1 && number(frame, 16, 8) == id);
-        check(number(frame, 24) == sequence);
-        check(number(frame, 28) == checksum(frame, frame.substr(headerSize)));
+    bool isInitialFrame() const noexcept { return id == 1 && sequence == 0; }
+
+    bool matchesTransaction(View frame) const {
+        return number(frame, 6, 2) == 1 && number(frame, 16, 8) == id &&
+               number(frame, 24) == sequence;
+    }
+
+    bool validate(View frame) {
+        const auto frameGen = number(frame, 8, 8);
+        const bool initial = isInitialFrame();
+        if (!frameGen || (!initial && frameGen != generation)) return false;
+        if (!matchesTransaction(frame)) return false;
+        if (number(frame, 28) != checksum(frame, frame.substr(headerSize))) return false;
+        if (initial) generation = frameGen;
+        return true;
+    }
+
+    bool isValidCommitAt(View wal, std::size_t off) const {
+        constexpr std::size_t commitFrameSize = headerSize + 12;
+        if (wal.size() - off < commitFrameSize) return false;
+        const auto frame = wal.substr(off, commitFrameSize);
+        if (number(frame, headerSize) != ~U32(12)) return false;
+        const auto frameGen = number(frame, 8, 8);
+        if (!frameGen || (committed > 0 && frameGen != generation)) return false;
+        if (number(frame, 16, 8) < id) return false;
+        if (number(frame, headerSize + 4) != number(frame, 24)) return false;
+        return number(frame, 28) == checksum(frame, frame.substr(headerSize));
+    }
+
+    bool hasValidCommitAfter(View wal, std::size_t start) const {
+        constexpr char commitPrefix[8] = {12, 0, 0, 0, static_cast<char>(Commit), 0, 1, 0};
+        const View prefix(commitPrefix, sizeof(commitPrefix));
+        for (std::size_t pos = wal.find(prefix, start); pos != View::npos;
+             pos = wal.find(prefix, pos + 1)) {
+            if (isValidCommitAt(wal, pos)) return true;
+        }
+        return false;
+    }
+
+    static bool extractFrame(View tail, View& frame) {
+        const auto size = static_cast<U32>(number(tail, 0));
+        if (size < 8 || number(tail, headerSize) != ~size) return false;
+        if (size > tail.size() - headerSize) return false;
+        frame = tail.substr(0, headerSize + size);
+        return true;
+    }
+
+    template<class Apply>
+    bool replayStep(View wal, std::size_t& pos, Apply& apply) {
+        View frame;
+        if (!extractFrame(wal.substr(pos), frame) || !validate(frame)) return false;
+        bool commit = false;
+        if (!record(frame, wal.substr(committed, pos - committed), commit)) return false;
+        if (commit) {
+            apply(pending);
+            pending = {};
+            committed = pos + frame.size();
+            ++id;
+            sequence = 0;
+        }
+        pos += frame.size();
+        return true;
     }
 
     template<class Apply>
     void replay(View wal, Apply apply) {
         std::size_t pos = 0;
         while (wal.size() - pos >= headerSize + 4) {
-            auto tail = wal.substr(pos);
-            auto size = static_cast<U32>(number(tail, 0));
-            check(size >= 8 && number(tail, headerSize) == ~size);
-            if (size > tail.size() - headerSize) break;
-            auto frame = tail.substr(0, headerSize + size);
-            validate(frame);
-            if (record(frame, wal.substr(committed, pos - committed))) {
-                apply(pending);
-                pending = {};
-                committed = pos + frame.size();
-                ++id;
-                sequence = 0;
+            if (!replayStep(wal, pos, apply)) {
+                check(!hasValidCommitAfter(wal, pos + 1));
+                break;
             }
-            pos += frame.size();
         }
         check(generation == 1 || committed != 0, "Incomplete checkpoint");
     }
 
-    bool record(View frame, View previous) {
-        auto type = number(frame, 4, 2);
-        auto payload = frame.substr(headerSize + 4);
+    bool record(View frame, View previous, bool& commit) {
+        const auto type = number(frame, 4, 2);
+        const auto payload = frame.substr(headerSize + 4);
         if (type == Commit) {
-            check(payload.size() == 8 && number(payload, 0) == sequence);
-            check(number(payload, 4) == crc32c(previous));
+            if (payload.size() != 8 || number(payload, 0) != sequence) return false;
+            if (number(payload, 4) != crc32c(previous)) return false;
+            commit = true;
             return true;
         }
-        check(sequence < UINT32_MAX);
-        decodeChange(pending, type, payload);
+        if (sequence >= UINT32_MAX || !decodeChange(pending, type, payload)) return false;
         ++sequence;
-        return false;
+        commit = false;
+        return true;
     }
 };
 
@@ -173,25 +229,56 @@ std::string readWal(const Path& path) {
     return data;
 }
 
-void durableAppend(const Path& path, View bytes) {
 #ifdef _WIN32
+void updateWal(const Path& path, View bytes = {}) {
     auto file = _wfopen(path.c_str(), L"r+b");
-#else
-    auto file = std::fopen(path.c_str(), "r+b");
-#endif
-    check(file, "Cannot open WAL for append");
+    check(file, "Cannot open WAL");
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> close(file, std::fclose);
-    check(std::fseek(file, 0, SEEK_END) == 0, "Cannot seek WAL");
-    check(std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size(), "WAL write failed");
-    check(std::fflush(file) == 0, "WAL flush failed");
-#ifdef _WIN32
+    if (!bytes.empty()) {
+        check(std::fseek(file, 0, SEEK_END) == 0, "Cannot seek WAL");
+        check(std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size(), "WAL write failed");
+        check(std::fflush(file) == 0, "WAL flush failed");
+    }
     auto handle = reinterpret_cast<void*>(_get_osfhandle(_fileno(file)));
-#else
-    auto handle = fileno(file);
-#endif
     check(core::syncFileDurable(handle), "WAL sync failed");
     check(std::fclose(close.release()) == 0, "WAL close failed");
 }
+#else
+int openRetry(const char* path, int flags) {
+    int fd = -1;
+    do { fd = ::open(path, flags); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+struct ScopedFd {
+    int fd = -1;
+    ~ScopedFd() { (void)close(); }
+    int close() noexcept {
+        if (fd < 0) return 0;
+        const int value = fd;
+        fd = -1;
+        const int rc = ::close(value);
+        return (rc == 0 || errno == EINTR) ? 0 : -1;
+    }
+};
+
+void writeAll(int fd, View bytes) {
+    while (!bytes.empty()) {
+        const auto written = ::write(fd, bytes.data(), bytes.size());
+        if (written < 0 && errno == EINTR) continue;
+        check(written > 0, "WAL write failed");
+        bytes.remove_prefix(static_cast<std::size_t>(written));
+    }
+}
+
+void updateWal(const Path& path, View bytes = {}) {
+    ScopedFd file{openRetry(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC)};
+    check(file.fd >= 0, "Cannot open WAL");
+    writeAll(file.fd, bytes);
+    check(core::syncFileDurable(file.fd), "WAL sync failed");
+    check(file.close() == 0, "WAL close failed");
+}
+#endif
 
 struct Watch {
     std::string prefix;
@@ -199,15 +286,8 @@ struct Watch {
     EventLoop::Poster poster;
     std::weak_ptr<void> lifetime;
     std::function<void(const Snapshot&)> refresh;
+    bool active = true;
 };
-
-void deliver(std::vector<Watch> group, Snapshot snapshot) {
-    auto poster = group.front().poster;
-    poster.post([group = std::move(group), snapshot] {
-        ReactiveBatch batch;
-        for (const auto& watch : group) watch.refresh(snapshot);
-    });
-}
 
 } // namespace
 
@@ -262,7 +342,14 @@ struct Store::Impl {
     U64 generation = 1;
     U64 id = 1;
     bool failed = false;
-    std::vector<Watch> watches;
+    using Group = std::vector<std::shared_ptr<Watch>>;
+    struct Notification {
+        Snapshot snapshot;
+        std::shared_ptr<const Group> group;
+    };
+    Group watches;
+    std::deque<Notification> pending;
+    bool dispatching = false;
 
     static void apply(Index& data, const Transaction& batch) {
         for (const auto& [key, row] : batch.changes_) {
@@ -271,13 +358,15 @@ struct Store::Impl {
         }
     }
 
-    explicit Impl(Path file) : path(std::move(file)), lock(Path(path) += ".lock") {
+    explicit Impl(Path file) : path(std::filesystem::absolute(file)), lock(Path(path) += ".lock") {
         check(lock.tryLock(), "Cannot acquire store lock");
         auto bytes = readWal(path);
         Recovery recovery;
         recovery.replay(bytes, [&](const Transaction& batch) { apply(*index, batch); });
-        if (recovery.committed != bytes.size())
+        if (recovery.committed != bytes.size()) {
             std::filesystem::resize_file(path, recovery.committed);
+            updateWal(path);
+        }
         generation = recovery.generation;
         id = recovery.id;
     }
@@ -286,22 +375,62 @@ struct Store::Impl {
     Query<T> watch(std::string prefix, EventLoop& loop, T (Snapshot::*read)(View) const) {
         std::lock_guard guard(mutex);
         auto node = std::make_shared<Observable<T>>((Snapshot(index).*read)(prefix));
-        watches.push_back({prefix, &loop, loop.poster(), node,
+        watches.push_back(std::make_shared<Watch>(Watch{prefix, &loop, loop.poster(), node,
             [weak = std::weak_ptr(node), prefix, read](const Snapshot& snapshot) {
                 if (auto target = weak.lock()) target->set((snapshot.*read)(prefix));
-            }});
+            }}));
         return node;
     }
 
-    void publish(const Transaction& tx) {
-        std::erase_if(watches, [](const Watch& w) { return w.lifetime.expired(); });
-        std::map<EventLoop*, std::vector<Watch>> groups;
-        for (const auto& w : watches) {
-            auto it = tx.changes_.lower_bound(w.prefix);
-            if (it != tx.changes_.end() && it->first.starts_with(w.prefix))
-                groups[w.identity].push_back(w);
+    static std::size_t deliverGroup(const Notification& notification) {
+        const auto& group = *notification.group;
+        for (std::size_t start = 0; start < group.size(); ++start) {
+            // A new loop can reuse a dead loop's address. Skip failed posters
+            // without copying the remaining callbacks on each attempt.
+            if (group[start]->poster.post([notification, start] {
+                    ReactiveBatch batch;
+                    const auto& callbacks = *notification.group;
+                    for (auto i = start; i < callbacks.size(); ++i)
+                        callbacks[i]->refresh(notification.snapshot);
+                })) return start;
         }
-        for (auto& item : groups) deliver(std::move(item.second), Snapshot(index));
+        return group.size();
+    }
+
+    void prepareNotifications(const Transaction& tx) {
+        std::erase_if(watches, [](const auto& w) { return !w->active || w->lifetime.expired(); });
+        std::map<EventLoop*, Group> groups;
+        for (const auto& w : watches) {
+            auto it = tx.changes_.lower_bound(w->prefix);
+            if (it != tx.changes_.end() && it->first.starts_with(w->prefix))
+                groups[w->identity].push_back(w);
+        }
+        for (auto& item : groups)
+            pending.push_back({Snapshot(index), std::make_shared<const Group>(std::move(item.second))});
+    }
+
+    void dispatchNotifications(std::unique_lock<std::mutex>& guard) {
+        // One writer drains in commit order. A synchronous wake hook may itself
+        // commit, in which case it only appends to the queue.
+        if (dispatching) return;
+        dispatching = true;
+        while (!pending.empty()) {
+            auto notification = std::move(pending.front());
+            pending.pop_front();
+            guard.unlock();
+            std::size_t skipped;
+            try {
+                skipped = deliverGroup(notification);
+            } catch (...) {
+                guard.lock();
+                dispatching = false;
+                throw;
+            }
+            guard.lock();
+            for (std::size_t i = 0; i < skipped; ++i)
+                (*notification.group)[i]->active = false;
+        }
+        dispatching = false;
     }
 };
 
@@ -315,7 +444,7 @@ Snapshot Store::snapshot() const {
 
 void Store::commit(const Transaction& tx) {
     auto& s = *impl_;
-    std::lock_guard guard(s.mutex);
+    std::unique_lock guard(s.mutex);
     check(!s.failed && s.id < UINT64_MAX, "Reopen or checkpoint store before writing");
     if (tx.changes_.empty()) return;
     Encoder log{s.generation, s.id, 0, {}};
@@ -325,11 +454,12 @@ void Store::commit(const Transaction& tx) {
     auto next = std::make_shared<Index>(*s.index);
     Impl::apply(*next, tx);
     s.failed = true;
-    durableAppend(s.path, log.bytes);
+    updateWal(s.path, log.bytes);
     s.index = std::move(next);
     ++s.id;
     s.failed = false;
-    s.publish(tx);
+    s.prepareNotifications(tx);
+    s.dispatchNotifications(guard);
 }
 
 void Store::checkpoint() {

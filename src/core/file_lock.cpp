@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/core/file_lock.h"
 
 #include <algorithm>
@@ -29,7 +31,29 @@ void reportError(std::string* error, int code) {
 void reportError(std::string* error, int code) {
     if (error) *error = std::generic_category().message(code);
 }
+
+int openLockFile(const std::filesystem::path& path) {
+    int fd = -1;
+    do {
+        fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
 #endif
+
+bool validLockPath(const std::filesystem::path& path, std::string* error) {
+    using Path = std::filesystem::path;
+    if (!path.empty() && path.native().find(Path::value_type{}) == Path::string_type::npos)
+        return true;
+    if (error) *error = "Invalid lock path";
+    return false;
+}
+
+std::chrono::steady_clock::time_point lockDeadline(int timeoutMs) {
+    using namespace std::chrono;
+    return timeoutMs < 0 ? steady_clock::time_point::max()
+                         : steady_clock::now() + milliseconds(timeoutMs);
+}
 
 } // namespace
 
@@ -40,10 +64,12 @@ FileLock::~FileLock() { unlock(); }
 FileLock::Attempt FileLock::acquire(std::string* error) {
     if (isLocked()) return Attempt::Acquired;
     auto handle = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
-        reportError(error, static_cast<int>(GetLastError()));
+        const auto status = GetLastError();
+        if (status == ERROR_SHARING_VIOLATION) return Attempt::Busy;
+        reportError(error, static_cast<int>(status));
         return Attempt::Failed;
     }
     OVERLAPPED offset{};
@@ -53,7 +79,7 @@ FileLock::Attempt FileLock::acquire(std::string* error) {
     }
     const auto status = GetLastError();
     CloseHandle(handle);
-    if (status == ERROR_LOCK_VIOLATION) return Attempt::Busy;
+    if (status == ERROR_LOCK_VIOLATION || status == ERROR_SHARING_VIOLATION) return Attempt::Busy;
     reportError(error, static_cast<int>(status));
     return Attempt::Failed;
 }
@@ -70,7 +96,7 @@ void FileLock::unlock() noexcept {
 #else
 FileLock::Attempt FileLock::acquire(std::string* error) {
     if (isLocked()) return Attempt::Acquired;
-    const int fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    const int fd = openLockFile(path_);
     if (fd < 0) {
         reportError(error, errno);
         return Attempt::Failed;
@@ -102,13 +128,8 @@ bool FileLock::tryLock(std::string* error) { return lock(0, error); }
 bool FileLock::lock(int timeoutMs, std::string* error) {
     using namespace std::chrono;
     if (error) error->clear();
-    using Path = std::filesystem::path;
-    if (path_.empty() || path_.native().find(Path::value_type{}) != Path::string_type::npos) {
-        if (error) *error = "Invalid lock path";
-        return false;
-    }
-    const auto deadline = timeoutMs < 0 ? steady_clock::time_point::max()
-                                        : steady_clock::now() + milliseconds(timeoutMs);
+    if (!validLockPath(path_, error)) return false;
+    const auto deadline = lockDeadline(timeoutMs);
     for (;;) {
         const auto result = acquire(error);
         if (result != Attempt::Busy) return result == Attempt::Acquired;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #define NUSKI_WINDOW_BASE_ONLY
 #include "headless.cpp"
@@ -46,6 +48,16 @@ static Key evdevCode(U code) {
         result[106] = Key::Right;
         result[104] = Key::PageUp;
         result[109] = Key::PageDown;
+        result[82] = Key::Digit0;
+        result[79] = Key::Digit1;
+        result[80] = Key::Digit2;
+        result[81] = Key::Digit3;
+        result[75] = Key::Digit4;
+        result[76] = Key::Digit5;
+        result[77] = Key::Digit6;
+        result[71] = Key::Digit7;
+        result[72] = Key::Digit8;
+        result[73] = Key::Digit9;
         return result;
     }();
     return code < keys.size() ? keys[code] : Key::Unknown;
@@ -150,7 +162,10 @@ struct Api {
     Proxy* (*connect)(const char*){};
     void (*disconnect)(Proxy*){};
     int (*roundtrip)(Proxy*){};
-    int (*dispatch)(Proxy*){};
+    int (*dispatchPending)(Proxy*){};
+    int (*prepareRead)(Proxy*){};
+    int (*readEvents)(Proxy*){};
+    void (*cancelRead)(Proxy*){};
     int (*flush)(Proxy*){};
     int (*fd)(Proxy*){};
     Proxy* (*marshal)(Proxy*, U, const Interface*, U, U, ...){};
@@ -164,8 +179,9 @@ struct Api {
     bool init() {
         lib = dlopen("libwayland-client.so.0", RTLD_NOW | RTLD_LOCAL);
         return detail::loadDlSymbols(lib, {{"wl_display_connect",&connect}, {"wl_display_disconnect",&disconnect},
-            {"wl_display_roundtrip",&roundtrip}, {"wl_display_dispatch",&dispatch},
-            {"wl_display_flush",&flush}, {"wl_display_get_fd",&fd},
+            {"wl_display_roundtrip",&roundtrip}, {"wl_display_dispatch_pending",&dispatchPending},
+            {"wl_display_prepare_read",&prepareRead}, {"wl_display_read_events",&readEvents},
+            {"wl_display_cancel_read",&cancelRead}, {"wl_display_flush",&flush}, {"wl_display_get_fd",&fd},
             {"wl_proxy_marshal_flags",&marshal}, {"wl_proxy_add_dispatcher",&listen},
             {"wl_proxy_get_version",&version}, {"wl_proxy_destroy",&drop},
             {"wl_registry_interface",&registry}, {"wl_compositor_interface",&compositor},
@@ -297,16 +313,42 @@ ssize_t pipeWrite(int fd, std::string_view bytes) {
     return n;
 }
 
+enum class ClipReadStep { More, Done, Abort };
+
+int pollSelectionFd(int fd, std::chrono::steady_clock::time_point end) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= end) return 0;
+    const auto remainMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
+    const int waitMs = int(std::min<long long>(250, std::max<long long>(1, remainMs)));
+    pollfd p{fd, POLLIN, 0};
+    return ::poll(&p, 1, waitMs);
+}
+
+ClipReadStep readSelectionChunk(int fd, std::string& result) {
+    constexpr std::size_t kMaxClipBytes = 16u * 1024u * 1024u;
+    char bytes[8192];
+    const ssize_t n = ::read(fd, bytes, sizeof bytes);
+    if (n == 0) return ClipReadStep::Done;
+    if (n < 0) {
+        return (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+            ? ClipReadStep::More : ClipReadStep::Abort;
+    }
+    if (std::size_t(n) > kMaxClipBytes - result.size()) return ClipReadStep::Abort;
+    result.append(bytes, std::size_t(n));
+    return ClipReadStep::More;
+}
+
 std::string readSelection(int fd) {
     std::string result;
-    pollfd p{fd, POLLIN, 0};
-    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    while (std::chrono::steady_clock::now() < end && poll(&p, 1, 250) > 0) {
-        char bytes[8192];
-        auto n = read(fd, bytes, sizeof bytes);
-        if (n == 0) return result;
-        if (n < 0 || result.size() + n > 16 * 1024 * 1024) break;
-        result.append(bytes, n);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < end) {
+        const int ready = pollSelectionFd(fd, end);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) return {};
+        const auto step = readSelectionChunk(fd, result);
+        if (step == ClipReadStep::Done) return result;
+        if (step == ClipReadStep::Abort) return {};
     }
     return {};
 }
@@ -318,7 +360,7 @@ struct WaylandTarget : detail::HeadlessWindow {
     void restoreIme() { setImeCursorRect(ime_); }
 };
 
-struct WaylandDisplay : WeakAnchor {
+struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay> {
     EventLoop* loop_;
     std::map<Proxy*, WaylandTarget*> windows;
     WaylandTarget *pointerFocus{}, *keyboardFocus{}, *textFocus{}, *dragFocus{};
@@ -356,6 +398,11 @@ struct WaylandDisplay : WeakAnchor {
         float y{};
         std::string bytes;
     };
+    struct BoundGlobal {
+        U name{};
+        Proxy** slot{};
+    };
+    std::vector<BoundGlobal> boundGlobals_;
     std::map<int, Transfer> transfers;
     std::map<int, DropRead> dropReads_;
     EventLoop::FdWatchId watch{}, writable{};
@@ -363,7 +410,8 @@ struct WaylandDisplay : WeakAnchor {
     U serial{}, enterSerial{}, dragSerial_{}, scrollSource_{}, repeatCode_{};
     int repeatRate_{}, repeatDelay_{};
     float x{}, y{}, dragX_{}, dragY_{}, scrollX_{}, scrollY_{};
-    bool repeatActive_{}, destroying_{false};
+    std::uint8_t pressedButtons_{};
+    bool repeatActive_{}, destroying_{false}, awaitingSelfSelection_{false};
     std::optional<ImePreeditEvent> preedit;
     std::string committed;
 #if defined(__linux__)
@@ -394,7 +442,51 @@ struct WaylandDisplay : WeakAnchor {
             if (*slot || std::strcmp(type->name, args[1].s) != 0) continue;
             U version = std::min(args[2].u, maxVersion);
             *slot = api.marshal(registry, 0, type, version, 0, args[0].u, type->name, version, nullptr);
+            if (*slot) boundGlobals_.push_back({args[0].u, slot});
             break;
+        }
+    }
+    void teardownSeatProxies() {
+        stopKeyRepeat();
+        textLeave(nullptr, nullptr);
+        pointerFocus = keyboardFocus = dragFocus = nullptr;
+        pressedButtons_ = 0;
+        enterSerial = grabSerial = 0;
+        awaitingSelfSelection_ = false;
+        api.release(cursor);
+        releaseInput(pointer, 1);
+        releaseInput(keyboard, 0);
+        api.release(input);
+        api.release(source, 1);
+        discard(std::exchange(selection, nullptr));
+        discard(std::exchange(dragOffer_, nullptr));
+        api.forget(device);
+    }
+    void handleGlobalRemoved(Proxy** slot) {
+        if (slot == &seat) {
+            teardownSeatProxies();
+        } else if (slot == &cursorMgr) {
+            api.release(cursor);
+        } else if (slot == &inputMgr) {
+            textLeave(nullptr, nullptr);
+            api.release(input);
+        } else if (slot == &dataMgr) {
+            api.release(source, 1);
+            awaitingSelfSelection_ = false;
+            discard(std::exchange(selection, nullptr));
+            discard(std::exchange(dragOffer_, nullptr));
+            api.forget(device);
+        }
+        api.forget(*slot);
+    }
+    void globalRemove(Proxy*, Arg* args) {
+        const U name = args[0].u;
+        for (auto it = boundGlobals_.begin(); it != boundGlobals_.end(); ++it) {
+            if (it->name != name) continue;
+            Proxy** slot = it->slot;
+            boundGlobals_.erase(it);
+            handleGlobalRemoved(slot);
+            return;
         }
     }
 
@@ -410,8 +502,13 @@ struct WaylandDisplay : WeakAnchor {
         if (target == keyboardFocus) {
             stopKeyRepeat();
             keyboardFocus = nullptr;
+            grabSerial = 0;
         }
-        if (target == pointerFocus) pointerFocus = nullptr;
+        if (target == pointerFocus) {
+            pointerFocus = nullptr;
+            enterSerial = 0;
+            grabSerial = 0;
+        }
         if (target == dragFocus) dragFocus = nullptr;
         if (target == textFocus) textLeave(nullptr, nullptr);
         windows.erase(surface);
@@ -420,6 +517,9 @@ struct WaylandDisplay : WeakAnchor {
     void capabilities(Proxy*, Arg* args) {
         if (!(args[0].u & 1)) {
             pointerFocus = nullptr;
+            pressedButtons_ = 0;
+            enterSerial = 0;
+            grabSerial = 0;
             api.release(cursor);
             releaseInput(pointer, 1);
         } else if (!pointer) {
@@ -432,6 +532,8 @@ struct WaylandDisplay : WeakAnchor {
         if (!(args[0].u & 2)) {
             stopKeyRepeat();
             keyboardFocus = nullptr;
+            grabSerial = 0;
+            awaitingSelfSelection_ = false;
             releaseInput(keyboard, 0);
         } else if (!keyboard) {
             keyboard = api.make(seat, 1, api.keyboard);
@@ -456,9 +558,15 @@ struct WaylandDisplay : WeakAnchor {
     }
     void leave(Proxy*, Arg*) {
         enterSerial = 0;
-        if (pointerFocus) pointerFocus->injectEvent(PointerMoveEvent{-1e9f, -1e9f, keys.mods});
-        if (pointerFocus) pointerFocus->injectPlatformEvent(PointerLeaveEvent{});
-        pointerFocus = nullptr;
+        grabSerial = 0;
+        auto* prev = std::exchange(pointerFocus, nullptr);
+        if (prev) {
+            prev->clicks.reset();
+            if (pressedButtons_ == 0) {
+                prev->injectEvent(PointerMoveEvent{-1e9f, -1e9f, keys.mods});
+            }
+            prev->injectPlatformEvent(PointerLeaveEvent{});
+        }
         scrollX_ = scrollY_ = 0;
         scrollSource_ = 0;
     }
@@ -469,8 +577,15 @@ struct WaylandDisplay : WeakAnchor {
         U index = args[2].u - 0x110;
         if (index >= std::size(buttons)) return;
         const bool down = args[3].u != 0;
+        const auto bit = static_cast<std::uint8_t>(1u << index);
+        if (down) {
+            pressedButtons_ |= bit;
+            grabSerial = serial;
+        } else {
+            pressedButtons_ &= static_cast<std::uint8_t>(~bit);
+            grabSerial = 0;
+        }
         if (!pointerFocus) return;
-        if (down) grabSerial = serial;
         const std::uint8_t count =
             down ? pointerFocus->clicks.recordPress(buttons[index], x, y, loop_->now().count()) : std::uint8_t{1};
         pointerFocus->injectEvent(PointerButtonEvent{x, y, buttons[index], down, keys.mods, count});
@@ -540,15 +655,21 @@ struct WaylandDisplay : WeakAnchor {
         stopKeyRepeat();
         keys.resetCompose();
         keys.mods = 0;
-        if (keyboardFocus) keyboardFocus->injectEvent(FocusEvent{false});
-        keyboardFocus = nullptr;
+        grabSerial = 0;
+        awaitingSelfSelection_ = false;
+        auto* prev = std::exchange(keyboardFocus, nullptr);
+        if (prev) {
+            prev->clicks.reset();
+            prev->injectEvent(FocusEvent{false});
+        }
     }
     void key(Proxy*, Arg* args) {
         serial = args[0].u;
         const U code = args[2].u;
         const bool down = args[3].u != 0;
-        if (keyboardIdle()) return;
         if (down) grabSerial = serial;
+        else grabSerial = 0;
+        if (keyboardIdle()) return;
         keyboardFocus->injectEvent(keys.key(code, down));
         if (down) startKeyRepeat(code);
         else if (repeatActive_ && code == repeatCode_) stopKeyRepeat();
@@ -716,11 +837,24 @@ struct WaylandDisplay : WeakAnchor {
     void selected(Proxy*, Arg* args) {
         discard(selection);
         selection = args[0].object;
-        if (!source) clipboard_.clear();
+        if (!selection) {
+            api.release(source, 1);
+            awaitingSelfSelection_ = false;
+            clipboard_.clear();
+            return;
+        }
+        if (source && awaitingSelfSelection_) {
+            awaitingSelfSelection_ = false;
+            return;
+        }
+        if (source) api.release(source, 1);
+        awaitingSelfSelection_ = false;
+        clipboard_.clear();
     }
     void cancelled(Proxy* object, Arg*) {
         if (source == object) {
             api.release(source, 1);
+            awaitingSelfSelection_ = false;
             clipboard_.clear();
         }
     }
@@ -737,16 +871,29 @@ struct WaylandDisplay : WeakAnchor {
         if (n <= 0 || t.offset == t.bytes.size()) finishTransfer(fd);
     }
     void sendSelection(Proxy*, Arg* args) {
-        int fd = args[1].fd;
-        if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0) return void(::close(fd));
-        auto id = loop_->addFdWatch(fd, false, [this, fd] { writeTransfer(fd); });
+        const int fd = args[1].fd;
+        const int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return void(::close(fd));
+        const auto id = loop_->addFdWatch(fd, false, [this, fd] { writeTransfer(fd); });
+        if (!id) return void(::close(fd));
         transfers.emplace(fd, Transfer{id, clipboard_});
         writeTransfer(fd);
     }
 
+    std::vector<WeakRef<WaylandTarget>> snapshotTargets() const {
+        std::vector<WeakRef<WaylandTarget>> list;
+        list.reserve(windows.size());
+        for (const auto& entry : windows) {
+            if (entry.second) list.emplace_back(*entry.second);
+        }
+        return list;
+    }
     void armWritableWatch() {
         if (destroying_ || writable || !loop_ || !display) return;
-        writable = loop_->addFdWatch(api.fd(display), false, [this] { flush(); });
+        writable = loop_->addFdWatch(api.fd(display), false, [this] {
+            auto pin = weak_from_this().lock();
+            if (pin) flush();
+        });
     }
     void removeDisplayWatches() {
         if (!loop_) return;
@@ -763,10 +910,34 @@ struct WaylandDisplay : WeakAnchor {
         if (writable) loop_->removeFdWatch(std::exchange(writable, 0));
         return result >= 0;
     }
+    bool pumpReadIfReady() {
+        pollfd p{api.fd(display), POLLIN, 0};
+        const int ready = ::poll(&p, 1, 0);
+        if (ready > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
+            return api.readEvents(display) >= 0;
+        }
+        api.cancelRead(display);
+        return ready >= 0 || errno == EINTR;
+    }
+    bool pumpEvents() {
+        while (api.prepareRead(display) != 0) {
+            if (api.dispatchPending(display) < 0) return false;
+        }
+        if (!flush()) {
+            api.cancelRead(display);
+            return false;
+        }
+        if (!pumpReadIfReady()) return false;
+        return api.dispatchPending(display) >= 0 && flush();
+    }
     void dispatch() {
-        if (api.dispatch(display) >= 0 && flush()) return;
+        auto pin = weak_from_this().lock();
+        if (!pin || !display) return;
+        if (pumpEvents()) return;
         removeDisplayWatches();
-        for (auto& entry : windows) entry.second->close();
+        for (const auto& target : snapshotTargets()) {
+            target.invoke([](WaylandTarget& w) { w.close(); });
+        }
     }
     void setupInput() {
         if (!seat) return;
@@ -783,7 +954,7 @@ struct WaylandDisplay : WeakAnchor {
         display = api.connect(nullptr);
         if (!display) return false;
         registry = api.marshal(display, 1, api.registry, 1, 0, nullptr);
-        listen<&WaylandDisplay::global, nullptr>(registry);
+        listen<&WaylandDisplay::global, &WaylandDisplay::globalRemove>(registry);
         return registry && api.roundtrip(display) >= 0 && compositor && shm && wm;
     }
     void cleanupInput() {
@@ -800,15 +971,30 @@ struct WaylandDisplay : WeakAnchor {
         api.forget(seat);
     }
 
+    bool flushSelectionRequest() const {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        while (std::chrono::steady_clock::now() < end) {
+            if (api.flush(display) >= 0) return true;
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN) return false;
+            pollfd p{api.fd(display), POLLOUT, 0};
+            const int ready = ::poll(&p, 1, 50);
+            if (ready < 0 && errno != EINTR) return false;
+        }
+        return false;
+    }
     void setClipboardText(std::string_view text) {
         clipboard_ = text;
-        if (!device || !serial) return;
         api.release(source, 1);
+        awaitingSelfSelection_ = false;
+        if (!device || !dataMgr || !serial) return;
         source = api.make(dataMgr, 0, api.source);
+        if (!source) return;
         listen<nullptr, &WaylandDisplay::sendSelection, &WaylandDisplay::cancelled>(source);
         api.send(source, 0, mime);
         api.send(source, 0, "text/plain");
         api.send(device, 1, source, serial);
+        awaitingSelfSelection_ = true;
         flush();
     }
     std::string clipboardText() const {
@@ -819,8 +1005,8 @@ struct WaylandDisplay : WeakAnchor {
         if (pipe2(fds, O_CLOEXEC) != 0) return {};
         api.marshal(selection, 1, nullptr, api.version(selection), 0, it->second.textMime.c_str(), fds[1]);
         ::close(fds[1]);
-        api.flush(display);
-        auto result = readSelection(fds[0]);
+        std::string result;
+        if (flushSelectionRequest()) result = readSelection(fds[0]);
         ::close(fds[0]);
         return result;
     }
@@ -833,8 +1019,12 @@ struct WaylandDisplay : WeakAnchor {
         watch = loop_->addFdWatch(api.fd(display), true, [this] { dispatch(); });
 #if defined(__linux__)
         themeWatcher_.start(*loop_, [this](const SystemThemeInfo& info) {
-            ThemeChangedEvent event{info.dark, detail::paletteFromThemeInfo(info)};
-            for (auto& entry : windows) entry.second->injectPlatformEvent(event);
+            auto pin = weak_from_this().lock();
+            if (!pin) return;
+            const ThemeChangedEvent event{info.dark, detail::paletteFromThemeInfo(info)};
+            for (const auto& target : snapshotTargets()) {
+                target.invoke([&](WaylandTarget& w) { w.injectPlatformEvent(event); });
+            }
         });
 #endif
         return watch && flush();
@@ -860,7 +1050,7 @@ class WaylandWindow final : public WaylandTarget {
     std::shared_ptr<WaylandDisplay> session;
     Api& api;
     Proxy *surface{}, *xdg{}, *top{}, *popup{}, *decor{}, *fraction{}, *view{};
-    U nextWidth{}, nextHeight{};
+    U nextWidth{}, nextHeight{}, scale120_{};
     bool mapped{}, grabbed{};
     bool flush() { return session->flush(); }
     std::map<Proxy*, std::function<void(std::string)>> tokens;
@@ -892,15 +1082,30 @@ class WaylandWindow final : public WaylandTarget {
         }
         emitWindowState({false, maxState, fullState});
     }
+    static U scaledPixels120(U logical, U scale120) noexcept {
+        if (logical == 0u) return 0u;
+        const std::uint64_t num = std::uint64_t(logical) * std::uint64_t(scale120) + 60ull;
+        const std::uint64_t px = num / 120ull;
+        if (px < 1ull) return 1u;
+        return px > UINT32_MAX ? UINT32_MAX : U(px);
+    }
+    bool sameGeometry(U w, U h, U physW, U physH, float factor) const noexcept {
+        return w == logicalWidth() && h == logicalHeight() &&
+               physW == physicalWidth() && physH == physicalHeight() &&
+               factor == scale();
+    }
     void updateSize(U w, U h, float factor) {
-        if (view) api.send(view, 2, int(w), int(h));
-        if (w == logicalWidth() && h == logicalHeight() && factor == scale()) return;
+        const float nextScale = detail::validScale(factor);
+        const U physW = scale120_ ? scaledPixels120(w, scale120_) : detail::pixels(w, nextScale);
+        const U physH = scale120_ ? scaledPixels120(h, scale120_) : detail::pixels(h, nextScale);
+        if (view && w > 0 && h > 0) api.send(view, 2, int(w), int(h));
+        if (sameGeometry(w, h, physW, physH, nextScale)) return;
         pending.clear();
         for (auto& b : buffers) {
             b.fullDamage = true;
             b.pendingDamage.clear();
         }
-        injectEvent(ResizeEvent{w, h, 0, 0, factor});
+        injectEvent(ResizeEvent{w, h, physW, physH, nextScale});
         requestFrame();
     }
     void acknowledge(Proxy*, Arg* args) {
@@ -910,11 +1115,15 @@ class WaylandWindow final : public WaylandTarget {
         ready_ = true;
         if (first && onConfigured) onConfigured();
         if (first) requestFrame();
-        if (nextWidth && nextHeight) updateSize(nextWidth, nextHeight, scale());
+        const U w = std::exchange(nextWidth, 0u);
+        const U h = std::exchange(nextHeight, 0u);
+        if (w && h) updateSize(w, h, scale());
         if (config_.visible) submitPending();
     }
     void preferredScale(Proxy*, Arg* args) {
-        if (args[0].u) updateSize(logicalWidth(), logicalHeight(), args[0].u / 120.f);
+        if (!args[0].u) return;
+        scale120_ = std::clamp(args[0].u, 30u, 1920u);
+        updateSize(logicalWidth(), logicalHeight(), float(scale120_) / 120.f);
     }
     void closing(Proxy*, Arg*) { close(); }
     void tokenDone(Proxy* token, Arg* args) {
@@ -1059,9 +1268,12 @@ class WaylandWindow final : public WaylandTarget {
         if (view) {
             fraction = api.make(session->fractionMgr, 1, &fractional, surface);
             listen<&WaylandWindow::preferredScale>(fraction);
-            api.send(view, 2, int(logicalWidth()), int(logicalHeight()));
+            if (logicalWidth() > 0 && logicalHeight() > 0) {
+                api.send(view, 2, int(logicalWidth()), int(logicalHeight()));
+            }
         } else {
-            updateSize(logicalWidth(), logicalHeight(), 1);
+            scale120_ = 0u;
+            updateSize(logicalWidth(), logicalHeight(), 1.f);
         }
     }
 

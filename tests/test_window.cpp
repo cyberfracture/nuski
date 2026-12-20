@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/window/window.h>
 #include <nuski/ui/widget.h>
 #include <nuski/gfx/painter.h>
@@ -276,7 +278,7 @@ void incrementalDamage() {
     compareWithFullRender(*presenter, frame1, masks, sprites, clear, kW, kH);
 
     const auto r2 = presenter->present(frame1, masks, sprites, clear);
-    require(r2.ok && r2.frameDigest == r1.frameDigest && spy.lastDamage.empty(), "identical frame empty damage");
+    require(r2.ok && r2.frameDigest == r1.frameDigest && spy.commits == 1, "identical frame skips redundant commit");
 
     gfx::DrawList frame3;
     gfx::Painter p3(frame3);

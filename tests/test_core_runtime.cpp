@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/core/cli.h>
 #include <nuski/core/event_loop.h>
 #include <nuski/core/fs.h>
+#include <nuski/core/ipc.h>
 #include <nuski/core/reactive.h>
 #include <nuski/core/signal.h>
 #include <nuski/core/theme.h>
@@ -9,9 +12,11 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -29,8 +34,16 @@
 #include <utility>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -1243,7 +1256,7 @@ void testReadinessSourceDrainsWakePipe() {
 struct ScopedTempDir {
     ScopedTempDir() {
         std::error_code ec;
-        path = std::filesystem::temp_directory_path(ec) / ("nuski-core-test-" + core::uuidV4());
+        path = std::filesystem::temp_directory_path(ec) / ("nk-" + core::uuidV4().substr(0, 12));
         check(!ec, "Resolved system temp directory");
         check(std::filesystem::create_directories(path, ec) && !ec, "Created temp directory");
     }
@@ -1255,6 +1268,254 @@ struct ScopedTempDir {
 
     std::filesystem::path path;
 };
+
+class RawIpcClient {
+public:
+    RawIpcClient() = default;
+    ~RawIpcClient() { close(); }
+    RawIpcClient(const RawIpcClient&) = delete;
+    RawIpcClient& operator=(const RawIpcClient&) = delete;
+
+    bool connectTo(const std::filesystem::path& endpoint) {
+#ifdef _WIN32
+        const auto& wide = endpoint.native();
+        const std::string_view bytes(reinterpret_cast<const char*>(wide.data()),
+                                     wide.size() * sizeof(wchar_t));
+        const auto digest = core::sha256(bytes);
+        const auto name = L"\\\\.\\pipe\\nuski-" + std::wstring(digest.begin(), digest.end());
+        handle_ = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        return handle_ != INVALID_HANDLE_VALUE;
+#else
+        fd_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd_ < 0) return false;
+#ifdef SO_NOSIGPIPE
+        const int enabled = 1;
+        (void)::setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        const auto& path = endpoint.native();
+        if (path.size() >= sizeof(address.sun_path)) {
+            close();
+            return false;
+        }
+        std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+#ifdef __APPLE__
+        address.sun_len = sizeof(address);
+#endif
+        if (::connect(fd_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+            close();
+            return false;
+        }
+        return true;
+#endif
+    }
+
+    bool writeByte(char byte) { return writeAll(std::string_view(&byte, 1)); }
+
+    bool writeAll(std::string_view bytes) {
+        while (!bytes.empty()) {
+#ifdef _WIN32
+            DWORD written = 0;
+            if (!WriteFile(handle_, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr))
+                return false;
+            const auto count = static_cast<std::size_t>(written);
+#else
+#ifdef MSG_NOSIGNAL
+            constexpr int flags = MSG_NOSIGNAL;
+#else
+            constexpr int flags = 0;
+#endif
+            const auto written = ::send(fd_, bytes.data(), bytes.size(), flags);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) return false;
+            const auto count = static_cast<std::size_t>(written);
+#endif
+            if (count == 0) return false;
+            bytes.remove_prefix(count);
+        }
+        return true;
+    }
+
+    void close() noexcept {
+#ifdef _WIN32
+        if (handle_ == INVALID_HANDLE_VALUE) return;
+        CloseHandle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+#else
+        if (fd_ < 0) return;
+        ::close(fd_);
+        fd_ = -1;
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
+struct IpcTestEndpoint {
+    IpcTestEndpoint() {
+#ifndef _WIN32
+        check(::chmod(dir.path.c_str(), 0700) == 0, "IPC test directory is private");
+#endif
+        endpoint = dir.path / "s";
+    }
+
+    ScopedTempDir dir;
+    std::filesystem::path endpoint;
+};
+
+std::optional<core::LocalSocket> acceptRawClient(const std::filesystem::path& endpoint,
+                                                 core::LocalServer& server, RawIpcClient& raw,
+                                                 core::Framing framing = core::Framing::Newline) {
+    std::string error;
+    check(server.listen(endpoint, framing, &error), "IPC listener starts");
+    check(error.empty(), "IPC listener success leaves error empty");
+    check(raw.connectTo(endpoint), "Raw IPC client connects");
+    auto peer = server.accept(1000, &error);
+    check(peer.has_value(), "Raw IPC peer is accepted");
+    check(error.empty(), "Same-user raw peer is accepted without error");
+    return peer;
+}
+
+void connectLocalPair(const std::filesystem::path& endpoint, core::LocalServer& server,
+                      core::LocalSocket& client, std::optional<core::LocalSocket>& peer) {
+    std::string error;
+    check(server.listen(endpoint, core::Framing::Newline, &error), "IPC listener starts");
+    check(client.connect(endpoint, core::Framing::Newline, 1000, &error), "IPC client connects");
+    peer = server.accept(1000, &error);
+    check(peer.has_value(), "Same-user IPC peer is accepted");
+    check(error.empty(), "Same-user IPC peer is accepted without error");
+}
+
+void testIpcTrickleReceive() {
+    IpcTestEndpoint socketEndpoint;
+    core::LocalServer server;
+    RawIpcClient raw;
+    auto peer = acceptRawClient(socketEndpoint.endpoint, server, raw);
+    const std::string payload = "trickled";
+    const auto idle = peer->receiveResult(10);
+    check(idle.status == core::ReceiveStatus::Timeout && !idle.partial,
+          "Idle timeout reports no partial buffered bytes");
+
+    for (const char byte : payload) {
+        check(raw.writeByte(byte), "Trickle byte written");
+        const auto partial = peer->receiveResult(15);
+        check(partial.status == core::ReceiveStatus::Timeout, "Incomplete fragment times out");
+        check(partial.partial, "Mid-frame timeout reports partial buffered bytes");
+        check(partial.payload.empty(), "Timeout returns no payload");
+        check(partial.error.empty(), "Non-fatal timeout leaves error empty");
+    }
+    check(raw.writeByte('\n'), "Frame terminator written");
+    const auto complete = peer->receiveResult(1000);
+    check(complete.status == core::ReceiveStatus::Ok, "Completed trickle frame is received");
+    check(complete.payload == payload, "Partial trickle bytes survive timeouts intact");
+}
+
+void testIpcLengthPrefixedReceiveResult() {
+    IpcTestEndpoint socketEndpoint;
+    core::LocalServer server;
+    RawIpcClient raw;
+    auto peer = acceptRawClient(socketEndpoint.endpoint, server, raw,
+                                core::Framing::LengthPrefixed);
+
+    check(raw.writeAll(std::string_view("\x03\x00", 2)), "Length header fragment written");
+    const auto partialHeader = peer->receiveResult(15);
+    check(partialHeader.status == core::ReceiveStatus::Timeout, "Incomplete length header times out");
+    check(partialHeader.payload.empty(), "Length header timeout returns no payload");
+    check(raw.writeAll(std::string_view("\x00\x00" "a", 3)),
+          "Length header completes with payload fragment");
+    const auto partialPayload = peer->receiveResult(15);
+    check(partialPayload.status == core::ReceiveStatus::Timeout, "Incomplete length payload times out");
+    check(partialPayload.error.empty(), "Length-prefixed timeout leaves error empty");
+    check(raw.writeAll("bc"), "Remaining length payload written");
+    const auto complete = peer->receiveResult(1000);
+    check(complete.status == core::ReceiveStatus::Ok, "Completed length-prefixed frame is received");
+    check(complete.payload == "abc", "Length-prefixed fragments survive timeouts intact");
+
+    check(raw.writeAll(std::string_view("\x01\x00\x40\x00", 4)), "Oversized length header written");
+    const auto tooLong = peer->receiveResult(1000);
+    check(tooLong.status == core::ReceiveStatus::TooLong, "Oversized length header is rejected");
+    check(!tooLong.error.empty(), "Oversized length header populates error");
+    const auto poisoned = peer->receiveResult(0);
+    check(poisoned.status == core::ReceiveStatus::Closed,
+          "Oversized length header poisons subsequent reads");
+}
+
+void testIpcPeerCloseStatus() {
+    {
+        IpcTestEndpoint socketEndpoint;
+        core::LocalServer server;
+        RawIpcClient raw;
+        auto peer = acceptRawClient(socketEndpoint.endpoint, server, raw);
+        raw.close();
+        const auto closed = peer->receiveResult(1000);
+        check(closed.status == core::ReceiveStatus::Closed, "Idle peer close is reported as Closed");
+        check(!closed.error.empty(), "Idle peer close populates error");
+    }
+    {
+        IpcTestEndpoint socketEndpoint;
+        core::LocalServer server;
+        RawIpcClient raw;
+        auto peer = acceptRawClient(socketEndpoint.endpoint, server, raw);
+        check(raw.writeByte('x'), "Partial frame byte written");
+        raw.close();
+        const auto closed = peer->receiveResult(1000);
+        check(closed.status == core::ReceiveStatus::Closed, "Mid-frame peer close is reported as Closed");
+        check(!closed.error.empty(), "Mid-frame peer close populates error");
+        const auto poisoned = peer->receiveResult(0);
+        check(poisoned.status == core::ReceiveStatus::Closed, "Peer close poisons subsequent reads");
+    }
+}
+
+void testIpcOversizedReceive() {
+    IpcTestEndpoint socketEndpoint;
+    core::LocalServer server;
+    RawIpcClient raw;
+    auto peer = acceptRawClient(socketEndpoint.endpoint, server, raw);
+    const std::string oversized(core::LocalSocket::maxMessageBytes + 1, 'x');
+    std::jthread writer([&] { (void)raw.writeAll(oversized); });
+    const auto result = peer->receiveResult(5000);
+    const auto poisoned = peer->receiveResult(0);
+    peer->close();
+    writer.join();
+    check(result.status == core::ReceiveStatus::TooLong, "Oversized frame is rejected");
+    check(!result.error.empty(), "Oversized frame populates error");
+    check(poisoned.status == core::ReceiveStatus::Closed, "Oversized frame poisons subsequent reads");
+}
+
+void testIpcSameUserAccept() {
+    IpcTestEndpoint socketEndpoint;
+    core::LocalServer server;
+    core::LocalSocket client;
+    std::optional<core::LocalSocket> peer;
+    connectLocalPair(socketEndpoint.endpoint, server, client, peer);
+    check(server.isListening(), "Listener remains active after same-user accept");
+
+    std::string error;
+    check(client.send("same-user", 1000, &error), "Same-user client sends");
+    const auto result = peer->receiveResult(1000);
+    check(result.status == core::ReceiveStatus::Ok, "Same-user peer receives");
+    check(result.payload == "same-user", "Same-user payload is intact");
+
+    check(client.send("compatible", 1000, &error), "Compatibility client send succeeds");
+    const auto compatible = peer->receive(1000, &error);
+    check(compatible.has_value(), "Legacy receive still succeeds");
+    check(*compatible == "compatible", "Legacy receive payload is intact");
+    check(error.empty(), "Successful legacy receive leaves error empty");
+
+    const auto timedOut = peer->receive(5, &error);
+    check(!timedOut.has_value(), "Legacy receive reports timeout");
+    check(!error.empty(), "Legacy receive populates timeout error");
+    check(client.send("after-timeout", 1000, &error), "Read timeout does not poison peer");
+    const auto resumed = peer->receive(1000, &error);
+    check(resumed.has_value(), "Legacy receive resumes after timeout");
+    check(*resumed == "after-timeout", "Resumed legacy payload is intact");
+}
 
 std::string readFileText(const std::filesystem::path& filePath) {
     std::ifstream input(filePath, std::ios::binary);
@@ -1577,6 +1838,11 @@ int main() {
 #ifndef _WIN32
         testReadinessSourceDrainsWakePipe();
 #endif
+        testIpcTrickleReceive();
+        testIpcLengthPrefixedReceiveResult();
+        testIpcPeerCloseStatus();
+        testIpcOversizedReceive();
+        testIpcSameUserAccept();
         testDurableAtomicFileAndFsyncDir();
         testSerialLane();
         testPoolBoundAndExceptions();

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/core/event_loop.h>
 
 #include <algorithm>
@@ -16,6 +18,7 @@
 #else
 #include <fcntl.h>
 #include <poll.h>
+#include <unordered_map>
 #include <unistd.h>
 #endif
 
@@ -94,6 +97,11 @@ public:
         if (!enabled) {
             return;
         }
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+        if (::pipe2(fds_, O_NONBLOCK | O_CLOEXEC) == -1) {
+            throw std::system_error(errno, std::generic_category(), "pipe2");
+        }
+#else
         if (::pipe(fds_) == -1) {
             throw std::system_error(errno, std::generic_category(), "pipe");
         }
@@ -104,6 +112,7 @@ public:
             close();
             throw;
         }
+#endif
     }
 
     ~WakePipe() { close(); }
@@ -140,12 +149,16 @@ public:
     [[nodiscard]] int readFd() const noexcept { return fds_[0]; }
 
 private:
+#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__))
     static void configure(int fd) {
-        if (::fcntl(fd, F_SETFL, O_NONBLOCK) == -1 ||
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags == -1 ||
+            ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1 ||
             ::fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) {
             throw std::system_error(errno, std::generic_category(), "fcntl");
         }
     }
+#endif
 
     void close() noexcept {
         for (const int fd : fds_) {
@@ -157,6 +170,39 @@ private:
 
     int fds_[2] = {-1, -1};
 };
+
+int remainingPollMs(std::chrono::steady_clock::time_point deadline) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+        return 0;
+    }
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+    return static_cast<int>(
+        std::clamp<decltype(left)>(left, 1, std::numeric_limits<int>::max()));
+}
+
+int pollWithRetry(std::vector<pollfd>& fds, int timeoutMs) {
+    const bool bounded = timeoutMs > 0;
+    const auto deadline =
+        bounded ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs)
+                : std::chrono::steady_clock::time_point{};
+    int currentTimeout = timeoutMs;
+    for (;;) {
+        const int result = ::poll(fds.data(), fds.size(), currentTimeout);
+        if (result >= 0 || errno != EINTR) {
+            return result;
+        }
+        if (timeoutMs == 0) {
+            return 0;
+        }
+        if (bounded) {
+            currentTimeout = remainingPollMs(deadline);
+            if (currentTimeout == 0) {
+                return 0;
+            }
+        }
+    }
+}
 
 #endif
 
@@ -420,7 +466,8 @@ struct EventLoop::Impl {
         if (deadline == timerDeadlines.end()) {
             return false;
         }
-        timers.erase(TimerKey{deadline->second, id});
+        // Captures may cancel other timers when the extracted callback is destroyed.
+        auto removed = timers.extract(TimerKey{deadline->second, id});
         timerDeadlines.erase(deadline);
         return true;
     }
@@ -508,24 +555,18 @@ struct EventLoop::Impl {
         short events;
     };
 
-    static std::size_t registerPollFd(std::vector<pollfd>& fds, int fd, short events) {
-        for (std::size_t i = 1; i < fds.size(); ++i) {
-            if (fds[i].fd == fd) {
-                fds[i].events = static_cast<short>(fds[i].events | events);
-                return i;
-            }
-        }
-        fds.push_back({fd, events, 0});
-        return fds.size() - 1;
-    }
-
     void rebuildPollSet() {
+        std::unordered_map<int, std::size_t> indices;
+        indices.reserve(watches.size());
         pollFds.clear();
         pollEntries.clear();
         pollFds.push_back({wakePipe.readFd(), POLLIN, 0});
         for (const auto& [id, watch] : watches) {
             const short events = toPollEvents(watch.interest);
-            const auto index = registerPollFd(pollFds, watch.fd, events);
+            const auto [it, inserted] = indices.try_emplace(watch.fd, pollFds.size());
+            const auto index = it->second;
+            if (inserted) pollFds.push_back({watch.fd, events, 0});
+            else pollFds[index].events |= events;
             pollEntries.push_back({id, index, events});
         }
         builtWatchRevision = watchRevision;
@@ -549,8 +590,8 @@ struct EventLoop::Impl {
         if (builtWatchRevision != watchRevision) {
             rebuildPollSet();
         }
-        const int result = ::poll(pollFds.data(), pollFds.size(), timeoutMs);
-        if (result == -1 && errno != EINTR) {
+        const int result = pollWithRetry(pollFds, timeoutMs);
+        if (result == -1) {
             throw std::system_error(errno, std::generic_category(), "poll");
         }
         if (result <= 0) {

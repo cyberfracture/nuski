@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/overlays.h>
 
 namespace nuski::ui {
@@ -116,8 +118,10 @@ Color Button::foreground(UiContext& c) const {
 
 void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
     c.fill(p, bounds, background(c), radius);
-    if (variant == ButtonVariant::Ghost && states.selected)
-        c.fill(p, {bounds.x + 2, bounds.y + 7, 3, bounds.height - 14}, c.theme.accent, 1.5f);
+    if (variant == ButtonVariant::Ghost && states.selected) {
+        float h = std::max(0.f, bounds.height - 14.f);
+        if (h > 0.f) c.fill(p, {bounds.x + 2, bounds.y + 7, 3, h}, c.theme.accent, 1.5f);
+    }
 }
 
 void Button::paint(Painter& p, UiContext& c) {
@@ -248,8 +252,8 @@ void ToggleSwitch::paint(Painter& p, UiContext& c) {
         return;
     }
     float left = width + 12;
-    textTruncated = c.text(p, {bounds.x + left, bounds.y, bounds.width - left, bounds.height}, accessibleName,
-                           foreground(c));
+    textTruncated = c.text(p, {bounds.x + left, bounds.y, std::max(0.f, bounds.width - left), bounds.height},
+                           accessibleName, foreground(c));
 }
 
 void ToggleSwitch::setChecked(bool checked) {
@@ -258,18 +262,29 @@ void ToggleSwitch::setChecked(bool checked) {
     toggled.emit(checked);
 }
 void ToggleSwitch::activate(UiContext& c) {
+    WeakRef<ToggleSwitch> self(*this);
     setChecked(!states.checked);
+    if (!self.alive()) return;
     Button::activate(c);
 }
 
 void RadioButton::activate(UiContext& c) {
-    if (parent()) {
-        for (auto& child : parent()->children()) {
+    WeakRef<RadioButton> self(*this);
+    if (auto* p = parent()) {
+        std::vector<WeakRef<RadioButton>> siblings;
+        siblings.reserve(p->children().size());
+        for (auto& child : p->children()) {
             auto* radio = dynamic_cast<RadioButton*>(child.get());
-            if (radio && radio != this && radio->group == group) radio->setChecked(false);
+            if (radio && radio != this && radio->group == group)
+                siblings.emplace_back(*radio);
+        }
+        for (auto& sibling : siblings) {
+            sibling.invoke([](RadioButton& radio) { radio.setChecked(false); });
         }
     }
+    if (!self.alive()) return;
     setChecked(true);
+    if (!self.alive()) return;
     Button::activate(c);
 }
 
@@ -375,7 +390,7 @@ void ComboBox::paint(Painter& p, UiContext& c) {
     c.fill(p, bounds, surfaceBackground(c.theme, ButtonVariant::Tonal, states.pressed, hovered), 6);
     c.outline(p, bounds, hovered ? c.theme.borderStrong : c.theme.border, 6);
     auto label = inset(bounds, 10, 0);
-    label.width -= 20;
+    label.width = std::max(0.f, label.width - 20.f);
     textTruncated = c.text(p, label, value, c.theme.text);
     drawChevronDown(p, c, {bounds.right() - 26, bounds.y, 20, bounds.height}, c.theme.text);
 }

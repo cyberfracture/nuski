@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/window/window.h>
 
 #ifdef _WIN32
@@ -14,6 +16,7 @@
 #include <fstream>
 #include <utility>
 #if defined(__linux__)
+#include <cerrno>
 #include <sys/inotify.h>
 #include <unistd.h>
 #endif
@@ -207,9 +210,10 @@ std::optional<std::string> runDialog(std::string executable, std::vector<std::st
     spec.executable = std::move(executable);
     spec.arguments = std::move(args);
     auto output = nuski::core::Process::exec(spec);
-    if (!output) return std::nullopt;
-    if (output->timedOut || output->exitCode != 0) return std::string{};
-    return std::move(output->stdoutData);
+    if (!output || output->timedOut) return std::nullopt;
+    if (output->exitCode == 0) return std::move(output->stdoutData);
+    if (output->exitCode == 1 && output->stderrData.empty()) return std::string{};
+    return std::nullopt;
 }
 
 #if defined(__linux__)
@@ -250,8 +254,7 @@ std::vector<std::string> openFileDialog(const Window*, const FileDialogOptions& 
 }
 
 std::optional<std::string> saveFileDialog(const Window*, const FileDialogOptions& opts) {
-    std::vector<std::string> args{
-        "--file-selection", "--save", "--confirm-overwrite", "--title=" + opts.title};
+    std::vector<std::string> args{"--file-selection", "--save", "--title=" + opts.title};
     const auto startPath = buildStartPath(opts, true);
     if (!startPath.empty()) args.push_back("--filename=" + startPath);
     appendZenityFilters(args, opts.filters);
@@ -381,7 +384,11 @@ void LinuxThemeWatcher::handleReadable() {
     alignas(inotify_event) char buffer[4096];
     for (;;) {
         const ssize_t len = ::read(inotifyFd_, buffer, sizeof buffer);
-        if (len <= 0) break;
+        if (len < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (len == 0) break;
         changed = scanInotifyBuffer(buffer, std::size_t(len)) || changed;
     }
     if (changed) refreshTheme();

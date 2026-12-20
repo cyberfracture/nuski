@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include <array>
@@ -5,8 +7,8 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <list>
 #include <utility>
-#include <vector>
 
 namespace nuski::gpu {
 
@@ -17,7 +19,7 @@ class FrameRing {
     static_assert(Slots > 0);
     using Callback = std::function<void()>;
     std::array<std::uint64_t, Slots> slotFences{};
-    std::array<std::vector<Callback>, Slots> retired;
+    std::array<std::list<Callback>, Slots> retired;
     std::size_t current{};
 
 public:
@@ -56,13 +58,12 @@ public:
         Submission& operator=(const Submission&) = delete;
 
         // The previous submission may still reference resources replaced while recording.
-        ~Submission() {
+        ~Submission() noexcept {
             if (committed || ring.retired[ring.current].empty()) return;
             const auto previous = (ring.current + Slots - 1) % Slots;
-            auto items = std::exchange(ring.retired[ring.current], {});
-            auto& pending = ring.retired[previous];
-            if (pending.empty()) pending = std::move(items);
-            else for (auto& fn : items) pending.push_back(std::move(fn));
+            std::list<Callback> items;
+            items.splice(items.end(), ring.retired[ring.current]);
+            ring.retired[previous].splice(ring.retired[previous].end(), items);
         }
 
         void commit(std::uint64_t serial) noexcept {

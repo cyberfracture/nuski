@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include <nuski/gfx/image.h>
@@ -6,8 +8,10 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -185,7 +189,8 @@ private:
     bool isMissingCached(char32_t cp) const noexcept;
     void cacheMissing(char32_t cp) const;
 
-    mutable std::vector<FontFace> faces_;
+    mutable std::mutex mutex_;
+    mutable std::deque<FontFace> faces_;
     mutable std::uint64_t revision_{0};
     mutable std::vector<SystemFont> fallback_candidates_;
     mutable std::vector<std::uint8_t> tried_candidates_;

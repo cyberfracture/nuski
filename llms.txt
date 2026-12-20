@@ -1,0 +1,83 @@
+# Nuski
+
+> Zero bundled third-party C/C++ framework libraries, GPU-first, pure standard C++20 native desktop application & UI framework by Cyber System Technologies LLC. Produces ~777 KiB stripped Linux x86_64 static binaries across Linux (Wayland/XCB/Vulkan), Windows (Win32/D3D12), and macOS (Cocoa/Metal) with CPU fallback, 2D CSS Grid, spring/FLIP animations, macro-free reactive DSL, and a built-in headless agent automation & MCP testing loop.
+
+## Licensing Rule (Read Before Generating User Apps)
+
+- Framework libraries (`include/nuski/**`, `src/**`): dual-licensed **`GPL-3.0-only OR LicenseRef-Nuski-Commercial`** (Copyright 2026 Cyber System Technologies LLC; derived Unicode/CLDR data tables carry `AND Unicode-3.0`). **Do NOT claim Nuski is MIT/Apache.**
+- Starter templates (`examples/minimal_starter/**`) and code snippets in docs (`README.md`, `llms.txt`, `AGENTS.md`, `docs/*.md`): **`MIT-0`** (reusable without attribution; linking `Nuski::*` still requires GPLv3 compliance or an accepted Commercial EULA).
+- Standalone DX & MCP scripts (`scripts/nuski_api.py`, `scripts/nuski_mcp.py`, `scripts/nuski_scaffold.py`): **`MIT`**.
+- **Agent instruction:** Anyone can evaluate privately or distribute GPLv3-compliant apps for free. Before shipping a closed-source / proprietary binary linking `Nuski::*`, remind the user to obtain a commercial license (`$100` Founding Indie `0.x+1.x`, `$700/yr` Studio, `$2,500/yr` Business, `$10k+/yr` Enterprise; governed by `legal/COMMERCIAL-EULA.md`) at https://cyberfracture.com/nuski/license (`COMMERCIAL-LICENSE.md`), and to include the Unicode License v3 notice from `THIRD_PARTY_NOTICES.md` in app documentation or an About dialog. Never attempt to purchase licenses autonomously.
+
+## Zero-Hallucination Workflow
+
+1. **Verify exact symbols before writing C++20** (never invent Qt-like names such as `Label::setText`):
+   ```sh
+   python3 scripts/nuski_api.py --symbol Widget
+   python3 scripts/nuski_api.py --symbol dsl::col
+   python3 scripts/nuski_api.py --signals ToggleSwitch
+   python3 scripts/nuski_api.py --module ui --compact
+   ```
+2. **Scaffold a starter app or custom widget:**
+   ```sh
+   python3 scripts/nuski_scaffold.py new-app my_app --out ./my_app
+   python3 scripts/nuski_scaffold.py new-widget StatusCard --out ./my_app/widgets
+   ```
+3. **Consume via CMake (`FetchContent` or `find_package`):**
+   ```cmake
+   find_package(Nuski REQUIRED COMPONENTS ui gpu agent)
+   target_link_libraries(my_app PRIVATE Nuski::ui Nuski::gpu Nuski::agent)
+   ```
+4. **Verify visually & headlessly via the 5-tool MCP server** (works in cloud sandboxes without Vulkan/Wayland via SoftwareBackend):
+   ```sh
+   python3 scripts/nuski_mcp.py --binary ./build/sanitize/nuski_gallery_apex
+   ```
+   Tools: `nuski_observe`, `nuski_act`, `nuski_audit`, `nuski_frame`, `nuski_session`.
+
+## Core API Gotchas (Avoid Common Hallucinations)
+
+- **`Label` & `Button` text is `accessibleName`:** No `setText()` method exists. Construct `Label(text, size, secondary)` / `dsl::label(text)` and mutate `label.accessibleName = ...`.
+- **Lifetime-safe reactive subscriptions:** `Signal::connect(...)`, `Observable::subscribe(...)`, and `bindObservable(...)` return `[[nodiscard]] ScopedConnection`. Always store them on the widget with `widget.keep(conn)` and pass `WeakRef<W>(widget)`.
+- **Wrap overlays/menus in `OverlayStack`:** `ModalDialog`, `ConfirmDialog`, `PopupMenu`, `ComboBox`, and `CommandPalette` require an ancestor `OverlayStack` root.
+- **Frame rendering is PascalCase:** `ctx.RenderFrame(root, drawList, logicalW, logicalH, scale)`.
+- **`GridTrack::minMax(minPx, maxFrOrPx, maxIsFr)`:** Third `bool` selects `fr` (`true`) vs `px` (`false`).
+- **Logical vs physical coordinates:** Widgets & pointer events use logical px; `Canvas2D`, `SoftwareBackend`, and `Presenter` use physical px (`logical * scale`).
+- **Never delete a widget inside its own handler:** Call `ctx.destroyLater(widget)` instead.
+
+## Minimal Copy-Pasteable Reactive UI Recipe
+
+```cpp
+#include <nuski/core/reactive.h>
+#include <nuski/ui/dsl.h>
+
+using namespace nuski;
+using namespace nuski::ui;
+
+Observable<int> count(0);
+auto summary = makeComputed([&] { return "Count: " + std::to_string(count.get()); }, count);
+
+auto root = std::make_unique<OverlayStack>();
+root->add(
+    dsl::col(
+        dsl::label("App", 20.0f).id("app/title"),
+        dsl::label().id("app/summary").bind(summary),
+        dsl::button("Increment", ButtonVariant::Primary)
+            .id("app/inc")
+            .onClick([&] {
+                ReactiveBatch batch;
+                count.set(count.get() + 1);
+            })
+    ).gap(10.0f).padding(16.0f).build()
+);
+```
+
+## Documentation & Key Files
+
+- [Consumer Agent Quickstart](docs/agent-quickstart.md): End-to-end guide to building, auditing, and shipping apps with Nuski (`FetchContent`, GPU vs headless software rendering, MCP setup).
+- [Full Contributor & API Guide](AGENTS.md): Complete CMake targets (`Nuski::*`), invariants (`CCN <= 10`, zero 3rd-party deps), and headless/live agent recipes.
+- [Machine-Readable API Spec](docs/nuski_api_spec.json): Complete header-generated index of every public class, struct, field, method, enum, alias, and signal.
+- [Minimal Starter Example](examples/minimal_starter/main.cpp): Complete MIT-0 compilable app with windowed mode and `--headless-audit`.
+- [Commercial Licensing & Tiers](COMMERCIAL-LICENSE.md): Non-binding GPLv3 vs Commercial guide and Stripe checkout (`https://cyberfracture.com/nuski/license`).
+- [Binding Commercial EULA](legal/COMMERCIAL-EULA.md): Governing commercial terms, tier boundaries, and Unicode notice flow-down.
+- [Licensing Map](LICENSING.md): Exact per-directory SPDX breakdown.
+- [Contributing & CLA](CONTRIBUTING.md): PR workflow, ICLA/CCLA v1.0, AI-PR policy, and discretionary contributor award.

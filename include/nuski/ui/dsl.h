@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include <nuski/core/reactive.h>
@@ -8,6 +10,7 @@
 
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -16,6 +19,7 @@
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -23,6 +27,46 @@ namespace nuski::ui::dsl {
 
 template <class W>
 class Builder;
+
+namespace detail {
+
+template <class T>
+concept LabelBindValue =
+    std::same_as<std::remove_cvref_t<T>, std::string> ||
+    std::is_arithmetic_v<std::remove_cvref_t<T>>;
+
+template <class W>
+concept BoolToggleWidget =
+    std::derived_from<std::remove_cvref_t<W>, CheckBox> ||
+    std::derived_from<std::remove_cvref_t<W>, ToggleSwitch>;
+
+template <class W>
+concept CaptionButtonWidget =
+    std::derived_from<std::remove_cvref_t<W>, Button> &&
+    !std::derived_from<std::remove_cvref_t<W>, ToggleSwitch>;
+
+template <class W>
+concept ChangeNotifyingWidget =
+    BoolToggleWidget<W> ||
+    std::derived_from<std::remove_cvref_t<W>, LineEdit> ||
+    std::derived_from<std::remove_cvref_t<W>, Slider> ||
+    std::derived_from<std::remove_cvref_t<W>, SegmentedControl>;
+
+} // namespace detail
+
+template <class W, class T>
+concept BindableTwoWay =
+    (detail::BoolToggleWidget<W> && std::same_as<std::remove_cvref_t<T>, bool>) ||
+    (std::derived_from<std::remove_cvref_t<W>, LineEdit> &&
+     std::same_as<std::remove_cvref_t<T>, std::string>) ||
+    (std::derived_from<std::remove_cvref_t<W>, Slider> &&
+     std::same_as<std::remove_cvref_t<T>, float>);
+
+template <class W, class T>
+concept BindableReadOnly =
+    BindableTwoWay<W, T> ||
+    (std::derived_from<std::remove_cvref_t<W>, Label> && detail::LabelBindValue<T>) ||
+    (detail::CaptionButtonWidget<W> && std::same_as<std::remove_cvref_t<T>, std::string>);
 
 namespace detail {
 
@@ -126,8 +170,12 @@ void appendChild(Parent& parent, ChildList&& list) {
 }
 
 template <class Source>
+using SourceValue = std::remove_cvref_t<decltype(std::declval<const Source&>().get())>;
+
+template <class Source>
+    requires LabelBindValue<SourceValue<Source>>
 void bindReadOnly(Label& w, const Source& src) {
-    using T = std::remove_cvref_t<decltype(src.get())>;
+    using T = SourceValue<Source>;
     if constexpr (std::same_as<T, std::string>) {
         w.keep(bindObservable(src, WeakRef<Label>(w),
                               [](Label& target, const std::string& v) {
@@ -142,6 +190,16 @@ void bindReadOnly(Label& w, const Source& src) {
 }
 
 template <class Source>
+    requires std::same_as<SourceValue<Source>, bool>
+void bindReadOnly(CheckBox& w, const Source& src) {
+    w.keep(bindObservable(src, WeakRef<CheckBox>(w),
+                          [](CheckBox& target, bool v) {
+                              if (target.states.checked != v) target.setChecked(v);
+                          }));
+}
+
+template <class Source>
+    requires std::same_as<SourceValue<Source>, bool>
 void bindReadOnly(ToggleSwitch& w, const Source& src) {
     w.keep(bindObservable(src, WeakRef<ToggleSwitch>(w),
                           [](ToggleSwitch& target, bool v) {
@@ -149,8 +207,9 @@ void bindReadOnly(ToggleSwitch& w, const Source& src) {
                           }));
 }
 
-template <class Source>
-void bindReadOnly(Button& w, const Source& src) {
+template <CaptionButtonWidget W, class Source>
+    requires std::same_as<SourceValue<Source>, std::string>
+void bindReadOnly(W& w, const Source& src) {
     w.keep(bindObservable(src, WeakRef<Button>(w),
                           [](Button& target, const std::string& v) {
                               target.accessibleName = v;
@@ -158,6 +217,7 @@ void bindReadOnly(Button& w, const Source& src) {
 }
 
 template <class Source>
+    requires std::same_as<SourceValue<Source>, std::string>
 void bindReadOnly(LineEdit& w, const Source& src) {
     w.keep(bindObservable(src, WeakRef<LineEdit>(w),
                           [](LineEdit& target, const std::string& v) {
@@ -166,11 +226,23 @@ void bindReadOnly(LineEdit& w, const Source& src) {
 }
 
 template <class Source>
+    requires std::same_as<SourceValue<Source>, float>
 void bindReadOnly(Slider& w, const Source& src) {
     w.keep(bindObservable(src, WeakRef<Slider>(w),
                           [](Slider& target, float v) {
                               if (target.value() != v) target.setValue(v);
                           }));
+}
+
+template <class W, class Source>
+    requires (!BindableReadOnly<W, SourceValue<Source>>)
+void bindReadOnly(W&, const Source&) {
+    static_assert(
+        BindableReadOnly<W, SourceValue<Source>>,
+        "NUSKI_DSL_001: Unsupported default .bind(source) for this widget/value type. "
+        "Supported read-only bindings: Label (std::string or arithmetic), Button (std::string), "
+        "CheckBox/ToggleSwitch (bool), LineEdit (std::string), Slider (float). "
+        "For other widgets or types, use .bind(source, [](W& w, const T& v) { ... }).");
 }
 
 template <class T>
@@ -181,8 +253,12 @@ std::weak_ptr<int> attachObservableSentinel(Widget& w, Observable<T>& obs) {
     return weak;
 }
 
-template <class T>
-void bindTwoWayReverse(Widget&, Observable<T>&) {}
+inline void bindTwoWayReverse(CheckBox& w, Observable<bool>& obs) {
+    auto weak = attachObservableSentinel(w, obs);
+    w.keep(w.toggled.connect([&obs, weak = std::move(weak)](bool v) {
+        if (weak.lock()) obs.set(v);
+    }));
+}
 
 inline void bindTwoWayReverse(ToggleSwitch& w, Observable<bool>& obs) {
     auto weak = attachObservableSentinel(w, obs);
@@ -205,6 +281,22 @@ inline void bindTwoWayReverse(Slider& w, Observable<float>& obs) {
     }));
 }
 
+template <class W, class T>
+    requires (!BindableTwoWay<W, T>)
+void bindTwoWayReverse(W&, Observable<T>&) {
+    static_assert(
+        BindableTwoWay<W, T>,
+        "NUSKI_DSL_002: Unsupported two-way binding for this widget/value type. "
+        "Supported two-way bindings: CheckBox/ToggleSwitch (Observable<bool>), "
+        "LineEdit (Observable<std::string>), Slider (Observable<float>). "
+        "For read-only widgets or custom types, use .bind(source, [](W& w, const T& v) { ... }).");
+}
+
+template <class Fn>
+void connectChange(CheckBox& w, Fn&& fn) {
+    w.keep(w.toggled.connect(std::forward<Fn>(fn)));
+}
+
 template <class Fn>
 void connectChange(ToggleSwitch& w, Fn&& fn) {
     w.keep(w.toggled.connect(std::forward<Fn>(fn)));
@@ -225,10 +317,33 @@ void connectChange(SegmentedControl& w, Fn&& fn) {
     w.keep(w.changed.connect(std::forward<Fn>(fn)));
 }
 
+template <class W, class Fn>
+    requires (!ChangeNotifyingWidget<W>)
+void connectChange(W&, Fn&&) {
+    static_assert(
+        ChangeNotifyingWidget<W>,
+        "NUSKI_DSL_004: .onChange(fn) is only supported for CheckBox, ToggleSwitch, "
+        "LineEdit, Slider, and SegmentedControl. Use .tap([](W& w) { ... }) for custom signals.");
+}
+
+template <class UpdateFn, class CreatedW, class Item>
+concept ReconcileUpdater =
+    std::invocable<UpdateFn&, CreatedW&, const Item&> ||
+    std::invocable<UpdateFn&, Widget&, const Item&>;
+
 template <class CreatedW, class Item, class UpdateFn>
 void invokeReconcileUpdate(Widget& widget, const Item& item, UpdateFn& updateFn) {
+    static_assert(
+        ReconcileUpdater<UpdateFn, CreatedW, Item>,
+        "NUSKI_DSL_003: forEach/KeyedReconciler update callback signature mismatch. "
+        "Expected invocable with (CreatedWidget&, const Item&) matching createFn's "
+        "widget type, or (Widget&, const Item&).");
     if constexpr (std::invocable<UpdateFn&, CreatedW&, const Item&>) {
-        std::invoke(updateFn, static_cast<CreatedW&>(widget), item);
+        if constexpr (std::same_as<CreatedW, Widget>) {
+            std::invoke(updateFn, widget, item);
+        } else if (auto* typed = dynamic_cast<CreatedW*>(&widget)) {
+            std::invoke(updateFn, *typed, item);
+        }
     } else if constexpr (std::invocable<UpdateFn&, Widget&, const Item&>) {
         std::invoke(updateFn, widget, item);
     }
@@ -244,7 +359,7 @@ inline void applyPlacementIfGrid(Widget& container, Widget& child,
 } // namespace detail
 
 template <class W>
-class Builder {
+class [[nodiscard]] Builder {
     static_assert(std::derived_from<W, Widget>, "Builder<W> requires W to derive from Widget");
 
 public:
@@ -259,95 +374,95 @@ public:
 
     operator std::unique_ptr<Widget>() && noexcept { return std::move(widget_); }
 
-    Builder&& id(std::string_view semanticId) {
+    [[nodiscard]] Builder&& id(std::string_view semanticId) {
         widget_->semanticId = std::string(semanticId);
         return std::move(*this);
     }
 
-    Builder&& name(std::string accessibleName) {
+    [[nodiscard]] Builder&& name(std::string accessibleName) {
         widget_->accessibleName = std::move(accessibleName);
         return std::move(*this);
     }
 
-    Builder&& tooltip(std::string tip) {
+    [[nodiscard]] Builder&& tooltip(std::string tip) {
         widget_->tooltip = std::move(tip);
         return std::move(*this);
     }
 
-    Builder&& grow(float weight = 1.0f) {
+    [[nodiscard]] Builder&& grow(float weight = 1.0f) {
         widget_->flexGrow = weight;
         return std::move(*this);
     }
 
-    Builder&& shrink(float weight) {
+    [[nodiscard]] Builder&& shrink(float weight) {
         widget_->flexShrink = weight;
         return std::move(*this);
     }
 
-    Builder&& size(float width, float height) {
+    [[nodiscard]] Builder&& size(float width, float height) {
         widget_->preferred = {width, height};
         return std::move(*this);
     }
 
-    Builder&& preferred(float width, float height) {
+    [[nodiscard]] Builder&& preferred(float width, float height) {
         widget_->preferred = {width, height};
         return std::move(*this);
     }
 
-    Builder&& minSize(float width, float height) {
+    [[nodiscard]] Builder&& minSize(float width, float height) {
         widget_->minSize = {width, height};
         return std::move(*this);
     }
 
-    Builder&& maxSize(float width, float height) {
+    [[nodiscard]] Builder&& maxSize(float width, float height) {
         widget_->maxSize = {width, height};
         return std::move(*this);
     }
 
-    Builder&& visible(bool isVisible) {
+    [[nodiscard]] Builder&& visible(bool isVisible) {
         widget_->visible = isVisible;
         return std::move(*this);
     }
 
-    Builder&& enabled(bool isEnabled) {
+    [[nodiscard]] Builder&& enabled(bool isEnabled) {
         widget_->states.enabled = isEnabled;
         return std::move(*this);
     }
 
-    Builder&& direction(LayoutDirection dir) {
+    [[nodiscard]] Builder&& direction(LayoutDirection dir) {
         widget_->layoutDirection = dir;
         return std::move(*this);
     }
 
-    Builder&& place(GridPlacement placement) {
+    [[nodiscard]] Builder&& place(GridPlacement placement) {
         placement_ = std::move(placement);
         return std::move(*this);
     }
 
-    Builder&& area(std::string areaName) {
+    [[nodiscard]] Builder&& area(std::string areaName) {
         placement_ = GridPlacement{std::nullopt, std::nullopt, 1, 1, std::move(areaName)};
         return std::move(*this);
     }
 
-    Builder&& cell(std::size_t row, std::size_t col, std::size_t rowSpan = 1,
-                   std::size_t colSpan = 1) {
+    [[nodiscard]] Builder&& cell(std::size_t row, std::size_t col, std::size_t rowSpan = 1,
+                                 std::size_t colSpan = 1) {
         placement_ = GridPlacement{row, col, rowSpan, colSpan, {}};
         return std::move(*this);
     }
 
-    Builder&& ref(W*& out) {
+    [[nodiscard]] Builder&& ref(W*& out) {
         out = widget_.get();
         return std::move(*this);
     }
 
     template <class Fn>
         requires std::invocable<Fn&, W&>
-    Builder&& tap(Fn&& fn) {
+    [[nodiscard]] Builder&& tap(Fn&& fn) {
         std::invoke(fn, *widget_);
         return std::move(*this);
     }
 
-    Builder&& gap(float px)
+    [[nodiscard]] Builder&& gap(float px)
         requires std::derived_from<W, FlexBox> || std::derived_from<W, GridBox>
     {
         widget_->gap = px;
@@ -358,7 +473,7 @@ public:
         return std::move(*this);
     }
 
-    Builder&& gap(float rowGapPx, float colGapPx)
+    [[nodiscard]] Builder&& gap(float rowGapPx, float colGapPx)
         requires std::derived_from<W, GridBox>
     {
         widget_->gap = colGapPx;
@@ -367,7 +482,7 @@ public:
         return std::move(*this);
     }
 
-    Builder&& padding(float px)
+    [[nodiscard]] Builder&& padding(float px)
         requires std::derived_from<W, FlexBox>
     {
         widget_->padding = px;
@@ -375,70 +490,70 @@ public:
         return std::move(*this);
     }
 
-    Builder&& padding(gfx::EdgeInsets insets)
+    [[nodiscard]] Builder&& padding(gfx::EdgeInsets insets)
         requires std::derived_from<W, FlexBox>
     {
         widget_->insets = insets;
         return std::move(*this);
     }
 
-    Builder&& padding(float left, float top, float right, float bottom)
+    [[nodiscard]] Builder&& padding(float left, float top, float right, float bottom)
         requires std::derived_from<W, FlexBox>
     {
         widget_->insets = {left, top, right, bottom};
         return std::move(*this);
     }
 
-    Builder&& align(Align alignment)
+    [[nodiscard]] Builder&& align(Align alignment)
         requires std::derived_from<W, FlexBox>
     {
         widget_->align = alignment;
         return std::move(*this);
     }
 
-    Builder&& justify(Justify justification)
+    [[nodiscard]] Builder&& justify(Justify justification)
         requires std::derived_from<W, FlexBox>
     {
         widget_->justify = justification;
         return std::move(*this);
     }
 
-    Builder&& wrap(bool shouldWrap = true)
+    [[nodiscard]] Builder&& wrap(bool shouldWrap = true)
         requires std::derived_from<W, FlexBox>
     {
         widget_->wrap = shouldWrap;
         return std::move(*this);
     }
 
-    Builder&& areas(std::vector<std::string> templateAreas)
+    [[nodiscard]] Builder&& areas(std::vector<std::string> templateAreas)
         requires std::derived_from<W, GridBox>
     {
         widget_->setAreas(std::move(templateAreas));
         return std::move(*this);
     }
 
-    Builder&& columns(std::vector<GridTrack> tracks)
+    [[nodiscard]] Builder&& columns(std::vector<GridTrack> tracks)
         requires std::derived_from<W, GridBox>
     {
         widget_->setColumns(std::move(tracks));
         return std::move(*this);
     }
 
-    Builder&& rows(std::vector<GridTrack> tracks)
+    [[nodiscard]] Builder&& rows(std::vector<GridTrack> tracks)
         requires std::derived_from<W, GridBox>
     {
         widget_->setRows(std::move(tracks));
         return std::move(*this);
     }
 
-    Builder&& variant(ButtonVariant v)
+    [[nodiscard]] Builder&& variant(ButtonVariant v)
         requires std::derived_from<W, Button>
     {
         widget_->variant = v;
         return std::move(*this);
     }
 
-    Builder&& placeholder(std::string text)
+    [[nodiscard]] Builder&& placeholder(std::string text)
         requires std::derived_from<W, LineEdit>
     {
         widget_->placeholder = std::move(text);
@@ -447,54 +562,100 @@ public:
 
     template <class Fn>
         requires std::derived_from<W, Button>
-    Builder&& onClick(Fn&& fn) {
+    [[nodiscard]] Builder&& onClick(Fn&& fn) {
         widget_->keep(widget_->clicked.connect(std::forward<Fn>(fn)));
         return std::move(*this);
     }
 
     template <class Fn>
         requires std::derived_from<W, ToggleSwitch>
-    Builder&& onToggle(Fn&& fn) {
+    [[nodiscard]] Builder&& onToggle(Fn&& fn) {
         widget_->keep(widget_->toggled.connect(std::forward<Fn>(fn)));
         return std::move(*this);
     }
 
     template <class Fn>
-    Builder&& onChange(Fn&& fn) {
+    [[nodiscard]] Builder&& onChange(Fn&& fn) {
         detail::connectChange(*widget_, std::forward<Fn>(fn));
         return std::move(*this);
     }
 
     template <class Source, class Fn>
-    Builder&& bind(const Source& source, Fn&& updater) {
+    [[nodiscard]] Builder&& bind(const Source& source, Fn&& updater) {
         widget_->keep(bindObservable(source, WeakRef<W>(*widget_), std::forward<Fn>(updater)));
         return std::move(*this);
     }
 
-    // Two-way binding: destroying the bound Observable before the widget is safe
-    // (subsequent widget edits become no-ops), whereas moving a currently bound
-    // Observable in memory is unsupported.
+    // Two-way binding for BindableTwoWay<W, T> widgets (CheckBox, ToggleSwitch,
+    // LineEdit, Slider); read-only binding for read-only widgets (Label, Button).
+    // Destroying the bound Observable before the widget is safe (subsequent widget
+    // edits become no-ops), whereas moving a currently bound Observable in memory
+    // is unsupported.
     template <class T>
-    Builder&& bind(Observable<T>& source) {
-        detail::bindReadOnly(*widget_, source);
-        detail::bindTwoWayReverse(*widget_, source);
+    [[nodiscard]] Builder&& bind(Observable<T>& source) {
+        static_assert(
+            BindableReadOnly<W, T>,
+            "NUSKI_DSL_001: Unsupported default .bind(source) for this widget/value type. "
+            "Supported read-only bindings: Label (std::string or arithmetic), "
+            "Button (std::string), CheckBox/ToggleSwitch (bool), LineEdit (std::string), "
+            "Slider (float). For other widgets or types, use "
+            ".bind(source, [](W& w, const T& v) { ... }).");
+        if constexpr (BindableReadOnly<W, T>) {
+            detail::bindReadOnly(*widget_, source);
+            if constexpr (BindableTwoWay<W, T>) {
+                detail::bindTwoWayReverse(*widget_, source);
+            }
+        }
         return std::move(*this);
     }
 
     template <class T>
-    Builder&& bind(const Observable<T>& source) {
-        detail::bindReadOnly(*widget_, source);
+    [[nodiscard]] Builder&& bind(const Observable<T>& source) {
+        static_assert(
+            BindableReadOnly<W, T>,
+            "NUSKI_DSL_001: Unsupported default .bind(source) for this widget/value type. "
+            "Supported read-only bindings: Label (std::string or arithmetic), "
+            "Button (std::string), CheckBox/ToggleSwitch (bool), LineEdit (std::string), "
+            "Slider (float). For other widgets or types, use "
+            ".bind(source, [](W& w, const T& v) { ... }).");
+        if constexpr (BindableReadOnly<W, T>) {
+            detail::bindReadOnly(*widget_, source);
+        }
         return std::move(*this);
     }
 
     template <class T>
-    Builder&& bind(const Computed<T>& source) {
-        detail::bindReadOnly(*widget_, source);
+    [[nodiscard]] Builder&& bind(const Computed<T>& source) {
+        static_assert(
+            BindableReadOnly<W, T>,
+            "NUSKI_DSL_001: Unsupported default .bind(source) for this widget/value type. "
+            "Supported read-only bindings: Label (std::string or arithmetic), "
+            "Button (std::string), CheckBox/ToggleSwitch (bool), LineEdit (std::string), "
+            "Slider (float). For other widgets or types, use "
+            ".bind(source, [](W& w, const T& v) { ... }).");
+        if constexpr (BindableReadOnly<W, T>) {
+            detail::bindReadOnly(*widget_, source);
+        }
+        return std::move(*this);
+    }
+
+    template <class T>
+    [[nodiscard]] Builder&& bindTwoWay(Observable<T>& source) {
+        static_assert(
+            BindableTwoWay<W, T>,
+            "NUSKI_DSL_002: Unsupported two-way binding for this widget/value type. "
+            "Supported two-way bindings: CheckBox/ToggleSwitch (Observable<bool>), "
+            "LineEdit (Observable<std::string>), Slider (Observable<float>). "
+            "For read-only widgets or custom types, use .bind(source, [](W& w, const T& v) { ... }).");
+        if constexpr (BindableTwoWay<W, T>) {
+            detail::bindReadOnly(*widget_, source);
+            detail::bindTwoWayReverse(*widget_, source);
+        }
         return std::move(*this);
     }
 
     template <detail::ChildArg... Children>
-    Builder&& children(Children&&... kids) {
+    [[nodiscard]] Builder&& children(Children&&... kids) {
         (detail::appendChild(*widget_, std::move(kids)), ...);
         return std::move(*this);
     }
@@ -517,12 +678,18 @@ public:
         using ItemRef = decltype(*std::begin(items));
         using RawRet = std::remove_cvref_t<std::invoke_result_t<CreateFn&, ItemRef>>;
         using CreatedW = typename detail::CreatedWidgetType<RawRet>::type;
-        auto nextKeys = collectKeys(items, keyFn);
-        if (matchesOrder(container, nextKeys) &&
-            updateInPlace<CreatedW>(container, items, nextKeys, updateFn)) {
+        static_assert(
+            detail::ReconcileUpdater<UpdateFn, CreatedW, std::remove_cvref_t<ItemRef>>,
+            "NUSKI_DSL_003: forEach/KeyedReconciler update callback signature mismatch. "
+            "Expected invocable with (CreatedWidget&, const Item&) matching createFn's "
+            "widget type, or (Widget&, const Item&).");
+        auto plan = buildKeyPlan(items, keyFn);
+        duplicateKeyCount_ = plan.duplicateCount;
+        if (matchesOrder<CreatedW>(container, plan.keys) &&
+            updateInPlace<CreatedW>(container, items, plan, updateFn)) {
             return;
         }
-        rebuildOrdered<CreatedW>(container, items, nextKeys, createFn, updateFn);
+        rebuildOrdered<CreatedW>(container, items, plan, createFn, updateFn);
     }
 
     template <class Range, class KeyFn, class CreateFn>
@@ -532,13 +699,31 @@ public:
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return order_.size(); }
+    [[nodiscard]] std::size_t duplicateKeyCount() const noexcept { return duplicateKeyCount_; }
+    [[nodiscard]] bool hadDuplicateKeys() const noexcept { return duplicateKeyCount_ > 0; }
 
 private:
-    template <class Range, class KeyFn>
-    static std::vector<Key> collectKeys(const Range& items, KeyFn& keyFn) {
+    struct KeyPlan {
         std::vector<Key> keys;
-        for (const auto& item : items) keys.push_back(std::invoke(keyFn, item));
-        return keys;
+        std::vector<std::uint8_t> keep;
+        std::size_t duplicateCount{0};
+    };
+
+    template <class Range, class KeyFn>
+    static KeyPlan buildKeyPlan(const Range& items, KeyFn& keyFn) {
+        KeyPlan plan;
+        std::unordered_set<Key> seen;
+        for (const auto& item : items) {
+            Key key = std::invoke(keyFn, item);
+            if (seen.insert(key).second) {
+                plan.keys.push_back(std::move(key));
+                plan.keep.push_back(1);
+            } else {
+                ++plan.duplicateCount;
+                plan.keep.push_back(0);
+            }
+        }
+        return plan;
     }
 
     [[nodiscard]] static Widget* resolveOwned(const Widget& container,
@@ -550,28 +735,41 @@ private:
         return resolved;
     }
 
+    template <class CreatedW>
+    [[nodiscard]] static bool matchesWidgetType(Widget* ptr) noexcept {
+        if (!ptr) return false;
+        if constexpr (std::same_as<CreatedW, Widget>) {
+            return true;
+        } else {
+            return dynamic_cast<CreatedW*>(ptr) != nullptr;
+        }
+    }
+
     [[nodiscard]] Widget* resolveKey(const Widget& container, const Key& key) const noexcept {
         auto it = widgets_.find(key);
         if (it == widgets_.end()) return nullptr;
         return resolveOwned(container, it->second);
     }
 
+    template <class CreatedW>
     [[nodiscard]] bool matchesOrder(const Widget& container,
                                     const std::vector<Key>& nextKeys) const noexcept {
         if (order_.size() != nextKeys.size() || order_ != nextKeys) return false;
         for (const auto& key : order_) {
-            if (!resolveKey(container, key)) return false;
+            if (!matchesWidgetType<CreatedW>(resolveKey(container, key))) return false;
         }
         return true;
     }
 
     template <class CreatedW, class Range, class UpdateFn>
-    bool updateInPlace(Widget& container, const Range& items, const std::vector<Key>& keys,
+    bool updateInPlace(Widget& container, const Range& items, const KeyPlan& plan,
                        UpdateFn& updateFn) {
-        std::size_t i = 0;
+        std::size_t itemIdx = 0;
+        std::size_t keyIdx = 0;
         for (const auto& item : items) {
-            Widget* ptr = resolveKey(container, keys[i++]);
-            if (!ptr) return false;
+            if (!plan.keep[itemIdx++]) continue;
+            Widget* ptr = resolveKey(container, plan.keys[keyIdx++]);
+            if (!matchesWidgetType<CreatedW>(ptr)) return false;
             detail::invokeReconcileUpdate<CreatedW>(*ptr, item, updateFn);
         }
         return true;
@@ -590,34 +788,45 @@ private:
         return pool;
     }
 
-    template <class CreatedW, class Range, class CreateFn, class UpdateFn>
-    void rebuildOrdered(Widget& container, const Range& items, const std::vector<Key>& nextKeys,
-                        CreateFn& createFn, UpdateFn& updateFn) {
-        auto pool = detachAll(container);
-        order_.reserve(nextKeys.size());
-        std::size_t i = 0;
-        for (const auto& item : items) {
-            const Key& key = nextKeys[i++];
-            if (widgets_.contains(key)) continue;
-            if (auto it = pool.find(key); it != pool.end()) {
-                Widget& reused = container.add(std::move(it->second));
-                pool.erase(it);
+    template <class CreatedW, class Item, class CreateFn, class UpdateFn>
+    void placeItem(Widget& container, const Key& key, const Item& item,
+                   std::unordered_map<Key, std::unique_ptr<Widget>>& pool,
+                   CreateFn& createFn, UpdateFn& updateFn) {
+        if (auto it = pool.find(key); it != pool.end()) {
+            auto candidate = std::move(it->second);
+            pool.erase(it);
+            if (matchesWidgetType<CreatedW>(candidate.get())) {
+                Widget& reused = container.add(std::move(candidate));
                 detail::invokeReconcileUpdate<CreatedW>(reused, item, updateFn);
                 order_.push_back(key);
                 widgets_[key] = WeakRef<Widget>(reused);
-                continue;
+                return;
             }
-            auto created = detail::toChildItem(std::invoke(createFn, item));
-            if (!created.widget) continue;
-            Widget& added = container.add(std::move(created.widget));
-            detail::applyPlacementIfGrid(container, added, std::move(created.placement));
-            order_.push_back(key);
-            widgets_[key] = WeakRef<Widget>(added);
+        }
+        auto created = detail::toChildItem(std::invoke(createFn, item));
+        if (!created.widget) return;
+        Widget& added = container.add(std::move(created.widget));
+        detail::applyPlacementIfGrid(container, added, std::move(created.placement));
+        order_.push_back(key);
+        widgets_[key] = WeakRef<Widget>(added);
+    }
+
+    template <class CreatedW, class Range, class CreateFn, class UpdateFn>
+    void rebuildOrdered(Widget& container, const Range& items, const KeyPlan& plan,
+                        CreateFn& createFn, UpdateFn& updateFn) {
+        auto pool = detachAll(container);
+        order_.reserve(plan.keys.size());
+        std::size_t itemIdx = 0;
+        std::size_t keyIdx = 0;
+        for (const auto& item : items) {
+            if (!plan.keep[itemIdx++]) continue;
+            placeItem<CreatedW>(container, plan.keys[keyIdx++], item, pool, createFn, updateFn);
         }
     }
 
     std::vector<Key> order_;
     std::unordered_map<Key, WeakRef<Widget>> widgets_;
+    std::size_t duplicateKeyCount_{0};
 };
 
 template <detail::ChildArg... Children>
@@ -723,6 +932,7 @@ detail::ChildList forEach(const Range& items, CreateFn&& createFn) {
     return list;
 }
 
+// Duplicate keys are deterministic: first occurrence wins; later duplicates are ignored.
 template <class Source, class KeyFn, class CreateFn, class UpdateFn>
     requires detail::IsReactiveSource<std::remove_cvref_t<Source>>::value
 Builder<FlexBox> forEach(const Source& source, KeyFn&& keyFn, CreateFn&& createFn,

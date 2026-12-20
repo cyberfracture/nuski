@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/data_views.h>
 #include <nuski/ui/desktop_controls.h>
 #include <nuski/ui/overlays.h>
@@ -5,6 +7,7 @@
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/virtual_list.h>
 
+#include <cmath>
 #include <iostream>
 #include <source_location>
 
@@ -360,6 +363,156 @@ void virtualRows(gfx::FontFace font) {
     check(tree.selectedId() == "sibling");
 }
 
+void rowKeys(gfx::FontFace font) {
+    Scene s(font);
+    Observer obs;
+    s.ctx.addSemanticSnapshotObserver(&obs);
+    auto& list = s.root.emplace<VirtualList>();
+    list.semanticId = "keys/list";
+    list.setItems({{"alpha", "Alpha", {}}, {"beta", "Beta", {}}});
+    auto& table = s.root.emplace<TableView>();
+    table.setColumns({{"a", "Name", 140.f}});
+    table.setRows({{"Alpha"}, {"Beta"}});
+    auto& tree = s.root.emplace<TreeView>();
+    tree.setRoots({{"root", "Root", {}, {{"child", "Child", {}, {}, false}}, true}});
+    s.render();
+    auto snap = s.ctx.semanticSnapshot();
+    const auto listRow0 = makeVirtualNodeId(list.virtualOwnerSlot(), 0);
+    const auto listRow1 = makeVirtualNodeId(list.virtualOwnerSlot(), 1);
+    const auto tableRow0 = makeVirtualNodeId(table.virtualOwnerSlot(), 0);
+    const auto tableRow1 = makeVirtualNodeId(table.virtualOwnerSlot(), 1);
+    const auto treeRow0 = makeVirtualNodeId(tree.virtualOwnerSlot(), 0);
+    const auto treeRow1 = makeVirtualNodeId(tree.virtualOwnerSlot(), 1);
+    check(snap->find(listRow0)->rowKey == "alpha");
+    check(snap->find(listRow1)->rowKey == "beta");
+    check(snap->find(treeRow0)->rowKey == "root");
+    check(snap->find(treeRow1)->rowKey == "child");
+    check(snap->find(tableRow0)->rowKey == table.rowKey(0));
+    check(snap->find(tableRow0)->rowKey.starts_with("row:"));
+    check(snap->find(tableRow0)->rowKey.size() == 20);
+    const std::string alphaKey = snap->find(tableRow0)->rowKey;
+    const std::string betaKey = snap->find(tableRow1)->rowKey;
+    check(!alphaKey.empty() && !betaKey.empty() && alphaKey != betaKey);
+
+    list.setItems({{"beta", "Beta", {}}, {"alpha", "Alpha", {}}});
+    table.setRows({{"Beta"}, {"Alpha"}});
+    s.render();
+    auto moved = s.ctx.semanticSnapshot();
+    check(moved->find(listRow0)->rowKey == "beta");
+    check(moved->find(listRow1)->rowKey == "alpha");
+    check(moved->find(tableRow0)->rowKey == betaKey);
+    check(moved->find(tableRow1)->rowKey == alphaKey);
+    check(obs.changes.has_value());
+    bool upserted0 = false, upserted1 = false;
+    for (const auto& upsert : obs.changes->upserts) {
+        upserted0 |= upsert.id == tableRow0;
+        upserted1 |= upsert.id == tableRow1;
+    }
+    check(upserted0 && upserted1);
+
+    const auto revision = table.modelRevision();
+    table.setRowKeyProvider([](std::size_t row) { return "key/" + std::to_string(row); });
+    check(table.modelRevision() > revision);
+    s.render();
+    check(s.ctx.semanticSnapshot()->find(tableRow0)->rowKey == "key/0");
+    check(s.ctx.semanticSnapshot()->find(tableRow1)->rowKey == "key/1");
+    check(table.rowKey(table.rowCount()).empty());
+
+    TableView throwing;
+    throwing.setColumns({{"a", "Name", 140.f}});
+    throwing.setRows({{"Alpha"}});
+    const auto fallback = throwing.rowKey(0);
+    throwing.setRowKeyProvider([](std::size_t) -> std::string { throw std::runtime_error("bad key"); });
+    check(throwing.rowKey(0) == fallback);
+}
+
+void sensitivityMetadata(gfx::FontFace font) {
+    Scene s(font);
+    auto& box = s.root.emplace<Widget>();
+    box.semanticId = "sensitive/box";
+    box.sensitiveData = true;
+    auto& child = box.emplace<Label>("Child");
+    child.semanticId = "sensitive/child";
+    auto& list = s.root.emplace<VirtualList>();
+    list.sensitiveData = true;
+    list.setItems({{"alpha", "Alpha", {}}});
+    auto& table = s.root.emplace<TableView>();
+    table.sensitiveData = true;
+    table.setColumns({{"a", "Name", 140.f}});
+    table.setRows({{"Alpha"}});
+    auto& tree = s.root.emplace<TreeView>();
+    tree.sensitiveData = true;
+    tree.setRoots({{"root", "Root", {}, {}, false}});
+    auto& edit = s.root.emplace<LineEdit>("secret");
+    edit.passwordMode = true;
+    auto& plain = s.root.emplace<Label>("Plain");
+    plain.semanticId = "plain";
+    s.render();
+    auto snap = s.ctx.semanticSnapshot();
+    check(snap->find(box.nodeId())->sensitive);
+    check(snap->find(child.nodeId())->sensitive);
+    check(snap->find(edit.nodeId())->sensitive);
+    check(!snap->find(plain.nodeId())->sensitive);
+    check(snap->find(makeVirtualNodeId(list.virtualOwnerSlot(), 0))->sensitive);
+    check(snap->find(makeVirtualNodeId(table.virtualOwnerSlot(), 0))->sensitive);
+    check(snap->find(makeVirtualNodeId(tree.virtualOwnerSlot(), 0))->sensitive);
+}
+
+void sensitiveInvalidatesRetained(gfx::FontFace font) {
+    UiContext ctx(font);
+    gfx::DrawList list;
+    FlexBox root(Direction::Column);
+    auto& row = root.emplace<FlexBox>(Direction::Row);
+    row.semanticId = "retained/row";
+    auto& label = row.emplace<Label>("Sensitive child");
+    label.semanticId = "retained/label";
+    ctx.RenderFrame(root, list, 200, 80);
+    ctx.RenderFrame(root, list, 200, 80);
+    check(ctx.retainedHits == 1);
+    row.sensitiveData = true;
+    ctx.RenderFrame(root, list, 200, 80);
+    check(ctx.retainedHits == 1);
+    check(ctx.semanticSnapshot()->find(row.nodeId())->sensitive);
+    check(ctx.semanticSnapshot()->find(label.nodeId())->sensitive);
+    ctx.RenderFrame(root, list, 200, 80);
+    check(ctx.retainedHits == 2);
+    row.sensitiveData = false;
+    ctx.RenderFrame(root, list, 200, 80);
+    check(ctx.retainedHits == 2);
+    check(!ctx.semanticSnapshot()->find(row.nodeId())->sensitive);
+    check(!ctx.semanticSnapshot()->find(label.nodeId())->sensitive);
+}
+
+void truncationMetadata(gfx::FontFace font) {
+    UiContext ctx(font);
+    gfx::DrawList list;
+    FlexBox root(Direction::Column);
+    auto& label = root.emplace<Label>("A very long label that cannot fit inside this narrow frame");
+    label.semanticId = "truncated/label";
+    ctx.RenderFrame(root, list, 48, 40);
+    check(label.textTruncated);
+    const auto* node = ctx.semanticSnapshot()->find(label.nodeId());
+    check(node);
+    check(node->textTruncated);
+}
+
+void frameTimings(gfx::FontFace font) {
+    UiContext ctx(font);
+    gfx::DrawList list;
+    FlexBox root(Direction::Column);
+    root.emplace<Label>("Timing");
+    ctx.RenderFrame(root, list, 200, 80);
+    check(std::isfinite(ctx.lastMeasureArrangeUs));
+    check(std::isfinite(ctx.lastPaintTreeUs));
+    check(ctx.lastMeasureArrangeUs >= 0.0);
+    check(ctx.lastPaintTreeUs >= 0.0);
+    ctx.RenderFrame(root, list, 200, 80);
+    check(ctx.retainedHits == 1);
+    check(ctx.lastMeasureArrangeUs == 0.0);
+    check(std::isfinite(ctx.lastPaintTreeUs));
+    check(ctx.lastPaintTreeUs >= 0.0);
+}
+
 void staleModels(gfx::FontFace font) {
     Scene s(font);
     auto& table = s.root.emplace<TableView>();
@@ -456,6 +609,11 @@ int main() {
         modalActions(*font);
         controlActions(*font);
         virtualRows(*font);
+        rowKeys(*font);
+        sensitivityMetadata(*font);
+        sensitiveInvalidatesRetained(*font);
+        truncationMetadata(*font);
+        frameTimings(*font);
         staleModels(*font);
         caches(*font);
         retainedScales(*font);

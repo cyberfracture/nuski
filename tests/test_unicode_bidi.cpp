@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/bidi.h>
 #include <nuski/gfx/line_break.h>
 #include <nuski/gfx/unicode_props.h>
@@ -292,14 +294,15 @@ void checkBidiOverridesAndBrackets() {
 }
 
 void checkBidiL1AndX6EdgeCases() {
-    // L1: PDF/LRO/RLO are NOT reset to base_level at line end, while trailing WS is reset
+    // L1 + UAX #9 §5.2: Retained explicit formatting chars (LRE/RLE/LRO/RLO/PDF) are treated as BN
+    // and reset to base_level along with trailing whitespace at line end.
     const std::vector<char32_t> rlo_end{0x202E, U'a', U'b', 0x202C};
     const auto rlo_line = reorderBidiLine(resolveBidiParagraph(rlo_end, BidiDirection::Ltr));
-    check(rlo_line.line_levels == std::vector<uint8_t>({0, 1, 1, 1}));
+    check(rlo_line.line_levels == std::vector<uint8_t>({0, 1, 1, 0}));
 
     const std::vector<char32_t> rlo_ws{0x202E, U'a', 0x202C, U' '};
     const auto rlo_ws_line = reorderBidiLine(resolveBidiParagraph(rlo_ws, BidiDirection::Ltr));
-    check(rlo_ws_line.line_levels == std::vector<uint8_t>({0, 1, 1, 0}));
+    check(rlo_ws_line.line_levels == std::vector<uint8_t>({0, 1, 0, 0}));
 
     // L1: Isolate formatting chars (LRI/PDI) ARE reset to base_level at wrapped line end
     const std::vector<char32_t> iso_wrap{0x05D0, 0x2066, U'a', 0x2069, 0x05D1};
@@ -308,22 +311,22 @@ void checkBidiL1AndX6EdgeCases() {
     const auto iso_line = reorderBidiLine(iso_para, 0, 4);
     check(iso_line.line_levels == std::vector<uint8_t>({1, 1, 2, 0}));
 
-    // X6: LRO must NOT overwrite RLI/PDI types to L
+    // X5a/X6a: Enclosing LRO overrides RLI/PDI types to L
     const std::vector<char32_t> lro_iso{
         0x202A, 0x05D0, 0x202C, 0x202D, 0x2067, 0x05D1, 0x2069, 0x202C, 0x202A, U'1', 0x202C,
     };
     const auto p_lro_iso = resolveBidiParagraph(lro_iso, BidiDirection::Ltr);
-    check(p_lro_iso.chars[4].level == 3); // RLI resolved as neutral between R and EN -> R (3)
-    check(p_lro_iso.chars[6].level == 3); // PDI resolved as neutral between R and EN -> R (3)
-    check(p_lro_iso.chars[9].level == 4); // '1' stays EN (not turned to L by W7) -> 4
+    check(p_lro_iso.chars[4].level == 2); // RLI overridden to L inside LRO (level 2)
+    check(p_lro_iso.chars[6].level == 2); // PDI overridden to L inside LRO (level 2)
+    check(p_lro_iso.chars[9].level == 2); // '1' follows strong L -> W7 turns EN to L (level 2)
 
-    // X6: RLO must NOT overwrite LRI/PDI types to R
+    // X5b/X6a: Enclosing RLO overrides LRI/PDI types to R
     const std::vector<char32_t> rlo_iso{
         0x202B, U'a', 0x202C, 0x202E, 0x2066, U'b', 0x2069, 0x202C, 0x202B, U'c', 0x202C,
     };
     const auto p_rlo_iso = resolveBidiParagraph(rlo_iso, BidiDirection::Ltr);
-    check(p_rlo_iso.chars[4].level == 2); // LRI resolved as neutral between L and L -> L (2)
-    check(p_rlo_iso.chars[6].level == 2); // PDI resolved as neutral between L and L -> L (2)
+    check(p_rlo_iso.chars[4].level == 1); // LRI overridden to R inside RLO (level 1)
+    check(p_rlo_iso.chars[6].level == 1); // PDI overridden to R inside RLO (level 1)
 }
 
 void checkBidiWrappedLineL1L2AndMultiParagraph() {

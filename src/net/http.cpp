@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/net/net.h>
 
 #include <algorithm>
@@ -31,15 +33,14 @@ View trim(View value) {
     return trimRight(value);
 }
 
-bool token(View text) {
+bool tokenCharacter(unsigned char c) {
     constexpr View extra = "!#$%&'*+-.^_`|~";
-    for (unsigned char c : text) {
-        if (c >= '0' && c <= '9') continue;
-        if (c >= 'A' && c <= 'Z') continue;
-        if (c >= 'a' && c <= 'z') continue;
-        if (extra.find(c) == View::npos) return false;
-    }
-    return !text.empty();
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') || extra.find(c) != View::npos;
+}
+
+bool token(View text) {
+    return !text.empty() && std::ranges::all_of(text, tokenCharacter);
 }
 
 bool printable(View text, bool spaces) {
@@ -66,6 +67,10 @@ std::size_t parseNumber(View text, int base) {
     auto result = std::from_chars(text.data(), end, n, base);
     require(result.ec == std::errc{} && result.ptr == end);
     return n;
+}
+
+bool needsLength(const Request& req) {
+    return !req.body.empty() || req.method == "POST" || req.method == "PUT";
 }
 
 void validateRequest(const Request& req, View host) {
@@ -108,7 +113,7 @@ std::string requestBytes(const Request& req, View host, View key, std::size_t li
         out += "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ";
         out += key;
         out += "\r\n";
-    } else if (!req.body.empty() || req.method == "POST" || req.method == "PUT") {
+    } else if (needsLength(req)) {
         out += "Content-Length: " + std::to_string(req.body.size()) + "\r\n";
     }
     out += "\r\n";
@@ -132,6 +137,11 @@ bool hasToken(const Headers& headers, View name, View expected) {
 }
 
 void HttpDecoder::field(View line) {
+    if (line.empty()) {
+        if (phase_ == Phase::Trailers) phase_ = Phase::Done;
+        else framing();
+        return;
+    }
     auto colon = line.find(':');
     require(colon != View::npos && token(line.substr(0, colon)));
     auto name = lower(line.substr(0, colon));
@@ -142,6 +152,11 @@ void HttpDecoder::field(View line) {
     } else {
         response.headers.emplace_back(std::move(name), std::move(value));
     }
+}
+
+static void validateNoBodyFraming(int status, std::optional<std::size_t> length, bool chunked) {
+    if (status < 200) require(!length && !chunked);
+    if (status == 204) require(!chunked && (!length || *length == 0));
 }
 
 static std::optional<std::size_t> bodyLength(const Response& response, bool& chunked) {
@@ -155,7 +170,7 @@ static std::optional<std::size_t> bodyLength(const Response& response, bool& chu
             chunked = true;
         }
     }
-    if (response.status < 200 || response.status == 204) require(!length && !chunked);
+    validateNoBodyFraming(response.status, length, chunked);
     return length;
 }
 
@@ -172,9 +187,13 @@ void HttpDecoder::framing() {
     selectBody(length, chunked);
 }
 
+static bool bodylessStatus(int status) {
+    return status == 101 || status == 204 || status == 304;
+}
+
 void HttpDecoder::selectBody(std::optional<std::size_t> length, bool chunked) {
     require((response.status == 101) == upgrade_);
-    if (head_ || upgrade_ || response.status == 204 || response.status == 304) {
+    if (head_ || bodylessStatus(response.status)) {
         phase_ = Phase::Done;
     } else if (chunked) {
         phase_ = Phase::ChunkSize;
@@ -207,17 +226,11 @@ void HttpDecoder::line(View value) {
         phase_ = Phase::Headers;
         break;
     case Phase::Headers:
-        if (value.empty()) framing();
-        else field(value);
-        break;
+    case Phase::Trailers: field(value); break;
     case Phase::ChunkSize: chunkSize(value); break;
     case Phase::CrLf:
         require(value.empty());
         phase_ = Phase::ChunkSize;
-        break;
-    case Phase::Trailers:
-        if (value.empty()) phase_ = Phase::Done;
-        else field(value);
         break;
     default: require(false);
     }
@@ -250,7 +263,7 @@ bool HttpDecoder::step() {
     }
     scanned_ = 0;
     require(end + 2 <= headerCap - metadata_);
-    if (phase_ != Phase::ChunkSize && phase_ != Phase::CrLf) metadata_ += end + 2;
+    metadata_ += end + 2;
     line(View(pending).substr(0, end));
     pending.erase(0, end + 2);
     return true;
@@ -259,8 +272,10 @@ bool HttpDecoder::step() {
 bool HttpDecoder::feed(View bytes, bool eof) {
     pending.append(bytes);
     while (phase_ != Phase::Done && step()) {}
-    if (eof && phase_ == Phase::UntilClose) phase_ = Phase::Done;
-    if (eof) require(phase_ == Phase::Done);
+    if (eof) {
+        if (phase_ == Phase::UntilClose) phase_ = Phase::Done;
+        require(phase_ == Phase::Done);
+    }
     if (phase_ == Phase::Done && !upgrade_) require(pending.empty());
     return phase_ == Phase::Done;
 }

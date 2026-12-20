@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: (GPL-3.0-only OR LicenseRef-Nuski-Commercial) AND Unicode-3.0
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// SPDX-FileCopyrightText: 2004-2023 Unicode, Inc.
+// Derived Unicode CLDR plural rules notice: see THIRD_PARTY_NOTICES.md and LICENSES/Unicode-3.0.txt.
 #pragma once
 
 #include <nuski/core/json.h>

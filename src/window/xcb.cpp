@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #define NUSKI_WINDOW_BASE_ONLY
 #include "headless.cpp"
@@ -58,6 +60,19 @@ struct Event {
     Id time, root, window, child;
     Coord rootX, rootY, x, y;
     Word state;
+    Byte mode, flags;
+};
+struct FocusEventX11 {
+    Byte type, detail;
+    Word sequence;
+    Id event;
+    Byte mode;
+    Byte pad[3];
+};
+struct DestroyNotify {
+    Byte type, pad;
+    Word sequence;
+    Id event, window;
 };
 struct Configure {
     Byte type, pad;
@@ -95,6 +110,9 @@ struct ClientMessage {
 };
 
 static_assert(sizeof(Screen) == 40 && offsetof(Event, state) == 28);
+static_assert(offsetof(Event, mode) == 30 && sizeof(Event) == 32);
+static_assert(offsetof(FocusEventX11, event) == 4 && offsetof(FocusEventX11, mode) == 8);
+static_assert(offsetof(DestroyNotify, window) == 8);
 static_assert(sizeof(ClientMessage) == 32 && sizeof(SelectionNotify) == 32);
 static_assert(sizeof(GetPropertyReply) == 32 && offsetof(PropertyNotify, state) == 16);
 static_assert(offsetof(SelectionClear, selection) == 12 && offsetof(SelectionRequest, property) == 24);
@@ -195,7 +213,21 @@ struct Atoms {
 
 class XcbWindow;
 
-struct XcbDisplay : WeakAnchor {
+struct ScopedEvent {
+    void* data{};
+    explicit ScopedEvent(void* event) noexcept : data(event) {}
+    ~ScopedEvent() { std::free(data); }
+    ScopedEvent(const ScopedEvent&) = delete;
+    ScopedEvent& operator=(const ScopedEvent&) = delete;
+    void* get() const noexcept { return data; }
+    void* release() noexcept { return std::exchange(data, nullptr); }
+    void reset(void* event) noexcept {
+        if (data != event) std::free(data);
+        data = event;
+    }
+};
+
+struct XcbDisplay : WeakAnchor, std::enable_shared_from_this<XcbDisplay> {
     EventLoop& loop;
     Api api;
     Connection* conn{};
@@ -261,9 +293,16 @@ struct XcbDisplay : WeakAnchor {
         deferred.pop_front();
         return data;
     }
+    void* peekEvent() {
+        if (deferred.empty()) {
+            if (void* polled = api.poll(conn)) deferred.push_back(polled);
+        }
+        return deferred.empty() ? nullptr : deferred.front();
+    }
     // Core X11 events place the destination at byte 4, 8 or 12.
     static Id destination(void* data, int type) {
         if (type >= 2 && type <= 8) return static_cast<Event*>(data)->window;
+        if (type == 17) return static_cast<DestroyNotify*>(data)->window;
         if (type == 22) return static_cast<Configure*>(data)->window;
         if (type == 29) return static_cast<SelectionClear*>(data)->owner;
         if (type == 30) return static_cast<SelectionRequest*>(data)->owner;
@@ -272,7 +311,11 @@ struct XcbDisplay : WeakAnchor {
         std::memcpy(&target, static_cast<Byte*>(data) + 4, sizeof target);
         return target;
     }
+    std::vector<WeakRef<XcbWindow>> snapshotWindows() const;
+    void* coalesceConfigure(void* data);
+    bool tryConsumeAutoRepeat(void* data);
     void route(void* data);
+    void dispatchEvent(void* data);
     void drain();
 };
 
@@ -450,12 +493,29 @@ class XcbWindow final : public detail::HeadlessWindow {
         if (!raw || type == 0u) return std::nullopt;
         return detail::parseXftDpi(*raw);
     }
+    static std::optional<float> queryEnvDpiScale() noexcept {
+        for (const char* name : {"GDK_SCALE", "QT_SCALE_FACTOR"}) {
+            const char* raw = std::getenv(name);
+            if (!raw || !*raw) continue;
+            if (const auto parsed = detail::parsePositiveFloat(detail::trimAsciiWs(raw))) {
+                return detail::validScale(*parsed);
+            }
+        }
+        return std::nullopt;
+    }
+    float resolveDpiScale() const {
+        if (const auto rootScale = queryRootDpiScale()) return detail::validScale(*rootScale);
+        if (const auto envScale = queryEnvDpiScale()) return *envScale;
+        return baseScale_;
+    }
     void refreshDpiScale() {
-        const float target = queryRootDpiScale().value_or(baseScale_);
+        if (!physicalWidth() || !physicalHeight()) return;
+        const float target = resolveDpiScale();
         if (std::abs(target - scale()) <= 1e-4f) return;
-        injectEvent(ResizeEvent{detail::pixels(physicalWidth(), 1.f / target),
-                                detail::pixels(physicalHeight(), 1.f / target),
-                                physicalWidth(), physicalHeight(), target});
+        const unsigned logicalW = std::max(1u, detail::logicalFromPhysical(physicalWidth(), target));
+        const unsigned logicalH = std::max(1u, detail::logicalFromPhysical(physicalHeight(), target));
+        injectEvent(ResizeEvent{logicalW, logicalH, physicalWidth(), physicalHeight(), target});
+        if (id && !owner) publishSizeHints(physicalWidth(), physicalHeight(), target);
         requestFrame();
     }
     void initCursorFont() {
@@ -484,32 +544,75 @@ class XcbWindow final : public detail::HeadlessWindow {
         originY = Coord(std::clamp(std::round(y + popupRect_->y * scale()), -32768.f, 32767.f));
         return true;
     }
-    bool create(Screen& screen, const PopupConfig* popup) {
+    struct InitialGeometry {
+        float scale{};
+        unsigned width{};
+        unsigned height{};
+    };
+    std::optional<InitialGeometry> prepareGeometry(Screen& screen) {
         root_ = screen.root;
         depth = screen.depth;
-        if (depth != 24 && depth != 32) return false;
+        if (depth != 24 && depth != 32) return std::nullopt;
         baseScale_ = detail::validScale(config_.scale);
-        const float initialScale = queryRootDpiScale().value_or(baseScale_);
-        const unsigned physW = detail::pixels(config_.width, initialScale);
-        const unsigned physH = detail::pixels(config_.height, initialScale);
-        if (!validDimension(physW, physH)) return false;
-        resize({config_.width, config_.height, physW, physH, initialScale});
+        const float initialScale = resolveDpiScale();
+        InitialGeometry geometry{initialScale, detail::pixels(config_.width, initialScale),
+                                 detail::pixels(config_.height, initialScale)};
+        if (!validDimension(geometry.width, geometry.height)) return std::nullopt;
+        resize({config_.width, config_.height, geometry.width, geometry.height, geometry.scale});
+        return geometry;
+    }
+    static Id hintDimension(unsigned logical, float scale) noexcept {
+        return std::min<unsigned>(detail::pixels(logical, scale), 32767u);
+    }
+    void publishSizeHints(unsigned physW, unsigned physH, float scale) const {
+        constexpr Id wmNormalHints = 40;
+        constexpr Id wmSizeHints = 41;
+        constexpr Id minSizeFlag = 1u << 4;
+        constexpr Id maxSizeFlag = 1u << 5;
+        std::array<Id, 18> hints{};
+        const bool hasMin = !config_.resizable || config_.minWidth > 0 || config_.minHeight > 0;
+        hints[0] = (hasMin ? minSizeFlag : 0u) | (config_.resizable ? 0u : maxSizeFlag);
+        hints[5] = config_.resizable ? hintDimension(config_.minWidth, scale) : physW;
+        hints[6] = config_.resizable ? hintDimension(config_.minHeight, scale) : physH;
+        if (!config_.resizable) {
+            hints[7] = physW;
+            hints[8] = physH;
+        }
+        api.property(conn, 0, id, wmNormalHints, wmSizeHints, 32, Id(hints.size()), hints.data());
+    }
+    Id createNativeWindow(Screen& screen, unsigned physW, unsigned physH, bool popup) {
         constexpr Id events = 0xf | (1 << 5) | (1 << 6) | (1 << 15) | (1 << 17) | (1 << 21) | (1 << 22);
-        if (popup && !positionPopup(*popup)) return false;
         constexpr Id overrideRedirect = 1u << 9; // XCB_CW_OVERRIDE_REDIRECT
         constexpr Id eventMask = 1u << 11;
         const Id values[]{1, events};
         const Id mask = popup ? overrideRedirect | eventMask : eventMask;
         const Id xid = api.generate(conn);
         if (!checked(api.create(conn, depth, xid, screen.root, originX, originY, Word(physW), Word(physH),
-                                0, 1, screen.visual, mask, popup ? values : &events))) return false;
+                                0, 1, screen.visual, mask, popup ? values : &events))) return 0;
+        return xid;
+    }
+    bool createGraphicsContext() {
+        const Id context = api.generate(conn);
+        if (checked(api.gc(conn, context, id, 0, nullptr))) {
+            gc = context;
+            return true;
+        }
+        api.destroy(conn, id);
+        id = 0;
+        return false;
+    }
+    bool create(Screen& screen, const PopupConfig* popup) {
+        const auto geometry = prepareGeometry(screen);
+        if (!geometry) return false;
+        if (popup && !positionPopup(*popup)) return false;
+        const Id xid = createNativeWindow(screen, geometry->width, geometry->height, popup != nullptr);
+        if (!xid) return false;
         id = xid;
+        publishSizeHints(geometry->width, geometry->height, geometry->scale);
+        constexpr Id eventMask = 1u << 11;
         constexpr Id rootEvents = 1u << 22;
         api.changeAttributes(conn, root_, eventMask, &rootEvents);
-        const Id context = api.generate(conn);
-        if (!checked(api.gc(conn, context, id, 0, nullptr))) return false;
-        gc = context;
-        return true;
+        return createGraphicsContext();
     }
     static Byte modifiers(Word state) {
         return Byte((state & 1) | ((state & 12) >> 1) | ((state & 64) >> 3));
@@ -533,18 +636,22 @@ class XcbWindow final : public detail::HeadlessWindow {
         }
         if (type == 4) pointerScroll(x, y, e.detail, mods);
     }
-    void handleKey(const Event& e, bool down) {
+    void handleKey(const Event& e, bool down, bool repeat = false) {
         const Id locked = e.state & 0x12u;
         const Id depressed = (e.state & 0xffu) & ~locked;
         const Id group = (e.state >> 13) & 0x3u;
         xkb_.updateStateMask(depressed, 0, locked, 0, 0, group);
         if (!xkb_.hasState()) xkb_.mods = modifiers(e.state);
         const Id code = e.detail >= 8 ? Id(e.detail - 8) : 0u;
-        injectEvent(xkb_.key(code, down));
+        auto ev = xkb_.key(code, down);
+        ev.repeat = repeat;
+        injectEvent(std::move(ev));
     }
     void configure(const Configure& e) {
+        if (e.width == 0 || e.height == 0) return;
         if (e.width == physicalWidth() && e.height == physicalHeight()) return;
-        injectEvent(ResizeEvent{detail::pixels(e.width, 1 / scale()), detail::pixels(e.height, 1 / scale()),
+        injectEvent(ResizeEvent{std::max(1u, detail::logicalFromPhysical(e.width, scale())),
+                                std::max(1u, detail::logicalFromPhysical(e.height, scale())),
                                 e.width, e.height, scale()});
         requestFrame();
     }
@@ -894,19 +1001,32 @@ class XcbWindow final : public detail::HeadlessWindow {
         if (e.atom == atoms_.xdndLeave) return handleXdndLeave(data[0]);
         if (e.atom == atoms_.xdndDrop) handleXdndDrop(data);
     }
+    void handleLeave(const Event& e) {
+        if (e.mode == 1 || e.mode == 2 || e.detail == 2) return;
+        clicks_.reset();
+        if ((e.state & 0x1F00u) == 0u) {
+            injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers(e.state)});
+        }
+        injectPlatformEvent(PointerLeaveEvent{});
+    }
+    void handleFocus(const FocusEventX11& e, bool focused) {
+        if (e.mode == 1 || e.mode == 2 || e.detail == 2 || e.detail == 5) return;
+        if (!focused) {
+            xkb_.resetCompose();
+            xkb_.mods = 0;
+            clicks_.reset();
+        }
+        injectEvent(FocusEvent{focused});
+    }
     void input(const Event& e, int type) {
         if (type == 2 || type == 3) handleKey(e, type == 2);
         else if (type >= 4 && type <= 6) pointer(e, type);
-        else if (type == 8) {
-            injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers(e.state)});
-            injectPlatformEvent(PointerLeaveEvent{});
-        } else if (type == 9 || type == 10) {
-            if (type == 10) xkb_.resetCompose();
-            injectEvent(FocusEvent{type == 9});
-        }
+        else if (type == 8) handleLeave(e);
     }
     void processMisc(void* data, int type) {
-        if (type == 28) propertyNotify(*static_cast<PropertyNotify*>(data));
+        if (type == 17) {
+            if (static_cast<const DestroyNotify*>(data)->window == id) close();
+        } else if (type == 28) propertyNotify(*static_cast<PropertyNotify*>(data));
         else if (type == 29) selectionClear(*static_cast<SelectionClear*>(data));
         else if (type == 30) selectionRequest(*static_cast<SelectionRequest*>(data));
         else if (type == 31) selectionNotify(*static_cast<SelectionNotify*>(data));
@@ -915,7 +1035,8 @@ class XcbWindow final : public detail::HeadlessWindow {
     }
     void process(void* data) {
         const int type = *static_cast<Byte*>(data) & 127;
-        if (type <= 10) input(*static_cast<Event*>(data), type);
+        if (type == 9 || type == 10) handleFocus(*static_cast<FocusEventX11*>(data), type == 9);
+        else if (type <= 8) input(*static_cast<Event*>(data), type);
         else if (type == 12) requestFrame();
         else if (type == 22) configure(*static_cast<Configure*>(data));
         else processMisc(data, type);
@@ -1119,13 +1240,15 @@ class XcbWindow final : public detail::HeadlessWindow {
         if (handleClipboardWaitEvent(raw)) std::free(raw);
         else session->deferred.push_back(raw);
     }
-    std::string readClipboardIncr(Id prop, std::chrono::steady_clock::time_point deadline,
-                                  bool& completed) const {
+    std::string readClipboardIncr(Id prop, bool& completed) const {
         completed = false;
         detail::IncrBuffer incr;
         incr.begin();
-        while (std::chrono::steady_clock::now() < deadline) {
-            void* raw = waitForNextEvent(deadline);
+        const auto start = std::chrono::steady_clock::now();
+        const auto totalDeadline = start + std::chrono::seconds(10);
+        auto inactivityDeadline = start + std::chrono::milliseconds(500);
+        while (std::chrono::steady_clock::now() < std::min(inactivityDeadline, totalDeadline)) {
+            void* raw = waitForNextEvent(std::min(inactivityDeadline, totalDeadline));
             if (!raw) break;
             if (!isTargetPropertyNotify(raw, prop)) {
                 handleOtherClipboardWaitEvent(raw);
@@ -1136,6 +1259,7 @@ class XcbWindow final : public detail::HeadlessWindow {
             const auto chunk = readProperty(id, prop, 0u, true, actualType);
             if (!chunk) return {};
             if (actualType == 0u) continue;
+            inactivityDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
             const auto status = incr.append(*chunk);
             if (status == detail::IncrBuffer::ChunkStatus::Complete) {
                 completed = true;
@@ -1146,7 +1270,6 @@ class XcbWindow final : public detail::HeadlessWindow {
         return {};
     }
     std::string finishClipboardNotify(const SelectionNotify& ev, Id target, Id reqProp,
-                                      std::chrono::steady_clock::time_point deadline,
                                       bool& converted) const {
         if (ev.property == 0) {
             clipPool_.markFree(reqProp);
@@ -1159,7 +1282,7 @@ class XcbWindow final : public detail::HeadlessWindow {
         bool releaseSlot = true;
         if (bytes && isIncrType(actualType)) {
             bool incrCompleted = false;
-            payload = readClipboardIncr(ev.property, deadline, incrCompleted);
+            payload = readClipboardIncr(ev.property, incrCompleted);
             releaseSlot = incrCompleted;
         } else if (isIncrType(actualType)) {
             releaseSlot = false;
@@ -1189,7 +1312,7 @@ class XcbWindow final : public detail::HeadlessWindow {
             }
             const auto ev = *static_cast<SelectionNotify*>(raw);
             std::free(raw);
-            return finishClipboardNotify(ev, target, reqProp, deadline, converted);
+            return finishClipboardNotify(ev, target, reqProp, converted);
         }
         clipPool_.markUnresolved(reqProp);
         return {};
@@ -1321,10 +1444,9 @@ public:
     }
     void show() override {
         if (isClosed()) return;
-        config_.visible = true;
         api.map(conn, id);
         api.flush(conn);
-        requestFrame();
+        HeadlessWindow::show();
     }
     void hide() override {
         HeadlessWindow::hide();
@@ -1378,12 +1500,54 @@ public:
     }
 };
 
+std::vector<WeakRef<XcbWindow>> XcbDisplay::snapshotWindows() const {
+    std::vector<WeakRef<XcbWindow>> list;
+    list.reserve(windows.size());
+    for (const auto& entry : windows) {
+        if (entry.second) list.emplace_back(*entry.second);
+    }
+    return list;
+}
+
 #if defined(__linux__)
 void XcbDisplay::themeChanged(const SystemThemeInfo& info) {
-    ThemeChangedEvent event{info.dark, detail::paletteFromThemeInfo(info)};
-    for (auto& entry : windows) entry.second->injectPlatformEvent(event);
+    auto pin = weak_from_this().lock();
+    if (!pin) return;
+    const ThemeChangedEvent event{info.dark, detail::paletteFromThemeInfo(info)};
+    for (const auto& target : snapshotWindows()) {
+        target.invoke([&](XcbWindow& w) { w.injectPlatformEvent(event); });
+    }
 }
 #endif
+
+void* XcbDisplay::coalesceConfigure(void* data) {
+    const Id win = static_cast<Configure*>(data)->window;
+    while (void* next = peekEvent()) {
+        if ((*static_cast<Byte*>(next) & 127) != 22 ||
+            static_cast<Configure*>(next)->window != win) {
+            break;
+        }
+        std::free(data);
+        data = nextEvent();
+    }
+    return data;
+}
+
+bool XcbDisplay::tryConsumeAutoRepeat(void* data) {
+    void* next = peekEvent();
+    if (!next || (*static_cast<Byte*>(next) & 127) != 2) return false;
+    const auto& rel = *static_cast<Event*>(data);
+    const auto& press = *static_cast<Event*>(next);
+    if (press.window != rel.window || press.time != rel.time || press.detail != rel.detail) {
+        return false;
+    }
+    void* consumed = nextEvent();
+    if (auto it = windows.find(press.window); it != windows.end()) {
+        it->second->handleKey(*static_cast<Event*>(consumed), true, true);
+    }
+    std::free(consumed);
+    return true;
+}
 
 void XcbDisplay::route(void* data) {
     const int type = *static_cast<Byte*>(data) & 127;
@@ -1393,20 +1557,31 @@ void XcbDisplay::route(void* data) {
     // transfer whose requestor is a different client.
     if (type == 34 || (type == 28 && (target == selected->root ||
                                       static_cast<PropertyNotify*>(data)->state == 1))) {
-        for (auto& entry : windows) entry.second->process(data);
+        for (const auto& winRef : snapshotWindows()) {
+            winRef.invoke([data](XcbWindow& w) { w.process(data); });
+        }
         return;
     }
     if (auto it = windows.find(target); it != windows.end()) it->second->process(data);
 }
 
+void XcbDisplay::dispatchEvent(void* raw) {
+    ScopedEvent event(raw);
+    const int type = *static_cast<Byte*>(event.get()) & 127;
+    if (type == 3 && tryConsumeAutoRepeat(event.get())) return;
+    if (type == 22) event.reset(coalesceConfigure(event.release()));
+    route(event.get());
+}
+
 void XcbDisplay::drain() {
-    while (void* data = nextEvent()) {
-        route(data);
-        std::free(data);
-    }
+    auto pin = weak_from_this().lock();
+    if (!pin || !conn) return;
+    while (void* data = nextEvent()) dispatchEvent(data);
     if (!api.error(conn)) return;
     if (watch) loop.removeFdWatch(std::exchange(watch, 0));
-    for (auto& entry : windows) entry.second->close();
+    for (const auto& winRef : snapshotWindows()) {
+        winRef.invoke([](XcbWindow& w) { w.close(); });
+    }
 }
 } // namespace
 

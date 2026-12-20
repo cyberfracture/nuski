@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/line_break.h>
 #include <nuski/gfx/text_layout.h>
 
@@ -209,13 +211,30 @@ bool isLb30EastAsian(char32_t cp) noexcept {
     return isEastAsianWide(cp) || isEastAsianHalfwidth(cp);
 }
 
-LB peekNextEffectiveLb(std::span<const char32_t> codepoints, size_t start) noexcept {
-    for (size_t j = start; j < codepoints.size(); ++j) {
-        const LB lb = resolveLb1(lineBreakClass(codepoints[j]));
-        if (!isCmOrZwj(lb)) return lb;
-    }
-    return LB::XX;
+bool needsLb25Lookahead(LB prev, LB raw_curr) noexcept {
+    return hasLbFlag(prev, kLbPrePost) && (raw_curr == LB::OP || raw_curr == LB::HY);
 }
+
+struct NextEffectiveCursor {
+    size_t index{0};
+    LB lb{LB::XX};
+
+    LB peek(std::span<const char32_t> codepoints, size_t start) noexcept {
+        if (index < start) {
+            index = start;
+            lb = LB::XX;
+            while (index < codepoints.size()) {
+                const LB c = resolveLb1(lineBreakClass(codepoints[index]));
+                if (!isCmOrZwj(c)) {
+                    lb = c;
+                    break;
+                }
+                ++index;
+            }
+        }
+        return lb;
+    }
+};
 
 struct LbState {
     LB raw_prev{LB::XX};
@@ -437,12 +456,15 @@ std::vector<LineBreakOpportunity> findLineBreaks(std::span<const char32_t> codep
     if (n == 0) return {};
     std::vector<LineBreakOpportunity> result(n, LineBreakOpportunity::Prohibited);
     LbState st;
+    NextEffectiveCursor nextCursor;
     advanceLbState(st, resolveLb1(lineBreakClass(codepoints[0])),
                    isLb30EastAsian(codepoints[0]), true);
     for (size_t i = 1; i < n; ++i) {
         const LB raw_curr = resolveLb1(lineBreakClass(codepoints[i]));
         const bool curr_ea = isLb30EastAsian(codepoints[i]);
-        const LB next_lb = peekNextEffectiveLb(codepoints, i + 1);
+        const LB next_lb = needsLb25Lookahead(st.eff_prev, raw_curr)
+                               ? nextCursor.peek(codepoints, i + 1)
+                               : LB::XX;
         result[i - 1] = evaluateBreak(st, raw_curr, curr_ea, next_lb);
         advanceLbState(st, raw_curr, curr_ea, false);
     }

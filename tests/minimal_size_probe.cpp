@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/core/event_loop.h>
 #include <nuski/gfx/font.h>
 #include <nuski/gpu/gpu_presenter.h>

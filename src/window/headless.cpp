@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/window/window.h>
 
 #include <algorithm>
@@ -11,12 +13,22 @@ namespace nuski::window::detail {
 void registerSurface(NativeSurfaceHandle, WeakRef<Window>);
 
 inline float validScale(float scale) {
-    return std::isfinite(scale) && scale > 0 ? scale : 1.f;
+    if (!std::isfinite(scale) || scale <= 0.f) return 1.f;
+    return std::clamp(scale, 0.25f, 16.0f);
 }
 
 inline unsigned pixels(unsigned logical, float scale) {
-    const double value = std::round(double(logical) * validScale(scale));
-    return value > UINT32_MAX ? 0 : unsigned(value);
+    if (logical == 0u) return 0u;
+    const double value = std::round(double(logical) * double(validScale(scale)));
+    if (!std::isfinite(value) || value < 1.0) return 1u;
+    return value >= double(UINT32_MAX) ? UINT32_MAX : unsigned(value);
+}
+
+inline unsigned logicalFromPhysical(unsigned physical, float scale) {
+    if (physical == 0u) return 0u;
+    const double value = std::round(double(physical) / double(validScale(scale)));
+    if (!std::isfinite(value) || value < 1.0) return 1u;
+    return value >= double(UINT32_MAX) ? UINT32_MAX : unsigned(value);
 }
 
 struct PixelRect {
@@ -91,6 +103,7 @@ public:
 
     std::optional<gfx::RectF> popupRect() const noexcept override { return popupRect_; }
     bool configuredForDisplay() const noexcept { return ready_; }
+    bool isVisible() const noexcept { return config_.visible; }
     std::function<void()> onConfigured, onClosed;
 
     std::unique_ptr<Window> addPopup(const PopupConfig& config, EventLoop& loop) const {
@@ -122,6 +135,7 @@ public:
         if (closed_) return;
         config_.visible = true;
         if (state_.minimized) state_.minimized = false;
+        notifyVisible();
         requestFrame();
     }
     void hide() override { config_.visible = false; }
@@ -246,13 +260,27 @@ protected:
             && w <= INT32_MAX / 4 / h && bytes.size() == std::size_t(w) * h * 4;
     }
 
+    void notifyVisible() {
+        if (ready_ && config_.visible && onConfigured) onConfigured();
+    }
+
     void resize(ResizeEvent size) {
+        const float nextScale = validScale(size.scale);
+        const unsigned nextPhysW =
+            size.physicalWidth ? size.physicalWidth : pixels(size.logicalWidth, nextScale);
+        const unsigned nextPhysH =
+            size.physicalHeight ? size.physicalHeight : pixels(size.logicalHeight, nextScale);
+        const bool unchanged = config_.width == size.logicalWidth &&
+                               config_.height == size.logicalHeight &&
+                               handle_.widthPx == nextPhysW &&
+                               handle_.heightPx == nextPhysH &&
+                               handle_.scale == nextScale;
         config_.width = size.logicalWidth;
         config_.height = size.logicalHeight;
-        handle_.scale = config_.scale = validScale(size.scale);
-        handle_.widthPx = size.physicalWidth ? size.physicalWidth : pixels(logicalWidth(), scale());
-        handle_.heightPx = size.physicalHeight ? size.physicalHeight : pixels(logicalHeight(), scale());
-        framebuffer_.clear();
+        handle_.scale = config_.scale = nextScale;
+        handle_.widthPx = nextPhysW;
+        handle_.heightPx = nextPhysH;
+        if (!unchanged) framebuffer_.clear();
     }
 
     ResizeEvent currentSize() const {
@@ -306,21 +334,48 @@ private:
 #ifndef NUSKI_WINDOW_BASE_ONLY
 namespace nuski::window {
 namespace {
-float placeAxis(float start, float alternate, float extent, float low, float high, bool flip) {
-    const float last = std::max(low, high - extent);
-    if (flip && (start < low || start > last) && alternate >= low && alternate <= last)
-        return alternate;
-    return std::clamp(start, low, last);
+float finiteOr(float value, float fallback) noexcept {
+    return std::isfinite(value) ? value : fallback;
+}
+
+float nonNegativeFinite(float value) noexcept {
+    return (std::isfinite(value) && value > 0.f) ? value : 0.f;
+}
+
+float safeAdd(float a, float b, float fallback) noexcept {
+    const double sum = double(a) + double(b);
+    if (!std::isfinite(sum)) return fallback;
+    const float result = static_cast<float>(sum);
+    return std::isfinite(result) ? result : fallback;
+}
+
+float placeAxis(float start, float alternate, float extent, float low, float high, bool flip) noexcept {
+    const float safeLow = finiteOr(low, 0.f);
+    const float safeHigh = std::max(safeLow, finiteOr(high, safeLow));
+    const float safeExtent = nonNegativeFinite(extent);
+    const float last = std::max(safeLow, safeAdd(safeHigh, -safeExtent, safeLow));
+    const float s = finiteOr(start, safeLow);
+    const float alt = finiteOr(alternate, safeLow);
+    if (flip && (s < safeLow || s > last) && alt >= safeLow && alt <= last) return alt;
+    return std::clamp(s, safeLow, last);
 }
 } // namespace
 
 gfx::RectF solvePopupPlacement(gfx::RectF anchor, gfx::SizeF size, gfx::RectF area,
                                bool flipX, bool flipY) noexcept {
-    const auto x = placeAxis(anchor.x, anchor.right() - size.width, size.width,
-                             area.x, area.right(), flipX);
-    const auto y = placeAxis(anchor.bottom(), anchor.y - size.height, size.height,
-                             area.y, area.bottom(), flipY);
-    return {x, y, size.width, size.height};
+    const float areaX = finiteOr(area.x, 0.f);
+    const float areaY = finiteOr(area.y, 0.f);
+    const float areaRight = safeAdd(areaX, nonNegativeFinite(area.width), areaX);
+    const float areaBottom = safeAdd(areaY, nonNegativeFinite(area.height), areaY);
+    const float w = nonNegativeFinite(size.width);
+    const float h = nonNegativeFinite(size.height);
+    const float ancX = finiteOr(anchor.x, areaX);
+    const float ancY = finiteOr(anchor.y, areaY);
+    const float ancRight = safeAdd(ancX, nonNegativeFinite(anchor.width), ancX);
+    const float ancBottom = safeAdd(ancY, nonNegativeFinite(anchor.height), ancY);
+    const float x = placeAxis(ancX, safeAdd(ancRight, -w, areaX), w, areaX, areaRight, flipX);
+    const float y = placeAxis(ancBottom, safeAdd(ancY, -h, areaY), h, areaY, areaBottom, flipY);
+    return {x, y, w, h};
 }
 
 std::unique_ptr<Window> Window::createPopup(const Window& parent, const PopupConfig& config,

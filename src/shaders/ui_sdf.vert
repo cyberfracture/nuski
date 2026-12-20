@@ -1,4 +1,6 @@
 #version 450
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 
 struct DrawPrim {
     vec4 bounds;      // x0, y0, x1, y1 (physical px)

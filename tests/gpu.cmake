@@ -12,3 +12,9 @@ if(UNIX AND NOT APPLE)
     "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan_gpu.supp"
     "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/gpu-test-cache")
 endif()
+
+add_executable(test_os_edge_cases_gfx tests/test_os_edge_cases_gfx.cpp)
+target_link_libraries(test_os_edge_cases_gfx PRIVATE Nuski::gpu Nuski::gfx Nuski::window nuski_warnings)
+target_compile_definitions(test_os_edge_cases_gfx PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_os_edge_cases_gfx COMMAND test_os_edge_cases_gfx)

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/software_backend.h"
 
 #include "nuski/core/thread_pool.h"
@@ -872,6 +874,18 @@ simd::SimdLevel initialSimdLevel() noexcept {
     return level;
 }
 
+#if defined(NUSKI_SW_NEON)
+bool envRequestsScalar() noexcept {
+    static const bool requested = [] {
+        if (const auto env = readSimdEnvVar(); env.has_value()) {
+            return simd::parseSimdEnv(*env) == simd::SimdLevel::Scalar;
+        }
+        return false;
+    }();
+    return requested;
+}
+#endif
+
 } // namespace
 
 namespace simd {
@@ -921,7 +935,9 @@ const SpanOps& spanOpsFor(SimdLevel level) noexcept {
 const SpanOps& activeSpanOps() noexcept {
     const SimdLevel level = activeSimdLevel();
 #if defined(NUSKI_SW_NEON)
-    if (level == SimdLevel::Scalar && simdOverrideSlot().load(std::memory_order_relaxed) < 0) {
+    if (level == SimdLevel::Scalar &&
+        simdOverrideSlot().load(std::memory_order_relaxed) < 0 &&
+        !envRequestsScalar()) {
         return kSpanOpsTable[static_cast<std::size_t>(SimdLevel::Sse2)];
     }
 #endif

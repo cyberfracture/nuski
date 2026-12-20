@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifdef __APPLE__
 #define NUSKI_WINDOW_BASE_ONLY
 #include "headless.cpp"
@@ -5,10 +7,14 @@
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 namespace nuski::window {
 void readCocoaTheme(SystemThemeInfo& info);
@@ -52,6 +58,25 @@ Key characterKey(NSString* text) {
     if (c >= NSF1FunctionKey && c <= NSF12FunctionKey) return Key(unsigned(Key::F1) + c - NSF1FunctionKey);
     return Key::Unknown;
 }
+Key physicalKey(unsigned short code) {
+    constexpr std::pair<unsigned short, Key> kAnsi[]{
+        {0x00, Key::A}, {0x0B, Key::B}, {0x08, Key::C}, {0x02, Key::D}, {0x0E, Key::E},
+        {0x03, Key::F}, {0x05, Key::G}, {0x04, Key::H}, {0x22, Key::I}, {0x26, Key::J},
+        {0x28, Key::K}, {0x25, Key::L}, {0x2E, Key::M}, {0x2D, Key::N}, {0x1F, Key::O},
+        {0x23, Key::P}, {0x0C, Key::Q}, {0x0F, Key::R}, {0x01, Key::S}, {0x11, Key::T},
+        {0x20, Key::U}, {0x09, Key::V}, {0x0D, Key::W}, {0x07, Key::X}, {0x10, Key::Y},
+        {0x06, Key::Z}, {0x1D, Key::Digit0}, {0x12, Key::Digit1}, {0x13, Key::Digit2},
+        {0x14, Key::Digit3}, {0x15, Key::Digit4}, {0x17, Key::Digit5}, {0x16, Key::Digit6},
+        {0x1A, Key::Digit7}, {0x1C, Key::Digit8}, {0x19, Key::Digit9},
+        {0x52, Key::Digit0}, {0x53, Key::Digit1}, {0x54, Key::Digit2}, {0x55, Key::Digit3},
+        {0x56, Key::Digit4}, {0x57, Key::Digit5}, {0x58, Key::Digit6}, {0x59, Key::Digit7},
+        {0x5B, Key::Digit8}, {0x5C, Key::Digit9},
+    };
+    for (auto [vk, key] : kAnsi) {
+        if (code == vk) return key;
+    }
+    return Key::Unknown;
+}
 Key keyName(NSEvent* event) {
     constexpr std::pair<unsigned,Key> special[]{
         {53,Key::Escape},{36,Key::Return},{76,Key::Return},{48,Key::Tab},{51,Key::Backspace},
@@ -59,7 +84,28 @@ Key keyName(NSEvent* event) {
         {125,Key::Down},{115,Key::Home},{119,Key::End},{116,Key::PageUp},{121,Key::PageDown}};
     for (auto [code,key] : special)
         if (event.keyCode == code) return key;
-    return characterKey(event.charactersIgnoringModifiers.lowercaseString);
+    if (const Key mapped = characterKey(event.charactersIgnoringModifiers.lowercaseString);
+        mapped != Key::Unknown) {
+        return mapped;
+    }
+    return physicalKey(event.keyCode);
+}
+std::string filterCocoaText(NSString* text) {
+    if (!text.length) return {};
+    std::vector<unichar> units;
+    units.reserve(text.length);
+    for (NSUInteger i = 0; i < text.length; ++i) {
+        const unichar ch = [text characterAtIndex:i];
+        if (ch < 0x20u || ch == 0x7Fu || (ch >= 0xF700u && ch <= 0xF8FFu)) continue;
+        units.push_back(ch);
+    }
+    if (units.empty()) return {};
+    NSString* clean = [[NSString alloc] initWithCharacters:units.data() length:units.size()];
+    return stringBytes(clean);
+}
+bool validCocoaSize(NSSize size) noexcept {
+    return std::isfinite(size.width) && std::isfinite(size.height) &&
+           size.width > 0.0 && size.height > 0.0;
 }
 
 bool isWakeEvent(NSEvent* event) {
@@ -247,6 +293,33 @@ void useColor(Color& target, NSColor* color) {
     auto byte = [](CGFloat c) { return std::uint8_t(std::round(std::clamp(double(c),0.,1.) * 255)); };
     target = {byte(rgb.redComponent),byte(rgb.greenComponent),byte(rgb.blueComponent),255};
 }
+
+void readCocoaColors(SystemThemeInfo& info) {
+    useColor(info.windowBg, NSColor.windowBackgroundColor);
+    useColor(info.surfaceBg, NSColor.textBackgroundColor);
+    useColor(info.text, NSColor.labelColor);
+    useColor(info.muted, NSColor.secondaryLabelColor);
+    useColor(info.accent, NSColor.controlAccentColor);
+    info.dark = nuski::relativeLuminance(info.windowBg) < 0.18;
+    NSFont* font = [NSFont systemFontOfSize:0];
+    info.uiFontFamily = stringBytes(font.familyName);
+    info.uiFontSizePt = font.pointSize;
+}
+
+void readCocoaThemeForAppearance(SystemThemeInfo& info, NSAppearance* appearance) {
+    @autoreleasepool {
+        NSAppearance* target = appearance ? appearance : NSApp.effectiveAppearance;
+        if (!target) target = [NSAppearance currentDrawingAppearance];
+        SystemThemeInfo* out = &info;
+        if (target) {
+            [target performAsCurrentDrawingAppearance:^{
+                readCocoaColors(*out);
+            }];
+        } else {
+            readCocoaColors(*out);
+        }
+    }
+}
 } // namespace
 
 @interface NuskiView : NSView <NSTextInputClient, NSWindowDelegate, NSDraggingDestination>
@@ -256,6 +329,8 @@ void useColor(Color& target, NSColor* color) {
 @property(nonatomic, copy) NSString* marked;
 @property(nonatomic) NSRange selection;
 @property(nonatomic) NSRect caret;
+@property(nonatomic) BOOL imeMarked;
+@property(nonatomic) std::uint8_t lastMods;
 - (void)updateSize;
 @end
 
@@ -427,6 +502,12 @@ public:
     if (_owner) _owner->injectEvent(FocusEvent{true});
 }
 - (void)windowDidResignKey:(NSNotification*)notification {
+    (void)notification;
+    _lastMods = 0;
+    if (_marked.length) {
+        [self.inputContext discardMarkedText];
+        [self unmarkText];
+    }
     if (_owner) _owner->injectEvent(FocusEvent{false});
 }
 - (void)windowDidMiniaturize:(NSNotification*)notification {
@@ -442,16 +523,25 @@ public:
     if (_owner) _owner->notifyFullscreen(false);
 }
 - (void)updateSize {
-    if (!_owner) return;
-    NSSize size = self.bounds.size;
-    float scale = self.window.backingScaleFactor;
-    NSSize backing = [self convertSizeToBacking:size];
+    if (!_owner || !self.window) return;
+    const NSSize size = self.bounds.size;
+    const float rawScale = float(self.window.backingScaleFactor);
+    if (!validCocoaSize(size) || !std::isfinite(rawScale) || rawScale <= 0.f) return;
+    const float scale = detail::validScale(rawScale);
+    const NSSize backing = [self convertSizeToBacking:size];
+    if (!validCocoaSize(backing)) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     _metal.frame = self.bounds;
     _metal.contentsScale = scale;
     _metal.drawableSize = backing;
     self.layer.contentsScale = scale;
-    _owner->injectEvent(ResizeEvent{unsigned(std::round(size.width)), unsigned(std::round(size.height)),
-        unsigned(std::round(backing.width)), unsigned(std::round(backing.height)), scale});
+    [CATransaction commit];
+    const auto logW = std::max(1u, unsigned(std::round(size.width)));
+    const auto logH = std::max(1u, unsigned(std::round(size.height)));
+    const auto physW = std::max(1u, unsigned(std::round(backing.width)));
+    const auto physH = std::max(1u, unsigned(std::round(backing.height)));
+    _owner->injectEvent(ResizeEvent{logW, logH, physW, physH, scale});
     _owner->requestFrame();
 }
 - (void)windowDidResize:(NSNotification*)notification { [self updateSize]; }
@@ -466,14 +556,16 @@ public:
 }
 - (void)mouseExited:(NSEvent*)event {
     if (!_owner) return;
-    _owner->injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers(event)});
+    if ([NSEvent pressedMouseButtons] == 0) {
+        _owner->injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers(event)});
+    }
     _owner->injectPlatformEvent(PointerLeaveEvent{});
 }
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
     if (!_owner) return;
     SystemThemeInfo info;
-    readCocoaTheme(info);
+    readCocoaThemeForAppearance(info, self.effectiveAppearance);
     _owner->injectPlatformEvent(ThemeChangedEvent{
         info.dark,
         SystemPalette{info.dark, info.windowBg, info.surfaceBg, info.text, info.muted, info.accent},
@@ -516,26 +608,48 @@ public:
 - (void)otherMouseDown:(NSEvent*)event { [self button:event down:YES]; }
 - (void)otherMouseUp:(NSEvent*)event { [self button:event down:NO]; }
 - (void)scrollWheel:(NSEvent*)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (!_owner) return;
     const float mult = event.hasPreciseScrollingDeltas ? 1.f : 10.f;
-    if (_owner) _owner->injectEvent(ScrollEvent{float(p.x),float(p.y),
-                                                -float(event.scrollingDeltaX) * mult,
-                                                -float(event.scrollingDeltaY) * mult,modifiers(event)});
+    const float dx = -float(event.scrollingDeltaX) * mult;
+    const float dy = -float(event.scrollingDeltaY) * mult;
+    if (dx == 0.f && dy == 0.f) return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    _owner->injectEvent(ScrollEvent{float(p.x), float(p.y), dx, dy, modifiers(event)});
+}
+- (void)flagsChanged:(NSEvent*)event {
+    if (!_owner) return;
+    const auto mods = modifiers(event);
+    const auto changed = static_cast<std::uint8_t>(mods ^ _lastMods);
+    _lastMods = mods;
+    if (!changed) return;
+    const bool down = (mods & changed) != 0;
+    _owner->injectEvent(KeyEvent{Key::Unknown, event.keyCode, down, false, mods, {}});
 }
 - (void)keyDown:(NSEvent*)event {
-    if (_owner) _owner->injectEvent(KeyEvent{keyName(event),event.keyCode,true,
-                                             event.isARepeat != NO,modifiers(event),{}});
-    if (!(modifiers(event) & ModSuper)) [self interpretKeyEvents:@[event]];
+    if (!_owner) return;
+    const auto mods = modifiers(event);
+    const BOOL hadMarked = (_marked.length != 0);
+    _imeMarked = NO;
+    if (!(mods & ModSuper)) [self interpretKeyEvents:@[event]];
+    const BOOL imeConsumed = !(mods & ModSuper) && (hadMarked || _imeMarked || _marked.length != 0);
+    if (!imeConsumed) {
+        _owner->injectEvent(KeyEvent{keyName(event), event.keyCode, true,
+                                     event.isARepeat != NO, mods, {}});
+    }
 }
 - (void)keyUp:(NSEvent*)event {
     if (_owner) _owner->injectEvent(KeyEvent{keyName(event),event.keyCode,false,false,modifiers(event),{}});
 }
-- (void)doCommandBySelector:(SEL)selector {}
+- (void)doCommandBySelector:(SEL)selector { (void)selector; }
 - (void)insertText:(id)value replacementRange:(NSRange)range {
+    (void)range;
     [self unmarkText];
-    if (_owner) _owner->injectEvent(TextInputEvent{stringBytes(plainString(value))});
+    auto utf8 = filterCocoaText(plainString(value));
+    if (_owner && !utf8.empty()) _owner->injectEvent(TextInputEvent{std::move(utf8)});
 }
 - (void)setMarkedText:(id)value selectedRange:(NSRange)range replacementRange:(NSRange)replacement {
+    (void)replacement;
+    _imeMarked = YES;
     self.marked = plainString(value);
     NSUInteger start = std::min(range.location, _marked.length);
     NSUInteger end = start + std::min(range.length, _marked.length - start);
@@ -576,17 +690,7 @@ std::unique_ptr<Window> Window::createNative(const WindowConfig& config, EventLo
 }
 
 void readCocoaTheme(SystemThemeInfo& info) {
-    @autoreleasepool {
-        useColor(info.windowBg, NSColor.windowBackgroundColor);
-        useColor(info.surfaceBg, NSColor.textBackgroundColor);
-        useColor(info.text, NSColor.labelColor);
-        useColor(info.muted, NSColor.secondaryLabelColor);
-        useColor(info.accent, NSColor.controlAccentColor);
-        info.dark = relativeLuminance(info.windowBg) < 0.18;
-        NSFont* font = [NSFont systemFontOfSize:0];
-        info.uiFontFamily = stringBytes(font.familyName);
-        info.uiFontSizePt = font.pointSize;
-    }
+    readCocoaThemeForAppearance(info, NSApp.effectiveAppearance);
 }
 
 std::vector<std::string> openFileDialog(const Window*, const FileDialogOptions& options) {

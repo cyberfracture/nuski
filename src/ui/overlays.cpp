@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/overlays.h>
 
 namespace nuski::ui {
@@ -30,7 +32,7 @@ public:
         if (states.checked)
             drawMenuCheck(p, c, {box.x, box.y + (box.height - 16) * 0.5f, 16, 16}, foreground(c));
         box.x += 20;
-        box.width -= 20;
+        box.width = std::max(0.f, box.width - 20.f);
         textTruncated = c.text(p, box, accessibleName, foreground(c));
     }
 
@@ -81,7 +83,7 @@ void PopupMenu::layoutItems() {
     float y = bounds.y + 4 - offset_;
     for (size_t i = 0; i < children().size(); ++i) {
         auto& item = *children()[i];
-        item.states.selected = i == current_;
+        item.states.selected = i == current_ && item.role == SemanticRole::MenuItem && item.states.enabled;
         float h = itemHeight(item);
         auto b = inset({bounds.x, y, bounds.width, h}, 4, 0);
         if (item.role != SemanticRole::MenuItem) b = inset(b, 4, 4);
@@ -99,7 +101,10 @@ void PopupMenu::arrange(RectF b) {
 }
 
 void PopupMenu::highlight(size_t i) {
-    if (i >= children().size() || children()[i]->role != SemanticRole::MenuItem) return;
+    if (i >= children().size() || children()[i]->role != SemanticRole::MenuItem ||
+        !children()[i]->states.enabled) {
+        return;
+    }
     current_ = i;
     if (bounds.empty()) return;
     auto b = children()[i]->bounds;
@@ -128,9 +133,10 @@ void PopupMenu::choose(size_t i, UiContext& c) {
     if (!item.states.enabled || item.role != SemanticRole::MenuItem) return;
     if (checkable_[i]) item.states.checked = !item.states.checked;
     auto key = keys_[i];
+    WeakRef<PopupMenu> self(*this);
     auto stack = OverlayStack::ancestor(*this);
     if (stack && stack->top() == this) stack->close(c);
-    triggered.emit(key);
+    self.invoke([&](PopupMenu& menu) { menu.triggered.emit(key); });
 }
 
 void PopupMenu::paint(Painter& p, UiContext& c) {
@@ -174,6 +180,7 @@ bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext&) {
 }
 
 bool PopupMenu::onScroll(const ScrollEvent& e, UiContext&) {
+    if (!std::isfinite(e.deltaY)) return false;
     offset_ = std::clamp(offset_ + e.deltaY, 0.f, std::max(0.f, contentHeight_ - bounds.height));
     layoutItems();
     return true;

@@ -15,3 +15,9 @@ target_link_libraries(test_data_chrome PRIVATE Nuski::agent Nuski::ui Nuski::gfx
 target_compile_definitions(test_data_chrome PRIVATE
   NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_data_chrome COMMAND test_data_chrome)
+
+add_executable(test_spec_probe tests/test_spec_probe.cpp)
+target_link_libraries(test_spec_probe PRIVATE Nuski::ui Nuski::agent Nuski::core nuski_warnings)
+target_compile_definitions(test_spec_probe PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_spec_probe COMMAND test_spec_probe)

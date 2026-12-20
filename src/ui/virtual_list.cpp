@@ -1,6 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/virtual_list.h>
 
 namespace nuski::ui {
+namespace {
+size_t computeColumns(VirtualList::Mode mode, float cardMinWidth, float width) {
+    if (mode != VirtualList::Mode::Cards || !std::isfinite(width)) return 1;
+    float minimum = std::max(1.f, cardMinWidth);
+    if (width < minimum) return 1;
+    return std::max<size_t>(1, size_t(std::min(width / minimum, 65535.f)));
+}
+
+size_t activeColumns(const VirtualList& list, float gutter) {
+    float reserve = (!list.overlayScrollbar && list.maximum() > 0.f) ? gutter : 0.f;
+    return computeColumns(list.mode(), list.cardMinWidth, std::max(0.f, list.bounds.width - reserve));
+}
+} // namespace
+
 VirtualList::VirtualList(std::vector<Item> items) : items_(std::move(items)) {
     role = SemanticRole::List;
     states.focusable = true;
@@ -29,15 +45,13 @@ float VirtualList::stride() const {
 }
 
 float VirtualList::contentHeight(float width, float) {
-    columns_ = 1;
-    float minimum = std::max(1.f, cardMinWidth);
-    if (mode_ == Mode::Cards && width >= minimum) columns_ = size_t(std::min(width / minimum, 65535.f));
-    return stride() * ((items_.size() + columns_ - 1) / columns_);
+    const size_t cols = computeColumns(mode_, cardMinWidth, width);
+    return stride() * ((items_.size() + cols - 1) / cols);
 }
 
 float VirtualList::cellWidth() const {
     float reserve = (!overlayScrollbar && maximum() > 0) ? gutter : 0.f;
-    return std::max(0.f, bounds.width - reserve) / columns_;
+    return std::max(0.f, bounds.width - reserve) / activeColumns(*this, gutter);
 }
 
 std::pair<std::size_t, std::size_t> VirtualList::visibleRange() const {
@@ -46,7 +60,7 @@ std::pair<std::size_t, std::size_t> VirtualList::visibleRange() const {
     float relTop = clippedBounds.y - bounds.y + offset();
     float relBottom = clippedBounds.bottom() - bounds.y + offset();
     if (!std::isfinite(relTop) || !std::isfinite(relBottom) || relBottom <= 0.f) return {0, 0};
-    size_t cols = std::max<size_t>(1, columns_);
+    size_t cols = activeColumns(*this, gutter);
     size_t totalRows = (items_.size() + cols - 1) / cols;
     size_t firstRow = relTop > 0.f ? static_cast<size_t>(std::floor(relTop / step)) : 0;
     size_t lastRow = static_cast<size_t>(std::ceil(relBottom / step));
@@ -56,7 +70,8 @@ std::pair<std::size_t, std::size_t> VirtualList::visibleRange() const {
 }
 
 RectF VirtualList::itemBounds(size_t i) const {
-    return {bounds.x + (i % columns_) * cellWidth(), bounds.y - offset() + (i / columns_) * stride(),
+    const size_t cols = activeColumns(*this, gutter);
+    return {bounds.x + (i % cols) * cellWidth(), bounds.y - offset() + (i / cols) * stride(),
             cellWidth(), stride()};
 }
 
@@ -66,9 +81,10 @@ std::string VirtualList::itemId(size_t i) const {
 
 size_t VirtualList::indexAt(float x, float y) const {
     if (!contains(clippedBounds, x, y) || cellWidth() <= 0) return none;
+    const size_t cols = activeColumns(*this, gutter);
     auto column = size_t((x - bounds.x) / cellWidth());
-    if (column >= columns_) return none;
-    auto i = size_t((y - bounds.y + offset()) / stride()) * columns_ + column;
+    if (column >= cols) return none;
+    auto i = size_t((y - bounds.y + offset()) / stride()) * cols + column;
     return i < items_.size() ? i : none;
 }
 
@@ -102,10 +118,10 @@ bool VirtualList::navigate(Key key) {
         select(last);
         break;
     case Key::Up:
-        select(current_ - std::min(current_, columns_));
+        select(current_ - std::min(current_, activeColumns(*this, gutter)));
         break;
     case Key::Down:
-        select(std::min(last, current_ + columns_));
+        select(std::min(last, current_ + activeColumns(*this, gutter)));
         break;
     case Key::Left:
         select(current_ - std::min(current_, size_t(1)));
@@ -153,8 +169,8 @@ window::CursorShape VirtualList::cursorShape() const {
 bool VirtualList::onPointer(const PointerButtonEvent& e, UiContext& c) {
     hoveredIndex_ = indexAt(e.x, e.y);
     if (ScrollArea::onPointer(e, c)) return true;
-    if (e.button == MouseButton::Right && e.pressed) {
-        if (hoveredIndex_ == none) return false;
+    if (e.button == MouseButton::Right) {
+        if (!e.pressed || hoveredIndex_ == none) return false;
         contextMenuRequested.emit(items_[hoveredIndex_].key, e.x, e.y);
         return true;
     }
@@ -167,9 +183,12 @@ bool VirtualList::onPointer(const PointerButtonEvent& e, UiContext& c) {
     startX_ = e.x;
     startY_ = e.y;
     drag_ = hoveredIndex_;
+    WeakRef<VirtualList> self(*this);
     select(drag_);
-    hoveredIndex_ = indexAt(e.x, e.y);
-    if (e.clickCount == 2) activated.emit(value, false);
+    self.invoke([&](VirtualList& list) {
+        list.hoveredIndex_ = list.indexAt(e.x, e.y);
+        if (e.clickCount == 2) list.activated.emit(list.value, false);
+    });
     return true;
 }
 
@@ -211,14 +230,15 @@ void VirtualList::updateInsertion(float x, float y) {
         scrollTo(offset() - std::min(24.f, 16 - y));
     else if (y > bounds.height - 16)
         scrollTo(offset() + std::min(24.f, y - bounds.height + 16));
+    const size_t cols = activeColumns(*this, gutter);
     float row = (y + offset()) / stride();
     float column = 0;
     if (mode_ == Mode::Cards)
-        column = std::clamp((x - bounds.x) / cellWidth() + 0.5f, 0.f, float(columns_));
+        column = std::clamp((x - bounds.x) / cellWidth() + 0.5f, 0.f, float(cols));
     else
         row += 0.5f;
     row = std::clamp(row, 0.f, float(items_.size()));
-    before_ = std::min(items_.size(), size_t(row) * columns_ + size_t(column));
+    before_ = std::min(items_.size(), size_t(row) * cols + size_t(column));
 }
 
 void VirtualList::drawBackground(Painter& p, UiContext& c, RectF box, size_t i) const {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/window/window_manager.h>
 
 #define NUSKI_WINDOW_BASE_ONLY
@@ -101,11 +103,14 @@ struct WindowManager::Impl : WeakAnchor {
         window.onConfigured = [ref, handle] {
             ref.invoke([handle](Impl& self) {
                 auto* slot = self.lookup(handle);
-                if (slot && slot->state == WindowState::Configuring)
+                if (!slot || slot->state != WindowState::Configuring) return;
+                const auto& win = static_cast<const detail::HeadlessWindow&>(*slot->window);
+                if (win.configuredForDisplay() && win.isVisible()) {
                     slot->state = WindowState::Visible;
+                }
             });
         };
-        if (window.configuredForDisplay()) window.onConfigured();
+        if (window.configuredForDisplay() && window.isVisible()) window.onConfigured();
     }
 };
 

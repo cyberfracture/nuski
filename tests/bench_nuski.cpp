@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/a11y/dbus_wire.h>
 #include <nuski/agent/audits.h>
 #include <nuski/canvas/canvas2d.h>

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/text_controls.h>
 
 #include <algorithm>
@@ -9,6 +11,65 @@ namespace nuski::ui {
 namespace {
 constexpr float lineHeight = 21;
 constexpr Clock::Time kUndoCoalesceWindow{500};
+constexpr std::size_t kMaxUndoBytes = 4u * 1024u * 1024u;
+
+template <class EditVec>
+std::size_t undoBufferBytes(const EditVec& edits) noexcept {
+    std::size_t total = 0;
+    for (const auto& e : edits) total += e.removed.size() + e.added.size();
+    return total;
+}
+
+bool hasClock(const UiContext* c) noexcept {
+    return c && c->loop;
+}
+
+bool canCopySelection(bool passwordMode, size_t anchor, size_t cursor) noexcept {
+    return !passwordMode && anchor != cursor;
+}
+
+bool canUseCoalesceInput(bool passwordMode, bool undoEmpty, bool clockAvailable,
+                         bool collapsed, bool token) noexcept {
+    return !passwordMode && !undoEmpty && clockAvailable && collapsed && token;
+}
+
+bool coalesceEditReusable(bool coalesceable, bool hasTime) noexcept {
+    return coalesceable && hasTime;
+}
+
+bool coalesceWithinCapacity(std::size_t bufferBytes, std::size_t inputBytes,
+                            std::size_t maxBytes) noexcept {
+    return bufferBytes <= maxBytes && inputBytes <= maxBytes - bufferBytes;
+}
+
+bool newEditCoalesceable(bool passwordMode, bool hasTime, bool collapsed, bool token) noexcept {
+    return !passwordMode && hasTime && collapsed && token;
+}
+
+Clock::Time editClockTime(UiContext* c, bool& hasTime) {
+    hasTime = hasClock(c);
+    return hasTime ? c->loop->now() : Clock::Time{};
+}
+
+enum class ClipboardCommand { None, Copy, Cut, Paste };
+
+ClipboardCommand clipboardCommandForKey(Key key, bool shift) noexcept {
+    if (shift) return ClipboardCommand::None;
+    switch (key) {
+    case Key::C:
+        return ClipboardCommand::Copy;
+    case Key::X:
+        return ClipboardCommand::Cut;
+    case Key::V:
+        return ClipboardCommand::Paste;
+    default:
+        return ClipboardCommand::None;
+    }
+}
+
+bool writableClipboardSelection(bool readOnly, bool hasSelection) noexcept {
+    return !readOnly && hasSelection;
+}
 
 enum class CharClass { Space, Word, Punct };
 
@@ -195,7 +256,8 @@ std::string formatDisplayLine(std::string_view line, bool passwordMode, bool wit
 float textBaseline(const UiContext& c, RectF physBox, float pxSize) noexcept {
     const auto m = c.glyphs.fonts.primary().metrics();
     const float px = pxSize * c.scale;
-    return physBox.y + (physBox.height + (m.ascent + m.descent) * px / m.units_per_em) * 0.5f;
+    const float ascentSum = m.units_per_em ? float(m.ascent + m.descent) * px / m.units_per_em : px * 0.7f;
+    return physBox.y + (physBox.height + ascentSum) * 0.5f;
 }
 } // namespace
 
@@ -248,7 +310,9 @@ void LineEdit::setText(std::string text) {
     undo_.clear();
     redo_.clear();
     const auto input = normalize(text, multiline_);
+    WeakRef<LineEdit> self(*this);
     apply(0, buffer_.size(), input, input.size(), input.size(), contextPtr());
+    if (!self.alive()) return;
     if (!states.focused) {
         scrollX_ = scrollY_ = 0;
         reveal_ = false;
@@ -275,9 +339,23 @@ std::string LineEdit::selectedText() const {
 }
 
 void LineEdit::pushUndo(Edit edit) {
-    if (undo_.size() >= 256) undo_.erase(undo_.begin());
-    undo_.push_back(std::move(edit));
+    if (passwordMode) {
+        undo_.clear();
+        redo_.clear();
+        return;
+    }
     redo_.clear();
+    const std::size_t entryBytes = edit.removed.size() + edit.added.size();
+    if (entryBytes > kMaxUndoBytes) {
+        undo_.clear();
+        return;
+    }
+    std::size_t totalBytes = undoBufferBytes(undo_) + entryBytes;
+    while (!undo_.empty() && (undo_.size() >= 256 || totalBytes > kMaxUndoBytes)) {
+        totalBytes -= undo_.front().removed.size() + undo_.front().added.size();
+        undo_.erase(undo_.begin());
+    }
+    undo_.push_back(std::move(edit));
 }
 
 void LineEdit::breakCoalesce() {
@@ -285,15 +363,21 @@ void LineEdit::breakCoalesce() {
 }
 
 bool LineEdit::canCoalesce(size_t start, std::string_view input, UiContext* c) const {
-    if (undo_.empty() || !c || !c->loop) return false;
-    if (anchor_ != cursor_ || !isCoalesceableToken(input)) return false;
+    const bool collapsed = anchor_ == cursor_;
+    const bool token = isCoalesceableToken(input);
+    if (!canUseCoalesceInput(passwordMode, undo_.empty(), hasClock(c), collapsed, token)) return false;
     const auto& last = undo_.back();
-    if (!last.coalesceable || !last.hasTime) return false;
+    if (!coalesceEditReusable(last.coalesceable, last.hasTime)) return false;
+    if (!coalesceWithinCapacity(undoBufferBytes(undo_), input.size(), kMaxUndoBytes)) return false;
     return last.start + last.added.size() == start && withinCoalesceWindow(last.time, c->loop->now());
 }
 
 void LineEdit::apply(size_t start, size_t count, std::string_view input, size_t anchor, size_t cursor,
                      UiContext* c) {
+    if (passwordMode) {
+        undo_.clear();
+        redo_.clear();
+    }
     buffer_.replace(start, count, input);
     value = buffer_.str();
     cursor_ = boundary(value, cursor);
@@ -302,7 +386,9 @@ void LineEdit::apply(size_t start, size_t count, std::string_view input, size_t 
     preedit_.clear();
     preeditCursor_ = 0;
     reveal_ = true;
+    WeakRef<LineEdit> self(*this);
     changed.emit(value);
+    if (!self.alive()) return;
     syncIme(c ? c : contextPtr());
 }
 
@@ -324,15 +410,23 @@ void LineEdit::insertText(std::string_view text, UiContext* c) {
         apply(start, 0, input, end, end, c);
         return;
     }
-    const bool hasTime = c && c->loop;
-    const Clock::Time now = hasTime ? c->loop->now() : Clock::Time{};
-    const bool coal = hasTime && anchor_ == cursor_ && isCoalesceableToken(input);
-    pushUndo({start, anchor_, cursor_, selectedText(), input, now, hasTime, coal});
+    std::string removed = selectedText();
+    const size_t removedLen = removed.size();
+    bool hasTime = false;
+    const Clock::Time now = editClockTime(c, hasTime);
+    const bool coal = newEditCoalesceable(passwordMode, hasTime, anchor_ == cursor_,
+                                          isCoalesceableToken(input));
+    pushUndo({start, anchor_, cursor_, std::move(removed), input, now, hasTime, coal});
     const size_t end = start + input.size();
-    apply(start, undo_.back().removed.size(), input, end, end, c);
+    apply(start, removedLen, input, end, end, c);
 }
 
 void LineEdit::undo() {
+    if (passwordMode) {
+        undo_.clear();
+        redo_.clear();
+        return;
+    }
     if (readOnly || undo_.empty()) return;
     redo_.push_back(std::move(undo_.back()));
     undo_.pop_back();
@@ -341,6 +435,11 @@ void LineEdit::undo() {
 }
 
 void LineEdit::redo() {
+    if (passwordMode) {
+        undo_.clear();
+        redo_.clear();
+        return;
+    }
     if (readOnly || redo_.empty()) return;
     undo_.push_back(std::move(redo_.back()));
     redo_.pop_back();
@@ -411,18 +510,20 @@ bool LineEdit::ctrlEdit(const KeyEvent& e, UiContext& c) {
 }
 
 bool LineEdit::ctrlClipboard(const KeyEvent& e, UiContext& c) {
-    if (e.key == Key::C) {
-        if (!passwordMode) c.copy(selectedText());
+    const auto action = clipboardCommandForKey(e.key, (e.mods & window::ModShift) != 0);
+    const bool hasSelection = canCopySelection(passwordMode, anchor_, cursor_);
+    if (action == ClipboardCommand::Copy) {
+        if (hasSelection) c.copy(selectedText());
         return true;
     }
-    if (e.key == Key::X) {
-        if (!readOnly && !passwordMode) {
+    if (action == ClipboardCommand::Cut) {
+        if (writableClipboardSelection(readOnly, hasSelection)) {
             c.copy(selectedText());
             insertText({}, &c);
         }
         return true;
     }
-    if (e.key == Key::V) {
+    if (action == ClipboardCommand::Paste) {
         if (!readOnly) {
             if (auto clip = c.paste(); !clip.empty()) insertText(clip, &c);
         }
@@ -448,7 +549,7 @@ bool LineEdit::ctrlHistory(const KeyEvent& e) {
 
 bool LineEdit::command(const KeyEvent& e, UiContext& c) {
     if (ctrlNavigate(e) || ctrlEdit(e, c) || ctrlClipboard(e, c) || ctrlHistory(e)) return true;
-    if (e.key == Key::A) {
+    if (e.key == Key::A && !(e.mods & window::ModShift)) {
         breakCoalesce();
         select(0, value.size());
         return true;
@@ -551,12 +652,14 @@ bool LineEdit::navigate(const KeyEvent& e, UiContext& c) {
 }
 
 bool LineEdit::onKey(const KeyEvent& e, UiContext& c) {
+    const bool altGr = (e.mods & window::ModCtrl) && (e.mods & window::ModAlt);
+    WeakRef<LineEdit> self(*this);
     bool handled = false;
-    if (e.mods & (window::ModCtrl | window::ModSuper))
+    if (!altGr && (e.mods & (window::ModCtrl | window::ModSuper)))
         handled = command(e, c);
     else
         handled = navigate(e, c) || verticalKey(e, c) || editKey(e, c);
-    if (handled) syncIme(&c);
+    if (handled && self.alive()) syncIme(&c);
     return handled;
 }
 
@@ -568,11 +671,14 @@ bool LineEdit::editKey(const KeyEvent& e, UiContext& c) {
         else
             enterPressed.emit();
         return true;
-    case Key::Escape:
+    case Key::Escape: {
+        WeakRef<LineEdit> self(*this);
         if (preedit_.empty()) escapePressed.emit();
+        if (!self.alive()) return true;
         preedit_.clear();
         preeditCursor_ = 0;
         return true;
+    }
     case Key::Backspace:
         erase(true, &c);
         return true;
@@ -588,18 +694,29 @@ bool LineEdit::editKey(const KeyEvent& e, UiContext& c) {
 
 bool LineEdit::onText(const window::TextInputEvent& e, UiContext& c) {
     if (readOnly) return true;
+    WeakRef<LineEdit> self(*this);
     insertText(e.text, &c);
-    syncIme(&c);
+    if (self.alive()) syncIme(&c);
     return true;
 }
 
 bool LineEdit::onPreedit(const window::ImePreeditEvent& e, UiContext& c) {
-    if (readOnly) {
+    if (readOnly || passwordMode) {
         preedit_.clear();
         preeditCursor_ = 0;
+        if (passwordMode) {
+            undo_.clear();
+            redo_.clear();
+        }
         return false;
     }
-    preedit_ = normalize(e.text, false);
+    auto nextPreedit = normalize(e.text, false);
+    if (!nextPreedit.empty() && anchor_ != cursor_) {
+        WeakRef<LineEdit> self(*this);
+        insertText({}, &c);
+        if (!self.alive()) return true;
+    }
+    preedit_ = std::move(nextPreedit);
     preeditCursor_ = boundary(preedit_, e.cursorEnd);
     reveal_ = true;
     syncIme(&c);

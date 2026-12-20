@@ -1,14 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/core/ipc.h"
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include "nuski/core/fs.h"
@@ -16,6 +20,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <sddl.h>
 #else
 #include <fcntl.h>
 #include <poll.h>
@@ -72,7 +77,11 @@ void closeNative(Native fd) { CloseHandle(fd); }
 #else
 using Native = int;
 constexpr Native invalid = -1;
-void closeNative(Native fd) { ::close(fd); }
+void closeNative(Native fd) {
+    const int saved = errno;
+    ::close(fd);
+    errno = saved;
+}
 #endif
 
 class Handle {
@@ -104,11 +113,51 @@ std::wstring pipeName(const Path& endpoint) {
     return L"\\\\.\\pipe\\nuski-" + std::wstring(digest.begin(), digest.end());
 }
 
-Handle pipeInstance(const std::wstring& name, bool first) {
+class PipeSecurity {
+public:
+    PipeSecurity() { initialize(); }
+    ~PipeSecurity() { if (descriptor_) LocalFree(descriptor_); }
+    PipeSecurity(const PipeSecurity&) = delete;
+    PipeSecurity& operator=(const PipeSecurity&) = delete;
+
+    bool valid() const noexcept { return valid_; }
+    SECURITY_ATTRIBUTES* attributes() noexcept { return valid_ ? &attributes_ : nullptr; }
+
+private:
+    void initialize() {
+        HANDLE rawToken = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) return;
+        Handle token(rawToken);
+        DWORD bytes = 0;
+        GetTokenInformation(token.get(), TokenUser, nullptr, 0, &bytes);
+        if (bytes == 0) return;
+        const auto units = (bytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t);
+        std::vector<std::max_align_t> storage(units);
+        auto* tokenUser = reinterpret_cast<TOKEN_USER*>(storage.data());
+        if (!GetTokenInformation(token.get(), TokenUser, tokenUser, bytes, &bytes)) return;
+        char* ownerSid = nullptr;
+        if (!ConvertSidToStringSidA(tokenUser->User.Sid, &ownerSid)) return;
+        const auto sddl = std::string("O:") + ownerSid + "D:P(A;;GA;;;" + ownerSid + ")";
+        const auto converted = ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            sddl.c_str(), SDDL_REVISION_1, &descriptor_, nullptr);
+        LocalFree(ownerSid);
+        if (!converted) return;
+        attributes_.nLength = static_cast<DWORD>(sizeof(attributes_));
+        attributes_.lpSecurityDescriptor = descriptor_;
+        attributes_.bInheritHandle = FALSE;
+        valid_ = true;
+    }
+
+    SECURITY_ATTRIBUTES attributes_{};
+    PSECURITY_DESCRIPTOR descriptor_ = nullptr;
+    bool valid_ = false;
+};
+
+Handle pipeInstance(const std::wstring& name, bool first, SECURITY_ATTRIBUTES* security) {
     const auto firstFlag = first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0;
     return Handle(CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | firstFlag,
                                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
-                                   PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, nullptr));
+                                   PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, security));
 }
 
 class AsyncOperation {
@@ -164,9 +213,11 @@ IoResult writeBytes(Native pipe, std::string_view data, const Deadline& deadline
 
 Handle connectTo(const Path& endpoint, const Deadline& deadline, std::string* error) {
     const auto name = pipeName(endpoint);
+    constexpr DWORD flags =
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     for (;;) {
         Handle pipe(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+                                OPEN_EXISTING, flags, nullptr));
         if (pipe) return pipe;
         if (GetLastError() != ERROR_PIPE_BUSY) break;
         const auto left = deadline.remaining();
@@ -199,8 +250,10 @@ bool wouldBlock(int code) { return code == EAGAIN || code == EWOULDBLOCK; }
 #ifndef __linux__
 bool configureSocket(Native socket) {
     const int enabled = 1;
-    return ::fcntl(socket, F_SETFD, FD_CLOEXEC) == 0
-        && ::fcntl(socket, F_SETFL, O_NONBLOCK) == 0
+    const int flags = ::fcntl(socket, F_GETFL, 0);
+    return flags != -1
+        && ::fcntl(socket, F_SETFD, FD_CLOEXEC) == 0
+        && ::fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0
         && ::setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) == 0;
 }
 #endif
@@ -209,12 +262,51 @@ Handle newSocket(std::string* error) {
 #ifdef __linux__
     Handle socket(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
     if (socket) return socket;
+    fail(error, systemError());
+    return Handle();
 #else
     Handle socket(::socket(AF_UNIX, SOCK_STREAM, 0));
     if (socket && configureSocket(socket.get())) return socket;
-#endif
-    fail(error, systemError());
+    const int code = errno;
+    fail(error, systemError(code));
     return Handle();
+#endif
+}
+
+Handle newProbeSocket() {
+#ifdef __linux__
+    return Handle(::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+#else
+    Handle socket(::socket(AF_UNIX, SOCK_DGRAM, 0));
+    if (socket && configureSocket(socket.get())) return socket;
+    return Handle();
+#endif
+}
+
+bool isStaleSocket(const Path& path, const sockaddr_un& address) {
+    struct stat info{};
+    if (::lstat(path.c_str(), &info) != 0 || !S_ISSOCK(info.st_mode)) return false;
+    auto probe = newProbeSocket();
+    if (!probe) return false;
+    const int rc = ::connect(probe.get(), reinterpret_cast<const sockaddr*>(&address),
+                             sizeof(address));
+    if (rc == 0) return false;
+    return errno == ECONNREFUSED;
+}
+
+bool bindWithStaleRecovery(Native fd, const Path& path, const sockaddr_un& address,
+                           std::string* error) {
+    const auto* rawAddr = reinterpret_cast<const sockaddr*>(&address);
+    if (::bind(fd, rawAddr, sizeof(address)) == 0) return true;
+    const int bindErr = errno;
+    if (bindErr != EADDRINUSE || !isStaleSocket(path, address)) {
+        return fail(error, systemError(bindErr));
+    }
+    if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
+        return fail(error, systemError());
+    }
+    if (::bind(fd, rawAddr, sizeof(address)) == 0) return true;
+    return fail(error, systemError());
 }
 
 std::error_code waitFor(Native socket, short events, const Deadline& deadline) {
@@ -286,6 +378,28 @@ std::error_code finishConnect(Native fd, const Deadline& deadline) {
     return systemError(code);
 }
 
+bool sameUserPeer(Native socket, std::string* error) {
+#ifdef __linux__
+    ucred credentials{};
+    socklen_t size = sizeof(credentials);
+    if (::getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0)
+        return fail(error, systemError());
+    if (size != sizeof(credentials)) return fail(error, "IPC peer credential size mismatch");
+    if (credentials.uid != ::geteuid()) return fail(error, "IPC peer belongs to a different user");
+    return true;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) \
+    || defined(__DragonFly__)
+    uid_t peerUid = 0;
+    gid_t peerGid = 0;
+    if (::getpeereid(socket, &peerUid, &peerGid) != 0) return fail(error, systemError());
+    if (peerUid != ::geteuid()) return fail(error, "IPC peer belongs to a different user");
+    return true;
+#else
+    (void)socket;
+    return fail(error, "IPC peer credential verification is unsupported");
+#endif
+}
+
 std::error_code startConnect(Native fd, const sockaddr_un& address, const Deadline& deadline) {
     for (;;) {
         if (::connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) return {};
@@ -309,17 +423,28 @@ Handle connectTo(const Path& endpoint, const Deadline& deadline, std::string* er
     return socket;
 }
 
+bool isTransientAcceptError(int code) noexcept {
+    return code == EINTR || code == ECONNABORTED || code == EPROTO || code == ECONNRESET;
+}
+
+Handle acceptSocket(Native listener) {
+#ifdef __linux__
+    return Handle(::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
+#else
+    Handle socket(::accept(listener, nullptr, nullptr));
+    if (socket && !configureSocket(socket.get())) return Handle{};
+    return socket;
+#endif
+}
+
 Handle acceptFrom(Native listener, const Deadline& deadline, std::string* error) {
     for (;;) {
-#ifdef __linux__
-        Handle socket(::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
+        auto socket = acceptSocket(listener);
         if (socket) return socket;
-#else
-        Handle socket(::accept(listener, nullptr, nullptr));
-        if (socket && configureSocket(socket.get())) return socket;
-#endif
-        if (errno == EINTR || errno == ECONNABORTED) continue;
-        const auto status = wouldBlock(errno) ? waitFor(listener, POLLIN, deadline) : systemError();
+        const int code = errno;
+        if (isTransientAcceptError(code)) continue;
+        const auto status = wouldBlock(code) ? waitFor(listener, POLLIN, deadline)
+                                             : systemError(code);
         if (status) {
             fail(error, status);
             return Handle();
@@ -371,40 +496,58 @@ bool writeFrame(Native pipe, std::string_view frame, const Deadline& deadline, s
 struct LocalSocket::Connection {
     Connection(Handle handle, Framing mode) : socket(std::move(handle)), framing(mode) {}
 
-    std::optional<std::string> read(const Deadline& deadline, std::string* error) {
-        std::array<char, 16384> chunk{};
-        const auto prefix = framing == Framing::LengthPrefixed ? headerBytes : 0;
-        const auto suffix = framing == Framing::Newline ? 1u : 0u;
-        for (;;) {
-            const auto size = frameLength(input, framing, scanned);
-            if (size && *size > limit) {
-                readFailed = true;
-                input.clear();
-                fail(error, "IPC message exceeds 4 MiB");
-                return std::nullopt;
-            }
-            if (size && input.size() >= prefix + *size + suffix) {
-                auto message = input.substr(prefix, *size);
-                input.erase(0, prefix + *size + suffix);
-                scanned = 0;
-                return message;
-            }
-            if (!readMore(chunk, deadline, error)) return std::nullopt;
-        }
+    bool tooLong(const std::optional<std::size_t>& size) const {
+        return size && *size > limit;
     }
 
-    bool readMore(std::array<char, 16384>& chunk, const Deadline& deadline, std::string* error) {
-        auto result = readBytes(socket.get(), chunk.data(), chunk.size(), deadline);
-        if (result.error) {
-            readFailed = result.error != timeout();
-            return fail(error, result.error);
+    bool complete(const std::optional<std::size_t>& size, std::size_t prefix,
+                  std::size_t suffix) const {
+        return size && input.size() >= prefix + *size + suffix;
+    }
+
+    ReceiveResult rejectTooLong() {
+        readFailed = true;
+        input.clear();
+        scanned = 0;
+        return {ReceiveStatus::TooLong, {}, "IPC message exceeds 4 MiB"};
+    }
+
+    ReceiveResult takeMessage(std::size_t size, std::size_t prefix, std::size_t suffix) {
+        auto message = input.substr(prefix, size);
+        input.erase(0, prefix + size + suffix);
+        scanned = 0;
+        return {ReceiveStatus::Ok, std::move(message), {}};
+    }
+
+    ReceiveResult rejectIoError(const std::error_code& error) {
+        readFailed = true;
+        return {ReceiveStatus::Closed, {}, error.message()};
+    }
+
+    ReceiveResult rejectEndOfStream() {
+        readFailed = true;
+        const auto message = input.empty() ? "Socket closed" : "Socket closed mid-frame";
+        return {ReceiveStatus::Closed, {}, message};
+    }
+
+    std::size_t frameSuffix() const {
+        return framing == Framing::Newline ? 1u : 0u;
+    }
+
+    ReceiveResult read(const Deadline& deadline) {
+        std::array<char, 16384> chunk{};
+        const auto prefix = framing == Framing::LengthPrefixed ? headerBytes : 0;
+        const auto suffix = frameSuffix();
+        for (;;) {
+            const auto size = frameLength(input, framing, scanned);
+            if (tooLong(size)) return rejectTooLong();
+            if (complete(size, prefix, suffix)) return takeMessage(*size, prefix, suffix);
+            auto result = readBytes(socket.get(), chunk.data(), chunk.size(), deadline);
+            input.append(chunk.data(), result.count);
+            if (result.error == timeout()) return {ReceiveStatus::Timeout, {}, {}, !input.empty()};
+            if (result.error) return rejectIoError(result.error);
+            if (!result.count) return rejectEndOfStream();
         }
-        if (!result.count) {
-            readFailed = true;
-            return fail(error, input.empty() ? "Socket closed" : "Socket closed mid-frame");
-        }
-        input.append(chunk.data(), result.count);
-        return true;
     }
 
     Handle socket;
@@ -418,37 +561,66 @@ struct LocalSocket::Connection {
 };
 
 struct LocalServer::Listener {
-    ~Listener() {
-#ifndef _WIN32
-        if (bound) ::unlink(endpoint.c_str());
-#endif
+#ifdef _WIN32
+    bool start(const Path& path, std::string* error) {
+        if (!security.valid()) return fail(error, "Failed to create owner-only pipe security");
+        name = pipeName(path);
+        socket = pipeInstance(name, true, security.attributes());
+        if (!socket) return fail(error, systemError());
+        return true;
     }
 
-    bool start(const Path& path, std::string* error) {
-#ifdef _WIN32
-        name = pipeName(path);
-        socket = pipeInstance(name, true);
-        if (!socket) return fail(error, systemError());
+    Handle acceptClient(const Deadline& deadline, std::string* error) {
+        if (auto status = waitConnection(socket.get(), deadline)) {
+            if (status.value() == ERROR_NO_DATA) DisconnectNamedPipe(socket.get());
+            fail(error, status);
+            return Handle{};
+        }
+        auto next = pipeInstance(name, false, security.attributes());
+        if (!next) {
+            fail(error, systemError());
+            DisconnectNamedPipe(socket.get());
+            return Handle{};
+        }
+        auto client = std::move(socket);
+        socket = std::move(next);
+        return client;
+    }
 #else
+    ~Listener() {
+        if (bound) ::unlink(endpoint.c_str());
+    }
+
+    bool bindEndpoint(const Path& path, std::string* error) {
         auto address = addressFor(path, error);
         if (!address || !privateDirectory(path.parent_path(), error, true)) return false;
         endpoint = path;
         socket = newSocket(error);
         if (!socket) return false;
-        const auto fd = socket.get();
-        if (::bind(fd, reinterpret_cast<const sockaddr*>(&*address), sizeof(*address)) != 0)
+        // The temporary listener owns rollback only after a successful bind.
+        bound = bindWithStaleRecovery(socket.get(), endpoint, *address, error);
+        return bound;
+    }
+
+    bool start(const Path& path, std::string* error) {
+        if (!bindEndpoint(path, error)) return false;
+        if (::chmod(endpoint.c_str(), 0600) != 0 || ::listen(socket.get(), SOMAXCONN) != 0)
             return fail(error, systemError());
-        bound = true;
-        if (::chmod(path.c_str(), 0600) != 0 || ::listen(fd, SOMAXCONN) != 0)
-            return fail(error, systemError());
-#endif
         return true;
     }
+
+    Handle acceptClient(const Deadline& deadline, std::string* error) {
+        auto client = acceptFrom(socket.get(), deadline, error);
+        if (client && !sameUserPeer(client.get(), error)) return Handle{};
+        return client;
+    }
+#endif
 
     Handle socket;
     Framing framing;
 #ifdef _WIN32
     std::wstring name;
+    PipeSecurity security;
 #else
     Path endpoint;
     bool bound = false;
@@ -489,17 +661,19 @@ bool LocalSocket::send(std::string_view message, int timeoutMs, std::string* err
 
 std::optional<std::string> LocalSocket::receive(int timeoutMs, std::string* error) {
     if (error) error->clear();
-    if (!connection_) {
-        fail(error, "Socket is closed");
-        return std::nullopt;
-    }
+    auto result = receiveResult(timeoutMs);
+    if (result.status == ReceiveStatus::Ok) return std::move(result.payload);
+    if (error && result.status == ReceiveStatus::Timeout) *error = timeout().message();
+    if (error && result.status != ReceiveStatus::Timeout) *error = std::move(result.error);
+    return std::nullopt;
+}
+
+ReceiveResult LocalSocket::receiveResult(int timeoutMs) {
+    if (!connection_) return {ReceiveStatus::Closed, {}, "Socket is closed"};
     auto& connection = *connection_;
     const std::lock_guard lock(connection.reader);
-    if (connection.readFailed) {
-        fail(error, "Socket read failed previously");
-        return std::nullopt;
-    }
-    return connection.read(Deadline(timeoutMs), error);
+    if (connection.readFailed) return {ReceiveStatus::Closed, {}, "Socket read failed previously"};
+    return connection.read(Deadline(timeoutMs));
 }
 
 bool LocalSocket::sendJson(const JsonValue& value, int timeoutMs, std::string* error) {
@@ -536,24 +710,8 @@ std::optional<LocalSocket> LocalServer::accept(int timeoutMs, std::string* error
         return std::nullopt;
     }
     const Deadline deadline(timeoutMs);
-#ifdef _WIN32
-    if (auto status = waitConnection(listener_->socket.get(), deadline)) {
-        if (status.value() == ERROR_NO_DATA) DisconnectNamedPipe(listener_->socket.get());
-        fail(error, status);
-        return std::nullopt;
-    }
-    auto next = pipeInstance(listener_->name, false);
-    if (!next) {
-        fail(error, systemError());
-        DisconnectNamedPipe(listener_->socket.get());
-        return std::nullopt;
-    }
-    auto client = std::move(listener_->socket);
-    listener_->socket = std::move(next);
-#else
-    auto client = acceptFrom(listener_->socket.get(), deadline, error);
+    auto client = listener_->acceptClient(deadline, error);
     if (!client) return std::nullopt;
-#endif
     LocalSocket socket;
     socket.connection_ = std::make_unique<LocalSocket::Connection>(std::move(client), listener_->framing);
     return socket;

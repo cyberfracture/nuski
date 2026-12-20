@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include <nuski/ui/icons.h>
@@ -27,6 +29,7 @@ public:
     };
 
     using CellProvider = std::function<std::string(std::size_t row, std::size_t col)>;
+    using RowKeyProvider = std::function<std::string(std::size_t row)>;
 
     static constexpr float kHeaderHeight = 34.f;
     static constexpr float kRowHeight = 32.f;
@@ -41,6 +44,8 @@ public:
 
     void setVirtualModel(std::size_t rowCount, CellProvider provider);
     void setRows(std::vector<std::vector<std::string>> rows);
+    void setRowKeyProvider(RowKeyProvider provider);
+    std::string rowKey(std::size_t row) const;
     std::size_t rowCount() const noexcept { return rowCount_; }
     std::uint64_t modelRevision() const noexcept { return modelRevision_; }
 
@@ -100,11 +105,15 @@ private:
     void paintScrollbars(Painter& p, UiContext& c) const;
     bool handleBodyClick(const PointerButtonEvent& e);
     bool navigateKey(Key key);
+    std::string keyCellText(std::size_t row, std::size_t col) const;
+    std::string contentRowKey(std::size_t row) const;
 
     std::vector<Column> columns_;
     std::vector<float> colOffsets_{0.f};
     std::vector<std::vector<std::string>> ownedRows_;
+    std::unordered_map<std::size_t, std::uint64_t> paintedRowHashes_;
     CellProvider provider_;
+    RowKeyProvider rowKeyProvider_;
     std::size_t rowCount_{0};
     std::uint64_t modelRevision_{0};
     std::size_t selectedRow_{kNone};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gpu/gpu_presenter.h"
 #include "nuski/core/fs.h"
 #include "vk_abi.h"
@@ -8,9 +10,16 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <utility>
 
 namespace nuski::gpu {
+namespace detail {
+void beginGpuFrameSubmissionTracking() noexcept;
+void markGpuFrameSubmitted() noexcept;
+} // namespace detail
+
 #ifdef NUSKI_VULKAN_PARITY_TEST
 static thread_local bool allowCpuIcd{};
 static thread_local std::size_t reloadedCacheBytes{};
@@ -22,8 +31,47 @@ namespace {
 using namespace vk;
 using window::SurfaceKind;
 
+constexpr I vkNotReady = 1;
+constexpr I vkTimeout = 2;
+constexpr I vkIncomplete = 5;
+constexpr H kAcquireTimeoutNs = 100'000'000ULL;
+
 void check(I result) {
     if (result != 0) throw std::runtime_error("Vulkan error " + std::to_string(result));
+}
+
+template <class T, class Fn>
+std::vector<T> enumerateVk(Fn&& fn) {
+    std::vector<T> out;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        U count{};
+        check(fn(&count, nullptr));
+        out.resize(count);
+        if (count == 0) return out;
+        const I rc = fn(&count, out.data());
+        if (rc == 0) {
+            out.resize(count);
+            return out;
+        }
+        if (rc != vkIncomplete) check(rc);
+    }
+    throw std::runtime_error("Vulkan enumeration incomplete");
+}
+
+U chooseCompositeAlpha(U supported) {
+    for (U bit : {1u, 2u, 8u, 4u}) {
+        if (supported & bit) return bit;
+    }
+    return 1u;
+}
+
+std::optional<Format> pickUnormFormat(std::span<const Format> formats, bool requireSrgb) {
+    for (auto f : formats) {
+        if (requireSrgb && f.space != 0) continue;
+        if (f.format == 0) return Format{bgra8, f.space};
+        if (f.format == bgra8 || f.format == rgba8) return f;
+    }
+    return std::nullopt;
 }
 
 struct Context {
@@ -93,10 +141,9 @@ struct Context {
     }
 
     void selectDevice() {
-        U count{};
-        check(api.EnumeratePhysicalDevices(instance, &count, nullptr));
-        std::vector<D> candidates(count);
-        check(api.EnumeratePhysicalDevices(instance, &count, candidates.data()));
+        auto candidates = enumerateVk<D>([&](U* n, D* out) {
+            return api.EnumeratePhysicalDevices(instance, n, out);
+        });
         int best = 0;
         for (D candidate : candidates) {
             Properties props{};
@@ -287,6 +334,23 @@ struct Image {
     H image{}, allocation{}, view{};
     Extent extent{};
 
+    Image() = default;
+    Image(const Image&) = delete;
+    Image& operator=(const Image&) = delete;
+
+    Image(Image&& other) noexcept {
+        *this = std::move(other);
+    }
+
+    Image& operator=(Image&& other) noexcept {
+        if (this == &other) return *this;
+        image = std::exchange(other.image, H{});
+        allocation = std::exchange(other.allocation, H{});
+        view = std::exchange(other.view, H{});
+        extent = std::exchange(other.extent, Extent{});
+        return *this;
+    }
+
     void destroy(Context& c) {
         c.api.DestroyImageView(c.device, view, nullptr);
         c.api.DestroyImage(c.device, image, nullptr);
@@ -381,7 +445,7 @@ struct Texture {
     bool ensureImage(Context& c, std::vector<Image>& retired, const detail::AtlasLayout& layout,
                      U format) {
         if (image.extent.width == layout.size && image.extent.height == layout.height()) return false;
-        if (image.image) retired.push_back(std::exchange(image, {}));
+        if (image.image) retired.push_back(std::move(image));
         image.create(c, {layout.size, layout.height()}, format, 2 | 4); // TRANSFER_DST | SAMPLED
         return true;
     }
@@ -427,7 +491,9 @@ struct Damage {
     }
 
     static I bound(float v, U limit) {
-        return I(std::clamp(v, 0.f, float(limit)));
+        const double maxVal = double(std::min<U>(limit, U(std::numeric_limits<I>::max())));
+        if (!std::isfinite(v)) return (!std::isnan(v) && v > 0.0f) ? I(maxVal) : 0;
+        return I(std::clamp(double(v), 0.0, maxVal));
     }
 
     void add(const gfx::DrawPrim& p, Extent size) {
@@ -452,7 +518,8 @@ struct Damage {
     }
 
     void full(Extent size) {
-        boxes.assign(1, {0, 0, I(size.width), I(size.height)});
+        const U maxI = U(std::numeric_limits<I>::max());
+        boxes.assign(1, {0, 0, I(std::min(size.width, maxI)), I(std::min(size.height, maxI))});
     }
 
     void collect(const detail::Frame& frame, Extent size, gfx::Rgba8 background,
@@ -461,7 +528,8 @@ struct Damage {
         if (!valid || clear != background || changed(masks.tracker, frame.masks.atlas) ||
             changed(sprites.tracker, frame.sprites.atlas)) return full(size);
         if (clips.size() != frame.clips.size() ||
-            std::memcmp(clips.data(), frame.clips.data(), clips.size() * sizeof(detail::ClipGpu)))
+            (!clips.empty() &&
+             std::memcmp(clips.data(), frame.clips.data(), clips.size() * sizeof(detail::ClipGpu))))
             return full(size);
         compare(frame.prims, size);
     }
@@ -531,10 +599,10 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
     Buffer pixels;
     Texture masks, sprites;
     Image color;
-    Extent extent{}, requested{};
+    Extent extent{}, requested{}, suboptimalExtent{};
     U format = rgba8, passFormat{};
     std::vector<Target> targets;
-    bool direct{}, recreate{}, readable{}, failed{};
+    bool direct{}, recreate{}, readable{}, failed{}, paused{}, suboptimalRebuilt{};
 
     std::string_view backendName() const noexcept override { return "Vulkan"; }
     bool isGpu() const noexcept override { return true; }
@@ -738,26 +806,36 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
     }
 
     Format chooseFormat() {
-        U count{};
-        check(wsi.GetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &count, nullptr));
-        std::vector<Format> formats(count);
-        check(wsi.GetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &count, formats.data()));
-        for (auto f : formats) {
-            if (f.format == 0) return {bgra8, f.space};
-            if (f.format == bgra8 || f.format == rgba8) return f;
-        }
+        auto formats = enumerateVk<Format>([&](U* n, Format* out) {
+            return wsi.GetPhysicalDeviceSurfaceFormatsKHR(physical, surface, n, out);
+        });
+        if (auto preferred = pickUnormFormat(formats, true)) return *preferred;
+        if (auto fallback = pickUnormFormat(formats, false)) return *fallback;
         throw std::runtime_error("no UNORM presentation format");
     }
 
-    void swapchain() {
+    bool resolveExtent(const Capabilities& caps) {
+        extent = caps.current;
+        if (extent.width == ignored || extent.height == ignored) {
+            const U maxW = std::max(caps.min.width, caps.max.width);
+            const U maxH = std::max(caps.min.height, caps.max.height);
+            extent.width = std::clamp(requested.width, caps.min.width, maxW);
+            extent.height = std::clamp(requested.height, caps.min.height, maxH);
+        }
+        if (extent.width == 0 || extent.height == 0) {
+            paused = true;
+            extent = {0, 0};
+            return false;
+        }
+        if (!detail::validSize(extent.width, extent.height))
+            throw std::runtime_error("invalid extent");
+        return true;
+    }
+
+    bool swapchain() {
         Capabilities caps{};
         check(wsi.GetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps));
-        extent = caps.current;
-        if (extent.width == ignored) {
-            extent.width = std::clamp(requested.width, caps.min.width, caps.max.width);
-            extent.height = std::clamp(requested.height, caps.min.height, caps.max.height);
-        }
-        if (!detail::validSize(extent.width, extent.height)) throw std::runtime_error("invalid extent");
+        if (!resolveExtent(caps)) return false;
         auto selected = chooseFormat();
         direct = !(caps.usage & usageTransferDst);
         SwapchainInfo desc;
@@ -769,7 +847,7 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
         desc.count = caps.minImages + 1;
         if (caps.maxImages) desc.count = std::min(desc.count, caps.maxImages);
         desc.transform = caps.currentTransform;
-        desc.alpha = caps.composite & -caps.composite;
+        desc.alpha = chooseCompositeAlpha(caps.composite);
         H oldChain = std::exchange(chain, 0);
         desc.old = oldChain;
         H newChain{};
@@ -777,16 +855,16 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
         if (oldChain) wsi.DestroySwapchainKHR(device, oldChain, nullptr);
         check(rc);
         chain = newChain;
-        U count{};
-        check(wsi.GetSwapchainImagesKHR(device, chain, &count, nullptr));
-        std::vector<H> images(count);
-        check(wsi.GetSwapchainImagesKHR(device, chain, &count, images.data()));
-        targets.resize(count);
-        for (U i = 0; i < count; ++i) {
+        auto images = enumerateVk<H>([&](U* n, H* out) {
+            return wsi.GetSwapchainImagesKHR(device, chain, n, out);
+        });
+        targets.resize(images.size());
+        for (std::size_t i = 0; i < images.size(); ++i) {
             targets[i].image = images[i];
             // Reacquiring this specific image orders reuse after presentation's wait.
             targets[i].rendered = semaphore();
         }
+        return true;
     }
 
     H makeFramebuffer(H view) {
@@ -804,8 +882,12 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
         check(api.DeviceWaitIdle(device));
         flushSlots();
         destroyTargets(false);
-        if (surface) swapchain();
-        else {
+        if (surface) {
+            if (!swapchain()) {
+                recreate = false;
+                return;
+            }
+        } else {
             extent = requested;
             pixels.reserve(*this, H(extent.width) * extent.height * 4, 2);
         }
@@ -827,12 +909,22 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
     }
 
     bool sameExtent(U w, U h) const {
-        return !recreate && hasTarget() && requested.width == w && requested.height == h;
+        return !paused && !recreate && hasTarget() &&
+               extent.width == w && extent.height == h;
     }
 
     bool resize(U w, U h, float) override {
-        if (!detail::validSize(w, h) || failed) return false;
+        if (failed) return false;
+        if (w == 0 || h == 0) {
+            paused = true;
+            requested = {0, 0};
+            readable = false;
+            return true;
+        }
+        if (!detail::validSize(w, h)) return false;
         if (sameExtent(w, h)) return true;
+        paused = false;
+        suboptimalRebuilt = false;
         requested = {w, h};
         try {
             rebuild();
@@ -849,20 +941,42 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
         retireSlot(slot);
     }
 
-    U acquire(FrameSlot& slot) {
-        if (recreate) rebuild();
-        U index{};
-        I result = wsi.AcquireNextImageKHR(device, chain, ~H(0), slot.acquired, 0, &index);
-        if (result == outOfDate) {
-            rebuild();
-            result = wsi.AcquireNextImageKHR(device, chain, ~H(0), slot.acquired, 0, &index);
+    void noteSuboptimal() {
+        if (suboptimalRebuilt && suboptimalExtent.width == requested.width &&
+            suboptimalExtent.height == requested.height) {
+            return;
         }
+        recreate = true;
+        suboptimalRebuilt = true;
+        suboptimalExtent = requested;
+    }
+
+    I acquireImageWithRetry(FrameSlot& slot, U& index) {
+        I result = wsi.AcquireNextImageKHR(device, chain, kAcquireTimeoutNs, slot.acquired, 0, &index);
+        if (result != outOfDate) return result;
+        suboptimalRebuilt = false;
+        rebuild();
+        if (paused || !hasTarget()) return vkTimeout;
+        return wsi.AcquireNextImageKHR(device, chain, kAcquireTimeoutNs, slot.acquired, 0, &index);
+    }
+
+    std::optional<U> acquire(FrameSlot& slot, bool& gotSuboptimal) {
+        if (recreate) rebuild();
+        if (paused || !hasTarget()) return std::nullopt;
+        U index{};
+        const I result = acquireImageWithRetry(slot, index);
+        if (result == vkTimeout || result == vkNotReady) return std::nullopt;
         if (result == outOfDate) {
             recreate = true;
+            suboptimalRebuilt = false;
             throw detail::FrameUnsupportedError("swapchain out of date");
         }
-        recreate = result == suboptimal;
-        if (!recreate) check(result);
+        if (result == suboptimal) {
+            gotSuboptimal = true;
+            noteSuboptimal();
+        } else {
+            check(result);
+        }
         return index;
     }
 
@@ -905,7 +1019,7 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
             ClearRect region{box.rect()};
             api.CmdSetScissor(slot.cmd, 0, 1, &region.rect);
             clearAttachments(slot.cmd, 1, &fill, 1, &region);
-            api.CmdDraw(slot.cmd, 6, U(frame.prims.size()), 0, 0);
+            if (!frame.prims.empty()) api.CmdDraw(slot.cmd, 6, U(frame.prims.size()), 0, 0);
         }
         api.CmdEndRenderPass(slot.cmd);
     }
@@ -970,15 +1084,24 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
         if (wait) check(api.WaitForFences(device, 1, &slot.fence, 1, ~H(0)));
     }
 
-    bool display(U index) {
+    bool display(U index, bool& gotSuboptimal) {
         PresentInfo desc;
         desc.wait = &targets[index].rendered;
         desc.chains = &chain;
         desc.indices = &index;
         I result = wsi.QueuePresentKHR(queue, &desc);
-        if (result == suboptimal || result == outOfDate) recreate = true;
-        else check(result);
-        return result != outOfDate;
+        if (result == outOfDate) {
+            recreate = true;
+            suboptimalRebuilt = false;
+            return false;
+        }
+        if (result == suboptimal) {
+            gotSuboptimal = true;
+            noteSuboptimal();
+            return true;
+        }
+        check(result);
+        return true;
     }
 
     PresentResult presentOffscreen(detail::Frame& frame, gfx::Rgba8 clear) {
@@ -986,6 +1109,7 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
         waitSlot(slot);
         record(slot, frame, 0, clear);
         submit(slot, 0, true);
+        detail::markGpuFrameSubmitted();
         retireSlot(slot);
         frame.uploaded();
         masks.tracker.markUploaded(frame.masks);
@@ -1002,33 +1126,54 @@ struct VulkanPresenter final : detail::GpuBackend, Context {
         return detail::digest({pixels.bytes, bytes});
     }
 
-    bool tryPresentSurface(FrameSlot& slot, detail::Frame& frame, gfx::Rgba8 clear) {
-        U index = acquire(slot);
-        record(slot, frame, index, clear);
-        submit(slot, index, false);
+    enum class SurfaceStep { Presented, Retry, Skip };
+
+    SurfaceStep tryPresentSurface(FrameSlot& slot, detail::Frame& frame, gfx::Rgba8 clear) {
+        bool gotSuboptimal = false;
+        auto index = acquire(slot, gotSuboptimal);
+        if (!index) return SurfaceStep::Skip;
+        record(slot, frame, *index, clear);
+        submit(slot, *index, false);
         frame.uploaded();
         masks.tracker.markUploaded(frame.masks);
         sprites.tracker.markUploaded(frame.sprites);
-        if (!display(index)) return false;
+        if (!display(*index, gotSuboptimal)) return SurfaceStep::Retry;
+        detail::markGpuFrameSubmitted();
+        if (!gotSuboptimal) suboptimalRebuilt = false;
         if (!direct) damage.commit(frame, clear);
         frameIndex = (frameIndex + 1) % kFramesInFlight;
-        return true;
+        return SurfaceStep::Presented;
     }
 
     PresentResult presentSurface(detail::Frame& frame, gfx::Rgba8 clear) {
         FrameSlot& slot = slots[frameIndex];
         waitSlot(slot);
-        if (tryPresentSurface(slot, frame, clear)) return {true, true, 0};
-        if (tryPresentSurface(slot, frame, clear)) return {true, true, 0};
+        const auto first = tryPresentSurface(slot, frame, clear);
+        if (first != SurfaceStep::Retry) return {true, true, 0, PresentStatus::Ok};
+        const auto second = tryPresentSurface(slot, frame, clear);
+        if (second != SurfaceStep::Retry) return {true, true, 0, PresentStatus::Ok};
         check(api.WaitForFences(device, 1, &slot.fence, 1, ~H(0)));
         retireSlot(slot);
         return {false, false, 0, PresentStatus::FrameUnsupported};
     }
 
+    bool shouldSkipPresent() {
+        if (!paused) return !hasTarget();
+        if (!surface || requested.width == 0 || requested.height == 0) return true;
+        Capabilities caps{};
+        check(wsi.GetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps));
+        if (caps.current.width == 0 || caps.current.height == 0) return true;
+        paused = false;
+        rebuild();
+        return paused || !hasTarget();
+    }
+
     PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s,
                           gfx::Rgba8 clear) override {
-        if (failed || !hasTarget()) return {false, false, 0, PresentStatus::Failed};
+        detail::beginGpuFrameSubmissionTracking();
+        if (failed) return {false, false, 0, PresentStatus::Failed};
         try {
+            if (shouldSkipPresent()) return {true, true, 0, PresentStatus::Ok};
             detail::Frame frame(list, m, s);
             return surface ? presentSurface(frame, clear) : presentOffscreen(frame, clear);
         } catch (const detail::FrameUnsupportedError&) {
@@ -1075,7 +1220,11 @@ std::unique_ptr<detail::GpuBackend> detail::makeGpuBackend(const NativeSurfaceHa
         presenter->open(offscreen ? NativeSurfaceHandle{} : h);
         if (!presenter->info.available) return {};
         presenter->init();
-        if (h.widthPx && h.heightPx && !presenter->resize(h.widthPx, h.heightPx, h.scale)) return {};
+        if (h.widthPx && h.heightPx) {
+            if (!presenter->resize(h.widthPx, h.heightPx, h.scale)) return {};
+        } else {
+            presenter->paused = true;
+        }
         return presenter;
     } catch (const std::exception&) {
         return {};

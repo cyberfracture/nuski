@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
 #include <nuski/window/input.h>
@@ -54,6 +56,7 @@ inline Key keyFromXkbKeysym(std::uint32_t sym) noexcept {
     if (sym - 0x0061u < 26u) return static_cast<Key>(std::uint32_t(Key::A) + (sym - 0x0061u));
     if (sym - 0x0041u < 26u) return static_cast<Key>(std::uint32_t(Key::A) + (sym - 0x0041u));
     if (sym - 0x0030u < 10u) return static_cast<Key>(std::uint32_t(Key::Digit0) + (sym - 0x0030u));
+    if (sym - 0xFFB0u < 10u) return static_cast<Key>(std::uint32_t(Key::Digit0) + (sym - 0xFFB0u));
     if (sym - 0xFFBEu < 12u) return static_cast<Key>(std::uint32_t(Key::F1) + (sym - 0xFFBEu));
     struct Entry {
         std::uint32_t sym;
@@ -76,6 +79,15 @@ inline Key keyFromXkbKeysym(std::uint32_t sym) noexcept {
         {0xFF56u, Key::PageDown},
         {0xFF57u, Key::End},
         {0xFFFFu, Key::Delete},
+        {0xFF95u, Key::Home},
+        {0xFF96u, Key::Left},
+        {0xFF97u, Key::Up},
+        {0xFF98u, Key::Right},
+        {0xFF99u, Key::Down},
+        {0xFF9Au, Key::PageUp},
+        {0xFF9Bu, Key::PageDown},
+        {0xFF9Cu, Key::End},
+        {0xFF9Fu, Key::Delete},
     };
     for (const auto& entry : kSpecials) {
         if (entry.sym == sym) return entry.key;

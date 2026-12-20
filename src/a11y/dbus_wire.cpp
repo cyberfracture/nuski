@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -505,22 +507,43 @@ std::string unescape(View s) {
     require(!name.empty());
     return name;
 }
-} // namespace
-std::optional<UnixAddress> parseUnixAddress(View s) {
+std::optional<UnixAddress> parseSingleUnixEntry(View entry) {
+    if (!entry.starts_with("unix:"))
+        return {};
+    entry.remove_prefix(5);
     try {
-        while (!s.empty()) {
-            auto entry = part(s, ';');
-            if (!entry.starts_with("unix:"))
-                continue;
-            entry.remove_prefix(5);
-            while (!entry.empty()) {
-                auto item = part(entry, ',');
-                auto key = part(item, '=');
-                if (key == "path" || key == "abstract")
-                    return UnixAddress{unescape(item), key == "abstract"};
+        std::optional<UnixAddress> found;
+        while (!entry.empty()) {
+            auto item = part(entry, ',');
+            if (item.find('=') == View::npos)
+                return {};
+            auto key = part(item, '=');
+            if (key == "path" || key == "abstract") {
+                auto name = unescape(item);
+                if (!found)
+                    found = UnixAddress{std::move(name), key == "abstract"};
+            } else if (!item.empty()) {
+                (void)unescape(item);
             }
         }
+        return found;
     } catch (Invalid&) {
+        return {};
+    }
+}
+} // namespace
+std::vector<UnixAddress> parseUnixAddresses(View s) {
+    std::vector<UnixAddress> out;
+    while (!s.empty()) {
+        if (auto parsed = parseSingleUnixEntry(part(s, ';')))
+            out.push_back(std::move(*parsed));
+    }
+    return out;
+}
+std::optional<UnixAddress> parseUnixAddress(View s) {
+    while (!s.empty()) {
+        if (auto parsed = parseSingleUnixEntry(part(s, ';')))
+            return parsed;
     }
     return {};
 }
@@ -555,12 +578,15 @@ bool ready(int fd, short events, Clock::time_point until) {
     } while (result < 0 && errno == EINTR);
     return result > 0;
 }
+bool isTransientErrno(int err) noexcept {
+    return err == EINTR || err == EAGAIN || err == EWOULDBLOCK;
+}
 bool sendFrame(int fd, Span frame, Clock::time_point until) {
     while (!frame.empty()) {
         if (!ready(fd, POLLOUT, until))
             return false;
         auto n = send(fd, frame.data(), frame.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR)
+        if (n < 0 && isTransientErrno(errno))
             continue;
         if (n <= 0)
             return false;
@@ -594,7 +620,7 @@ std::optional<std::uint32_t> queryPortalColorScheme(int fd) {
     while (ready(fd, POLLIN, until)) {
         std::uint8_t bytes[4096];
         auto n = recv(fd, bytes, sizeof bytes, MSG_DONTWAIT);
-        if (n < 0 && errno == EINTR)
+        if (n < 0 && isTransientErrno(errno))
             continue;
         std::vector<Message> messages;
         if (n <= 0 || !parser.feed({bytes, static_cast<std::size_t>(n)}, messages))

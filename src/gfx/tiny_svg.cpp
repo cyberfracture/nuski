@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/painter.h"
 
 #include <array>
@@ -63,10 +65,22 @@ struct Edge {
 class Edges {
 public:
     bool add(std::span<const Vec2> points, Matrix transform);
+    bool appendEdge(Vec2 prev, Vec2 next);
     std::vector<Edge> list;
     std::array<bool, 65> evenOdd{};
     unsigned group{};
 };
+
+bool Edges::appendEdge(Vec2 prev, Vec2 next) {
+    if (!validPoint(prev) || !validPoint(next)) return false;
+    if (prev.y == next.y) return true;
+    const bool rising = prev.y < next.y;
+    const auto low = rising ? prev : next;
+    const auto high = rising ? next : prev;
+    list.push_back({low.x, low.y, high.y, (double(high.x) - low.x) / (double(high.y) - low.y),
+                    rising ? 1 : -1, group});
+    return true;
+}
 
 bool Edges::add(std::span<const Vec2> points, Matrix transform) {
     if (points.size() < 2) return true;
@@ -74,14 +88,7 @@ bool Edges::add(std::span<const Vec2> points, Matrix transform) {
     Vec2 prev = transform.map(points.back());
     for (const auto point : points) {
         const auto next = transform.map(point);
-        if (!validPoint(prev) || !validPoint(next)) return false;
-        if (prev.y != next.y) {
-            const bool rising = prev.y < next.y;
-            const auto low = rising ? prev : next;
-            const auto high = rising ? next : prev;
-            list.push_back({low.x, low.y, high.y, (double(high.x) - low.x) / (double(high.y) - low.y),
-                            rising ? 1 : -1, group});
-        }
+        if (!appendEdge(prev, next)) return false;
         prev = next;
     }
     return true;
@@ -124,21 +131,30 @@ void edgeCrossing(const Edge& a, const Edge& b, double low, double high, std::ve
     if (d0 * d1 < 0) cuts.push_back(low + (high - low) * (d0 / (d0 - d1)));
 }
 
+double edgeLeftPosition(const Edge& edge, double y) {
+    return edge.at(edge.slope < 0 ? std::min(edge.end, y + 1) : std::max(edge.y, y));
+}
+
+bool scanEdgeCrossings(const std::vector<const Edge*>& active, std::size_t i, double y,
+                       Budget& budget, std::vector<double>& cuts) {
+    const auto& a = *active[i];
+    const auto right = a.at(a.slope < 0 ? std::max(a.y, y) : std::min(a.end, y + 1));
+    for (std::size_t j = i + 1; j < active.size(); ++j) {
+        if (active.size() > 12 && edgeLeftPosition(*active[j], y) > right) break;
+        if (!budget.spend(1)) return false;
+        edgeCrossing(a, *active[j], y, y + 1, cuts);
+    }
+    return true;
+}
+
 // A densely sampled area chart can span thousands of disjoint edges
 // per row. Test only pairs whose horizontal intervals actually overlap.
 bool Surface::crossings(double y) {
-    auto left = [y](const Edge* edge) {
-        return edge->at(edge->slope < 0 ? std::min(edge->end, y + 1) : std::max(edge->y, y));
-    };
-    if (active.size() > 12) std::ranges::sort(active, {}, left);
+    if (active.size() > 12) {
+        std::ranges::sort(active, {}, [y](const Edge* edge) { return edgeLeftPosition(*edge, y); });
+    }
     for (std::size_t i = 0; i < active.size(); ++i) {
-        const auto& a = *active[i];
-        const auto right = a.at(a.slope < 0 ? std::max(a.y, y) : std::min(a.end, y + 1));
-        for (std::size_t j = i + 1; j < active.size(); ++j) {
-            if (active.size() > 12 && left(active[j]) > right) break;
-            if (!budget.spend(1)) return false;
-            edgeCrossing(a, *active[j], y, y + 1, cuts);
-        }
+        if (!scanEdgeCrossings(active, i, y, budget, cuts)) return false;
         if (cuts.size() > 65536) return false;
     }
     return true;
@@ -756,19 +772,26 @@ bool quadraticCommand(PathBuilder& path, Reader& reader, char code, Vec2 offset)
                        end + (control - end) * (2.0f / 3), end});
 }
 
+bool arcPathCommand(PathBuilder& path, Reader& reader, Vec2 offset) {
+    Arc arc;
+    if (!readArc(reader, arc)) return false;
+    arc.end = arc.end + offset;
+    return appendArc(path, arc);
+}
+
+bool linePathCommand(PathBuilder& path, Reader& reader, char code, Vec2 offset) {
+    return std::string_view("MLHV").find(code) != std::string_view::npos &&
+           lineCommand(path, reader, code, offset);
+}
+
 bool pathCommand(PathBuilder& path, Reader& reader, char command) {
     const auto code = upper(command);
     const Vec2 offset = lower(command) ? path.current : Vec2{};
     if (code == 'Z') return path.close();
     if (code == 'C' || code == 'S') return cubicCommand(path, reader, code, offset);
     if (code == 'Q' || code == 'T') return quadraticCommand(path, reader, code, offset);
-    if (code == 'A') {
-        Arc arc;
-        if (!readArc(reader, arc)) return false;
-        arc.end = arc.end + offset;
-        return appendArc(path, arc);
-    }
-    return std::string_view("MLHV").find(code) != std::string_view::npos && lineCommand(path, reader, code, offset);
+    if (code == 'A') return arcPathCommand(path, reader, offset);
+    return linePathCommand(path, reader, code, offset);
 }
 
 bool continueClosedPath(PathBuilder& path, char code) {
@@ -776,21 +799,35 @@ bool continueClosedPath(PathBuilder& path, char code) {
     return path.move(path.current);
 }
 
+char consumePathCommand(Reader& reader, char command) {
+    if (!letter(reader.peek())) return command;
+    command = reader.peek();
+    reader.text.remove_prefix(1);
+    return command;
+}
+
+char repeatedPathCommand(char command, char code) {
+    if (code == 'M') return lower(command) ? 'l' : 'L';
+    if (code == 'Z') return 0;
+    return command;
+}
+
+bool parsePathStep(Reader& reader, PathBuilder& path, char& command) {
+    command = consumePathCommand(reader, command);
+    const auto code = upper(command);
+    if (path.path.empty() && code != 'M') return false;
+    if (!continueClosedPath(path, code) || !pathCommand(path, reader, command)) return false;
+    path.previous = code;
+    command = repeatedPathCommand(command, code);
+    reader.spaces();
+    return true;
+}
+
 bool parsePath(std::string_view value, PathBuilder& path) {
     Reader reader{trim(value)};
     char command{};
     while (!reader.text.empty()) {
-        if (letter(reader.peek())) {
-            command = reader.peek();
-            reader.text.remove_prefix(1);
-        }
-        const auto code = upper(command);
-        if (path.path.empty() && code != 'M') return false;
-        if (!continueClosedPath(path, code) || !pathCommand(path, reader, command)) return false;
-        path.previous = code;
-        if (code == 'M') command = lower(command) ? 'l' : 'L';
-        if (code == 'Z') command = 0;
-        reader.spaces();
+        if (!parsePathStep(reader, path, command)) return false;
     }
     return true;
 }
@@ -897,15 +934,24 @@ bool colorComponent(Reader& input, std::uint8_t& component, bool alpha) {
     return true;
 }
 
+bool rgbChannels(Reader& input, Rgba8& color) {
+    return colorComponent(input, color.r, false) && colorComponent(input, color.g, false) &&
+           colorComponent(input, color.b, false);
+}
+
+bool alphaChannel(Reader& input, Rgba8& color, bool hasAlpha, bool slash) {
+    if (!hasAlpha && !slash) return true;
+    return colorComponent(input, color.a, true);
+}
+
 std::optional<Rgba8> rgbColor(std::string_view value) {
     const bool hasAlpha = value.starts_with("rgba(");
     Reader input{value.substr(hasAlpha ? 5 : 4)};
     Rgba8 color{0, 0, 0, 255};
-    if (!colorComponent(input, color.r, false) || !colorComponent(input, color.g, false) ||
-        !colorComponent(input, color.b, false)) return {};
+    if (!rgbChannels(input, color)) return {};
     input.spaces();
     const bool slash = input.take('/');
-    if ((hasAlpha || slash) && !colorComponent(input, color.a, true)) return {};
+    if (!alphaChannel(input, color, hasAlpha, slash)) return {};
     input.spaces();
     if (!input.take(')') || !trim(input.text).empty()) return {};
     return color;
@@ -1512,6 +1558,22 @@ bool tileGeometry(Edges& edges, const VectorCommand& cmd, std::span<const Vector
     return true;
 }
 
+bool validVectorTile(const std::optional<Matrix>& inverse, RectF tile) {
+    if (!inverse || tile.empty()) return false;
+    return tile.width <= 256 && tile.height <= 256;
+}
+
+void paintVectorPixel(const VectorCommand& cmd, const Matrix& inverse, bool solid, unsigned w,
+                      unsigned x, unsigned y, std::uint8_t coverage,
+                      std::vector<std::uint8_t>& pixels) {
+    if (solid) {
+        pixels[y * w + x] = coverage;
+        return;
+    }
+    composite(pixels.data() + 4 * (y * w + x),
+              samplePaint(cmd.paint, inverse.map({x + 0.5f, y + 0.5f})), coverage);
+}
+
 } // namespace
 
 bool detail::vectorTile(const VectorCommand& cmd, std::span<const VectorCommand> clips, RectF tile,
@@ -1519,7 +1581,7 @@ bool detail::vectorTile(const VectorCommand& cmd, std::span<const VectorCommand>
     Edges edges;
     if (!tileGeometry(edges, cmd, clips, tile)) return false;
     const auto inverse = localMatrix(cmd, tile).inverse();
-    if (!inverse || tile.empty() || tile.width > 256 || tile.height > 256) return false;
+    if (!validVectorTile(inverse, tile)) return false;
     const auto w = unsigned(tile.width), h = unsigned(tile.height);
     const bool solid = cmd.paint.kind == PaintKind::Solid;
     pixels.assign(w * h * (solid ? 1 : 4), 0);
@@ -1528,11 +1590,7 @@ bool detail::vectorTile(const VectorCommand& cmd, std::span<const VectorCommand>
         for (unsigned x = 0; x < w; ++x) {
             const auto coverage = coverageByte(row[x]);
             if (!coverage) continue;
-            if (solid)
-                pixels[y * w + x] = coverage;
-            else
-                composite(pixels.data() + 4 * (y * w + x),
-                          samplePaint(cmd.paint, inverse->map({x + 0.5f, y + 0.5f})), coverage);
+            paintVectorPixel(cmd, *inverse, solid, w, x, y, coverage, pixels);
         }
     });
 }

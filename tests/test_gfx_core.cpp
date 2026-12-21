@@ -283,6 +283,182 @@ void testPngColorTypes() {
     }
 }
 
+// Small, single-block PNG fixtures with explicit scanline and chunk contents.
+using PngByte = std::uint8_t;
+using PngBytes = std::vector<PngByte>;
+
+void pngWord(PngBytes& out, std::uint32_t value) {
+    for (int shift = 24; shift >= 0; shift -= 8) out.push_back(PngByte(value >> shift));
+}
+
+void pngChunk(PngBytes& out, const char* name, const PngBytes& data) {
+    pngWord(out, std::uint32_t(data.size()));
+    const auto start = out.size();
+    out.insert(out.end(), name, name + 4);
+    out.insert(out.end(), data.begin(), data.end());
+    std::uint32_t crc = 0xffffffffu;
+    for (auto i = start; i < out.size(); ++i) {
+        crc ^= out[i];
+        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0u);
+    }
+    pngWord(out, ~crc);
+}
+
+PngBytes pngStored(const PngBytes& rows) {
+    const auto n = rows.size();
+    require(n <= 65535, "PNG fixture fits in one stored DEFLATE block");
+    PngBytes block{0x78, 0x01, 1, PngByte(n), PngByte(n >> 8), PngByte(~n), PngByte(~n >> 8)};
+    block.insert(block.end(), rows.begin(), rows.end());
+    unsigned a = 1, b = 0;
+    for (auto byte : rows) {
+        a = (a + byte) % 65521;
+        b = (b + a) % 65521;
+    }
+    pngWord(block, (b << 16) | a);
+    return block;
+}
+
+PngBytes makePng(unsigned width, unsigned height, PngByte depth, PngByte type, bool adam7,
+                 const PngBytes& rows, const PngBytes& key = {}, const PngBytes& palette = {}) {
+    PngBytes header;
+    pngWord(header, width);
+    pngWord(header, height);
+    header.insert(header.end(), {depth, type, 0, 0, PngByte(adam7)});
+    PngBytes out{137, 80, 78, 71, 13, 10, 26, 10};
+    pngChunk(out, "IHDR", header);
+    if (!palette.empty()) pngChunk(out, "PLTE", palette);
+    if (!key.empty()) pngChunk(out, "tRNS", key);
+    pngChunk(out, "IDAT", pngStored(rows));
+    pngChunk(out, "IEND", {});
+    return out;
+}
+
+void testPngQrPattern() {
+    // A QR finder pattern with a white border. Each row has seven padding bits.
+    constexpr unsigned rows[]{0x1ff, 0x101, 0x17d, 0x145, 0x145, 0x145, 0x17d, 0x101, 0x1ff};
+    PngBytes data;
+    for (auto bits : rows)
+        data.insert(data.end(), {0, PngByte(bits >> 1), PngByte((bits << 7) | 0x7f)});
+    const auto image = decodePng(makePng(9, 9, 1, 0, false, data));
+    require(image.has_value(), "1-bit QR pattern decodes");
+    for (unsigned y = 0; y < 9; ++y) {
+        for (unsigned x = 0; x < 9; ++x) {
+            const PngByte gray = rows[y] & (256u >> x) ? 255 : 0;
+            require(pixel(*image, x, y) == Rgba8{gray, gray, gray, 255}, "1-bit QR pixel");
+        }
+    }
+}
+
+PngBytes pngSampleRows(unsigned depth, bool adam7) {
+    // Linear pixel numbers for a 9x5 image, in Adam7 transmission order.
+    const PngBytes passes[]{{0, 8}, {4}, {36, 40, 44}, {2, 6}, {38, 42}, {18, 20, 22, 24, 26},
+                            {1, 3, 5, 7}, {19, 21, 23, 25}, {37, 39, 41, 43},
+                            {9, 10, 11, 12, 13, 14, 15, 16, 17}, {27, 28, 29, 30, 31, 32, 33, 34, 35}};
+    PngBytes rows;
+    auto appendRow = [&](const PngBytes& indices) {
+        rows.push_back(1); // Sub filter on packed bytes, including padding.
+        unsigned bits = 0, used = 0, left = 0;
+        for (auto index : indices) {
+            bits = (bits << depth) | (index % (1u << depth));
+            used += depth;
+            if (used == 8) {
+                rows.push_back(PngByte(bits - left));
+                left = bits;
+                bits = used = 0;
+            }
+        }
+        if (used) rows.push_back(PngByte((bits << (8 - used)) - left));
+    };
+    if (adam7) {
+        for (const auto& row : passes) appendRow(row);
+    } else {
+        for (unsigned y = 0; y < 5; ++y) {
+            PngBytes row;
+            for (unsigned x = 0; x < 9; ++x) row.push_back(PngByte(y * 9 + x));
+            appendRow(row);
+        }
+    }
+    return rows;
+}
+
+void checkPngSamples(PngByte depth, bool adam7) {
+    const auto rows = pngSampleRows(depth, adam7);
+    const unsigned count = 1u << depth;
+    PngBytes palette;
+    for (unsigned i = 0; i < count; ++i)
+        palette.insert(palette.end(), {PngByte(i), PngByte(255 - i), 42});
+    const auto gray = decodePng(makePng(9, 5, depth, 0, adam7, rows, {0, 1}));
+    const auto indexed = decodePng(makePng(9, 5, depth, 3, adam7, rows, {0, 123}, palette));
+    require(gray && indexed, "grayscale and palette scanlines decode");
+    constexpr PngByte alpha[]{0, 123};
+    for (unsigned i = 0; i < 45; ++i) {
+        const auto v = PngByte(i % count);
+        const auto level = PngByte(v * (255 / (count - 1)));
+        const Rgba8 expected{level, level, level, PngByte(v == 1 ? 0 : 255)};
+        require(pixel(*gray, i % 9, i / 9) == expected, "grayscale tRNS uses unscaled sample");
+        const Rgba8 color{v, PngByte(255 - v), 42, PngByte(v < 2 ? alpha[v] : 255)};
+        require(pixel(*indexed, i % 9, i / 9) == color, "palette tRNS defaults to opaque");
+    }
+}
+
+void testPngWideSamples() {
+    // Three pixels in one row. Adam7 transmits x=0,2,1 in separate passes.
+    // The first two samples differ only in a low byte of the transparency key.
+    for (bool interlaced : {false, true}) {
+        const PngBytes grayRows = interlaced ? PngBytes{0, 18, 52, 0, 255, 0, 0, 18, 53}
+                                              : PngBytes{1, 18, 52, 0, 1, 237, 203};
+        const auto gray = decodePng(makePng(3, 1, 16, 0, interlaced, grayRows, {18, 52}));
+        require(gray && gray->pixels == PngBytes{18, 18, 18, 0, 18, 18, 18, 255, 255, 255, 255, 255},
+                "16-bit gray filters and tRNS preserve low-byte differences");
+        const PngBytes rgbRows = interlaced
+            ? PngBytes{0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 5, 7}
+            : PngBytes{1, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 1, 6, 6, 6, 6, 6, 5};
+        const auto rgb = decodePng(makePng(3, 1, 16, 2, interlaced, rgbRows, {1, 2, 3, 4, 5, 6}));
+        require(rgb && rgb->pixels == PngBytes{1, 3, 5, 0, 1, 3, 5, 255, 7, 9, 11, 255},
+                "16-bit RGB compares all six tRNS bytes");
+    }
+    const auto opaque = decodePng(makePng(1, 1, 16, 0, false, {0, 1, 0}));
+    require(opaque && pixel(*opaque, 0, 0).a == 255, "0x0100 is opaque without tRNS");
+}
+
+void testPngAlphaSamples() {
+    for (bool interlaced : {false, true}) {
+        const PngBytes grayRows = interlaced ? PngBytes{0, 1, 2, 3, 4, 0, 5, 6, 7, 8}
+                                              : PngBytes{1, 1, 2, 3, 4, 4, 4, 4, 4};
+        const auto gray = decodePng(makePng(2, 1, 16, 4, interlaced, grayRows));
+        require(gray && gray->pixels == PngBytes{1, 1, 1, 3, 5, 5, 5, 7}, "16-bit gray alpha high bytes");
+        const PngBytes rgbaRows = interlaced
+            ? PngBytes{0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 11, 12, 13, 14, 15, 16}
+            : PngBytes{1, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8};
+        const auto rgba = decodePng(makePng(2, 1, 16, 6, interlaced, rgbaRows));
+        require(rgba && rgba->pixels == PngBytes{1, 3, 5, 7, 9, 11, 13, 15}, "16-bit RGBA high bytes");
+        const auto rgb8 = decodePng(makePng(1, 1, 8, 2, interlaced, {0, 1, 2, 3}));
+        const auto ga8 = decodePng(makePng(1, 1, 8, 4, interlaced, {0, 1, 2}));
+        const auto rgba8 = decodePng(makePng(1, 1, 8, 6, interlaced, {0, 1, 2, 3, 4}));
+        require(rgb8 && ga8 && rgba8, "8-bit truecolor and alpha with empty passes");
+    }
+}
+
+void testPngRejections() {
+    for (PngByte depth : {1, 2, 4}) {
+        for (PngByte type : {2, 4, 6})
+            require(!decodePng(makePng(1, 1, depth, type, false, {0, 0})), "illegal sub-byte color type");
+    }
+    for (PngByte depth : {0, 3, 7, 12, 32})
+        require(!decodePng(makePng(1, 1, depth, 0, false, {0, 0})), "invalid grayscale depth");
+    for (PngByte type : {1, 5, 7, 255})
+        require(!decodePng(makePng(1, 1, 8, type, false, {0, 0})), "unknown PNG color type");
+    const PngBytes palette{1, 2, 3, 4, 5, 6};
+    require(!decodePng(makePng(1, 1, 16, 3, false, {0, 0, 0}, {}, palette)), "16-bit palette");
+    require(!decodePng(makePng(1, 1, 2, 3, true, {0, 0x80}, {}, palette)), "index outside palette");
+    require(!decodePng(makePng(1, 1, 1, 3, false, {0, 0}, {}, PngBytes(9))), "oversized palette");
+    require(!decodePng(makePng(1, 1, 16, 6, false, PngBytes(9), PngBytes(6))), "RGBA forbids tRNS");
+    require(!decodePng(makePng(32769, 1, 1, 0, false, PngBytes(4098))), "PNG width limit");
+    require(!decodePng(makePng(1, 32769, 1, 0, false, {0})), "PNG height limit");
+    require(!decodePng(makePng(5001, 5000, 1, 0, false, {0})), "PNG header exceeds 25 MP");
+    require(!decodePng(makePng(4096, 4096, 16, 6, true, {0})), "filter bytes exceed 128 MiB");
+}
+
 void testSvgShapes() {
     constexpr auto svg = R"SVG(<svg viewBox="0 0 16 16">
       <defs><linearGradient id="shift">
@@ -1462,6 +1638,14 @@ int main() {
     testPngRoundTrip();
     testDynamicPng();
     testPngColorTypes();
+    testPngQrPattern();
+    for (PngByte depth : {1, 2, 4, 8}) {
+        checkPngSamples(depth, false);
+        checkPngSamples(depth, true);
+    }
+    testPngWideSamples();
+    testPngAlphaSamples();
+    testPngRejections();
     testSvgShapes();
     testSvgPath();
     testPathCoverage();

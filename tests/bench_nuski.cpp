@@ -755,6 +755,33 @@ Json::Object benchBidiShaping1kWords(const gfx::FontFace& font, const BenchConfi
     return obj;
 }
 
+Json::Object timeNarrowWrap(const gfx::FontFace& font, const BenchConfig& cfg,
+                            std::size_t repeats, bool mixed) {
+    std::string text;
+    text.reserve(repeats * 6);
+    for (std::size_t i = 0; i < repeats; ++i)
+        text.append(mixed ? "\xc2\xad\xe2\x80\x8c" "A" : "\xc2\xad");
+    if (!mixed) text.push_back('A');
+    const auto timing = runTimed(cfg.warmup, cfg.iterations, [&] {
+        const auto layout = gfx::TextLayout::wrap(text, font, 14, 4.0, 1.0);
+        if (layout.lines.size() != (mixed ? repeats : 1) || layout.lines.back().endByte != text.size())
+            throw std::runtime_error("Narrow wrapping did not consume the entire input");
+    });
+    auto result = makeTimingObject(timing);
+    result["repeats"] = jsonInt(repeats);
+    return result;
+}
+
+Json::Object benchNarrowWrap(const gfx::FontFace& font, const BenchConfig& cfg) {
+    const std::size_t count = cfg.smoke ? 100 : 5000;
+    return {
+        {"softShort", timeNarrowWrap(font, cfg, count, false)},
+        {"softFull", timeNarrowWrap(font, cfg, count * 4, false)},
+        {"mixedShort", timeNarrowWrap(font, cfg, count / 4, true)},
+        {"mixedFull", timeNarrowWrap(font, cfg, count, true)},
+    };
+}
+
 std::shared_ptr<std::vector<canvas::Sample>> buildChartSamples(std::size_t count) {
     auto samples = std::make_shared<std::vector<canvas::Sample>>();
     samples->reserve(count);
@@ -1387,6 +1414,9 @@ void validateSmokeJson(std::string_view jsonText) {
     ensure(parsed.has_value(), "JSON parse failed: " + err.message);
     const auto& root = requireObject(*parsed, "root");
     const auto& benches = requireObject(requireKey(root, "benchmarks", "root"), "benchmarks");
+    const auto& narrow = requireObject(requireKey(benches, "narrow_wrap", "benchmarks"), "narrow_wrap");
+    for (const auto key : {"softShort", "softFull", "mixedShort", "mixedFull"})
+        validateTiming(requireObject(requireKey(narrow, key, "narrow_wrap"), key), key);
     validateWrappedEditor(requireObject(requireKey(benches, "wrapped_editor_100_lines", "benchmarks"),
                                         "wrapped_editor_100_lines"));
     validateWidgetTree(requireObject(requireKey(benches, "widget_tree_1k_build", "benchmarks"),
@@ -1430,6 +1460,7 @@ Json buildReport(const gfx::FontFace& font, const BenchConfig& cfg) {
     benchmarks["sw_present_1080p"] = benchSwPresent1080p(font, cfg);
     benchmarks["reactive_10k_fanout"] = benchReactive10kFanout(cfg);
     benchmarks["bidi_shaping_1k_words"] = benchBidiShaping1kWords(font, cfg);
+    benchmarks["narrow_wrap"] = benchNarrowWrap(font, cfg);
     benchmarks["canvas_chart_100k_m4"] = benchCanvasChart100kM4(font, cfg);
     benchmarks["store_wal_1k_tx"] = benchStoreWal1kTx(cfg);
     benchmarks["atspi_1k_getchildren"] = benchAtspi1kGetChildren(cfg);

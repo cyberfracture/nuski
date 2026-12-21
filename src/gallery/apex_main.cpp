@@ -1133,6 +1133,7 @@ int runNative(gfx::FontFace face, const CliResult& args) {
 
     window::WindowConfig config;
     config.title = "Nuski Apex Showcase";
+    config.appId = "nuski_gallery_apex";
     config.width = kWidth;
     config.height = kHeight;
     config.minWidth = 960;

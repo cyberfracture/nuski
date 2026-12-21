@@ -69,6 +69,8 @@ python3 scripts/nuski_scaffold.py new-widget StatusCard --out ./notes_app/widget
 
 ### Window titles and dialogs
 
+Give `WindowConfig::appId` a stable application identifier before creating the window. The starter uses the executable target name. Wayland receives the app ID directly. X11 uses it for both parts of `WM_CLASS` so the desktop can group windows even when their titles change.
+
 Set `WindowConfig::title` before creating a native window and use `Window::setTitle()` for later changes. Decorated windows use the desktop's title bar on Windows, macOS, and managed X11. Wayland requests server-side decorations. When both displays are available, Nuski gives the compositor 250 ms to grant the request before trying a window manager on X11. A Wayland-only session follows the compositor's decision. Set `WindowConfig::decorated = false` for a frameless window.
 
 Set `UiContext::window` to the host window. A `ModalDialog` used as the root or as the sole base content of a root `OverlayStack` uses the host's title bar and native close handling. A client-decorated host gets the fallback header. A dialog pushed onto the stack keeps its own content heading and dismiss action. Applications providing custom frames can check `Window::decorationMode()` at paint time.

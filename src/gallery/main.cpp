@@ -538,6 +538,7 @@ int native(Gallery& gallery, gfx::FontFace face) {
     EventLoop loop;
     window::WindowConfig config;
     config.title = "Nuski Gallery";
+    config.appId = "nuski_gallery";
     config.width = width;
     config.height = height;
     config.minWidth = 940;

@@ -1328,6 +1328,25 @@ void latin1Utf8Conversion() {
     require(!detail::utf8ToLatin1("\x80").has_value(), "stray continuation byte rejected");
 }
 
+void wmClassPayload() {
+    using namespace std::string_view_literals;
+    require(detail::wmClassPayload("net.cyberbrand.whodis") ==
+                "net.cyberbrand.whodis\0net.cyberbrand.whodis\0"sv,
+            "WM_CLASS uses the app ID for both instance and class");
+    require(detail::wmClassPayload("") == "nuski\0nuski\0"sv, "WM_CLASS empty app ID fallback");
+    require(detail::wmClassPayload("\0\0"sv) == "nuski\0nuski\0"sv, "WM_CLASS NUL-only fallback");
+    require(detail::wmClassPayload("a\0b\0c"sv) == "abc\0abc\0"sv, "WM_CLASS strips embedded NULs");
+    require(detail::wmClassPayload("a\tb\nc\x7f\xc2\x85") == "abc\0abc\0"sv,
+            "WM_CLASS excludes Latin-1 control characters");
+    require(detail::wmClassPayload("\t\n\x7f") == "nuski\0nuski\0"sv, "WM_CLASS control-only fallback");
+    require(detail::wmClassPayload("caf\xC3\xA9") == "caf\xE9\0caf\xE9\0"sv,
+            "WM_CLASS encodes Latin-1");
+    require(detail::wmClassPayload("a\t\xF0\x9F\x98\x80.b\x7F") == "a.b\0a.b\0"sv,
+            "WM_CLASS retains only printable ASCII when Latin-1 conversion fails");
+    require(detail::wmClassPayload("\xE2\x98\x83") == "nuski\0nuski\0"sv,
+            "WM_CLASS falls back when no printable ASCII remains");
+}
+
 void xdndLeaveSourceChecked() {
     constexpr std::uint32_t kSrcA = 0x4001u;
     constexpr std::uint32_t kSrcB = 0x4002u;
@@ -2359,10 +2378,16 @@ int x11Frames(bool managed) {
     if (fallback) return 0;
 
     WindowConfig config;
+    config.appId = "org.nuski.FrameProbe";
     config.decorated = false;
     auto bare = Window::createNative(config, loop);
     require(bare && bare->decorationMode() == WindowDecorationMode::None, "frameless X11 window");
     if (managed) {
+        // The size header pushes this icon past the 64 KiB property chunk limit.
+        std::array icons{gfx::Image{128, 128, {0x10, 0x20, 0x30, 0x40}}};
+        icons[0].pixels.resize(128u * 128u * 4u);
+        icons[0].pixels.back() = 0x7f;
+        bare->setIcon(icons);
         // Keep both windows alive until the harness checks the real WM frames.
         std::cout << window->surfaceHandle().windowId << ' ' << bare->surfaceHandle().windowId << std::endl;
         require(std::cin.get() == '\n', "missing window manager measurements");
@@ -2424,6 +2449,7 @@ int main(int argc, [[maybe_unused]] char** argv) {
     clipPropertyPoolLateIncrAnnouncement();
     clipPropertyPoolExactStaleCorrelation();
     latin1Utf8Conversion();
+    wmClassPayload();
     incrBufferCap();
     outgoingIncrChunking();
     outgoingIncrCapsAndExpiry();

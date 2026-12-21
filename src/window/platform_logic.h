@@ -248,6 +248,24 @@ inline std::optional<std::string> utf8ToLatin1(std::string_view utf8) {
     return out;
 }
 
+inline std::string wmClassPayload(std::string_view appId) {
+    std::string name;
+    if (auto latin1 = utf8ToLatin1(appId)) {
+        name = std::move(*latin1);
+        // ICCCM excludes control characters even for a valid Latin-1 name.
+        std::erase_if(name, [](unsigned char ch) {
+            return ch < 0x20u || (ch >= 0x7fu && ch < 0xa0u);
+        });
+    } else {
+        for (char ch : appId) {
+            if (ch >= ' ' && ch <= '~') name.push_back(ch);
+        }
+    }
+    if (name.empty()) name = "nuski";
+    // ICCCM WM_CLASS stores the instance and class as two terminated STRINGs.
+    return name + '\0' + name + '\0';
+}
+
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 inline bool createNonBlockingReadPipe(int fds[2]) noexcept {
     if (pipe2(fds, O_CLOEXEC) != 0) return false;

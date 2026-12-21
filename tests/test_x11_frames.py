@@ -6,6 +6,7 @@ import ctypes
 import os
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,36 @@ def frame_extents(window):
     raise RuntimeError(f"No frame extents on window {window}")
 
 
+def read_properties(window, *fields):
+    # Leave room for the icon and its two size words when Xlib uses 64-bit longs.
+    output = subprocess.check_output([
+        "xprop", "-id", hex(window), "-len", str(256 * 1024), *fields,
+    ], timeout=3)
+    properties = {}
+    for line in output.splitlines():
+        key, separator, values = line.partition(b" = ")
+        if separator:
+            properties[key] = [int(value) for value in values.split(b",")]
+    return properties
+
+
+def check_identity(window, pid, app_id):
+    # Inspect the raw bytes so both WM_CLASS terminators are checked.
+    properties = read_properties(window, "8c", "WM_CLASS", "32c", "_NET_WM_PID", "8c", "WM_CLIENT_MACHINE")
+    if properties.get(b"WM_CLASS(STRING)") != list((app_id + b"\0") * 2):
+        raise AssertionError("Incorrect X11 instance or class")
+    if properties.get(b"_NET_WM_PID(CARDINAL)") != [pid]:
+        raise AssertionError("Incorrect X11 client process")
+    if properties.get(b"WM_CLIENT_MACHINE(STRING)") != list(os.fsencode(socket.gethostname())):
+        raise AssertionError("Incorrect X11 client machine")
+
+
+def check_icon(window):
+    words = read_properties(window, "32c", "_NET_WM_ICON").get(b"_NET_WM_ICON(CARDINAL)")
+    if words != [128, 128, 0x40102030] + [0] * (128 * 128 - 2) + [0x7F000000]:
+        raise AssertionError("X11 icon was truncated or encoded incorrectly")
+
+
 def check_managed_frames(binary):
     with subprocess.Popen([binary, "--x11-system"], stdout=subprocess.PIPE, stdin=subprocess.PIPE) as client:
         try:
@@ -49,6 +80,9 @@ def check_managed_frames(binary):
             print("Openbox frame extents (left, right, top, bottom)", framed, unframed, flush=True)
             if framed[2] <= framed[3] or unframed != (0, 0, 0, 0):
                 raise AssertionError("Expected one title bar and one frameless window")
+            check_identity(normal, client.pid, b"nuski")
+            check_identity(bare, client.pid, b"org.nuski.FrameProbe")
+            check_icon(bare)
             client.communicate(b"\n", timeout=5)
             if client.returncode:
                 raise RuntimeError(f"X11 client failed with {client.returncode}")

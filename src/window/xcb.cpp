@@ -19,7 +19,9 @@
 #include <mutex>
 #include <optional>
 #include <poll.h>
+#include <span>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -207,6 +209,7 @@ struct Api {
 
 struct Atoms {
     Id protocols{}, deletion{}, titleAtom{}, icon{}, utf8{};
+    Id netWmPid{};
     Id xkbRulesNames{}, resourceManager{};
     Id clipboard{}, targets{}, incr{}, timestampProp{}, png{};
     Id workArea{}, currentDesktop{}, supportingWm{}, motifHints{};
@@ -419,6 +422,7 @@ class XcbWindow final : public detail::WindowBase {
             {"WM_DELETE_WINDOW", &Atoms::deletion},
             {"_NET_WM_NAME", &Atoms::titleAtom},
             {"_NET_WM_ICON", &Atoms::icon},
+            {"_NET_WM_PID", &Atoms::netWmPid},
             {"UTF8_STRING", &Atoms::utf8},
             {"_XKB_RULES_NAMES", &Atoms::xkbRulesNames},
             {"RESOURCE_MANAGER", &Atoms::resourceManager},
@@ -481,6 +485,17 @@ class XcbWindow final : public detail::WindowBase {
             if (words > 0) maxReqBytes = std::size_t(words) * 4u;
         }
         return std::min<std::size_t>(std::max<std::size_t>(maxReqBytes / 4u, 4096u), 65536u);
+    }
+    // XCB counts elements, while the server's request limit is in bytes.
+    template<class T>
+    void writePropertyChunks(Id property, Id type, std::span<const T> values) const {
+        constexpr Byte format = sizeof(T) * 8u;
+        const auto chunk = outgoingChunkSize() / sizeof(T);
+        for (std::size_t i = 0; i < values.size(); i += chunk) {
+            // Replace the first chunk, then append the remainder.
+            api.property(conn, i == 0 ? 0 : 2, id, property, type, format,
+                         Id(std::min(chunk, values.size() - i)), values.data() + i);
+        }
     }
     void deleteProperty(Id win, Id prop) const {
         if (!conn || !win || !prop) return;
@@ -1447,6 +1462,22 @@ public:
         const auto mode = session->hasWindowManager() ? WindowDecorationMode::System : WindowDecorationMode::Client;
         if (std::exchange(decorationMode_, mode) != mode && id) requestFrame();
     }
+    void publishIdentityProperties() const {
+        constexpr Id wmClass = 67, wmClientMachine = 36, stringType = 31, cardinal = 6;
+        const auto payload = detail::wmClassPayload(config_.appId);
+        writePropertyChunks<char>(wmClass, stringType, payload);
+
+        // A PID only identifies a process together with its client machine.
+        std::array<char, 256> hostname{};
+        if (::gethostname(hostname.data(), hostname.size()) != 0 ||
+            hostname.front() == '\0' || hostname.back() != '\0') return;
+        api.property(conn, 0, id, wmClientMachine, stringType, 8,
+                     Id(std::strlen(hostname.data())), hostname.data());
+        if (const auto pid = ::getpid(); atoms_.netWmPid && pid > 0) {
+            const Id value = static_cast<Id>(pid);
+            api.property(conn, 0, id, atoms_.netWmPid, cardinal, 32, 1, &value);
+        }
+    }
     void setupWindowProperties() {
         // Predefined ICCCM atoms WM_TRANSIENT_FOR (68) and WINDOW (33).
         if (owner) api.property(conn, 0, id, 68, 33, 32, 1, &owner);
@@ -1464,6 +1495,7 @@ public:
         loadXkbKeymap();
         refreshWorkArea();
         refreshDpiScale();
+        publishIdentityProperties();
         setTitle(config_.title);
     }
     bool init(const PopupConfig* popup = nullptr, bool requireWindowManager = false) {
@@ -1505,12 +1537,7 @@ public:
         std::vector<Id> words;
         for (const auto& icon : icons) appendIconWords(words, icon);
         if (words.empty()) return deleteProperty(id, atoms_.icon);
-        // Replace, then append if the property exceeds the server request limit.
-        const auto chunk = outgoingChunkSize() / sizeof(Id);
-        for (std::size_t i = 0; i < words.size(); i += chunk) {
-            api.property(conn, i == 0 ? 0 : 2, id, atoms_.icon, 6u, 32,
-                         Id(std::min(chunk, words.size() - i)), words.data() + i);
-        }
+        writePropertyChunks<Id>(atoms_.icon, 6u, words);
         api.flush(conn);
     }
     void setCursor(CursorShape shape) override {

@@ -365,6 +365,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     std::map<Proxy*, WaylandTarget*> windows;
     WaylandTarget *pointerFocus{}, *keyboardFocus{}, *textFocus{}, *dragFocus{};
     std::string clipboard_;
+    std::uint64_t clipboardToken_{};
     U grabSerial{};
     Api api;
     // libwayland checks incoming object arguments against the loaded core
@@ -411,7 +412,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     int repeatRate_{}, repeatDelay_{};
     float x{}, y{}, dragX_{}, dragY_{}, scrollX_{}, scrollY_{};
     std::uint8_t pressedButtons_{};
-    bool repeatActive_{}, destroying_{false}, awaitingSelfSelection_{false};
+    bool repeatActive_{}, destroying_{false};
     std::optional<ImePreeditEvent> preedit;
     std::string committed;
 #if defined(__linux__)
@@ -452,12 +453,11 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         pointerFocus = keyboardFocus = dragFocus = nullptr;
         pressedButtons_ = 0;
         enterSerial = grabSerial = 0;
-        awaitingSelfSelection_ = false;
         api.release(cursor);
         releaseInput(pointer, 1);
         releaseInput(keyboard, 0);
         api.release(input);
-        api.release(source, 1);
+        releaseClipboard();
         discard(std::exchange(selection, nullptr));
         discard(std::exchange(dragOffer_, nullptr));
         api.forget(device);
@@ -471,8 +471,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
             textLeave(nullptr, nullptr);
             api.release(input);
         } else if (slot == &dataMgr) {
-            api.release(source, 1);
-            awaitingSelfSelection_ = false;
+            releaseClipboard();
             discard(std::exchange(selection, nullptr));
             discard(std::exchange(dragOffer_, nullptr));
             api.forget(device);
@@ -533,7 +532,6 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
             stopKeyRepeat();
             keyboardFocus = nullptr;
             grabSerial = 0;
-            awaitingSelfSelection_ = false;
             releaseInput(keyboard, 0);
         } else if (!keyboard) {
             keyboard = api.make(seat, 1, api.keyboard);
@@ -656,7 +654,6 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         keys.resetCompose();
         keys.mods = 0;
         grabSerial = 0;
-        awaitingSelfSelection_ = false;
         auto* prev = std::exchange(keyboardFocus, nullptr);
         if (prev) {
             prev->clicks.reset();
@@ -834,32 +831,23 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (!watchId) return finishDropRead(readFd, false);
         resetDropTimeout(readFd, dr);
     }
+    void releaseClipboard() {
+        detail::wipeString(clipboard_);
+        api.release(source, 1);
+        while (!transfers.empty()) finishTransfer(transfers.begin()->first);
+    }
     void selected(Proxy*, Arg* args) {
         discard(selection);
         selection = args[0].object;
-        if (!selection) {
-            api.release(source, 1);
-            awaitingSelfSelection_ = false;
-            clipboard_.clear();
-            return;
-        }
-        if (source && awaitingSelfSelection_) {
-            awaitingSelfSelection_ = false;
-            return;
-        }
-        if (source) api.release(source, 1);
-        awaitingSelfSelection_ = false;
-        clipboard_.clear();
+        if (!selection && !source) detail::wipeString(clipboard_);
     }
     void cancelled(Proxy* object, Arg*) {
-        if (source == object) {
-            api.release(source, 1);
-            awaitingSelfSelection_ = false;
-            clipboard_.clear();
-        }
+        if (source == object) releaseClipboard();
     }
     void finishTransfer(int fd) {
-        loop_->removeFdWatch(transfers.at(fd).watch);
+        auto& transfer = transfers.at(fd);
+        loop_->removeFdWatch(transfer.watch);
+        detail::wipeString(transfer.bytes);
         transfers.erase(fd);
         ::close(fd);
     }
@@ -870,13 +858,16 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (n > 0) t.offset += n;
         if (n <= 0 || t.offset == t.bytes.size()) finishTransfer(fd);
     }
-    void sendSelection(Proxy*, Arg* args) {
+    void sendSelection(Proxy* object, Arg* args) {
         const int fd = args[1].fd;
+        if (object != source || !args[0].s) return void(::close(fd));
+        const std::string_view type(args[0].s);
+        if (type != mime && type != "text/plain") return void(::close(fd));
         const int flags = fcntl(fd, F_GETFL, 0);
         if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return void(::close(fd));
         const auto id = loop_->addFdWatch(fd, false, [this, fd] { writeTransfer(fd); });
         if (!id) return void(::close(fd));
-        transfers.emplace(fd, Transfer{id, clipboard_});
+        transfers.try_emplace(fd, id, clipboard_);
         writeTransfer(fd);
     }
 
@@ -960,9 +951,8 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     void cleanupInput() {
         while (!dropReads_.empty()) finishDropRead(dropReads_.begin()->first, false);
         discard(std::exchange(dragOffer_, nullptr));
-        while (!transfers.empty()) finishTransfer(transfers.begin()->first);
+        releaseClipboard();
         while (!offers.empty()) discard(offers.begin()->first);
-        api.release(source, 1);
         api.forget(device);
         api.release(input);
         api.release(cursor);
@@ -983,19 +973,34 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         }
         return false;
     }
+    bool canSetClipboard() const noexcept {
+        return device && dataMgr && serial && !keyboardIdle();
+    }
     void setClipboardText(std::string_view text) {
+        if (!canSetClipboard()) return;
+        auto* next = api.make(dataMgr, 0, api.source);
+        if (!next) return;
+        releaseClipboard();
+        source = next;
         clipboard_ = text;
-        api.release(source, 1);
-        awaitingSelfSelection_ = false;
-        if (!device || !dataMgr || !serial) return;
-        source = api.make(dataMgr, 0, api.source);
-        if (!source) return;
         listen<nullptr, &WaylandDisplay::sendSelection, &WaylandDisplay::cancelled>(source);
         api.send(source, 0, mime);
         api.send(source, 0, "text/plain");
         api.send(device, 1, source, serial);
-        awaitingSelfSelection_ = true;
+        if (!flush()) return releaseClipboard();
+        detail::advanceClipboardToken(clipboardToken_);
+    }
+    bool ownsClipboard(std::uint64_t expectedToken) const {
+        return expectedToken != 0 && source && expectedToken == clipboardToken_;
+    }
+    bool clearClipboard(std::uint64_t expectedToken) {
+        if (!ownsClipboard(expectedToken)) return false;
+        // Destroying the source relinquishes selection even without keyboard focus.
+        releaseClipboard();
+        discard(std::exchange(selection, nullptr));
         flush();
+        detail::advanceClipboardToken(clipboardToken_);
+        return true;
     }
     std::string clipboardText() const {
         if (source || !selection) return clipboard_;
@@ -1406,6 +1411,14 @@ public:
         api.send(token, 2, surface);
         api.send(token, 3);
         flush();
+    }
+    void setIcon(std::span<const gfx::Image>) override {}
+    std::uint64_t clipboardChangeToken() const override { return session->clipboardToken_; }
+    bool ownsClipboard(std::uint64_t expectedToken) const override {
+        return session->ownsClipboard(expectedToken);
+    }
+    bool clearClipboard(std::uint64_t expectedToken) override {
+        return session->clearClipboard(expectedToken);
     }
     void setClipboardText(std::string_view text) override { session->setClipboardText(text); }
     std::string clipboardText() const override { return session->clipboardText(); }

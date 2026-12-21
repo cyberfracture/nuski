@@ -396,8 +396,12 @@ public:
 
     explicit OutgoingIncrManager(std::size_t maxPayloadBytes = kMaxTransferBytes) noexcept
         : maxPayloadBytes_(maxPayloadBytes) {}
+    ~OutgoingIncrManager() { clear(); }
+    OutgoingIncrManager(const OutgoingIncrManager&) = delete;
+    OutgoingIncrManager& operator=(const OutgoingIncrManager&) = delete;
 
     std::size_t activeCount() const noexcept { return transfers_.size(); }
+    std::size_t wipedBytes() const noexcept { return wipedBytes_; }
 
     std::size_t requestorActiveCount(std::uint32_t requestor) const noexcept {
         return std::size_t(std::count_if(transfers_.begin(), transfers_.end(),
@@ -416,20 +420,37 @@ public:
         return minRemain;
     }
 
-    void clear() noexcept { transfers_.clear(); }
+    void clear() noexcept {
+        for (auto& t : transfers_) wipePayload(t.payload);
+        transfers_.clear();
+    }
+
+    std::vector<std::uint32_t> cancelAll() {
+        std::vector<std::uint32_t> requestors;
+        for (auto& t : transfers_) {
+            if (std::find(requestors.begin(), requestors.end(), t.requestor) == requestors.end()) {
+                requestors.push_back(t.requestor);
+            }
+            wipePayload(t.payload);
+        }
+        transfers_.clear();
+        return requestors;
+    }
 
     bool cancel(std::uint32_t requestor, std::uint32_t property) noexcept {
         const auto it = findTransfer(requestor, property);
         if (it == transfers_.end()) return false;
+        wipePayload(it->payload);
         transfers_.erase(it);
         return requestorActiveCount(requestor) == 0u;
     }
 
     std::vector<std::uint32_t> expire(std::int64_t nowMs) {
         std::vector<std::uint32_t> candidates;
-        std::erase_if(transfers_, [&](const Transfer& t) {
+        std::erase_if(transfers_, [&](Transfer& t) {
             if (nowMs - t.lastActivityMs < kExpiryMs) return false;
             candidates.push_back(t.requestor);
+            wipePayload(t.payload);
             return true;
         });
         std::vector<std::uint32_t> unsubscribed;
@@ -448,8 +469,12 @@ public:
         const auto it = findTransfer(requestor, property);
         if (it == transfers_.end() && transfers_.size() >= kMaxConcurrent) return false;
         Transfer next{requestor, property, target, std::string(payload), 0u, chunkSize, nowMs};
-        if (it != transfers_.end()) *it = std::move(next);
-        else transfers_.push_back(std::move(next));
+        if (it != transfers_.end()) {
+            wipePayload(it->payload);
+            *it = std::move(next);
+        } else {
+            transfers_.push_back(std::move(next));
+        }
         return true;
     }
 
@@ -459,6 +484,7 @@ public:
         if (it == transfers_.end()) return std::nullopt;
         if (it->offset >= it->payload.size()) {
             const std::uint32_t target = it->target;
+            wipePayload(it->payload);
             transfers_.erase(it);
             return OutgoingIncrChunk{target, {}, true, requestorActiveCount(requestor) == 0};
         }
@@ -480,6 +506,11 @@ private:
         std::int64_t lastActivityMs{};
     };
 
+    void wipePayload(std::string& payload) noexcept {
+        wipedBytes_ += payload.size();
+        detail::wipeString(payload);
+    }
+
     bool validBegin(std::uint32_t requestor, std::uint32_t property,
                     std::string_view payload, std::size_t chunkSize) const noexcept {
         return requestor != 0 && property != 0 && chunkSize > 0 &&
@@ -495,6 +526,7 @@ private:
     }
 
     std::size_t maxPayloadBytes_;
+    std::size_t wipedBytes_{0};
     std::vector<Transfer> transfers_;
 };
 

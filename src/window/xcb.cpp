@@ -15,7 +15,9 @@
 #include <cstring>
 #include <deque>
 #include <dlfcn.h>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <poll.h>
 #include <string>
@@ -200,7 +202,7 @@ struct Api {
 };
 
 struct Atoms {
-    Id protocols{}, deletion{}, titleAtom{}, utf8{};
+    Id protocols{}, deletion{}, titleAtom{}, icon{}, utf8{};
     Id xkbRulesNames{}, resourceManager{};
     Id clipboard{}, targets{}, incr{}, timestampProp{};
     Id wmState{}, wmChangeState{}, netWmState{};
@@ -319,6 +321,34 @@ struct XcbDisplay : WeakAnchor, std::enable_shared_from_this<XcbDisplay> {
     void drain();
 };
 
+// Local paste must not wait on a selection request to the same event loop.
+// Borrow the owner's buffer so there is only one persistent copy to wipe.
+// Readers copy under the lock, and the owner erases before modifying the buffer.
+class LocalSelections {
+    std::mutex mutex_;
+    std::map<detail::LocalClipboardRegistry::Key, std::string_view> entries_;
+
+public:
+    static std::shared_ptr<LocalSelections> shared() {
+        static auto registry = std::make_shared<LocalSelections>();
+        return registry;
+    }
+    void set(const std::string& server, Id id, const std::string& bytes) {
+        std::lock_guard lock(mutex_);
+        entries_[{server, id}] = bytes;
+    }
+    void erase(const std::string& server, Id id) {
+        std::lock_guard lock(mutex_);
+        entries_.erase({server, id});
+    }
+    std::optional<std::string> find(const std::string& server, Id id) {
+        std::lock_guard lock(mutex_);
+        const auto it = entries_.find({server, id});
+        if (it == entries_.end()) return std::nullopt;
+        return std::string(it->second);
+    }
+};
+
 class XcbWindow final : public detail::HeadlessWindow {
     friend struct XcbDisplay;
     std::shared_ptr<XcbDisplay> session;
@@ -332,14 +362,13 @@ class XcbWindow final : public detail::HeadlessWindow {
     detail::IncrBuffer xdndIncr_;
     mutable detail::OutgoingIncrManager outgoingIncr_;
     mutable detail::ClipPropertyPool clipPool_;
-    std::shared_ptr<detail::LocalClipboardRegistry> clipboardRegistry_{
-        detail::LocalClipboardRegistry::shared()};
+    std::shared_ptr<LocalSelections> clipboardRegistry_{LocalSelections::shared()};
     Atoms atoms_{};
     Id id{}, gc{}, root_{}, cursorFont_{};
     std::string serverKey_;
     std::array<Id, 7> cursors_{};
     Byte depth{};
-    bool ownsClipboard_{false}, clipboardOwnerTimeUnknown_{false};
+    bool clipboardOwnerTimeUnknown_{false};
     bool icccmIconic_{false}, ewmhHidden_{false};
     Id clipboardOwnerTime_{0u};
     float baseScale_{1.0f};
@@ -367,6 +396,7 @@ class XcbWindow final : public detail::HeadlessWindow {
             {"WM_PROTOCOLS", &Atoms::protocols},
             {"WM_DELETE_WINDOW", &Atoms::deletion},
             {"_NET_WM_NAME", &Atoms::titleAtom},
+            {"_NET_WM_ICON", &Atoms::icon},
             {"UTF8_STRING", &Atoms::utf8},
             {"_XKB_RULES_NAMES", &Atoms::xkbRulesNames},
             {"RESOURCE_MANAGER", &Atoms::resourceManager},
@@ -738,10 +768,12 @@ class XcbWindow final : public detail::HeadlessWindow {
         });
     }
     bool handleOutgoingIncrDelete(Id win, Id prop) const {
+        if (!ownsClipboard_) return false;
         const std::int64_t now = nowMs();
         pruneOutgoingIncr(now);
-        const auto chunk = outgoingIncr_.nextChunk(win, prop, now);
+        auto chunk = outgoingIncr_.nextChunk(win, prop, now);
         if (!chunk) return false;
+        detail::ClipboardWipe wipeChunk{chunk->data};
         const char empty = 0;
         const void* ptr = chunk->data.empty() ? static_cast<const void*>(&empty)
                                               : static_cast<const void*>(chunk->data.data());
@@ -782,10 +814,21 @@ class XcbWindow final : public detail::HeadlessWindow {
         if (e.selection != atoms_.clipboard) return;
         if (detail::isTimestampBefore(e.time, clipboardOwnerTime_)) return;
         if (selectionOwner(atoms_.clipboard) == id) return;
+        forgetClipboard();
+    }
+    void cancelAllOutgoingIncr() const {
+        const auto requestors = outgoingIncr_.cancelAll();
+        for (Id req : requestors) setRequestorEventMask(req, 0u);
+        if (!requestors.empty() && conn) api.flush(conn);
+        cancelOutgoingIncrPrune();
+    }
+    void forgetClipboard() {
+        cancelAllOutgoingIncr();
+        clipboardRegistry_->erase(serverKey_, id);
+        detail::wipeString(clipboard_);
         ownsClipboard_ = false;
         clipboardOwnerTime_ = 0u;
         clipboardOwnerTimeUnknown_ = false;
-        clipboardRegistry_->erase(serverKey_, id);
     }
     void startOutgoingIncr(const SelectionRequest& e, Id prop, std::string_view payload,
                            std::size_t chunkBytes, SelectionNotify& reply) const {
@@ -803,15 +846,15 @@ class XcbWindow final : public detail::HeadlessWindow {
         reply.property = prop;
     }
     void fulfillClipboardText(const SelectionRequest& e, Id prop, SelectionNotify& reply) const {
-        std::string converted;
-        std::string_view payload = clipboard_;
-        if (e.target == 31u) {
-            if (clipboard_.size() > detail::kMaxTransferBytes * 2u) return;
-            auto latin1 = detail::utf8ToLatin1(clipboard_);
-            if (!latin1) return;
-            converted = std::move(*latin1);
-            payload = converted;
-        }
+        if (e.target != 31u) return sendClipboardPayload(e, prop, reply, clipboard_);
+        if (clipboard_.size() > detail::kMaxTransferBytes * 2u) return;
+        auto latin1 = detail::utf8ToLatin1(clipboard_);
+        if (!latin1) return;
+        detail::ClipboardWipe wipeLatin1{*latin1};
+        sendClipboardPayload(e, prop, reply, *latin1);
+    }
+    void sendClipboardPayload(const SelectionRequest& e, Id prop, SelectionNotify& reply,
+                              std::string_view payload) const {
         if (payload.size() > detail::kMaxTransferBytes) return;
         const std::size_t chunkBytes = outgoingChunkSize();
         if (payload.size() <= chunkBytes) {
@@ -826,8 +869,10 @@ class XcbWindow final : public detail::HeadlessWindow {
     }
     bool canServeLatin1Clipboard() const {
         if (clipboard_.size() > 2u * detail::kMaxTransferBytes) return false;
-        const auto latin1 = detail::utf8ToLatin1(clipboard_);
-        return latin1 && latin1->size() <= detail::kMaxTransferBytes;
+        auto latin1 = detail::utf8ToLatin1(clipboard_);
+        if (!latin1) return false;
+        detail::ClipboardWipe wipeLatin1{*latin1};
+        return latin1->size() <= detail::kMaxTransferBytes;
     }
     void fulfillClipboardTargets(Id requestor, Id prop, SelectionNotify& reply) const {
         std::array<Id, 3> supported{};
@@ -1331,8 +1376,7 @@ public:
     ~XcbWindow() override {
         dismissChildren();
         detachLifetime();
-        cancelOutgoingIncrPrune();
-        clipboardRegistry_->erase(serverKey_, id);
+        forgetClipboard();
         session->windows.erase(id);
         freeCursors();
         if (gc) api.freeGc(conn, gc);
@@ -1374,6 +1418,32 @@ public:
                      Id(config_.title.size()), config_.title.data());
         api.flush(conn);
     }
+    static void appendIconWords(std::vector<Id>& words, const gfx::Image& icon) {
+        // Allow one full 1024-square image plus its two-word header.
+        constexpr std::size_t maxWords = 1024u * 1024u + 2u;
+        if (!detail::validIcon(icon)) return;
+        const auto& rgba = icon.pixels;
+        if (2u + rgba.size() / 4u > maxWords - words.size()) return;
+        words.push_back(icon.width);
+        words.push_back(icon.height);
+        for (std::size_t i = 0; i < rgba.size(); i += 4) {
+            words.push_back((Id(rgba[i + 3]) << 24) | (Id(rgba[i]) << 16) |
+                            (Id(rgba[i + 1]) << 8) | Id(rgba[i + 2]));
+        }
+    }
+    void setIcon(std::span<const gfx::Image> icons) override {
+        if (isClosed() || !atoms_.icon) return;
+        std::vector<Id> words;
+        for (const auto& icon : icons) appendIconWords(words, icon);
+        if (words.empty()) return deleteProperty(id, atoms_.icon);
+        // Replace, then append if the property exceeds the server request limit.
+        const auto chunk = outgoingChunkSize() / sizeof(Id);
+        for (std::size_t i = 0; i < words.size(); i += chunk) {
+            api.property(conn, i == 0 ? 0 : 2, id, atoms_.icon, 6u, 32,
+                         Id(std::min(chunk, words.size() - i)), words.data() + i);
+        }
+        api.flush(conn);
+    }
     void setCursor(CursorShape shape) override {
         HeadlessWindow::setCursor(shape);
         constexpr Word glyphs[7]{68, 60, 152, 58, 52, 108, 116};
@@ -1403,30 +1473,42 @@ public:
                           {fullscreen ? 1u : 0u, atoms_.netWmFullscreen, 0u, 1u, 0u});
     }
     void setClipboardText(std::string_view text) override {
-        if (!conn || !atoms_.clipboard) {
-            HeadlessWindow::setClipboardText(text);
-            return;
-        }
+        if (!conn || !atoms_.clipboard) return;
         DrainGuard guard{this};
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         const Id ts = fetchServerTimestamp(deadline);
         api.setSelectionOwner(conn, id, atoms_.clipboard, ts);
         api.flush(conn);
-        if (selectionOwner(atoms_.clipboard) != id) {
-            ownsClipboard_ = false;
-            clipboardOwnerTime_ = 0u;
-            clipboardOwnerTimeUnknown_ = false;
-            clipboardRegistry_->erase(serverKey_, id);
-            return;
-        }
-        HeadlessWindow::setClipboardText(text);
+        const Id currentOwner = selectionOwner(atoms_.clipboard);
+        forgetClipboard();
+        if (currentOwner != id) return;
+        clipboard_ = text;
         ownsClipboard_ = true;
+        detail::advanceClipboardToken(clipboardToken_);
         clipboardOwnerTime_ = ts;
         clipboardOwnerTimeUnknown_ = (ts == 0u);
         clipboardRegistry_->set(serverKey_, id, clipboard_);
     }
+    bool ownsClipboard(std::uint64_t expectedToken) const override {
+        return HeadlessWindow::ownsClipboard(expectedToken) && selectionOwner(atoms_.clipboard) == id;
+    }
+    bool clearClipboard(std::uint64_t expectedToken) override {
+        if (!ownsClipboard(expectedToken)) return false;
+        const Id ownerTime = clipboardOwnerTime_;
+        const bool unknownTime = clipboardOwnerTimeUnknown_;
+        if (unknownTime || ownerTime == 0u) {
+            forgetClipboard();
+            detail::advanceClipboardToken(clipboardToken_);
+            return false;
+        }
+        api.setSelectionOwner(conn, 0u, atoms_.clipboard, ownerTime);
+        api.flush(conn);
+        forgetClipboard();
+        detail::advanceClipboardToken(clipboardToken_);
+        return selectionOwner(atoms_.clipboard) != id;
+    }
     std::string clipboardText() const override {
-        if (!conn || !atoms_.clipboard) return clipboard_;
+        if (!conn || !atoms_.clipboard) return {};
         DrainGuard guard{this};
         const Id owner = selectionOwner(atoms_.clipboard);
         if (owner == 0) return {};

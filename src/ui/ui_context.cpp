@@ -447,6 +447,14 @@ struct ScopedFlag {
     ScopedFlag& operator=(const ScopedFlag&) = delete;
 };
 
+struct ScopedStringWipe {
+    std::string& value;
+    explicit ScopedStringWipe(std::string& s) noexcept : value(s) {}
+    ~ScopedStringWipe() { window::detail::wipeString(value); }
+    ScopedStringWipe(const ScopedStringWipe&) = delete;
+    ScopedStringWipe& operator=(const ScopedStringWipe&) = delete;
+};
+
 double elapsedMicroseconds(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
 }
@@ -710,6 +718,7 @@ UiContext::~UiContext() {
     oldHover.invoke([](Widget& w) { w.hovered = false; });
     cancelCapture();
     flushDeferred();
+    window::detail::wipeString(clipboard_);
 }
 
 Animator* UiContext::animator() {
@@ -1231,8 +1240,10 @@ void UiContext::shortcut(Key key, std::uint8_t mods, std::function<void()> actio
 }
 
 void UiContext::copy(std::string s) {
-    clipboard_ = std::move(s);
-    if (window) window->setClipboardText(clipboard_);
+    ScopedStringWipe wipeInput{s};
+    window::detail::wipeString(clipboard_);
+    if (window) window->setClipboardText(s);
+    else clipboard_ = s;
 }
 
 std::string UiContext::paste() const {

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
@@ -117,6 +118,82 @@ struct GlobalLockGuard {
     GlobalLockGuard& operator=(const GlobalLockGuard&) = delete;
     explicit operator bool() const noexcept { return ptr != nullptr; }
 };
+
+using ClipboardBytes = std::span<const std::uint8_t>;
+
+bool publishBytes(UINT format, ClipboardBytes bytes) {
+    if (!format || bytes.empty()) return false;
+    HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.size());
+    if (!block) return false;
+    {
+        GlobalLockGuard locked(block);
+        if (!locked) {
+            GlobalFree(block);
+            return false;
+        }
+        std::memcpy(locked.ptr, bytes.data(), bytes.size());
+    }
+    if (SetClipboardData(format, block)) return true;
+    {
+        GlobalLockGuard locked(block);
+        if (locked) detail::wipeBytes(locked.ptr, bytes.size());
+    }
+    GlobalFree(block);
+    return false;
+}
+
+HICON makeIcon(const gfx::Image& image) {
+    BITMAPINFO info{};
+    auto& header = info.bmiHeader;
+    header.biSize = sizeof header;
+    header.biWidth = LONG(image.width);
+    header.biHeight = -LONG(image.height);
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    header.biCompression = BI_RGB;
+    const auto stride = ((image.width + 15u) / 16u) * 2u;
+    std::vector<std::uint8_t> mask(stride * image.height);
+    void* bits{};
+    HBITMAP color = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!color || !bits) {
+        if (color) DeleteObject(color);
+        return nullptr;
+    }
+    auto* bgra = static_cast<std::uint8_t*>(bits);
+    const auto& rgba = image.pixels;
+    for (std::size_t i = 0; i < rgba.size(); i += 4) {
+        bgra[i] = rgba[i + 2];
+        bgra[i + 1] = rgba[i + 1];
+        bgra[i + 2] = rgba[i];
+        bgra[i + 3] = rgba[i + 3];
+        if (!rgba[i + 3]) {
+            const auto x = (i / 4) % image.width;
+            mask[(i / 4 / image.width) * stride + x / 8] |= std::uint8_t(0x80u >> (x % 8));
+        }
+    }
+    ICONINFO icon{};
+    icon.fIcon = TRUE;
+    icon.hbmColor = color;
+    icon.hbmMask = CreateBitmap(int(image.width), int(image.height), 1, 1, mask.data());
+    HICON result = icon.hbmMask ? CreateIconIndirect(&icon) : nullptr;
+    if (icon.hbmMask) DeleteObject(icon.hbmMask);
+    DeleteObject(color);
+    return result;
+}
+
+const gfx::Image* bestIcon(std::span<const gfx::Image> icons, int size) {
+    const gfx::Image* best{};
+    int distance = INT_MAX;
+    for (const auto& image : icons) {
+        if (!detail::validIcon(image)) continue;
+        const int score = std::abs(int(image.width) - size) + std::abs(int(image.height) - size);
+        if (score < distance) {
+            best = &image;
+            distance = score;
+        }
+    }
+    return best;
+}
 
 std::string normalizeToCrlf(std::string_view text) {
     std::string out;
@@ -415,6 +492,8 @@ bool blitDamaged(HDC dc, const std::uint8_t* data, const BITMAPINFO& info,
 
 class WinWindow final : public detail::HeadlessWindow {
     HWND hwnd{}, owner{};
+    HICON smallIcon_{}, largeIcon_{};
+    std::uint64_t ownedClipboardToken_{};
     HCURSOR cursor{};
     wchar_t surrogate{};
     MultiClickTracker clicks_;
@@ -429,6 +508,22 @@ class WinWindow final : public detail::HeadlessWindow {
     DWORD savedStyle_{};
     WINDOWPLACEMENT savedPlacement_{sizeof(WINDOWPLACEMENT)};
     static constexpr wchar_t className[] = L"Nuski.Window";
+
+    void replaceIcon(HICON& current, WPARAM kind, const gfx::Image* image) {
+        HICON next = image ? makeIcon(*image) : nullptr;
+        if (image && !next) return;
+        SendMessageW(hwnd, WM_SETICON, kind, reinterpret_cast<LPARAM>(next));
+        if (current) DestroyIcon(current);
+        current = next;
+    }
+    void recordClipboardWrite() {
+        ownedClipboardToken_ = GetClipboardSequenceNumber();
+        if (!ownedClipboardToken_) {
+            detail::advanceClipboardToken(clipboardToken_);
+            ownedClipboardToken_ = (std::uint64_t{1} << 63) | clipboardToken_;
+        }
+        ownsClipboard_ = true;
+    }
 
     static LRESULT CALLBACK procedure(HWND h, UINT msg, WPARAM w, LPARAM l) {
         auto* self = reinterpret_cast<WinWindow*>(GetWindowLongPtrW(h, GWLP_USERDATA));
@@ -712,6 +807,8 @@ public:
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
         }
+        if (smallIcon_) DestroyIcon(smallIcon_);
+        if (largeIcon_) DestroyIcon(largeIcon_);
     }
     static bool registerClass() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -782,6 +879,11 @@ public:
         return true;
     }
     void setTitle(std::string_view text) override { SetWindowTextW(hwnd, wide(text).c_str()); }
+    void setIcon(std::span<const gfx::Image> icons) override {
+        if (!hwnd) return;
+        replaceIcon(smallIcon_, ICON_SMALL, bestIcon(icons, GetSystemMetrics(SM_CXSMICON)));
+        replaceIcon(largeIcon_, ICON_BIG, bestIcon(icons, GetSystemMetrics(SM_CXICON)));
+    }
     void setCursor(CursorShape shape) override {
         constexpr WORD ids[]{32512,32649,32513,32649,32646,32644,32645};
         auto index = unsigned(shape);
@@ -858,23 +960,40 @@ public:
     }
 
     void setClipboardText(std::string_view text) override {
-        if (!hwnd) return;
-        const auto value = wide(normalizeToCrlf(text));
+        if (!hwnd || text.size() > INT_MAX) return;
+        auto normalized = normalizeToCrlf(text);
+        detail::ClipboardWipe wipeNormalized{normalized};
+        if (normalized.size() > INT_MAX) return;
+        auto value = wide(normalized);
+        detail::ClipboardWipe wipeValue{value};
+        if (!text.empty() && value.empty()) return;
         const auto bytes = (value.size() + 1) * sizeof(wchar_t);
         ClipboardGuard clip(hwnd);
-        if (!clip) return;
-        HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if (!block) return;
-        bool copied = false;
-        {
-            GlobalLockGuard locked(block);
-            if (locked) {
-                std::memcpy(locked.ptr, value.c_str(), bytes);
-                copied = true;
-            }
+        if (!clip || !EmptyClipboard()) return;
+        ownsClipboard_ = false;
+        if (publishBytes(CF_UNICODETEXT, {reinterpret_cast<const std::uint8_t*>(value.c_str()), bytes}))
+            recordClipboardWrite();
+    }
+    std::uint64_t clipboardChangeToken() const override {
+        const auto sequence = GetClipboardSequenceNumber();
+        if (sequence) return sequence;
+        if (hwnd && ownsClipboard_ && ownedClipboardToken_ > UINT32_MAX &&
+            GetClipboardOwner() == hwnd) {
+            return ownedClipboardToken_;
         }
-        if (copied && EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, block)) block = nullptr;
-        if (block) GlobalFree(block);
+        return 0;
+    }
+    bool ownsClipboard(std::uint64_t expectedToken) const override {
+        return hwnd && expectedToken != 0 && ownsClipboard_ &&
+               expectedToken == ownedClipboardToken_ &&
+               clipboardChangeToken() == expectedToken && GetClipboardOwner() == hwnd;
+    }
+    bool clearClipboard(std::uint64_t expectedToken) override {
+        if (!ownsClipboard(expectedToken)) return false;
+        ClipboardGuard clip(hwnd);
+        if (!clip || !ownsClipboard(expectedToken) || !EmptyClipboard()) return false;
+        ownsClipboard_ = false;
+        return true;
     }
     std::string clipboardText() const override {
         if (!hwnd) return {};
@@ -885,7 +1004,9 @@ public:
         if (!locked) return {};
         const auto* src = static_cast<const wchar_t*>(locked.ptr);
         const std::wstring_view view(src, GlobalSize(block) / sizeof(wchar_t));
-        return normalizeToLf(utf8(view.substr(0, view.find(L'\0'))));
+        auto text = utf8(view.substr(0, view.find(L'\0')));
+        detail::ClipboardWipe wipeText{text};
+        return normalizeToLf(text);
     }
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsigned w, unsigned h) override {
         return commitSoftwarePixels(bytes, w, h, {});

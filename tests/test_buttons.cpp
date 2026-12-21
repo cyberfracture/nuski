@@ -27,7 +27,7 @@ struct Scene {
     UiContext ctx;
     OverlayStack root;
     gfx::DrawList list;
-    explicit Scene(const gfx::FontFace& face) : ctx(face) {}
+    explicit Scene(const gfx::FontFace& face, EventLoop* loop = nullptr) : ctx(face, themeTokens(), loop) {}
 
     void frame(float width = 480, float height = 320, float scale = 1) {
         ctx.RenderFrame(root, list, width, height, scale);
@@ -44,6 +44,15 @@ struct Scene {
         const float x = b.x + b.width / 2, y = b.y + b.height / 2;
         for (bool down : {true, false})
             ctx.dispatch(root, PointerButtonEvent{x, y, MouseButton::Left, down});
+    }
+    bool act(const Widget& target, SemanticAction action) {
+        auto snapshot = ctx.semanticSnapshot();
+        SemanticActionRequest request;
+        request.windowGeneration = snapshot->windowGeneration;
+        request.expectedRevision = snapshot->revision;
+        request.targetId = target.nodeId();
+        request.action = action;
+        return ctx.dispatchSemanticAction(root, request);
     }
 };
 
@@ -204,6 +213,115 @@ void retained(const gfx::FontFace& face) {
     check(ctx.retainedHits == hits && stroke(list.prims()[1]));
     render();
     check(ctx.retainedHits == hits + 1);
+    b.setLoading(true);
+    render();
+    check(ctx.retainedHits == hits + 1 && std::ranges::none_of(list.prims(), glyph));
+    b.setLoading(false);
+    render();
+    check(std::ranges::any_of(list.prims(), glyph));
+    render();
+    check(ctx.retainedHits == hits + 2);
+}
+
+void loading(const gfx::FontFace& face) {
+    Scene s(face);
+    int calls = 0;
+    auto& b = s.root.emplace<Button>("Save", ButtonVariant::Primary);
+    b.keep(b.clicked.connect([&] { ++calls; }));
+    s.frame();
+    const auto size = b.measure(120, 40);
+    s.ctx.dispatch(s.root, PointerButtonEvent{10, 10, MouseButton::Left, true});
+    check(s.ctx.captured() == &b && b.states.pressed);
+    b.setLoading(true);
+    check(!s.ctx.captured() && !b.states.pressed);
+    s.ctx.dispatch(s.root, PointerButtonEvent{10, 10, MouseButton::Left, false});
+    check(!s.act(b, SemanticAction::Click)); // Even before the next snapshot.
+    s.frame();
+    check(b.loading() && b.measure(120, 40).width == size.width);
+    check(std::ranges::none_of(s.list.prims(), glyph));
+    const auto node = s.ctx.semanticSnapshot()->find(b.nodeId());
+    check(node && node->name == "Save" && node->description == "Loading");
+    check(node->actions == actionBit(SemanticAction::Focus));
+    s.click(b);
+    s.key(Key::Space);
+    s.key(Key::Return);
+    b.activate(s.ctx);
+    check(calls == 0 && s.ctx.focused() == &b);
+    b.setLoading(false);
+    s.key(Key::Return);
+    check(calls == 1);
+}
+
+void loadingClock(const gfx::FontFace& face) {
+    HeadlessEventLoop loop;
+    auto window = window::Window::createHeadless({}, loop);
+    Scene s(face, &loop);
+    s.ctx.window = window.get();
+    auto& tool = s.root.add(dsl::toolButton("+", "Add").loading().build());
+    auto frame = [&] {
+        s.frame(34, 34);
+        auto prims = s.list.prims();
+        check(prims.size() == 4);
+        return prims[1].x1 - prims[1].x0;
+    };
+    const auto initial = frame();
+    check(frame() == initial && loop.activeTimerCount() == 1);
+    loop.advance(Clock::Time(160));
+    loop.run();
+    check(frame() < initial);
+    s.ctx.reducedMotion = true;
+    loop.advance(Clock::Time(160));
+    loop.run();
+    const auto still = frame();
+    loop.advance(Clock::Time(160));
+    check(frame() == still && loop.activeTimerCount() == 0);
+    s.ctx.reducedMotion = false;
+    frame();
+    s.ctx.destroyLater(tool);
+    s.ctx.flushDeferred();
+    loop.advance(Clock::Time(160));
+    loop.run();
+    check(loop.activeTimerCount() == 0);
+}
+
+void verifyCheckedAppearance(Scene& s, ToggleButton& pin) {
+    s.frame(80, 30);
+    const auto node = s.ctx.semanticSnapshot()->find(pin.nodeId());
+    check(node && node->role == SemanticRole::Toggle && node->states.checked);
+    check(s.list.prims()[1].fill_rgba == s.ctx.theme.selection.rgba8());
+}
+
+void toggleInteraction(const gfx::FontFace& face) {
+    Observable<bool> pinned(false);
+    int changes = 0, clicks = 0;
+    Scene s(face);
+    auto button = dsl::toggleButton("Pin", false, ButtonVariant::Ghost)
+                      .buttonSize(ButtonSize::Compact).bind(pinned)
+                      .onChange([&](bool) { ++changes; }).onClick([&] { ++clicks; }).build();
+    auto& pin = *button;
+    s.root.add(std::move(button));
+    s.frame(80, 30);
+    s.click(pin);
+    check(pinned.get());
+    verifyCheckedAppearance(s, pin);
+    pin.setChecked(true);
+    s.key(Key::Space, true);
+    check(changes == 1 && clicks == 1);
+    check(s.act(pin, SemanticAction::Toggle));
+    check(!pinned.get() && clicks == 2);
+    pinned.set(true);
+    check(pin.states.checked);
+    check(changes == 3 && clicks == 2);
+    s.key(Key::Return);
+    check(!pinned.get() && changes == 4 && clicks == 3);
+    pin.setLoading(true);
+    s.click(pin);
+    pin.activate(s.ctx);
+    check(!pin.states.checked && clicks == 3);
+    pin.setLoading(false);
+    pin.states.enabled = false;
+    s.click(pin);
+    check(!pin.states.checked && clicks == 3);
 }
 } // namespace
 
@@ -214,6 +332,9 @@ int main() {
         matrix(*face);
         sizing(*face);
         retained(*face);
+        loading(*face);
+        loadingClock(*face);
+        toggleInteraction(*face);
         std::cout << "Button tests passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

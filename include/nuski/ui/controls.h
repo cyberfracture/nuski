@@ -24,6 +24,11 @@ public:
     ButtonSize buttonSize{ButtonSize::Regular};
     bool centered{true};
     Signal<> clicked;
+    // Retain focus, the accessible name and the measured size while a command runs.
+    void setLoading(bool);
+    bool loading() const noexcept { return loading_; }
+    std::string semanticDescription() const override;
+    std::uint32_t semanticActions() const override;
     window::CursorShape cursorShape() const override;
     SizeF measure(float, float) override;
     void paint(Painter&, UiContext&) override;
@@ -34,10 +39,16 @@ public:
 
 protected:
     float buttonExtent() const noexcept;
+    bool paintLoading(Painter&, UiContext&);
     void paintBackground(Painter&, UiContext&, float radius) const;
     Color focusRingColor(const UiContext&) const override;
     Color background(UiContext&) const;
     Color foreground(UiContext&) const;
+
+private:
+    bool loading_{};
+    bool loadingTickPending_{};
+    void requestLoadingTick(UiContext&);
 };
 
 class ToolButton : public Button {
@@ -52,6 +63,16 @@ public:
 private:
     std::string glyph_;
     IconMask mask_;
+};
+
+// A latching command with button chrome and a persistent checked state.
+class ToggleButton : public Button {
+public:
+    explicit ToggleButton(std::string caption = {}, bool checked = false,
+                          ButtonVariant variant = ButtonVariant::Tonal);
+    Signal<bool> toggled;
+    void setChecked(bool);
+    void activate(UiContext&) override;
 };
 
 class ToggleSwitch : public Button {

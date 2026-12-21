@@ -37,7 +37,7 @@ concept LabelBindValue =
 
 template <class W>
 concept BoolToggleWidget =
-    std::derived_from<std::remove_cvref_t<W>, CheckBox> ||
+    std::derived_from<std::remove_cvref_t<W>, ToggleButton> ||
     std::derived_from<std::remove_cvref_t<W>, ToggleSwitch>;
 
 template <class W>
@@ -189,22 +189,11 @@ void bindReadOnly(Label& w, const Source& src) {
     }
 }
 
-template <class Source>
+template <BoolToggleWidget W, class Source>
     requires std::same_as<SourceValue<Source>, bool>
-void bindReadOnly(CheckBox& w, const Source& src) {
-    w.keep(bindObservable(src, WeakRef<CheckBox>(w),
-                          [](CheckBox& target, bool v) {
-                              if (target.states.checked != v) target.setChecked(v);
-                          }));
-}
-
-template <class Source>
-    requires std::same_as<SourceValue<Source>, bool>
-void bindReadOnly(ToggleSwitch& w, const Source& src) {
-    w.keep(bindObservable(src, WeakRef<ToggleSwitch>(w),
-                          [](ToggleSwitch& target, bool v) {
-                              if (target.states.checked != v) target.setChecked(v);
-                          }));
+void bindReadOnly(W& w, const Source& src) {
+    w.keep(bindObservable(src, WeakRef<W>(w),
+                          [](W& target, bool v) { target.setChecked(v); }));
 }
 
 template <CaptionButtonWidget W, class Source>
@@ -241,7 +230,7 @@ void bindReadOnly(W&, const Source&) {
         BindableReadOnly<W, SourceValue<Source>>,
         "NUSKI_DSL_001: Unsupported default .bind(source) for this widget/value type. "
         "Supported read-only bindings: Label (std::string or arithmetic), Button (std::string), "
-        "CheckBox/ToggleSwitch (bool), LineEdit (std::string), Slider (float). "
+        "CheckBox/ToggleSwitch/ToggleButton (bool), LineEdit (std::string), Slider (float). "
         "For other widgets or types, use .bind(source, [](W& w, const T& v) { ... }).");
 }
 
@@ -253,14 +242,8 @@ std::weak_ptr<int> attachObservableSentinel(Widget& w, Observable<T>& obs) {
     return weak;
 }
 
-inline void bindTwoWayReverse(CheckBox& w, Observable<bool>& obs) {
-    auto weak = attachObservableSentinel(w, obs);
-    w.keep(w.toggled.connect([&obs, weak = std::move(weak)](bool v) {
-        if (weak.lock()) obs.set(v);
-    }));
-}
-
-inline void bindTwoWayReverse(ToggleSwitch& w, Observable<bool>& obs) {
+template <BoolToggleWidget W>
+void bindTwoWayReverse(W& w, Observable<bool>& obs) {
     auto weak = attachObservableSentinel(w, obs);
     w.keep(w.toggled.connect([&obs, weak = std::move(weak)](bool v) {
         if (weak.lock()) obs.set(v);
@@ -287,18 +270,13 @@ void bindTwoWayReverse(W&, Observable<T>&) {
     static_assert(
         BindableTwoWay<W, T>,
         "NUSKI_DSL_002: Unsupported two-way binding for this widget/value type. "
-        "Supported two-way bindings: CheckBox/ToggleSwitch (Observable<bool>), "
+        "Supported two-way bindings: CheckBox/ToggleSwitch/ToggleButton (Observable<bool>), "
         "LineEdit (Observable<std::string>), Slider (Observable<float>). "
         "For read-only widgets or custom types, use .bind(source, [](W& w, const T& v) { ... }).");
 }
 
-template <class Fn>
-void connectChange(CheckBox& w, Fn&& fn) {
-    w.keep(w.toggled.connect(std::forward<Fn>(fn)));
-}
-
-template <class Fn>
-void connectChange(ToggleSwitch& w, Fn&& fn) {
+template <BoolToggleWidget W, class Fn>
+void connectChange(W& w, Fn&& fn) {
     w.keep(w.toggled.connect(std::forward<Fn>(fn)));
 }
 
@@ -322,7 +300,7 @@ template <class W, class Fn>
 void connectChange(W&, Fn&&) {
     static_assert(
         ChangeNotifyingWidget<W>,
-        "NUSKI_DSL_004: .onChange(fn) is only supported for CheckBox, ToggleSwitch, "
+        "NUSKI_DSL_004: .onChange(fn) is only supported for CheckBox, ToggleSwitch, ToggleButton, "
         "LineEdit, Slider, and SegmentedControl. Use .tap([](W& w) { ... }) for custom signals.");
 }
 
@@ -560,6 +538,13 @@ public:
         return std::move(*this);
     }
 
+    [[nodiscard]] Builder&& loading(bool value = true)
+        requires std::derived_from<W, Button>
+    {
+        widget_->setLoading(value);
+        return std::move(*this);
+    }
+
     [[nodiscard]] Builder&& showTextBesideIcon(bool show = true)
         requires std::derived_from<W, ToolButton>
     {
@@ -582,7 +567,7 @@ public:
     }
 
     template <class Fn>
-        requires std::derived_from<W, ToggleSwitch>
+        requires detail::BoolToggleWidget<W>
     [[nodiscard]] Builder&& onToggle(Fn&& fn) {
         widget_->keep(widget_->toggled.connect(std::forward<Fn>(fn)));
         return std::move(*this);
@@ -600,7 +585,7 @@ public:
         return std::move(*this);
     }
 
-    // Two-way binding for BindableTwoWay<W, T> widgets (CheckBox, ToggleSwitch,
+    // Two-way binding for BindableTwoWay<W, T> widgets (CheckBox, ToggleSwitch, ToggleButton,
     // LineEdit, Slider); read-only binding for read-only widgets (Label, Button).
     // Destroying the bound Observable before the widget is safe (subsequent widget
     // edits become no-ops), whereas moving a currently bound Observable in memory
@@ -611,7 +596,7 @@ public:
             BindableReadOnly<W, T>,
             "NUSKI_DSL_001: Unsupported default .bind(source) for this widget/value type. "
             "Supported read-only bindings: Label (std::string or arithmetic), "
-            "Button (std::string), CheckBox/ToggleSwitch (bool), LineEdit (std::string), "
+            "Button (std::string), CheckBox/ToggleSwitch/ToggleButton (bool), LineEdit (std::string), "
             "Slider (float). For other widgets or types, use "
             ".bind(source, [](W& w, const T& v) { ... }).");
         if constexpr (BindableReadOnly<W, T>) {
@@ -629,7 +614,7 @@ public:
             BindableReadOnly<W, T>,
             "NUSKI_DSL_001: Unsupported default .bind(source) for this widget/value type. "
             "Supported read-only bindings: Label (std::string or arithmetic), "
-            "Button (std::string), CheckBox/ToggleSwitch (bool), LineEdit (std::string), "
+            "Button (std::string), CheckBox/ToggleSwitch/ToggleButton (bool), LineEdit (std::string), "
             "Slider (float). For other widgets or types, use "
             ".bind(source, [](W& w, const T& v) { ... }).");
         if constexpr (BindableReadOnly<W, T>) {
@@ -644,7 +629,7 @@ public:
             BindableReadOnly<W, T>,
             "NUSKI_DSL_001: Unsupported default .bind(source) for this widget/value type. "
             "Supported read-only bindings: Label (std::string or arithmetic), "
-            "Button (std::string), CheckBox/ToggleSwitch (bool), LineEdit (std::string), "
+            "Button (std::string), CheckBox/ToggleSwitch/ToggleButton (bool), LineEdit (std::string), "
             "Slider (float). For other widgets or types, use "
             ".bind(source, [](W& w, const T& v) { ... }).");
         if constexpr (BindableReadOnly<W, T>) {
@@ -658,7 +643,7 @@ public:
         static_assert(
             BindableTwoWay<W, T>,
             "NUSKI_DSL_002: Unsupported two-way binding for this widget/value type. "
-            "Supported two-way bindings: CheckBox/ToggleSwitch (Observable<bool>), "
+            "Supported two-way bindings: CheckBox/ToggleSwitch/ToggleButton (Observable<bool>), "
             "LineEdit (Observable<std::string>), Slider (Observable<float>). "
             "For read-only widgets or custom types, use .bind(source, [](W& w, const T& v) { ... }).");
         if constexpr (BindableTwoWay<W, T>) {
@@ -891,6 +876,11 @@ inline Builder<Button> button(std::string caption = {},
 
 inline Builder<ToolButton> toolButton(std::string glyph, std::string tooltip) {
     return Builder<ToolButton>(std::make_unique<ToolButton>(std::move(glyph), std::move(tooltip)));
+}
+
+inline Builder<ToggleButton> toggleButton(std::string caption = {}, bool checked = false,
+                                           ButtonVariant variant = ButtonVariant::Tonal) {
+    return Builder<ToggleButton>(std::make_unique<ToggleButton>(std::move(caption), checked, variant));
 }
 
 inline Builder<CheckBox> checkbox(std::string caption = {}, bool checked = false) {

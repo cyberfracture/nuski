@@ -356,7 +356,8 @@ std::optional<RetainedKind> classifyRetainedWidget(const Widget& w) noexcept {
     const auto& ti = typeid(w);
     if (ti == typeid(FlexBox)) return RetainedKind::FlexBox;
     if (ti == typeid(Label)) return RetainedKind::Label;
-    if (ti == typeid(Button)) return RetainedKind::Button;
+    // The indeterminate indicator depends on the event loop clock.
+    if (ti == typeid(Button) && !static_cast<const Button&>(w).loading()) return RetainedKind::Button;
     return std::nullopt;
 }
 

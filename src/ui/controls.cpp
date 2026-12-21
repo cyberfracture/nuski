@@ -7,6 +7,10 @@
 
 namespace nuski::ui {
 namespace {
+bool canActivate(const Button& button) {
+    return !button.loading() && button.interactive();
+}
+
 void paintWrappedLabel(Painter& p, UiContext& c, RectF bounds, std::string_view text,
                        float fontSize, Color color, bool& truncated) {
     auto b = c.physical(bounds);
@@ -81,7 +85,62 @@ SizeF Button::measure(float, float) {
 }
 
 window::CursorShape Button::cursorShape() const {
-    return interactive() ? window::CursorShape::Pointer : window::CursorShape::Default;
+    return canActivate(*this) ? window::CursorShape::Pointer : window::CursorShape::Default;
+}
+
+std::uint32_t Button::semanticActions() const {
+    auto actions = Widget::semanticActions();
+    if (loading()) return actions;
+    actions |= actionBit(SemanticAction::Click);
+    if (dynamic_cast<const RadioButton*>(this)) actions |= actionBit(SemanticAction::Select);
+    else if (dynamic_cast<const ToggleSwitch*>(this) || dynamic_cast<const ToggleButton*>(this))
+        actions |= actionBit(SemanticAction::Toggle);
+    return actions;
+}
+
+std::string Button::semanticDescription() const {
+    return loading() ? "Loading" : Widget::semanticDescription();
+}
+
+void Button::setLoading(bool value) {
+    if (loading_ == value) return;
+    loading_ = value;
+    if (loading_) states.pressed = false;
+    if (auto* c = contextPtr()) {
+        if (c->captured() == this) c->cancelCapture();
+        if (c->window) c->window->requestFrame();
+    }
+}
+
+// Schedule only from paint. Hidden or detached buttons never run a repeating timer.
+void Button::requestLoadingTick(UiContext& c) {
+    if (loadingTickPending_ || !c.window) return;
+    loadingTickPending_ = true;
+    c.loop->addTimer(160, false, [self = WeakRef<Button>(*this)] {
+        self.invoke([](Button& button) {
+            button.loadingTickPending_ = false;
+            auto* ctx = button.contextPtr();
+            if (button.loading() && ctx && ctx->window) ctx->window->requestFrame();
+        });
+    });
+}
+
+bool Button::paintLoading(Painter& p, UiContext& c) {
+    if (!loading()) return false;
+    const auto color = foreground(c);
+    int active = -1;
+    if (c.loop && !c.reducedMotion) {
+        active = int((c.loop->now().count() / 160) % 3);
+        requestLoadingTick(c);
+    }
+    const float center = bounds.x + bounds.width * 0.5f;
+    const float y = bounds.y + bounds.height * 0.5f;
+    for (int i = 0; i < 3; ++i) {
+        const float x = center + (i - 1) * 7.f;
+        const float r = i == active ? 2.75f : 2.f;
+        c.fill(p, {x - r, y - r, 2 * r, 2 * r}, color, r);
+    }
+    return true;
 }
 
 Color Button::focusRingColor(const UiContext& c) const {
@@ -122,11 +181,13 @@ void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
 
 void Button::paint(Painter& p, UiContext& c) {
     paintBackground(p, c, 6);
+    if (paintLoading(p, c)) return;
     textTruncated = c.text(p, inset(bounds, 9, 0), accessibleName, foreground(c), 14, centered);
 }
 
 bool Button::onPointer(const PointerButtonEvent& e, UiContext& c) {
     if (e.button != MouseButton::Left) return false;
+    if (loading()) return true;
     bool fire = states.pressed && !e.pressed && contains(clippedBounds, e.x, e.y);
     states.pressed = e.pressed;
     if (fire) activate(c);
@@ -134,18 +195,18 @@ bool Button::onPointer(const PointerButtonEvent& e, UiContext& c) {
 }
 
 bool Button::onMove(const PointerMoveEvent& e, UiContext& c) {
-    if (c.captured() != this) return false;
+    if (loading() || c.captured() != this) return false;
     states.pressed = contains(clippedBounds, e.x, e.y);
     return true;
 }
 
 bool Button::onKey(const KeyEvent& e, UiContext& c) {
     if (e.key != Key::Return && e.key != Key::Space) return false;
-    if (!e.repeat) activate(c);
+    if (!loading() && !e.repeat) activate(c);
     return true;
 }
 void Button::activate(UiContext&) {
-    clicked.emit();
+    if (canActivate(*this)) clicked.emit();
 }
 
 namespace {
@@ -171,8 +232,9 @@ SizeF ToolButton::measure(float, float) {
     return size;
 }
 void ToolButton::paint(Painter& p, UiContext& c) {
-    auto color = foreground(c);
     paintBackground(p, c, 6);
+    if (paintLoading(p, c)) return;
+    auto color = foreground(c);
     const bool caption = showTextBesideIcon && !accessibleName.empty();
     const bool rtl = resolvedDirection() == LayoutDirection::Rtl;
     auto icon = bounds;
@@ -185,6 +247,12 @@ void ToolButton::paint(Painter& p, UiContext& c) {
     const RectF label{rtl ? bounds.x + toolPadding : icon.right(), bounds.y,
                       std::max(0.f, bounds.width - icon.width - toolPadding), bounds.height};
     textTruncated = caption && c.text(p, label, accessibleName, color);
+}
+
+ToggleButton::ToggleButton(std::string caption, bool checked, ButtonVariant variant)
+    : Button(std::move(caption), variant) {
+    role = SemanticRole::Toggle;
+    states.checked = checked;
 }
 
 ToggleSwitch::ToggleSwitch(std::string caption, bool checked)
@@ -250,6 +318,7 @@ void drawToggleTrack(Painter& p, UiContext& c, RectF box, SemanticRole role, boo
 } // namespace
 
 void ToggleSwitch::paint(Painter& p, UiContext& c) {
+    if (paintLoading(p, c)) return;
     auto& t = c.theme;
     bool hot = hovered && states.enabled;
     if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, 6);
@@ -265,19 +334,30 @@ void ToggleSwitch::paint(Painter& p, UiContext& c) {
                            accessibleName, foreground(c));
 }
 
-void ToggleSwitch::setChecked(bool checked) {
-    if (states.checked == checked) return;
-    states.checked = checked;
-    toggled.emit(checked);
-}
-void ToggleSwitch::activate(UiContext& c) {
-    WeakRef<ToggleSwitch> self(*this);
-    setChecked(!states.checked);
-    if (!self.alive()) return;
-    Button::activate(c);
+namespace {
+template <class Toggle>
+void updateChecked(Toggle& control, bool checked) {
+    if (control.states.checked == checked) return;
+    control.states.checked = checked;
+    control.toggled.emit(checked);
 }
 
+template <class Toggle>
+void activateToggle(Toggle& control, UiContext& c) {
+    if (!canActivate(control)) return;
+    WeakRef<Toggle> self(control);
+    control.setChecked(!control.states.checked);
+    if (self.alive()) control.Button::activate(c);
+}
+} // namespace
+
+void ToggleButton::setChecked(bool checked) { updateChecked(*this, checked); }
+void ToggleButton::activate(UiContext& c) { activateToggle(*this, c); }
+void ToggleSwitch::setChecked(bool checked) { updateChecked(*this, checked); }
+void ToggleSwitch::activate(UiContext& c) { activateToggle(*this, c); }
+
 void RadioButton::activate(UiContext& c) {
+    if (!canActivate(*this)) return;
     WeakRef<RadioButton> self(*this);
     if (auto* p = parent()) {
         std::vector<WeakRef<RadioButton>> siblings;

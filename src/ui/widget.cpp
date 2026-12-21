@@ -74,9 +74,6 @@ LayoutDirection Widget::resolvedDirection() const noexcept {
 
 std::uint32_t Widget::semanticActions() const {
     auto mask = focusable() ? actionBit(SemanticAction::Focus) : 0u;
-    if (dynamic_cast<const Button*>(this)) mask |= actionBit(SemanticAction::Click);
-    if (dynamic_cast<const RadioButton*>(this)) mask |= actionBit(SemanticAction::Select);
-    else if (dynamic_cast<const ToggleSwitch*>(this)) mask |= actionBit(SemanticAction::Toggle);
     if (dynamic_cast<const Slider*>(this) || dynamic_cast<const SpinBox*>(this))
         mask |= actionBit(SemanticAction::Increment) | actionBit(SemanticAction::Decrement) |
                 actionBit(SemanticAction::SetValue);

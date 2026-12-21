@@ -78,7 +78,8 @@ ControlSurface tonal(const Widget& w, const ThemeTokens& t) {
 }
 
 bool selected(const Button& b) {
-    return b.states.selected || b.states.expanded || (b.states.checked && b.role == SemanticRole::Button);
+    if (b.states.selected || b.states.expanded) return true;
+    return b.states.checked && (b.role == SemanticRole::Button || dynamic_cast<const ToggleButton*>(&b));
 }
 
 bool filled(const Button& b) {

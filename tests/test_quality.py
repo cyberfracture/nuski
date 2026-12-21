@@ -34,8 +34,13 @@ class QualityTests(unittest.TestCase):
             tests = Path(folder)
             (tests / "test_x.cpp").touch()
             (tests / "test_y.py").touch()
+            (tests / "suites.cmake").write_text("nuski_test_suite(core unit)\n# nuski_test_suite(ui orphan)\n")
+            (tests / "orphan.cmake").write_text('add_test(NAME y COMMAND python "tests/test_y.py")\n')
             cmake = tests / "unit.cmake"
             cmake.write_text("add_executable(test_x tests/test_x.cpp)\n# test_y.py\n", encoding="utf-8")
+            self.assertEqual(2, len(list(contracts.unregistered_tests(tests))))
+            with cmake.open("a", encoding="utf-8") as target:
+                target.write("add_test(NAME x COMMAND test_x)\n")
             self.assertIn("test_y.py", next(contracts.unregistered_tests(tests)))
             with cmake.open("a", encoding="utf-8") as target:
                 target.write('add_test(NAME y COMMAND python "tests/test_y.py")\n')

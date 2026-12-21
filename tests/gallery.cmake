@@ -3,11 +3,10 @@
 
 add_test(NAME gallery_headless_audit COMMAND nuski_gallery --headless-audit)
 if(Python3_FOUND)
-  set(gallery_check "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gallery.py")
-  add_test(NAME gallery_audit_matrix COMMAND "${Python3_EXECUTABLE}" "${gallery_check}"
-    matrix "$<TARGET_FILE:nuski_gallery>")
-  add_test(NAME gallery_apex_headless_audit COMMAND "${Python3_EXECUTABLE}" "${gallery_check}"
-    export "$<TARGET_FILE:nuski_gallery_apex>")
+  add_test(NAME gallery_audit_matrix COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gallery.py" matrix "$<TARGET_FILE:nuski_gallery>")
+  add_test(NAME gallery_apex_headless_audit COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gallery.py" export "$<TARGET_FILE:nuski_gallery_apex>")
   add_test(NAME apex_sweep COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_apex_sweep.py" "$<TARGET_FILE:nuski_gallery_apex>")
   set_tests_properties(apex_sweep PROPERTIES TIMEOUT 510)

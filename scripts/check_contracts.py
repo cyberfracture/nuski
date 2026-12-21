@@ -35,13 +35,36 @@ def source_errors(text):
             yield match.start(), f"Unapproved dlopen library ({name})"
 
 
+def cmake_text(path):
+    return re.sub(r"#[^\n]*", "", path.read_text(encoding="utf-8"))
+
+
+def suite_declarations(directory):
+    # Only follow fragments listed in the suite map. A forgotten file beside
+    # it, even one that contains add_test(), never reaches CTest.
+    suites = cmake_text(directory / "suites.cmake")
+    for group in re.findall(r"\bnuski_test_suite\s*\(\s*\S+\s+([^)]*)\)", suites):
+        for name in group.split():
+            yield cmake_text(directory / f"{name}.cmake")
+
+
+def registered_sources(declarations):
+    # Nuski's fragments pass scripts to add_test directly and name compiled
+    # tests by executable target. Building a binary alone does not run it.
+    commands = re.findall(r"\badd_test\s*\(([^)]*)\)", declarations)
+    registered = set(re.findall(r"\btest_[\w-]+\.py\b", "\n".join(commands)))
+    targets = set(re.findall(r'\bCOMMAND\s+"?([\w-]+)\b', "\n".join(commands)))
+    for target, sources in re.findall(r"\badd_executable\s*\(\s*([\w-]+)\s+([^)]*)\)", declarations):
+        if target in targets:
+            registered.update(re.findall(r"\btest_[\w-]+\.(?:cc|cpp|cxx|mm)\b", sources))
+    return registered
+
+
 def unregistered_tests(directory):
-    fragments = (file.read_text(encoding="utf-8") for file in sorted(directory.glob("*.cmake")))
-    declarations = re.sub(r"#[^\n]*", "", "\n".join(fragments))
-    registered = set(re.findall(r"\btest_[\w-]+\.(?:cc|cpp|cxx|mm|py)\b", declarations))
+    registered = registered_sources("\n".join(suite_declarations(directory)))
     for file in sorted(directory.glob("test_*.*")):
         if file.suffix in {".cpp", ".cc", ".cxx", ".mm", ".py"} and file.name not in registered:
-            yield f"tests/{file.name}: register this test in a tests/*.cmake fragment"
+            yield f"tests/{file.name}: register this test with add_test in a fragment in tests/suites.cmake"
 
 
 def module_includes(text):

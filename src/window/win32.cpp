@@ -575,6 +575,13 @@ bool blitDamaged(HDC dc, const std::uint8_t* data, const BITMAPINFO& info,
     return ok;
 }
 
+std::optional<MONITORINFO> windowMonitor(HWND window, DWORD fallback = MONITOR_DEFAULTTONEAREST) noexcept {
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof monitor;
+    if (!GetMonitorInfoW(MonitorFromWindow(window, fallback), &monitor)) return std::nullopt;
+    return monitor;
+}
+
 class WinWindow final : public detail::WindowBase {
     HWND hwnd{}, owner{};
     HICON smallIcon_{}, largeIcon_{};
@@ -591,7 +598,7 @@ class WinWindow final : public detail::WindowBase {
     bool modalTimerActive_{};
     bool resizedDuringDpi_{};
     DWORD savedStyle_{};
-    WINDOWPLACEMENT savedPlacement_{sizeof(WINDOWPLACEMENT)};
+    WINDOWPLACEMENT savedPlacement_{};
     static constexpr wchar_t className[] = L"Nuski.Window";
 
     void replaceIcon(HICON& current, WPARAM kind, const gfx::Image* image) {
@@ -915,10 +922,9 @@ public:
     bool popupOrigin(const PopupConfig& config, POINT& origin) {
         POINT client{};
         if (!ClientToScreen(owner, &client)) return false;
-        MONITORINFO monitor{};
-        monitor.cbSize = sizeof monitor;
-        if (!GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
-        const auto& area = monitor.rcWork;
+        const auto monitor = windowMonitor(owner);
+        if (!monitor) return false;
+        const auto& area = monitor->rcWork;
         popupRect_ = detail::placePopup(config, {(area.left - client.x) / scale(),
                                                 (area.top - client.y) / scale(),
                                                 (area.right - area.left) / scale(),
@@ -1007,11 +1013,9 @@ public:
                cloaked == 0;
     }
     gfx::RectF availableWorkArea() const noexcept override {
-        MONITORINFO monitor{};
-        monitor.cbSize = sizeof monitor;
-        if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
-            return Window::availableWorkArea();
-        const auto& area = monitor.rcWork;
+        const auto monitor = windowMonitor(hwnd);
+        if (!monitor) return Window::availableWorkArea();
+        const auto& area = monitor->rcWork;
         return {float(area.left) / scale(), float(area.top) / scale(),
                 float(area.right - area.left) / scale(), float(area.bottom - area.top) / scale()};
     }
@@ -1043,18 +1047,18 @@ public:
     }
     void setFullscreen(bool fullscreen) override {
         if (isClosed() || !hwnd || fullscreen == fullscreen_) return;
-        fullscreen_ = fullscreen;
         if (fullscreen) {
+            const auto monitor = windowMonitor(hwnd, MONITOR_DEFAULTTOPRIMARY);
+            savedPlacement_.length = sizeof savedPlacement_;
+            if (!monitor || !GetWindowPlacement(hwnd, &savedPlacement_)) return;
             savedStyle_ = DWORD(GetWindowLongW(hwnd, GWL_STYLE));
-            GetWindowPlacement(hwnd, &savedPlacement_);
-            MONITORINFO mi{sizeof(MONITORINFO)};
-            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+            const auto& rect = monitor->rcMonitor;
+            fullscreen_ = true;
             SetWindowLongW(hwnd, GWL_STYLE, LONG(savedStyle_ & ~WS_OVERLAPPEDWINDOW));
-            SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
-                         mi.rcMonitor.right - mi.rcMonitor.left,
-                         mi.rcMonitor.bottom - mi.rcMonitor.top,
+            SetWindowPos(hwnd, HWND_TOP, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                          SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         } else {
+            fullscreen_ = false;
             SetWindowLongW(hwnd, GWL_STYLE, LONG(savedStyle_));
             SetWindowPlacement(hwnd, &savedPlacement_);
             SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,

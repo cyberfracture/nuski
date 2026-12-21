@@ -335,7 +335,7 @@ bool PopupMenu::onKey(const KeyEvent& e, UiContext& c) {
         return true;
     }
     if (e.key != Key::Return && e.key != Key::Space) return false;
-    choose(current_, c, true);
+    if (!e.repeat) choose(current_, c, true);
     return true;
 }
 

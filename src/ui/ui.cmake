@@ -6,6 +6,7 @@ list(APPEND NUSKI_UI_SOURCES
   src/ui/widget.cpp
   src/ui/layout.cpp
   src/ui/controls.cpp
+  src/ui/menu_buttons.cpp
   src/ui/desktop_controls.cpp
   src/ui/data_views.cpp
   src/ui/app_chrome.cpp

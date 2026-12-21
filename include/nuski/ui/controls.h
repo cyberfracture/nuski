@@ -75,6 +75,51 @@ public:
     void activate(UiContext&) override;
 };
 
+class PopupMenu;
+
+// Rebuild the command list at each opening. Requires an OverlayStack ancestor.
+class MenuButton : public Button {
+public:
+    MenuButton(std::string caption, std::function<void(PopupMenu&)> populate,
+               ButtonVariant variant = ButtonVariant::Tonal);
+    bool showLabel{true};
+    Signal<std::string> triggered;
+    bool open(UiContext&);
+    SizeF measure(float, float) override;
+    void paint(Painter&, UiContext&) override;
+    bool onPointer(const PointerButtonEvent&, UiContext&) override;
+    bool onKey(const KeyEvent&, UiContext&) override;
+    void activate(UiContext&) override;
+
+private:
+    std::function<void(PopupMenu&)> populate_;
+    WeakRef<PopupMenu> popup_;
+    void bindPopup(PopupMenu&);
+    bool showPopup(UiContext&, bool keyboard);
+};
+
+// Two independent focus targets. Use primary.clicked and menu.triggered for commands.
+class SplitButton : public Widget {
+public:
+    SplitButton(std::string caption, std::function<void(PopupMenu&)> populate,
+                ButtonVariant variant = ButtonVariant::Tonal);
+    Button& primary;
+    MenuButton& menu;
+    ButtonVariant variant;
+    ButtonSize buttonSize{ButtonSize::Regular};
+    void setLoading(bool);
+    bool loading() const noexcept { return primary.loading(); }
+    SizeF measure(float, float) override;
+    void arrange(RectF) override;
+    bool onKey(const KeyEvent&, UiContext&) override;
+
+protected:
+    void paintForeground(Painter&, UiContext&) override;
+
+private:
+    void syncParts();
+};
+
 class ToggleSwitch : public Button {
 public:
     explicit ToggleSwitch(std::string caption = {}, bool checked = false);

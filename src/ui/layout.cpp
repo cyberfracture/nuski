@@ -704,7 +704,11 @@ RectF positionLayer(RectF area, SizeF size, std::optional<RectF> anchor, WeakRef
     auto box = position(area, size, anchor);
     if (!anchor) return box;
     header.invoke([&](Widget& w) {
-        if (w.role != SemanticRole::Menu) return;
+        if (w.role != SemanticRole::Menu) {
+            if (w.resolvedDirection() == LayoutDirection::Rtl)
+                box.x = clampSafe(anchor->right() - box.width, area.x, area.right() - box.width);
+            return;
+        }
         // A submenu flips across its parent, keeping the triggering row reachable.
         const float x = anchor->x + box.width <= area.right() ? anchor->x : w.bounds.x - box.width;
         box.x = clampSafe(x, area.x, area.right() - box.width);

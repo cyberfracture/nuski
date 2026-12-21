@@ -157,7 +157,7 @@ Color Button::background(UiContext& c) const {
 }
 
 Color Button::foreground(UiContext& c) const {
-    if (!states.enabled) return c.theme.textDisabled;
+    if (!interactive()) return c.theme.textDisabled;
     if (variant == ButtonVariant::Danger) return c.theme.onDanger;
     if (chrome::filled(*this)) return c.theme.onAccent;
     if (variant == ButtonVariant::AccentText) {
@@ -170,7 +170,9 @@ Color Button::foreground(UiContext& c) const {
 }
 
 void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
-    chrome::button(*this, c.theme).paint(p, c, bounds, radius);
+    // Each half of a split button clips the same rounded surface to its own hit area.
+    const auto* split = dynamic_cast<const SplitButton*>(parent());
+    chrome::button(*this, c.theme).paint(p, c, split ? split->bounds : bounds, radius);
     if (chrome::filled(*this) && chrome::selected(*this) && variant != ButtonVariant::Tonal)
         c.fill(p, {bounds.x + bounds.width / 2 - 6, bounds.bottom() - 6, 12, 2}, foreground(c), 1);
     if (role == SemanticRole::NavItem && states.selected) {
@@ -283,18 +285,6 @@ void drawCheckmark(Painter& p, UiContext& c, RectF box, Color color) {
     const gfx::Vec2 b{r.x + r.width * 0.76f, r.y + r.height * 0.30f};
     p.drawCapsule(a, mid, stroke, col);
     p.drawCapsule(mid, b, stroke, col);
-}
-
-void drawChevronDown(Painter& p, UiContext& c, RectF box, Color color) {
-    const auto r = c.physical(box);
-    const auto col = UiContext::rgba(color);
-    const float stroke = std::max(0.9f, 0.95f * c.scale);
-    const float cx = r.x + r.width * 0.5f;
-    const float cy = r.y + r.height * 0.52f;
-    const float dx = 3.8f * c.scale;
-    const float dy = 2.4f * c.scale;
-    p.drawCapsule({cx - dx, cy - dy}, {cx, cy + dy}, stroke, col);
-    p.drawCapsule({cx, cy + dy}, {cx + dx, cy - dy}, stroke, col);
 }
 
 void drawToggleIndicator(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked) {
@@ -481,7 +471,7 @@ void ComboBox::paint(Painter& p, UiContext& c) {
     auto label = inset(bounds, 10, 0);
     label.width = std::max(0.f, label.width - 20.f);
     textTruncated = c.text(p, label, value, color);
-    drawChevronDown(p, c, {bounds.right() - 26, bounds.y, 20, bounds.height}, color);
+    chrome::chevronDown(p, c, {bounds.right() - 26, bounds.y, 20, bounds.height}, color);
 }
 
 bool ComboBox::open(UiContext& c) {

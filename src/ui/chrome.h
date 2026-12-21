@@ -20,6 +20,7 @@ ControlSurface tonal(const Widget&, const ThemeTokens&);
 ControlSurface button(const Button&, const ThemeTokens&);
 bool filled(const Button&);
 bool selected(const Button&);
+void chevronDown(Painter&, UiContext&, RectF, Color);
 void focusStroke(Painter&, const UiContext&, RectF, float radius, Color, Color separator = {0, 0, 0, 0});
 void focusRing(Painter&, const UiContext&, const Widget&, Color);
 } // namespace nuski::ui::chrome

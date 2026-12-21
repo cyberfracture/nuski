@@ -324,6 +324,143 @@ void toggleInteraction(const gfx::FontFace& face) {
     check(!pin.states.checked && clicks == 3);
 }
 
+void formats(PopupMenu& menu) {
+    menu.addItem("off", "Unavailable").states.enabled = false;
+    menu.addItem("png", "PNG");
+    menu.addSeparator();
+    menu.addItem("pdf", "PDF");
+}
+
+FlexBox& toolbar(Scene& s) {
+    auto& row = s.root.emplace<FlexBox>(Direction::Row, 8, 10);
+    row.align = Align::Start;
+    row.justify = Justify::Center;
+    return row;
+}
+
+void menuKeyboard(const gfx::FontFace& face) {
+    Scene s(face);
+    std::vector<std::string> commands;
+    auto button = dsl::menuButton("Export", formats).id("export")
+                      .onTriggered([&](std::string key) { commands.push_back(key); }).build();
+    auto& b = *button;
+    toolbar(s).add(std::move(button));
+    s.frame();
+    s.key(Key::Tab);
+    s.key(Key::Return);
+    auto* popup = s.root.top();
+    check(popup && b.states.expanded && s.ctx.focused() == popup);
+    check(popup->find("export/menu/png")->states.selected);
+    s.key(Key::Return, true);
+    check(s.root.top() == popup && commands.empty());
+    s.key(Key::Down);
+    s.key(Key::Space);
+    check(commands == std::vector<std::string>{"pdf"});
+    check(!b.states.expanded && s.ctx.focused() == &b);
+    s.frame();
+    check(s.act(b, SemanticAction::Click));
+    s.key(Key::Escape);
+    check(!s.root.top() && commands.size() == 1);
+}
+
+void menuPointer(const gfx::FontFace& face) {
+    Scene s(face);
+    int openings = 0;
+    std::string command;
+    auto& b = toolbar(s).emplace<MenuButton>("Export", [&](PopupMenu& menu) {
+        ++openings;
+        formats(menu);
+    });
+    b.keep(b.triggered.connect([&](std::string key) { command = key; }));
+    s.frame();
+    s.click(b);
+    check(s.root.top() && !s.root.top()->children()[1]->states.selected);
+    s.click(b);
+    check(!s.root.top() && command.empty());
+    s.click(b);
+    check(openings == 2 && b.states.expanded);
+    auto& pdf = *s.root.top()->children().back();
+    s.click(pdf);
+    check(command == "pdf" && !b.states.expanded);
+    s.click(b);
+    s.ctx.dispatch(s.root, PointerButtonEvent{5, 5, MouseButton::Left, true});
+    s.ctx.dispatch(s.root, PointerButtonEvent{5, 5, MouseButton::Left, false});
+    check(!b.states.expanded && s.ctx.focused() == &b);
+}
+
+void menuLifetime(const gfx::FontFace& face) {
+    Scene s(face);
+    MenuButton orphan("Export", formats);
+    check(!orphan.open(s.ctx));
+    auto& row = toolbar(s);
+    auto& empty = row.emplace<MenuButton>("Empty", [](PopupMenu& popup) { popup.addSeparator(); });
+    MenuButton* owner{};
+    owner = &row.emplace<MenuButton>("Export", [&](PopupMenu& popup) {
+        check(!owner->open(s.ctx));
+        owner->setLoading(true);
+        formats(popup);
+    });
+    s.frame();
+    check(!empty.open(s.ctx) && !owner->open(s.ctx));
+    check(!owner->states.expanded && !s.root.top());
+    auto& b = row.emplace<MenuButton>("Export", formats);
+    s.frame();
+    check(b.open(s.ctx));
+    s.ctx.destroyLater(b);
+    s.ctx.flushDeferred();
+    s.key(Key::Return);
+    check(!s.root.top());
+}
+
+void splitNavigation(Scene& s, SplitButton& b, bool rtl) {
+    s.key(Key::Tab);
+    check(s.ctx.focused() == &b.primary);
+    s.key(rtl ? Key::Left : Key::Right);
+    check(s.ctx.focused() == &b.menu);
+    s.key(rtl ? Key::Right : Key::Left);
+    check(s.ctx.focused() == &b.primary);
+    s.key(Key::Down);
+    auto* popup = s.root.top();
+    check(popup && popup->bounds.y == b.bounds.bottom());
+    check(rtl ? popup->bounds.right() == b.bounds.right() : popup->bounds.x == b.bounds.x);
+    s.key(Key::Escape);
+    check(s.ctx.focused() == &b.primary);
+    s.key(Key::Tab);
+    check(s.ctx.focused() == &b.menu);
+    s.key(Key::Space);
+    s.key(Key::Return);
+    check(s.ctx.focused() == &b.menu);
+}
+
+void splitInteraction(const gfx::FontFace& face, LayoutDirection direction) {
+    Scene s(face);
+    int defaults = 0;
+    std::vector<std::string> commands;
+    auto button = dsl::splitButton("Save", formats).id("save").variant(ButtonVariant::Primary)
+                      .onClick([&] { ++defaults; })
+                      .onTriggered([&](std::string key) { commands.push_back(key); })
+                      .buttonSize(ButtonSize::Compact).build();
+    auto& b = *button;
+    toolbar(s).add(std::move(button));
+    s.ctx.baseDirection = direction;
+    s.frame();
+    const bool rtl = direction == LayoutDirection::Rtl;
+    check(b.bounds.height == 30 && b.menu.bounds.width == 30);
+    check((b.menu.bounds.x < b.primary.bounds.x) == rtl);
+    check(b.find("save/primary") == &b.primary && b.find("save/options") == &b.menu);
+    splitNavigation(s, b, rtl);
+    check(defaults == 0 && commands == std::vector<std::string>{"png"});
+    s.click(b.primary);
+    check(defaults == 1 && !s.root.top());
+    s.click(b.menu);
+    check(s.root.top() && defaults == 1);
+    s.key(Key::Escape);
+    b.setLoading(true);
+    s.click(b.primary);
+    s.click(b.menu);
+    check(defaults == 1 && !s.root.top());
+}
+
 enum class Decision { Accept, Cancel, Escape, Explicit };
 
 void confirmation(const gfx::FontFace& face, Decision decision) {
@@ -369,6 +506,11 @@ int main() {
         loading(*face);
         loadingClock(*face);
         toggleInteraction(*face);
+        menuKeyboard(*face);
+        menuPointer(*face);
+        menuLifetime(*face);
+        splitInteraction(*face, LayoutDirection::Ltr);
+        splitInteraction(*face, LayoutDirection::Rtl);
         for (auto decision : {Decision::Accept, Decision::Cancel, Decision::Escape, Decision::Explicit})
             confirmation(*face, decision);
         std::cout << "Button tests passed\n";

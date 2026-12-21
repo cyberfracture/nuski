@@ -20,14 +20,14 @@ ControlSurface flat(Color fill, Color rim = clear) {
 }
 
 ControlSurface ghost(const Button& b, const ThemeTokens& t) {
-    if (!b.states.enabled) return flat(clear);
+    if (!b.interactive()) return flat(clear);
     if (b.states.pressed) return flat(t.surfacePressed);
     if (selected(b)) return flat(t.selection, ChromePalette(t).selectionRim);
     return flat(b.hovered ? t.surfaceHover : clear);
 }
 
 ControlSurface outline(const Button& b, const ThemeTokens& t) {
-    if (!b.states.enabled) return flat(clear, t.border);
+    if (!b.interactive()) return flat(clear, t.border);
     auto style = ghost(b, t);
     style.rim = t.borderStrong;
     if (selected(b) || b.hovered || b.states.pressed)
@@ -68,7 +68,7 @@ ChromePalette::ChromePalette(const ThemeTokens& t)
       band(dark ? tint(t.surfaceRaised, t.surfaceSunken, 56) : tint(t.surfaceRaised, t.text, 6)) {}
 
 ControlSurface tonal(const Widget& w, const ThemeTokens& t) {
-    if (!w.states.enabled) return flat(t.surfaceSunken, t.divider);
+    if (!w.interactive()) return flat(t.surfaceSunken, t.divider);
     if (w.states.pressed || w.states.expanded) return flat(t.surfacePressed, t.border);
     const ChromePalette palette(t);
     const Color base = w.hovered ? t.surfaceHover : t.surfaceRaised;
@@ -83,7 +83,7 @@ bool selected(const Button& b) {
 }
 
 bool filled(const Button& b) {
-    if (!b.states.enabled) return false;
+    if (!b.interactive()) return false;
     if (b.variant == ButtonVariant::Tonal) return b.states.selected || b.states.checked;
     return b.variant == ButtonVariant::Primary || b.variant == ButtonVariant::Danger;
 }
@@ -105,6 +105,18 @@ void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radi
     box = {r.x / c.scale, r.y / c.scale, r.width / c.scale, r.height / c.scale};
     c.surface(p, box, fill, radius, rim);
     if (top != bottom) c.gradientFill(p, inset(box, 1, 1), top, bottom, std::max(0.f, radius - 1));
+}
+
+void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
+    const auto r = c.physical(box);
+    const auto col = UiContext::rgba(color);
+    const float stroke = std::max(0.9f, 0.95f * c.scale);
+    const float cx = r.x + r.width * 0.5f;
+    const float cy = r.y + r.height * 0.52f;
+    const float dx = 3.8f * c.scale;
+    const float dy = 2.4f * c.scale;
+    p.drawCapsule({cx - dx, cy - dy}, {cx, cy + dy}, stroke, col);
+    p.drawCapsule({cx, cy + dy}, {cx + dx, cy - dy}, stroke, col);
 }
 
 void focusStroke(Painter& p, const UiContext& c, RectF bounds, float cornerRadius, Color color,

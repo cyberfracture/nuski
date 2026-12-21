@@ -6,6 +6,7 @@
 #include <nuski/ui/controls.h>
 #include <nuski/ui/desktop_controls.h>
 #include <nuski/ui/layout.h>
+#include <nuski/ui/overlays.h>
 #include <nuski/ui/text_controls.h>
 
 #include <concepts>
@@ -39,6 +40,9 @@ template <class W>
 concept BoolToggleWidget =
     std::derived_from<std::remove_cvref_t<W>, ToggleButton> ||
     std::derived_from<std::remove_cvref_t<W>, ToggleSwitch>;
+
+template <class W>
+concept ButtonWidget = std::derived_from<W, Button> || std::derived_from<W, SplitButton>;
 
 template <class W>
 concept CaptionButtonWidget =
@@ -525,21 +529,21 @@ public:
     }
 
     [[nodiscard]] Builder&& variant(ButtonVariant v)
-        requires std::derived_from<W, Button>
+        requires detail::ButtonWidget<W>
     {
         widget_->variant = v;
         return std::move(*this);
     }
 
     [[nodiscard]] Builder&& buttonSize(ButtonSize size)
-        requires std::derived_from<W, Button>
+        requires detail::ButtonWidget<W>
     {
         widget_->buttonSize = size;
         return std::move(*this);
     }
 
     [[nodiscard]] Builder&& loading(bool value = true)
-        requires std::derived_from<W, Button>
+        requires detail::ButtonWidget<W>
     {
         widget_->setLoading(value);
         return std::move(*this);
@@ -560,9 +564,22 @@ public:
     }
 
     template <class Fn>
-        requires std::derived_from<W, Button>
+        requires detail::ButtonWidget<W>
     [[nodiscard]] Builder&& onClick(Fn&& fn) {
-        widget_->keep(widget_->clicked.connect(std::forward<Fn>(fn)));
+        if constexpr (std::derived_from<W, SplitButton>)
+            widget_->keep(widget_->primary.clicked.connect(std::forward<Fn>(fn)));
+        else
+            widget_->keep(widget_->clicked.connect(std::forward<Fn>(fn)));
+        return std::move(*this);
+    }
+
+    template <class Fn>
+        requires (std::derived_from<W, MenuButton> || std::derived_from<W, SplitButton>)
+    [[nodiscard]] Builder&& onTriggered(Fn&& fn) {
+        if constexpr (std::derived_from<W, SplitButton>)
+            widget_->keep(widget_->menu.triggered.connect(std::forward<Fn>(fn)));
+        else
+            widget_->keep(widget_->triggered.connect(std::forward<Fn>(fn)));
         return std::move(*this);
     }
 
@@ -881,6 +898,16 @@ inline Builder<ToolButton> toolButton(std::string glyph, std::string tooltip) {
 inline Builder<ToggleButton> toggleButton(std::string caption = {}, bool checked = false,
                                            ButtonVariant variant = ButtonVariant::Tonal) {
     return Builder<ToggleButton>(std::make_unique<ToggleButton>(std::move(caption), checked, variant));
+}
+
+inline Builder<MenuButton> menuButton(std::string caption, std::function<void(PopupMenu&)> populate,
+                                       ButtonVariant variant = ButtonVariant::Tonal) {
+    return Builder<MenuButton>(std::make_unique<MenuButton>(std::move(caption), std::move(populate), variant));
+}
+
+inline Builder<SplitButton> splitButton(std::string caption, std::function<void(PopupMenu&)> populate,
+                                         ButtonVariant variant = ButtonVariant::Tonal) {
+    return Builder<SplitButton>(std::make_unique<SplitButton>(std::move(caption), std::move(populate), variant));
 }
 
 inline Builder<CheckBox> checkbox(std::string caption = {}, bool checked = false) {

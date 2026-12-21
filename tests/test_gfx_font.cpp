@@ -188,6 +188,29 @@ Bytes openType() {
     return sfnt(tables, 0x4f54544f);
 }
 
+void checkLegacyPairs() {
+    auto core = coreTables();
+    std::vector<Table> tables(core.begin(), core.end());
+    tables.emplace_back("CFF ", cffTable());
+    tables.emplace_back("kern", words({
+        0, 6,
+        0, 6, 0,                                      // Short, unsupported table
+        0, 32, 1, 3, 12, 1, 6, 0, 2, 11, 1, 2, -28, 2, 1, 3,
+        0, 14, 1, 1, 6, 0, 0,                         // Missing pair data
+        0, 20, 9, 1, 6, 0, 0, 1, 2, -40,             // Override the earlier value
+        0, 20, 1, 1, 6, 0, 0, 1, 2, 7,               // Add to the override
+        0, 20, 5, 1, 6, 0, 0, 1, 2, 99               // Cross-stream, ignored
+    }));
+    auto face = FontFace::load(sfnt(tables, 0x4f54544f));
+    check(face.has_value());
+    check(face->kerning(1, 2) == -33 && face->kerning(2, 1) == 3);
+    check(face->kerning(0, 2) == 11 && face->kerning(1, 1) == 0);
+    tables.emplace_back("GPOS", classPairs());
+    face = FontFace::load(sfnt(tables, 0x4f54544f));
+    check(face.has_value());
+    check(face->kerning(1, 2) == -130 && face->kerning(2, 1) == 3);
+}
+
 Bytes simpleRectangle() {
     Bytes bytes = words({1, 0, 0, 500, 500, 3, 0});
     append(bytes, Bytes{0x31, 0x21, 0x11, 0x21});
@@ -809,6 +832,7 @@ int main() {
     fixtureMetrics(*face);
     fixtureOutlines(*face);
     fixturePairs(*face);
+    checkLegacyPairs();
     fixtureRaster(*face);
     checkDeterministicCoverage(*face);
     segmentation();

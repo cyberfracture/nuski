@@ -314,30 +314,38 @@ std::optional<int16_t> kernValue(Bytes sub, uint32_t key) {
     return pairs.s16(i * 6 + 4);
 }
 
-void applyLegacyKernSubtable(Bytes sub, uint32_t key, int64_t& value) {
-    if (!sub.has(0, 14)) return;
-    const auto coverage = sub.u16(4);
-    if ((coverage & 0xff07) != 1) return;
-    const auto adjustment = kernValue(sub, key);
-    if (!adjustment) return;
-    value = (coverage & 8) ? *adjustment : value + *adjustment;
+bool usableKernSubtable(Bytes sub) {
+    if (!sub.has(0, 14) || (sub.u16(4) & 0xff07) != 1) return false;
+    const size_t pairs = sub.u16(6);
+    return pairs != 0 && sub.has(14, pairs * 6);
 }
 
-int32_t legacyKern(Bytes table, uint32_t key) {
-    if (!table.has(0, 4) || table.u16(0) != 0) return 0;
+// Keep views into the face's bytes. Walking the directory for every ASCII
+// pair makes even empty or unsupported subtables expensive during font load.
+std::vector<Bytes> readLegacyKern(Bytes table) {
+    if (!table.has(0, 4) || table.u16(0) != 0) return {};
+    std::vector<Bytes> subtables;
     const size_t count = std::min<size_t>(table.u16(2), max_legacy_kern_tables);
     size_t at = 4;
-    int64_t value = 0;
     for (size_t i = 0; i < count; ++i) {
         if (!table.has(at, 6)) break;
         const size_t len = table.u16(at + 2);
         if (len < 6 || !table.has(at, len)) break;
-        applyLegacyKernSubtable(table.slice(at, len), key, value);
+        const auto sub = table.slice(at, len);
+        if (usableKernSubtable(sub)) subtables.push_back(sub);
         at += len;
     }
-    return static_cast<int32_t>(
-        std::clamp(value, int64_t(std::numeric_limits<int32_t>::min()),
-                   int64_t(std::numeric_limits<int32_t>::max())));
+    return subtables;
+}
+
+int32_t legacyKern(std::span<const Bytes> subtables, uint32_t key) {
+    // At most 64 signed 16-bit adjustments contribute to one pair.
+    int32_t value = 0;
+    for (const auto sub : subtables) {
+        const auto adjustment = kernValue(sub, key);
+        if (adjustment) value = (sub.u16(4) & 8) ? *adjustment : value + *adjustment;
+    }
+    return value;
 }
 
 std::optional<size_t> coverageIndex(Bytes coverage, uint16_t glyph) {
@@ -854,6 +862,7 @@ struct FontFace::Data {
     std::vector<uint32_t> locations;
     Bytes gdef_glyph_class_def;
     std::vector<Bytes> lookups;
+    std::vector<Bytes> legacy_kern;
     std::vector<Bytes> mark_lookups;
     std::vector<Bytes> mkmk_lookups;
     CffFont cff;
@@ -934,7 +943,7 @@ struct FontFace::Data {
                 matched = true;
             }
         }
-        if (!matched) result.first_advance = legacyKern(tables[Kern], (uint32_t(left) << 16) | right);
+        if (!matched) result.first_advance = legacyKern(legacy_kern, (uint32_t(left) << 16) | right);
         return result;
     }
 
@@ -964,7 +973,8 @@ struct FontFace::Data {
     }
 
     void buildPairCache() {
-        has_kerning = !lookups.empty() || tables[Kern].size() != 0;
+        legacy_kern = readLegacyKern(tables[Kern]);
+        has_kerning = !lookups.empty() || !legacy_kern.empty();
         if (!has_kerning) return;
         std::vector<uint32_t> keys;
         std::vector<PairAdjustment> values;

@@ -137,13 +137,26 @@ void verifyState(Scene& s, Button& b, State state, float scale) {
     if (state == State::Focus) verifyRing(prims, s.ctx.theme);
 }
 
+void verifyFeedback(Scene& s, Button& b, float scale) {
+    gfx::SoftwareBackend renderer;
+    const auto height = unsigned(std::ceil(b.measure(112, 40).height * scale));
+    check(renderer.resize(unsigned(112 * scale), height));
+    std::vector<std::vector<std::uint8_t>> previous;
+    for (auto state : {State::Rest, State::Hover, State::Pressed, State::Selected,
+                       State::Disabled, State::Focus}) {
+        verifyState(s, b, state, scale);
+        renderer.render(s.list, s.ctx.glyphs.atlas, s.ctx.sprites.atlas);
+        const auto frame = renderer.pixels();
+        for (const auto& other : previous)
+            check(!std::ranges::equal(frame, other));
+        previous.emplace_back(frame.begin(), frame.end());
+    }
+}
+
 void verifyStates(Scene& s, Button& b) {
     for (auto size : sizes) {
         b.buttonSize = size;
-        for (float scale : {1.f, 1.25f, 1.5f, 2.f})
-            for (auto state : {State::Rest, State::Hover, State::Pressed, State::Selected,
-                               State::Disabled, State::Focus})
-                verifyState(s, b, state, scale);
+        for (float scale : {1.f, 1.25f, 1.5f, 2.f}) verifyFeedback(s, b, scale);
     }
 }
 

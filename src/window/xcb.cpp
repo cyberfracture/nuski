@@ -21,6 +21,7 @@
 #include <optional>
 #include <poll.h>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -208,6 +209,7 @@ struct Api {
 
 struct Atoms {
     Id protocols{}, deletion{}, titleAtom{}, icon{}, utf8{};
+    Id netWmPid{};
     Id xkbRulesNames{}, resourceManager{};
     Id clipboard{}, targets{}, incr{}, timestampProp{}, png{};
     Id workArea{}, currentDesktop{}, supportingWm{}, motifHints{};
@@ -420,6 +422,7 @@ class XcbWindow final : public detail::HeadlessWindow {
             {"WM_DELETE_WINDOW", &Atoms::deletion},
             {"_NET_WM_NAME", &Atoms::titleAtom},
             {"_NET_WM_ICON", &Atoms::icon},
+            {"_NET_WM_PID", &Atoms::netWmPid},
             {"UTF8_STRING", &Atoms::utf8},
             {"_XKB_RULES_NAMES", &Atoms::xkbRulesNames},
             {"RESOURCE_MANAGER", &Atoms::resourceManager},
@@ -1448,6 +1451,25 @@ public:
         const auto mode = session->hasWindowManager() ? WindowDecorationMode::System : WindowDecorationMode::Client;
         if (std::exchange(decorationMode_, mode) != mode && id) requestFrame();
     }
+    void publishIdentityProperties() const {
+        constexpr Id wmClass = 67, wmClientMachine = 36, stringType = 31, cardinal = 6;
+        const auto payload = detail::wmClassPayload(config_.appId);
+        const auto chunk = outgoingChunkSize();
+        for (std::size_t i = 0; i < payload.size(); i += chunk) {
+            api.property(conn, i == 0 ? 0 : 2, id, wmClass, stringType, 8,
+                         Id(std::min(chunk, payload.size() - i)), payload.data() + i);
+        }
+        if (const auto pid = ::getpid(); atoms_.netWmPid && pid > 0) {
+            const Id value = static_cast<Id>(pid);
+            api.property(conn, 0, id, atoms_.netWmPid, cardinal, 32, 1, &value);
+        }
+        std::array<char, 256> hostname{};
+        if (::gethostname(hostname.data(), hostname.size()) == 0 &&
+            hostname.front() != '\0' && hostname.back() == '\0') {
+            api.property(conn, 0, id, wmClientMachine, stringType, 8,
+                         Id(std::strlen(hostname.data())), hostname.data());
+        }
+    }
     void setupWindowProperties() {
         // Predefined ICCCM atoms WM_TRANSIENT_FOR (68) and WINDOW (33).
         if (owner) api.property(conn, 0, id, 68, 33, 32, 1, &owner);
@@ -1465,6 +1487,7 @@ public:
         loadXkbKeymap();
         refreshWorkArea();
         refreshDpiScale();
+        publishIdentityProperties();
         setTitle(config_.title);
     }
     bool init(const PopupConfig* popup = nullptr, bool requireWindowManager = false) {

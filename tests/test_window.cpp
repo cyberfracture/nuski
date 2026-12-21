@@ -1289,6 +1289,22 @@ void latin1Utf8Conversion() {
     require(!detail::utf8ToLatin1("\x80").has_value(), "stray continuation byte rejected");
 }
 
+void wmClassPayload() {
+    using namespace std::string_view_literals;
+    require(detail::wmClassPayload("net.cyberbrand.whodis") ==
+                "net.cyberbrand.whodis\0net.cyberbrand.whodis\0"sv,
+            "WM_CLASS uses the app ID for both instance and class");
+    require(detail::wmClassPayload("") == "nuski\0nuski\0"sv, "WM_CLASS empty app ID fallback");
+    require(detail::wmClassPayload("\0\0"sv) == "nuski\0nuski\0"sv, "WM_CLASS NUL-only fallback");
+    require(detail::wmClassPayload("a\0b\0c"sv) == "abc\0abc\0"sv, "WM_CLASS strips embedded NULs");
+    require(detail::wmClassPayload("caf\xC3\xA9") == "caf\xE9\0caf\xE9\0"sv,
+            "WM_CLASS encodes Latin-1");
+    require(detail::wmClassPayload("a\t\xF0\x9F\x98\x80.b\x7F") == "a.b\0a.b\0"sv,
+            "WM_CLASS retains only printable ASCII when Latin-1 conversion fails");
+    require(detail::wmClassPayload("\xE2\x98\x83") == "nuski\0nuski\0"sv,
+            "WM_CLASS falls back when no printable ASCII remains");
+}
+
 void xdndLeaveSourceChecked() {
     constexpr std::uint32_t kSrcA = 0x4001u;
     constexpr std::uint32_t kSrcB = 0x4002u;
@@ -2285,6 +2301,7 @@ int main(int argc, char** argv) {
     clipPropertyPoolLateIncrAnnouncement();
     clipPropertyPoolExactStaleCorrelation();
     latin1Utf8Conversion();
+    wmClassPayload();
     incrBufferCap();
     outgoingIncrChunking();
     outgoingIncrCapsAndExpiry();

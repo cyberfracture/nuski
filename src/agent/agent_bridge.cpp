@@ -3,6 +3,7 @@
 #include <nuski/agent/agent_bridge.h>
 #include <nuski/agent/visual_diff.h>
 #include <nuski/core/fs.h>
+#include <nuski/ui/controls.h>
 #include <nuski/ui/data_views.h>
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/virtual_list.h>
@@ -620,6 +621,8 @@ window::InputEvent keyboard(View method, const Object& params) {
 }
 
 bool click(Widget& root, UiContext& c, Target t, const Object& params) {
+    if (auto* b = dynamic_cast<Button*>(t.widget); b && b->loading())
+        throwNotActionable(wantDiagnostics(params), "loading");
     auto btn = parseButton(params);
     auto count = static_cast<std::uint8_t>(intParam(params, "clickCount", 1, 3, 1));
     auto mods = parseMods(params);

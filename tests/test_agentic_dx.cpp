@@ -247,6 +247,27 @@ void inspection(Font font) {
     CHECK(get(get(item, "parent"), "columns") == Json(2));
 }
 
+void busyButton(Font font) {
+    UiContext ctx(font);
+    FlexBox root;
+    auto& button = root.emplace<ToggleButton>("Pin");
+    button.semanticId = "pin";
+    button.setLoading(true);
+    AgentBridge bridge(root, ctx, 160, 40);
+    for (auto method : {"input.click", "node.invoke"}) {
+        auto blocked = call(bridge, method, {{"id", "pin"}, {"diagnostics", true}}, "NOT_ACTIONABLE");
+        CHECK(get(blocked, "reason") == Json("loading"));
+    }
+    auto blocked = act(bridge, target("pin"), "click", {}, "NOT_ACTIONABLE");
+    CHECK(get(blocked, "reason") == Json("loading"));
+    act(bridge, target("pin"), "toggle", {{"mode", "semantic"}}, "NOT_ACTIONABLE");
+    act(bridge, target("pin"), "focus", {{"mode", "semantic"}});
+    CHECK(ctx.focused() == &button && !button.states.checked);
+    button.setLoading(false);
+    act(bridge, target("pin"), "toggle", {{"mode", "semantic"}});
+    CHECK(button.states.checked);
+}
+
 void controls(Font font) {
     UiContext ctx(font);
     FlexBox root;
@@ -451,7 +472,7 @@ int main() {
     try {
         auto font = Font::loadFile(NUSKI_TEST_FONT).value();
         for (auto test : {observation, privacy, differences, publishedRefs, actionDiffRefs,
-                          inspection, controls, failures, lists, deletedRow, invalidRevealExpectations,
+                          inspection, controls, busyButton, failures, lists, deletedRow, invalidRevealExpectations,
                           tables, sensitiveTableMove, trees, reveal, viewport}) test(font);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

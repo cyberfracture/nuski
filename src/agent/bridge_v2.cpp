@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/agent/agent_bridge.h>
 #include <nuski/agent/visual_diff.h>
+#include <nuski/ui/controls.h>
 #include <nuski/ui/data_views.h>
 #include <nuski/ui/layout.h>
 #include <nuski/ui/virtual_list.h>
@@ -929,7 +930,8 @@ bool semantic(Widget& root, UiContext& ctx, const A11yNode& n, const SemanticSna
     return ctx.dispatchSemanticAction(root, req);
 }
 
-bool pointerClick(Widget& root, UiContext& ctx, const Destination& d, const Intent& intent) {
+bool pointerClick(Widget& root, UiContext& ctx, Widget& target, const Destination& d, const Intent& intent) {
+    if (auto* b = dynamic_cast<Button*>(&target); b && b->loading()) unavailable("loading");
     auto button = parseButton(intent.params);
     auto mods = parseMods(intent.params);
     std::uint8_t count = intent.name == "doubleClick" ? 2 : 1;
@@ -960,7 +962,7 @@ bool dispatch(Widget& root, UiContext& ctx, Widget& w, const Destination& d,
     if (intent.action == Action::ScrollIntoView) return true;
     if (intent.action == Action::None) return dispatchInput(root, ctx, w, d, intent);
     if (intent.needsProbe() && intent.action == Action::Click)
-        return pointerClick(root, ctx, d, intent);
+        return pointerClick(root, ctx, w, d, intent);
     return semantic(root, ctx, requireNode(snapshot, d.id), snapshot, intent);
 }
 

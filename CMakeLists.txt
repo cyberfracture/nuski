@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 cmake_minimum_required(VERSION 3.24)
-project(Nuski VERSION 0.1.0 LANGUAGES C CXX)
+project(Nuski VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

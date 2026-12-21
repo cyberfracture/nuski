@@ -632,7 +632,7 @@ int main(int argc, char** argv) {
         return args.helpRequested() ? 0 : 2;
     }
     if (args.versionRequested()) {
-        std::cout << "Nuski 0.1.0\n";
+        std::cout << "Nuski " NUSKI_VERSION_STRING "\n";
         return 0;
     }
     return run(args);

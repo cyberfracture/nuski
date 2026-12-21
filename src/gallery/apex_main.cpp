@@ -1228,7 +1228,7 @@ int main(int argc, char** argv) {
         return printUsage(args.helpRequested());
     }
     if (args.versionRequested()) {
-        std::cout << "Nuski Apex 0.1.0\n";
+        std::cout << "Nuski Apex " NUSKI_VERSION_STRING "\n";
         return 0;
     }
     return runApp(args);

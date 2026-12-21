@@ -22,7 +22,7 @@ Nuski is dual-licensed so the project can be sustainably funded while remaining 
 
 *(Release policy only; does not create a contractual warranty or amend the Commercial EULA.)*
 
-- **`0.x` (Current — `0.1.0`):** Active pre-1.0 stabilization. Public headers under `include/nuski/` may change between `0.x` releases; public API diffs are tracked in `docs/nuski_api_spec.json` and release notes.
+- **`0.x` (Current — `0.2.0`):** Active pre-1.0 stabilization. Public headers under `include/nuski/` may change between `0.x` releases. Public API diffs are tracked in `docs/nuski_api_spec.json` and release notes.
 - **`1.0.0` and `1.x`:** Target source-compatible public API across minor releases (`1.0` → `1.1` → `1.2`), with documented exceptions where required for security, platform compatibility, or correctness fixes. Major breaking changes are deferred to `2.0.0`.
 - **Commercial alignment:** Founding Indie covers all generally available `0.x` and `1.x` releases (if and when published); annual tiers receive perpetual fallback for all generally available releases published on or before the end of the active paid term.
 

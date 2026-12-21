@@ -8,7 +8,6 @@
 #include <cstdio>
 #include <limits>
 #include <span>
-#include <unordered_map>
 #include <utility>
 
 namespace nuski::ui {
@@ -128,30 +127,6 @@ void drawStyledText(Painter& p, UiContext& c, RectF box, std::string_view text, 
     p.pushClip(phys);
     c.glyphs.draw(p, run, phys.x, baseline, px, color, span.code);
     p.popClip();
-}
-
-struct SpinWheelState {
-    WeakRef<Widget> ref;
-    float accum{0.f};
-};
-
-std::unordered_map<NodeId, SpinWheelState>& spinWheelMap() {
-    thread_local std::unordered_map<NodeId, SpinWheelState> map;
-    return map;
-}
-
-void clearSpinWheel(NodeId id) {
-    auto& map = spinWheelMap();
-    map.erase(id);
-    std::erase_if(map, [](const auto& kv) { return !kv.second.ref.alive(); });
-}
-
-float& spinWheelAccum(SpinBox& spin) {
-    auto& map = spinWheelMap();
-    std::erase_if(map, [](const auto& kv) { return !kv.second.ref.alive(); });
-    auto& entry = map[spin.nodeId()];
-    entry.ref = WeakRef<Widget>(spin);
-    return entry.accum;
 }
 
 bool hasScrollableAncestor(const Widget& w, float dx, float dy) {
@@ -532,17 +507,17 @@ bool SpinBox::canConsumeScroll(float dx, float dy) const {
 bool SpinBox::onScroll(const ScrollEvent& e, UiContext&) {
     if (!std::isfinite(e.deltaY) || e.deltaY == 0.f) return false;
     if (!canConsumeScroll(e.deltaX, e.deltaY)) {
-        clearSpinWheel(nodeId());
+        wheelRemainder_ = 0.f;
         return false;
     }
-    constexpr float kWheelThreshold = 12.f;
-    float& accum = spinWheelAccum(*this);
-    if (accum * e.deltaY < 0.f) accum = 0.f;
-    accum += e.deltaY;
-    const int steps = static_cast<int>(-accum / kWheelThreshold);
-    if (steps == 0) return true;
-    accum += float(steps) * kWheelThreshold;
-    stepBy(steps);
+    constexpr double threshold = 12.0;
+    if (std::signbit(wheelRemainder_) != std::signbit(e.deltaY)) wheelRemainder_ = 0.f;
+    const double total = double(wheelRemainder_) + e.deltaY;
+    wheelRemainder_ = float(std::fmod(total, threshold));
+    // A valueChanged listener may destroy this control during stepBy.
+    const double steps = std::clamp(-total / threshold, double(std::numeric_limits<int>::min()),
+                                   double(std::numeric_limits<int>::max()));
+    stepBy(static_cast<int>(steps));
     return true;
 }
 
@@ -557,7 +532,7 @@ bool SpinBox::onKey(const KeyEvent& e, UiContext&) {
 }
 
 void SpinBox::onCancel() {
-    clearSpinWheel(nodeId());
+    wheelRemainder_ = 0.f;
     hoveredPart_ = Part::None;
     pressedPart_ = Part::None;
     Widget::onCancel();

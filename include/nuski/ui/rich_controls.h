@@ -6,6 +6,7 @@
 #include <nuski/ui/icons.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -118,6 +119,7 @@ private:
                      bool enabled);
 
     double value_{0.0};
+    float wheelRemainder_{};
     Part hoveredPart_{Part::None};
     Part pressedPart_{Part::None};
     IconMask minusMask_;

@@ -547,6 +547,27 @@ void testU3aNestedScrollShiftWheelAndDiagonal(const gfx::FontFace& face) {
     check(outer.offsetX() > 0.f);
 }
 
+void testIndependentSpinWheels(const gfx::FontFace& face) {
+    Scene s(face);
+    SpinBox left(0, 100, 50);
+    SpinBox right(0, 100, 50);
+    auto wheel = [&](SpinBox& spin, float delta) {
+        check(spin.onScroll(makeScroll(0, 0, 0, delta), s.c));
+    };
+    wheel(left, -8);
+    wheel(right, -8);
+    check(left.value() == 50 && right.value() == 50);
+    left.onCancel();
+    wheel(left, -4);
+    wheel(right, -4);
+    check(left.value() == 50 && right.value() == 51);
+    wheel(left, 8);
+    wheel(left, 4);
+    check(left.value() == 49);
+    wheel(left, -std::numeric_limits<float>::max());
+    check(left.value() == left.max);
+}
+
 void testU3aSpinBoxWheelFocusAndAccumulator(const gfx::FontFace& face) {
     Scene s(face);
     auto& scroll = s.root.emplace<ScrollArea>();
@@ -799,6 +820,7 @@ int main(int argc, char** argv) {
         {"U3aScrollAreaMeasureInfInFlexBox", testU3aScrollAreaMeasureInfInFlexBox},
         {"U3aNestedScrollShiftWheelAndDiagonal", testU3aNestedScrollShiftWheelAndDiagonal},
         {"U3aSpinBoxWheelFocusAndAccumulator", testU3aSpinBoxWheelFocusAndAccumulator},
+        {"independentSpinWheels", testIndependentSpinWheels},
         {"U3aRenderFrameNanAndZero", testU3aRenderFrameNanAndZero},
         {"U4DbusMultiAddressParsing", testU4DbusMultiAddressParsing},
         {"U1bBreadcrumbReentrantSetItems", testU1bBreadcrumbReentrantSetItems},

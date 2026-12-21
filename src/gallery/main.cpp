@@ -188,7 +188,7 @@ struct Gallery {
         auto& summary = example(
             mediaBody.emplace<Label>(
                 "Desktop controls scale across display densities while wrapping multi-line copy cleanly.",
-                14, true),
+                14.f, true),
             "Label", "controls/summary");
         summary.wordWrap = true;
         summary.flexGrow = 1;

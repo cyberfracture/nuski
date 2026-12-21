@@ -80,7 +80,7 @@ void gridAndStack(gfx::FontFace face) {
     Scene s(face);
     auto& grid = s.root.emplace<GridBox>(std::vector<GridTrack>{GridTrack::fixed(30), GridTrack::automatic(),
                                                                 GridTrack::fr(), GridTrack::fr(2)},
-                                         5);
+                                         5.f);
     grid.emplace<Label>("X");
     grid.emplace<Widget>().preferred = {25, 18};
     auto& third = grid.emplace<Widget>();
@@ -911,7 +911,7 @@ void gridAndOverlayCaching(gfx::FontFace face) {
     Scene s(face);
     auto& grid = s.root.emplace<GridBox>(
         std::vector<GridTrack>{GridTrack::fixed(40), GridTrack::automatic(), GridTrack::fr(1), GridTrack::fr(2)},
-        6);
+        6.f);
     auto& c0 = grid.emplace<CountingWidget>();
     auto& c1 = grid.emplace<CountingWidget>();
     auto& c2 = grid.emplace<CountingWidget>();

@@ -184,7 +184,7 @@ void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
 void Button::paint(Painter& p, UiContext& c) {
     paintBackground(p, c, 6);
     if (paintLoading(p, c)) return;
-    textTruncated = c.text(p, inset(bounds, 9, 0), accessibleName, foreground(c), 14, centered);
+    textTruncated = chrome::buttonText(p, c, inset(bounds, 9, 0), accessibleName, foreground(c), centered);
 }
 
 bool Button::onPointer(const PointerButtonEvent& e, UiContext& c) {
@@ -248,7 +248,7 @@ void ToolButton::paint(Painter& p, UiContext& c) {
         c.text(p, icon, glyph_, color, 17, true);
     const RectF label{rtl ? bounds.x + toolPadding : icon.right(), bounds.y,
                       std::max(0.f, bounds.width - icon.width - toolPadding), bounds.height};
-    textTruncated = caption && c.text(p, label, accessibleName, color);
+    textTruncated = caption && chrome::buttonText(p, c, label, accessibleName, color);
 }
 
 ToggleButton::ToggleButton(std::string caption, bool checked, ButtonVariant variant)

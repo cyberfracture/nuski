@@ -207,6 +207,15 @@ void fractionalOutline(const gfx::FontFace& face, float scale, bool focus) {
     check(pixel(width / 2, edge(bounds.bottom()) - 1) == ink);
 }
 
+void toolCaption(Scene& s, ToolButton& labeled, float width, LayoutDirection direction) {
+    s.ctx.baseDirection = direction;
+    s.frame(width, 30);
+    const auto ps = s.list.prims();
+    check(!labeled.textTruncated && ps.size() == 5);
+    const float gap = direction == LayoutDirection::Rtl ? ps[1].x0 - ps[4].x1 : ps[2].x0 - ps[1].x1;
+    check(gap >= 0 && gap <= 11);
+}
+
 void sizing(const gfx::FontFace& face) {
     auto button = dsl::button("Save").build();
     check(button->variant == ButtonVariant::Tonal && button->buttonSize == ButtonSize::Regular);
@@ -229,12 +238,8 @@ void sizing(const gfx::FontFace& face) {
         dsl::toolButton("+", "Add").showTextBesideIcon().buttonSize(ButtonSize::Compact).build()));
     labeled.setMask("plus", gfx::MaskImage{16, 16, std::vector<std::uint8_t>(256, 255)});
     for (auto direction : {LayoutDirection::Ltr, LayoutDirection::Rtl}) {
-        s.ctx.baseDirection = direction;
-        s.frame(120, 30);
-        s.frame(labeled.measure(120, 30).width, 30);
-        auto ps = s.list.prims();
-        check(!labeled.textTruncated && ps.size() == 5);
-        check(direction == LayoutDirection::Rtl ? ps[1].x0 >= ps[4].x1 : ps[1].x1 <= ps[2].x0);
+        toolCaption(s, labeled, 180, direction);
+        toolCaption(s, labeled, labeled.measure(120, 30).width, direction);
     }
 }
 

@@ -45,7 +45,7 @@ void MenuButton::paint(Painter& p, UiContext& c) {
         auto text = inset(bounds, 9, 0);
         text.width = std::max(0.f, text.width - arrowSlot);
         if (rtl) text.x += arrowSlot;
-        textTruncated = c.text(p, text, accessibleName, color, 14, centered);
+        textTruncated = chrome::buttonText(p, c, text, accessibleName, color, centered);
         arrow.width = arrowSlot;
         arrow.x = rtl ? bounds.x + 5 : bounds.right() - arrowSlot - 5;
     }

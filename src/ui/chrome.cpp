@@ -110,6 +110,15 @@ void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radi
     if (top != bottom) c.gradientFill(p, inset(box, 1, 1), top, bottom, std::max(0.f, radius - 1));
 }
 
+bool buttonText(Painter& p, UiContext& c, RectF box, std::string_view text, Color ink, bool centered) {
+    if (!centered && c.baseDirection == LayoutDirection::Rtl) {
+        const float spare = std::max(0.f, box.width - std::ceil(c.width(text)));
+        box.x += spare;
+        box.width -= spare;
+    }
+    return c.text(p, box, text, ink, 14, centered);
+}
+
 void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
     const auto r = c.physical(box);
     const auto col = UiContext::rgba(color);

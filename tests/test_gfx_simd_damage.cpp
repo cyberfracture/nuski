@@ -438,7 +438,7 @@ void testDamageTrackerCoalescingAndCommit() {
         constexpr std::array<std::pair<float, float>, 6> coords{{
             {8, 8}, {136, 8}, {264, 8}, {8, 200}, {200, 264}, {392, 392},
         }};
-        for (const auto [x, y] : coords) {
+        for (const auto& [x, y] : coords) {
             p.fillRoundedRect({x, y, 24, 24}, {}, {200, 100, 50, 255});
         }
     }
@@ -630,7 +630,7 @@ void testDamageTrackerOverflowAndInvalidDimensions() {
         {2147483648u, 1u},
         {65536u, 65536u},
     }};
-    for (const auto [w, h] : badDims) {
+    for (const auto& [w, h] : badDims) {
         const auto plan = tracker.update(list, assets.masks, assets.sprites, clear, w, h);
         requireEmptyPlan(plan, "overflow/invalid dimensions return empty DamagePlan");
     }

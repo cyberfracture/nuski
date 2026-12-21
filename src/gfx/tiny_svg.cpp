@@ -851,17 +851,25 @@ std::string_view Tag::get(std::string_view key) const {
     return {};
 }
 
+Attribute takeStyleDeclaration(std::string_view& style) {
+    std::size_t end = 0;
+    auto split = std::string_view::npos;
+    while (end < style.size() && style[end] != ';') {
+        if (style[end] == ':' && split == std::string_view::npos) split = end;
+        ++end;
+    }
+    const auto declaration = style.substr(0, end);
+    style.remove_prefix(end < style.size() ? end + 1 : end);
+    if (split == std::string_view::npos) return {};
+    return {trim(declaration.substr(0, split)), trim(declaration.substr(split + 1))};
+}
+
 std::string_view Tag::property(std::string_view key) const {
     auto style = get("style");
     std::string_view result;
     while (!style.empty()) {
-        const auto end = style.find(';');
-        const auto declaration = style.substr(0, end);
-        const auto split = declaration.find(':');
-        if (split != std::string_view::npos && trim(declaration.substr(0, split)) == key)
-            result = trim(declaration.substr(split + 1));
-        if (end == std::string_view::npos) break;
-        style.remove_prefix(end + 1);
+        const auto declaration = takeStyleDeclaration(style);
+        if (declaration.name == key) result = declaration.value;
     }
     return result.empty() ? get(key) : result;
 }

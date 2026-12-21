@@ -476,6 +476,19 @@ void testSvgShapes() {
     require(pixel(*image, 0, 0).a == 0, "SVG viewport outside geometry stays transparent");
 }
 
+void testSvgInlineStyles() {
+    constexpr auto svg = R"SVG(<svg width="12" height="4">
+      <rect width="4" height="4" fill="lime" style="; fill : red ;; broken; fill: blue "/>
+      <rect x="4" width="4" height="4" fill="lime" style=";;broken;fill: ;"/>
+      <rect x="8" width="4" height="4" style="fill:red;broken"/>
+    </svg>)SVG";
+    const auto image = rasterizeSvg(svg, 12, 4);
+    require(image.has_value(), "SVG inline styles");
+    require(pixel(*image, 2, 2) == Rgba8{0, 0, 255, 255}, "last declaration overrides fill attribute");
+    require(pixel(*image, 6, 2) == Rgba8{0, 255, 0, 255}, "empty declaration falls back to attribute");
+    require(pixel(*image, 10, 2) == Rgba8{255, 0, 0, 255}, "incomplete final declaration is ignored");
+}
+
 void testSvgPath() {
     constexpr auto svg = R"SVG(<svg width="24" height="16">
       <path d="M1 1 L8 1 H14 V3 C16 3 16 5 14 5 S12 7 14 7
@@ -1647,6 +1660,7 @@ int main() {
     testPngAlphaSamples();
     testPngRejections();
     testSvgShapes();
+    testSvgInlineStyles();
     testSvgPath();
     testPathCoverage();
     testSdf();

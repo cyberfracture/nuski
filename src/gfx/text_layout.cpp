@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
-#include <nuski/gfx/text_layout.h>
+#include "text_wrap.h"
 
 #include <algorithm>
 #include <array>
@@ -1034,16 +1034,23 @@ LineBreakDecision chooseWrappedLine(std::span<const ClusterInfo> clusters,
     return {visEnd, clusters.size(), false};
 }
 
-WrappedLine makeWrappedLine(const BidiParagraph& bidi, std::span<const ClusterInfo> clusters,
-                            size_t paraOffset, size_t clBegin, size_t clEnd, bool addHyphen,
-                            const WrapConfig& cfg) {
-    const size_t beginByte = clBegin < clusters.size() ? paraOffset + clusters[clBegin].start_byte
-                                                       : paraOffset + bidi.end_byte;
-    const size_t endByte = (clEnd > clBegin && clEnd <= clusters.size())
-                               ? paraOffset + clusters[clEnd - 1].end_byte
-                               : beginByte;
-    ShapedRun run = shapeLineSlice(bidi, clusters, clBegin, clEnd, cfg.fonts, cfg.pxSize,
-                                   cfg.scale, cfg.params, true, addHyphen);
+struct LineSlice {
+    const BidiParagraph& bidi;
+    std::span<const ClusterInfo> clusters;
+    size_t offset, first, last;
+    bool addHyphen;
+
+    size_t beginByte() const {
+        return offset + (first < clusters.size() ? clusters[first].start_byte : bidi.end_byte);
+    }
+    size_t endByte() const {
+        return last > first ? offset + clusters[last - 1].end_byte : beginByte();
+    }
+};
+
+WrappedLine makeWrappedLine(const LineSlice& line, const WrapConfig& cfg) {
+    ShapedRun run = shapeLineSlice(line.bidi, line.clusters, line.first, line.last, cfg.fonts,
+                                   cfg.pxSize, cfg.scale, cfg.params, true, line.addHyphen);
     const auto& primary = cfg.fonts.primary();
     const double pf = pixelsPerUnit(primary, cfg.pxSize, cfg.scale);
     double asc = primary.metrics().ascent * pf;
@@ -1057,7 +1064,7 @@ WrappedLine makeWrappedLine(const BidiParagraph& bidi, std::span<const ClusterIn
         desc = std::max(desc, -face.metrics().descent * ff);
         gap = std::max(gap, face.metrics().line_gap * ff);
     }
-    return {beginByte, endByte, std::move(run), asc, desc, gap, bidi.base_level};
+    return {line.beginByte(), line.endByte(), std::move(run), asc, desc, gap, line.bidi.base_level};
 }
 
 bool isUnconstrained(double maxWidth) noexcept {
@@ -1087,17 +1094,12 @@ std::vector<std::pair<size_t, size_t>> splitHardParagraphs(std::string_view utf8
     return result;
 }
 
-void wrapParagraph(std::string_view utf8, size_t paraStart, size_t paraEnd, const WrapConfig& cfg,
-                   std::vector<WrappedLine>& out, uint8_t& firstBaseLevel, bool& hasBaseLevel) {
-    const auto para = utf8.substr(paraStart, paraEnd - paraStart);
+template<class Emit>
+void wrapParagraph(std::string_view para, size_t offset, const WrapConfig& cfg, Emit& emit) {
     const auto bidi = resolveBidiParagraph(para, cfg.params.direction);
-    if (!hasBaseLevel) {
-        firstBaseLevel = bidi.base_level;
-        hasBaseLevel = true;
-    }
     const auto clusters = buildParagraphClusters(para, bidi, cfg.fonts, true);
     if (clusters.empty() || isUnconstrained(cfg.maxWidth)) {
-        out.push_back(makeWrappedLine(bidi, clusters, paraStart, 0, clusters.size(), false, cfg));
+        emit(LineSlice{bidi, clusters, offset, 0, clusters.size(), false});
         return;
     }
     std::vector<WrapClusterMetrics> metrics;
@@ -1110,8 +1112,7 @@ void wrapParagraph(std::string_view utf8, size_t paraStart, size_t paraEnd, cons
             if (hasOnlyIgnoredAfter(clusters, nextStart)) visEnd = clusters.size();
             nextStart = clusters.size();
         }
-        out.push_back(makeWrappedLine(bidi, clusters, paraStart, pos, visEnd,
-                                      decision.add_hyphen, cfg));
+        emit(LineSlice{bidi, clusters, offset, pos, visEnd, decision.add_hyphen});
         pos = nextStart;
     }
 }
@@ -1279,6 +1280,12 @@ std::string ellipsizeImpl(std::string_view utf8, const FontSource& fonts, double
     return std::string(text.substr(0, bounds[lo])).append(symbol);
 }
 
+template<class Emit>
+void forEachWrappedLine(std::string_view text, const WrapConfig& cfg, Emit emit) {
+    for (auto [start, end] : splitHardParagraphs(text))
+        wrapParagraph(text.substr(start, end - start), start, cfg, emit);
+}
+
 ParagraphLayout wrapImpl(std::string_view utf8, const FontSource& fonts, double pxSize,
                          double maxWidth, double scale, const TextShapeParams& params) {
     const WrapConfig cfg{fonts, pxSize, normalizedWrapWidth(maxWidth), scale, params};
@@ -1287,18 +1294,26 @@ ParagraphLayout wrapImpl(std::string_view utf8, const FontSource& fonts, double 
     const double pf = pixelsPerUnit(primary, pxSize, scale);
     layout.lineHeight = (primary.metrics().ascent - primary.metrics().descent) * pf +
                         std::max(0.0, primary.metrics().line_gap * pf);
-    bool hasBase = false;
-    for (auto [start, end] : splitHardParagraphs(utf8)) {
-        wrapParagraph(utf8, start, end, cfg, layout.lines, layout.baseLevel, hasBase);
-    }
-    for (const auto& line : layout.lines) {
+    forEachWrappedLine(utf8, cfg, [&](const LineSlice& slice) {
+        if (layout.lines.empty()) layout.baseLevel = slice.bidi.base_level;
+        const auto& line = layout.lines.emplace_back(makeWrappedLine(slice, cfg));
         layout.width = std::max(layout.width, line.run.width());
         layout.height += lineTotalHeight(line);
-    }
+    });
     return layout;
 }
 
 } // namespace
+
+std::vector<size_t> detail::wrappedLineStarts(std::string_view text, const FontCollection& fonts,
+                                               double pxSize, double maxWidth,
+                                               const TextShapeParams& params, double scale) {
+    const FontSource src{nullptr, &fonts};
+    const WrapConfig cfg{src, pxSize, normalizedWrapWidth(maxWidth), scale, params};
+    std::vector<size_t> starts;
+    forEachWrappedLine(text, cfg, [&](const LineSlice& line) { starts.push_back(line.beginByte()); });
+    return starts;
+}
 
 Utf8Scalar decodeUtf8(std::string_view utf8, size_t offset) {
     if (offset >= utf8.size()) return {0, utf8.size()};

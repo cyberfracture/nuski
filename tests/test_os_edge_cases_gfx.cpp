@@ -15,6 +15,8 @@
 #include <nuski/gpu/gpu_presenter.h>
 #include <nuski/window/presenter.h>
 
+#include "../src/gfx/text_wrap.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -507,6 +509,21 @@ void checkConstrainedWrap(TestSuite& t, const FontFace& face, std::string_view s
     t.expect(wrappedNarrow, label);
 }
 
+void testEditorBreaksMatchFullLayout(TestSuite& t, const FontFace& face) {
+    const FontCollection fonts(face);
+    const TextShapeParams rtl{.direction = BidiDirection::Rtl};
+    for (std::string_view sample : {"", "a\r\n\nb\n", "e\xcc\x81 soft\xc2\xadhyphen  ",
+                                    "one two אבג 123\xe2\x80\xa8 \n", "extraordinary"}) {
+        for (double width : {0., 25., 100., std::numeric_limits<double>::infinity()}) {
+            const auto starts = gfx::detail::wrappedLineStarts(sample, fonts, 14, width, rtl, 1.5);
+            const auto layout = TextLayout::wrap(sample, fonts, 14, width, rtl, 1.5);
+            t.expect(!starts.empty(), "even an empty editor has one row");
+            t.expect(std::ranges::equal(starts, layout.lines, {}, {}, &WrappedLine::beginByte),
+                     "editor and full text layout must agree on every line start");
+        }
+    }
+}
+
 void testG4aWrapNonPositiveAndNanWidth(TestSuite& t, const FontFace& face) {
     constexpr std::string_view sample = "hello world foo bar";
     const double fullWidth = TextLayout::measure(sample, face, 16.0).width;
@@ -838,6 +855,7 @@ int main() {
     testG2cDamageTrackerAtlasIdentitySwap(t);
     testG3aFontFaceMalformedResilience(t, raw);
     testG4aWrapNonPositiveAndNanWidth(t, *face);
+    testEditorBreaksMatchFullLayout(t, *face);
     testG4bMandatoryBreaksAndBidiClassB(t, *face);
     testG4cBidiL1AndIsolateOverride(t);
     testG4dZwjVs16AndLineBreakPerf(t, *face);

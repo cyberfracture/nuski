@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/text_controls.h>
 
+#include "../gfx/text_wrap.h"
+
 #include <algorithm>
 #include <cmath>
 #include <optional>
@@ -612,43 +614,22 @@ const gfx::FontCollection& LineEdit::textFonts(UiContext& c) const {
     return c.fontCollection(monospace);
 }
 
-namespace {
-void appendPlainVisualLine(std::vector<LineEdit::VisualLine>& rows, size_t logicalStart,
-                           size_t end) {
-    rows.push_back({logicalStart, logicalStart, end, true});
-}
-
-void appendWrappedVisualLines(std::vector<LineEdit::VisualLine>& rows, std::string_view line,
-                              size_t logicalStart, size_t logicalEnd,
-                              const gfx::ParagraphLayout& layout) {
-    if (layout.lines.empty()) {
-        appendPlainVisualLine(rows, logicalStart, logicalEnd);
-        return;
-    }
-    for (size_t i = 0; i < layout.lines.size(); ++i) {
-        const auto& wrapped = layout.lines[i];
-        const size_t start = logicalStart + std::min(wrapped.beginByte, line.size());
-        size_t end = logicalEnd;
-        if (i + 1 < layout.lines.size())
-            end = logicalStart + std::min(layout.lines[i + 1].beginByte, line.size());
-        rows.push_back({logicalStart, std::min(start, end), std::max(start, end),
-                        i + 1 == layout.lines.size()});
-    }
-}
-} // namespace
-
 void LineEdit::VisualLayout::append(std::vector<VisualLine>& out, std::string_view text,
                                     size_t first, size_t last, const gfx::FontCollection& fonts) const {
+    const gfx::TextShapeParams params{.direction = key.direction};
     for (size_t logical = first; logical <= last;) {
         const size_t end = lineEnd(text, logical);
-        if (!key.wrap) {
-            appendPlainVisualLine(out, logical, end);
+        if (!key.wrap || logical == end) {
+            out.push_back({logical, logical, end, true});
         } else {
             const auto line = text.substr(logical, end - logical);
-            const gfx::TextShapeParams params{.direction = key.direction};
-            const auto layout = gfx::TextLayout::wrap(line, fonts, 14, double(key.width) * key.scale,
-                                                       params, key.scale);
-            appendWrappedVisualLines(out, line, logical, end, layout);
+            const auto starts = gfx::detail::wrappedLineStarts(line, fonts, 14,
+                                                               double(key.width) * key.scale,
+                                                               params, key.scale);
+            for (size_t i = 0; i < starts.size(); ++i) {
+                const bool final = i + 1 == starts.size();
+                out.push_back({logical, logical + starts[i], final ? end : logical + starts[i + 1], final});
+            }
         }
         if (end == last) break;
         logical = end + 1;

@@ -7,3 +7,12 @@ target_link_libraries(test_os_edge_cases_window PRIVATE Nuski::window Nuski::ui 
 target_compile_definitions(test_os_edge_cases_window PRIVATE
   NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_os_edge_cases_window COMMAND test_os_edge_cases_window)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # The legacy fallback tests use fake zenity and kdialog executables.
+  set_tests_properties(test_os_edge_cases_window PROPERTIES ENVIRONMENT "DBUS_SESSION_BUS_ADDRESS=")
+  add_executable(test_portal_dialog tests/test_portal_dialog.cpp)
+  target_link_libraries(test_portal_dialog PRIVATE Nuski::window Nuski::core nuski_warnings)
+  add_test(NAME portal_dialog COMMAND test_portal_dialog)
+  set_tests_properties(portal_dialog PROPERTIES TIMEOUT 30)
+endif()

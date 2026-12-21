@@ -702,7 +702,7 @@ void paintDividerFocus(Painter& p, UiContext& c, const Splitter& splitter) {
     if (!splitter.states.focused || !c.focusVisible() || splitter.focusVisual != FocusVisual::Custom) return;
     const auto& t = c.theme;
     const auto ring = ensureContrastOnAll(t.focusRing, std::array{t.window, t.surface, t.surfaceHover}, 3.0);
-    chrome::focusStroke(p, c, splitter.dividerBounds(), 2, ring);
+    chrome::focusStroke(p, c, splitter, splitter.dividerBounds(), 2, ring);
 }
 } // namespace
 

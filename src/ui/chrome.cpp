@@ -50,12 +50,14 @@ ControlSurface solid(const Button& b, const ThemeTokens& t) {
     return {base, rim, top, base};
 }
 
-RectF snapped(RectF r) {
-    // Match half-open clip rectangles evaluated at pixel centers. Rounding a
-    // half-pixel edge up can put the last row of a stroke outside its clip.
-    const auto edge = [](float x) { return std::ceil(x - 0.5f); };
-    const float x = edge(r.x), y = edge(r.y);
-    return {x, y, edge(r.right()) - x, edge(r.bottom()) - y};
+RectF snapped(RectF r, RectF clip) {
+    // At a half-open clip edge the last covered pixel center must lie inside
+    // the clip. Interior edges (e.g. a splitter grip) follow ordinary rounding.
+    const auto edge = [](float x, float limit) {
+        return x == limit ? std::ceil(x - 0.5f) : std::round(x);
+    };
+    const float x = edge(r.x, clip.x), y = edge(r.y, clip.y);
+    return {x, y, edge(r.right(), clip.right()) - x, edge(r.bottom(), clip.bottom()) - y};
 }
 
 bool validStrokeBox(RectF r) {
@@ -104,7 +106,8 @@ Color ControlSurface::ring(Color preferred) const {
 
 void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radius) const {
     if (!fill.a && !rim.a) return;
-    const auto r = snapped(c.physical(box));
+    const auto bounds = c.physical(box);
+    const auto r = snapped(bounds, bounds);
     box = {r.x / c.scale, r.y / c.scale, r.width / c.scale, r.height / c.scale};
     c.surface(p, box, fill, radius, rim);
     if (top != bottom) c.gradientFill(p, inset(box, 1, 1), top, bottom, std::max(0.f, radius - 1));
@@ -131,11 +134,11 @@ void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
     p.drawCapsule({cx, cy + dy}, {cx + dx, cy - dy}, stroke, col);
 }
 
-void focusStroke(Painter& p, const UiContext& c, RectF bounds, float cornerRadius, Color color,
-                 Color separator) {
+void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF bounds,
+                 float cornerRadius, Color color, Color separator) {
     const float width = std::max(1.f, std::round(1.5f * c.scale));
     const float radius = std::round(cornerRadius * c.scale);
-    const auto box = snapped(c.physical(bounds));
+    const auto box = snapped(c.physical(bounds), c.physical(owner.clippedBounds));
     if (!validStrokeBox(box)) return;
     p.strokeRoundedRect(box, gfx::CornerRadii::uniform(radius), width, UiContext::rgba(color));
     if (!separator.a) return;
@@ -152,6 +155,6 @@ void focusRing(Painter& p, const UiContext& c, const Widget& w, Color color) {
         separator = ensureContrastOnAll(c.theme.surface,
                                         std::array{color, style.fill, style.top, style.bottom}, 3.0);
     }
-    focusStroke(p, c, w.bounds, w.focusCornerRadius, color, separator);
+    focusStroke(p, c, w, w.bounds, w.focusCornerRadius, color, separator);
 }
 } // namespace nuski::ui::chrome

@@ -84,21 +84,32 @@ Color resolveSpanColor(const ThemeTokens& t, const TextSpan& span, bool hotLink)
     return t.text;
 }
 
+bool usesStyledFont(const UiContext& c, const TextSpan& span) {
+    return span.bold || span.italic || (span.code && c.glyphs.monospaceFonts());
+}
+
+gfx::ShapedRun shapeSpan(const UiContext& c, std::string_view text, float size, const TextSpan& span) {
+    gfx::TextShapeParams params;
+    params.direction = c.baseDirection == LayoutDirection::Rtl ? gfx::BidiDirection::Rtl : gfx::BidiDirection::Auto;
+    return gfx::TextLayout::shape(text, c.fontCollection(span.code), size, params, c.scale,
+                                  span.bold ? 700 : 400, span.italic);
+}
+
 void drawStyledText(Painter& p, UiContext& c, RectF box, std::string_view text, Color color,
-                    float size, bool bold, bool italic) {
-    if (!bold && !italic) {
+                    float size, const TextSpan& span) {
+    if (!usesStyledFont(c, span)) {
         c.text(p, box, text, color, size, false, false);
         return;
     }
     auto phys = c.physical(box);
     if (phys.empty()) return;
-    auto run = gfx::TextLayout::shape(text, c.glyphs.fonts, size, c.scale, bold ? 700 : 400, italic);
-    auto m = c.glyphs.fonts.primary().metrics();
+    auto run = shapeSpan(c, text, size, span);
+    auto m = c.fontCollection(span.code).primary().metrics();
     float px = size * c.scale;
     float ascentSum = m.units_per_em ? float(m.ascent + m.descent) * px / m.units_per_em : px * 0.7f;
     float baseline = phys.y + (phys.height + ascentSum) * 0.5f;
     p.pushClip(phys);
-    c.glyphs.draw(p, run, phys.x, baseline, px, color);
+    c.glyphs.draw(p, run, phys.x, baseline, px, color, span.code);
     p.popClip();
 }
 
@@ -208,11 +219,7 @@ void RichText::setSpans(std::vector<TextSpan> spans) {
 
 float RichText::measurePiece(std::string_view text, const TextSpan& span) const {
     if (auto* c = contextPtr()) {
-        if (span.bold || span.italic) {
-            auto run = gfx::TextLayout::shape(text, c->glyphs.fonts, fontSize, c->scale,
-                                              span.bold ? 700 : 400, span.italic);
-            return float(run.width() / c->scale);
-        }
+        if (usesStyledFont(*c, span)) return float(shapeSpan(*c, text, fontSize, span).width() / c->scale);
         return c->width(text, fontSize);
     }
     return textWidth(text, fontSize);
@@ -322,7 +329,7 @@ void RichText::paintFragment(Painter& p, UiContext& c, const Fragment& frag) con
     bool hotLink = hovered && hoveredSpan_ == frag.spanIndex && static_cast<bool>(span.onClick);
     Color fg = resolveSpanColor(t, span, hotLink);
     RectF textBox = span.code ? inset(r, kCodePadX, 0.f) : r;
-    drawStyledText(p, c, textBox, frag.text, fg, fontSize, span.bold, span.italic);
+    drawStyledText(p, c, textBox, frag.text, fg, fontSize, span);
     if (span.underline || span.onClick) {
         float ulW = std::min(textBox.width, measurePiece(frag.text, span));
         c.fill(p, {textBox.x, r.bottom() - 2.f, std::max(0.f, ulW), 1.f}, fg);

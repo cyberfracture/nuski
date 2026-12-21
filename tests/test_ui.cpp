@@ -5,10 +5,12 @@
 #include <nuski/ui/desktop_controls.h>
 #include <nuski/ui/kit.h>
 #include <nuski/ui/overlays.h>
+#include <nuski/ui/rich_controls.h>
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/virtual_list.h>
 #include <nuski/gfx/software_backend.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -1533,6 +1535,33 @@ gfx::FontFace makeMappedSynthFace(std::span<const MappedGlyph> entries, uint16_t
     auto loaded = gfx::FontFace::load(packSfnt(tables));
     check(loaded.has_value());
     return std::move(*loaded);
+}
+
+void richTextCodeFont(gfx::FontFace primary) {
+    Scene s(primary);
+    TextSpan plain;
+    plain.text = "iiii";
+    auto code = plain;
+    code.code = true;
+    auto& rich = s.root.emplace<RichText>(std::vector<TextSpan>{code, plain});
+    rich.fontSize = 20;
+    s.frame();
+    const float plainWidth = rich.spanBounds(1).width;
+    const float codePadding = rich.spanBounds(0).width - plainWidth;
+    check(codePadding > 0.f);
+
+    auto mono = makeSynthFace({{U'i'}});
+    s.c.setMonospaceFont(mono);
+    s.frame();
+    const float monoWidth = float(gfx::TextLayout::shape(code.text, mono, rich.fontSize).width());
+    check(monoWidth != plainWidth && rich.spanBounds(1).width == plainWidth);
+    check(rich.spanBounds(0).width == monoWidth + codePadding);
+    const auto prims = s.list.prims();
+    const auto glyph = std::find_if(prims.begin(), prims.end(), [](const auto& p) {
+        return p.kind == std::uint8_t(gfx::PrimKind::GlyphMask);
+    });
+    check(glyph != prims.end());
+    check(glyph->x1 - glyph->x0 == mono.rasterize(mono.glyphId(U'i'), rich.fontSize).width);
 }
 
 void fontCollectionAndMetadata(gfx::FontFace primary) {
@@ -3582,7 +3611,7 @@ int main() {
                           steadyStateCaches, layoutConstraintsAndInsets, gridAndOverlayCaching,
                           animatorStepInvariance, animatorSpringAndLifecycle, scrollHorizontalAndKeys,
                           virtualListRangeAndOverlay, editRedoKerningAndIme, editWordsClicksAndPages,
-                          editCoalesceReadOnlyPassword, fontCollectionAndMetadata, hitTestBinarySearch,
+                          editCoalesceReadOnlyPassword, fontCollectionAndMetadata, richTextCodeFont, hitTestBinarySearch,
                           paragraphWrapAndHitTest, labelWordWrapRender, asciiHighGlyphAndCrossFaceKerning,
                           clusterFallbackCacheAndGlyphPrims, wrapRegressions,
                           labelWrapSanitizeAndTrailing, wrapSoftHyphenLinear, labelWrapMaxWidthClamp,

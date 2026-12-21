@@ -14,11 +14,14 @@ public:
     void paint(Painter&, UiContext&) override;
 };
 
-enum class ButtonVariant { Primary, Tonal, Ghost, Danger };
+enum class ButtonVariant { Primary, Tonal, Ghost, Danger, Outline, AccentText };
+// Intrinsic dimensions in logical pixels. Explicit widget sizing still wins.
+enum class ButtonSize { Regular, Compact };
 class Button : public Widget {
 public:
     explicit Button(std::string caption = {}, ButtonVariant variant = ButtonVariant::Tonal);
     ButtonVariant variant;
+    ButtonSize buttonSize{ButtonSize::Regular};
     bool centered{true};
     Signal<> clicked;
     window::CursorShape cursorShape() const override;
@@ -30,6 +33,7 @@ public:
     virtual void activate(UiContext&);
 
 protected:
+    float buttonExtent() const noexcept;
     void paintBackground(Painter&, UiContext&, float radius) const;
     Color focusRingColor(const UiContext&) const override;
     Color background(UiContext&) const;

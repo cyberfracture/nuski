@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/ui/dsl.h>
+#include <nuski/ui/overlays.h>
+
+#include <algorithm>
+#include <array>
+#include <iostream>
+#include <source_location>
+#include <stdexcept>
+
+namespace {
+using namespace nuski;
+using namespace nuski::ui;
+
+void check(bool result, std::source_location at = std::source_location::current()) {
+    if (!result) throw std::runtime_error(std::string(at.file_name()) + ":" + std::to_string(at.line()));
+}
+
+constexpr std::array variants{ButtonVariant::Primary, ButtonVariant::Tonal, ButtonVariant::Outline,
+                              ButtonVariant::Ghost, ButtonVariant::AccentText, ButtonVariant::Danger};
+constexpr std::array themes{Theme::System, Theme::Midnight, Theme::Graphite, Theme::Nord, Theme::SolarizedDark,
+                            Theme::Daylight, Theme::Paper, Theme::Sage, Theme::Amber};
+constexpr std::array sizes{ButtonSize::Regular, ButtonSize::Compact};
+
+struct Scene {
+    UiContext ctx;
+    OverlayStack root;
+    gfx::DrawList list;
+    explicit Scene(const gfx::FontFace& face) : ctx(face) {}
+
+    void frame(float width = 480, float height = 320, float scale = 1) {
+        ctx.RenderFrame(root, list, width, height, scale);
+    }
+    void key(Key key, bool repeat = false) {
+        KeyEvent event;
+        event.key = key;
+        event.pressed = true;
+        event.repeat = repeat;
+        check(ctx.dispatch(root, event));
+    }
+    void click(const Widget& target) {
+        const auto b = target.bounds;
+        const float x = b.x + b.width / 2, y = b.y + b.height / 2;
+        for (bool down : {true, false})
+            ctx.dispatch(root, PointerButtonEvent{x, y, MouseButton::Left, down});
+    }
+};
+
+bool glyph(const gfx::DrawPrim& p) {
+    return p.kind == std::uint8_t(gfx::PrimKind::GlyphMask);
+}
+bool stroke(const gfx::DrawPrim& p) {
+    return p.kind == std::uint8_t(gfx::PrimKind::RoundedRect) && !p.fill_rgba && p.param_8_8;
+}
+
+// Inspect actual ink and gradient stops. Transparent controls can sit on any host surface.
+void verifyContrast(std::span<const gfx::DrawPrim> prims, const ThemeTokens& t, Color ink) {
+    if (glyph(prims.front()) || stroke(prims.front())) {
+        for (auto surface : {t.window, t.surface, t.surfaceRaised})
+            check(contrast(ink, surface) >= 4.5);
+        return;
+    }
+    check(contrast(ink, Color::fromRgba8(prims.front().fill_rgba)) >= 4.5);
+    if (prims[1].flags & gfx::VerticalGradient) {
+        check(contrast(ink, Color::fromRgba8(prims[1].fill_rgba)) >= 4.5);
+        check(contrast(ink, Color::fromRgba8(prims[1].aux_rgba)) >= 4.5);
+    }
+}
+
+void verifyRestStyle(ButtonVariant variant, std::span<const gfx::DrawPrim> prims,
+                     const ThemeTokens& t, Color ink) {
+    const auto& base = prims.front();
+    switch (variant) {
+    case ButtonVariant::Primary:
+        check(base.fill_rgba == t.accent.rgba8());
+        check(ink == t.onAccent);
+        break;
+    case ButtonVariant::Tonal:
+        check(base.fill_rgba == t.surfaceRaised.rgba8());
+        check(ink == t.text);
+        break;
+    case ButtonVariant::Danger:
+        check(base.fill_rgba == t.danger.rgba8());
+        check(ink == t.onDanger);
+        break;
+    case ButtonVariant::Outline:
+        check(stroke(base));
+        check(base.aux_rgba == t.borderStrong.rgba8());
+        break;
+    case ButtonVariant::AccentText:
+    case ButtonVariant::Ghost:
+        check(glyph(base));
+        check(ink == (variant == ButtonVariant::Ghost ? t.text : t.link));
+        break;
+    }
+}
+
+void verifyRing(std::span<const gfx::DrawPrim> prims, const ThemeTokens& t) {
+    const auto ring = std::find_if(std::find_if(prims.begin(), prims.end(), glyph), prims.end(), stroke);
+    check(ring != prims.end());
+    const auto outer = Color::fromRgba8(ring->aux_rgba);
+    for (auto surface : {t.window, t.surface, t.surfaceRaised})
+        check(contrast(outer, surface) >= 3);
+    if (ring + 1 != prims.end()) {
+        check(stroke(ring[1]));
+        check(contrast(outer, Color::fromRgba8(ring[1].aux_rgba)) >= 3);
+    }
+}
+
+enum class State { Rest, Hover, Pressed, Selected, Disabled, Focus };
+void verifyState(Scene& s, Button& b, State state, float scale) {
+    b.hovered = state == State::Hover || state == State::Pressed;
+    b.states.pressed = state == State::Pressed;
+    b.states.selected = state == State::Selected;
+    b.states.enabled = state != State::Disabled;
+    s.ctx.focus(state == State::Focus ? &b : nullptr, FocusReason::Keyboard);
+    s.frame(112, b.measure(112, 40).height, scale);
+    const auto prims = s.list.prims().subspan(1); // Skip the window clear.
+    const auto text = std::ranges::find_if(prims, glyph);
+    check(text != prims.end() && !b.textTruncated);
+    const auto ink = Color::fromRgba8(text->fill_rgba);
+    verifyContrast(prims, s.ctx.theme, ink);
+    if (state == State::Rest) verifyRestStyle(b.variant, prims, s.ctx.theme, ink);
+    if (state == State::Disabled) check(ink == s.ctx.theme.textDisabled);
+    if (state == State::Focus) verifyRing(prims, s.ctx.theme);
+}
+
+void verifyStates(Scene& s, Button& b) {
+    for (auto size : sizes) {
+        b.buttonSize = size;
+        for (float scale : {1.f, 1.25f, 1.5f, 2.f})
+            for (auto state : {State::Rest, State::Hover, State::Pressed, State::Selected,
+                               State::Disabled, State::Focus})
+                verifyState(s, b, state, scale);
+    }
+}
+
+void matrix(const gfx::FontFace& face) {
+    Scene s(face);
+    auto& b = s.root.emplace<Button>("Action");
+    s.frame();
+    for (auto theme : themes) {
+        s.ctx.theme = themeTokens(theme);
+        for (auto variant : variants) {
+            b.variant = variant;
+            try {
+                verifyStates(s, b);
+            } catch (...) {
+                std::cerr << "theme " << int(theme) << ", variant " << int(variant) << '\n';
+                throw;
+            }
+        }
+    }
+}
+
+void sizing(const gfx::FontFace& face) {
+    auto button = dsl::button("Save").build();
+    check(button->variant == ButtonVariant::Tonal && button->buttonSize == ButtonSize::Regular);
+    const auto regular = button->measure(200, 50);
+    check(regular.height == 34);
+    button->buttonSize = ButtonSize::Compact;
+    auto compact = button->measure(200, 50);
+    check(compact.height == 30 && compact.width < regular.width);
+    auto fixed = dsl::button("Browse", ButtonVariant::Outline).buttonSize(ButtonSize::Compact)
+                     .size(128, 42).build();
+    check(fixed->measure(200, 50).height == 42 && fixed->measure(200, 50).width == 128);
+    fixed->maxSize.width = 100;
+    fixed->minSize.height = 44;
+    check(fixed->measure(200, 50).width == 100 && fixed->measure(200, 50).height == 44);
+
+    Scene s(face);
+    auto tool = dsl::toolButton("+", "Add").buttonSize(ButtonSize::Compact).build();
+    check(tool->measure(100, 40).width == 30 && tool->measure(100, 40).height == 30);
+    auto& labeled = static_cast<ToolButton&>(s.root.add(
+        dsl::toolButton("+", "Add").showTextBesideIcon().buttonSize(ButtonSize::Compact).build()));
+    labeled.setMask("plus", gfx::MaskImage{16, 16, std::vector<std::uint8_t>(256, 255)});
+    for (auto direction : {LayoutDirection::Ltr, LayoutDirection::Rtl}) {
+        s.ctx.baseDirection = direction;
+        s.frame(120, 30);
+        s.frame(labeled.measure(120, 30).width, 30);
+        auto ps = s.list.prims();
+        check(!labeled.textTruncated && ps.size() == 5);
+        check(direction == LayoutDirection::Rtl ? ps[1].x0 >= ps[4].x1 : ps[1].x1 <= ps[2].x0);
+    }
+}
+
+void retained(const gfx::FontFace& face) {
+    UiContext ctx(face);
+    FlexBox row;
+    row.align = Align::Start;
+    auto& b = row.emplace<Button>("Save");
+    gfx::DrawList list;
+    auto render = [&] { ctx.RenderFrame(row, list, 200, 44); };
+    render();
+    render();
+    const auto hits = ctx.retainedHits;
+    check(hits && b.bounds.height == 34);
+    b.buttonSize = ButtonSize::Compact;
+    render();
+    check(ctx.retainedHits == hits && b.bounds.height == 30);
+    b.variant = ButtonVariant::Outline;
+    render();
+    check(ctx.retainedHits == hits && stroke(list.prims()[1]));
+    render();
+    check(ctx.retainedHits == hits + 1);
+}
+} // namespace
+
+int main() {
+    try {
+        auto face = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+        check(face.has_value());
+        matrix(*face);
+        sizing(*face);
+        retained(*face);
+        std::cout << "Button tests passed\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

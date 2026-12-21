@@ -72,8 +72,12 @@ Button::Button(std::string caption, ButtonVariant variant)
     : Widget(SemanticRole::Button, std::move(caption)), variant(variant) {
     states.focusable = true;
 }
+float Button::buttonExtent() const noexcept {
+    return buttonSize == ButtonSize::Compact ? 30.f : 34.f;
+}
+
 SizeF Button::measure(float, float) {
-    return sized({textWidth(accessibleName) + 28, 34});
+    return sized({textWidth(accessibleName) + (buttonExtent() - 6), buttonExtent()});
 }
 
 window::CursorShape Button::cursorShape() const {
@@ -97,12 +101,19 @@ Color Button::foreground(UiContext& c) const {
     if (!states.enabled) return c.theme.textDisabled;
     if (variant == ButtonVariant::Danger) return c.theme.onDanger;
     if (chrome::filled(*this)) return c.theme.onAccent;
+    if (variant == ButtonVariant::AccentText) {
+        const auto ink = hovered ? c.theme.linkHover : c.theme.link;
+        const auto fill = background(c);
+        return fill.a ? ensureContrast(ink, fill) : ink;
+    }
     if (chrome::selected(*this)) return ensureContrast(c.theme.link, background(c));
     return c.theme.text;
 }
 
 void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
     chrome::button(*this, c.theme).paint(p, c, bounds, radius);
+    if (chrome::filled(*this) && chrome::selected(*this) && variant != ButtonVariant::Tonal)
+        c.fill(p, {bounds.x + bounds.width / 2 - 6, bounds.bottom() - 6, 12, 2}, foreground(c), 1);
     if (role == SemanticRole::NavItem && states.selected) {
         float h = std::max(0.f, bounds.height - 14.f);
         if (h > 0.f) c.fill(p, {bounds.x + 2, bounds.y + 7, 3, h}, c.theme.accent, 1.5f);
@@ -138,14 +149,12 @@ void Button::activate(UiContext&) {
 }
 
 namespace {
-constexpr float toolIconSlot = 34.f;
 constexpr float toolPadding = 7.f;
 } // namespace
 
 ToolButton::ToolButton(std::string glyph, std::string tip)
     : Button(tip, ButtonVariant::Ghost), glyph_(std::move(glyph)) {
     tooltip = std::move(tip);
-    preferred = {toolIconSlot, toolIconSlot};
 }
 void ToolButton::setMask(std::string key, gfx::MaskImage image) {
     mask_.set(std::move(key), std::move(image));
@@ -154,9 +163,9 @@ void ToolButton::setMaskProvider(std::string baseKey, std::function<gfx::MaskIma
     mask_.setProvider(std::move(baseKey), std::move(provider));
 }
 SizeF ToolButton::measure(float, float) {
-    auto size = sized({toolIconSlot, toolIconSlot});
+    auto size = sized({buttonExtent(), buttonExtent()});
     if (showTextBesideIcon && !accessibleName.empty()) {
-        const float width = toolIconSlot + std::ceil(textWidth(accessibleName)) + toolPadding;
+        const float width = buttonExtent() + std::ceil(textWidth(accessibleName)) + toolPadding;
         size.width = clampWidth(std::max(size.width, width), minSize.width, maxSize.width);
     }
     return size;
@@ -165,12 +174,16 @@ void ToolButton::paint(Painter& p, UiContext& c) {
     auto color = foreground(c);
     paintBackground(p, c, 6);
     const bool caption = showTextBesideIcon && !accessibleName.empty();
+    const bool rtl = resolvedDirection() == LayoutDirection::Rtl;
     auto icon = bounds;
-    if (caption) icon.width = std::min(bounds.width, toolIconSlot);
+    if (caption) {
+        icon.width = std::min(bounds.width, buttonExtent());
+        if (rtl) icon.x = bounds.right() - icon.width;
+    }
     if (!mask_.draw(p, c, inset(icon, toolPadding, toolPadding), color))
         c.text(p, icon, glyph_, color, 17, true);
-    const RectF label{icon.right(), bounds.y, std::max(0.f, bounds.width - icon.width - toolPadding),
-                      bounds.height};
+    const RectF label{rtl ? bounds.x + toolPadding : icon.right(), bounds.y,
+                      std::max(0.f, bounds.width - icon.width - toolPadding), bounds.height};
     textTruncated = caption && c.text(p, label, accessibleName, color);
 }
 

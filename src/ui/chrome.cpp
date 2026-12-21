@@ -26,6 +26,15 @@ ControlSurface ghost(const Button& b, const ThemeTokens& t) {
     return flat(b.hovered ? t.surfaceHover : clear);
 }
 
+ControlSurface outline(const Button& b, const ThemeTokens& t) {
+    if (!b.states.enabled) return flat(clear, t.border);
+    auto style = ghost(b, t);
+    style.rim = t.borderStrong;
+    if (selected(b) || b.hovered || b.states.pressed)
+        style.rim = ensureContrast(t.link, style.fill, 3.0);
+    return style;
+}
+
 Color solidFill(const Button& b, const ThemeTokens& t) {
     const bool danger = b.variant == ButtonVariant::Danger;
     if (!b.states.pressed && !b.hovered) return danger ? t.danger : t.accent;
@@ -73,12 +82,15 @@ bool selected(const Button& b) {
 }
 
 bool filled(const Button& b) {
-    return b.states.enabled && b.variant != ButtonVariant::Ghost &&
-           (b.variant != ButtonVariant::Tonal || b.states.selected);
+    if (!b.states.enabled) return false;
+    if (b.variant == ButtonVariant::Tonal) return b.states.selected || b.states.checked;
+    return b.variant == ButtonVariant::Primary || b.variant == ButtonVariant::Danger;
 }
 
 ControlSurface button(const Button& b, const ThemeTokens& t) {
-    if (b.variant == ButtonVariant::Ghost) return ghost(b, t);
+    if (b.variant == ButtonVariant::Outline) return outline(b, t);
+    if (b.variant == ButtonVariant::Ghost || b.variant == ButtonVariant::AccentText)
+        return ghost(b, t);
     return filled(b) ? solid(b, t) : tonal(b, t);
 }
 
@@ -87,7 +99,7 @@ Color ControlSurface::ring(Color preferred) const {
 }
 
 void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radius) const {
-    if (!fill.a) return;
+    if (!fill.a && !rim.a) return;
     const auto r = snapped(c.physical(box));
     box = {r.x / c.scale, r.y / c.scale, r.width / c.scale, r.height / c.scale};
     c.surface(p, box, fill, radius, rim);

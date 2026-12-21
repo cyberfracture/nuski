@@ -373,7 +373,7 @@ ToolButton& ToolBar::addAction(std::string actionId) {
     });
     auto& btn = emplace<ToolButton>(std::move(glyph), std::move(tip));
     btn.semanticId = (semanticId.empty() ? std::string("toolbar") : semanticId) + "/" + actionId;
-    btn.preferred = {30.f, 30.f};
+    btn.buttonSize = ButtonSize::Compact;
     btn.minSize = {28.f, 28.f};
     btn.flexShrink = 0;
     std::string idCopy = actionId;

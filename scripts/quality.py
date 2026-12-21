@@ -18,7 +18,7 @@ REQUIRED = SMOKE | {
     "test_gfx_simd_damage", "test_gfx_font", "test_unicode_bidi", "test_ot_shaper",
     "test_gpu_hybrid", "test_gpu_parity", "test_os_edge_cases_gfx", "test_canvas_charts_codecs",
     "test_pdf", "test_window_close_clipboard", "test_os_edge_cases_window", "test_window_manager",
-    "test_desktop", "editor_reflow", "test_desktop_controls", "test_data_chrome", "test_spec_probe",
+    "test_desktop", "test_buttons", "editor_reflow", "test_desktop_controls", "test_data_chrome", "test_spec_probe",
     "test_ui_desktop_additions", "test_layout_spring_dsl", "test_dock", "test_i18n_rtl",
     "test_a11y_bridges", "test_os_edge_cases_ui", "test_devtools_passive_audit", "test_audit_sweep",
     "test_agent", "test_agentic_dx", "test_agent_harness_trace", "test_live_session", "bench_nuski_smoke",

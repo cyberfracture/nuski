@@ -553,6 +553,20 @@ public:
         return std::move(*this);
     }
 
+    [[nodiscard]] Builder&& buttonSize(ButtonSize size)
+        requires std::derived_from<W, Button>
+    {
+        widget_->buttonSize = size;
+        return std::move(*this);
+    }
+
+    [[nodiscard]] Builder&& showTextBesideIcon(bool show = true)
+        requires std::derived_from<W, ToolButton>
+    {
+        widget_->showTextBesideIcon = show;
+        return std::move(*this);
+    }
+
     [[nodiscard]] Builder&& placeholder(std::string text)
         requires std::derived_from<W, LineEdit>
     {
@@ -873,6 +887,10 @@ inline Builder<Label> label(std::string text = {}, float size = 14.0f, bool seco
 inline Builder<Button> button(std::string caption = {},
                               ButtonVariant variant = ButtonVariant::Tonal) {
     return Builder<Button>(std::make_unique<Button>(std::move(caption), variant));
+}
+
+inline Builder<ToolButton> toolButton(std::string glyph, std::string tooltip) {
+    return Builder<ToolButton>(std::make_unique<ToolButton>(std::move(glyph), std::move(tooltip)));
 }
 
 inline Builder<CheckBox> checkbox(std::string caption = {}, bool checked = false) {

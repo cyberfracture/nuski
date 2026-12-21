@@ -258,6 +258,7 @@ struct RetainedNode {
     bool secondary{};
     bool wordWrap{};
     ButtonVariant variant{ButtonVariant::Tonal};
+    ButtonSize buttonSize{ButtonSize::Regular};
     bool centered{true};
 };
 
@@ -377,6 +378,7 @@ void captureSpecificFields(const Widget& w, RetainedNode& node) noexcept {
     } else {
         const auto& btn = static_cast<const Button&>(w);
         node.variant = btn.variant;
+        node.buttonSize = btn.buttonSize;
         node.centered = btn.centered;
     }
 }
@@ -433,7 +435,7 @@ bool matchesSpecificFields(const Widget& w, const RetainedNode& snap) noexcept {
                lbl.wordWrap == snap.wordWrap;
     }
     const auto& btn = static_cast<const Button&>(w);
-    return btn.variant == snap.variant && btn.centered == snap.centered;
+    return btn.variant == snap.variant && btn.buttonSize == snap.buttonSize && btn.centered == snap.centered;
 }
 
 bool matchesGeometryFields(const Widget& w, const RetainedNode& snap) noexcept {

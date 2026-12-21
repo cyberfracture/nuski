@@ -204,7 +204,7 @@ bool ScrollArea::onKey(const KeyEvent& e, UiContext&) {
 
 bool ScrollArea::onPointer(const PointerButtonEvent& e, UiContext&) {
     if (e.button != MouseButton::Left) return false;
-    if (!e.pressed) return std::exchange(tracking_, false) | std::exchange(trackingX_, false);
+    if (!e.pressed) return stopTracking();
     if (auto thumb = handle(); contains(thumb, e.x, e.y)) {
         grab_ = e.y - thumb.y;
         tracking_ = true;
@@ -232,9 +232,14 @@ bool ScrollArea::onMove(const PointerMoveEvent& e, UiContext&) {
     return false;
 }
 
+bool ScrollArea::stopTracking() noexcept {
+    const bool wasTracking = tracking_ || trackingX_;
+    tracking_ = trackingX_ = false;
+    return wasTracking;
+}
+
 void ScrollArea::onCancel() {
-    tracking_ = false;
-    trackingX_ = false;
+    stopTracking();
     Widget::onCancel();
 }
 

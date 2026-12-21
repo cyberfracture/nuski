@@ -46,6 +46,7 @@ private:
     float viewportHeight() const;
     float trackWidth() const;
     float trackHeight() const;
+    bool stopTracking() noexcept;
     bool barsVisible(const UiContext& c) const;
     void measureExtents(float width, float height);
     void placeContent();

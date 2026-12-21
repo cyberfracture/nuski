@@ -49,7 +49,7 @@ protected:
 private:
     std::vector<Item> items_;
     Mode mode_{Mode::List};
-    size_t current_{none}, columns_{1}, drag_{none}, before_{none}, hoveredIndex_{none};
+    size_t current_{none}, drag_{none}, before_{none}, hoveredIndex_{none};
     float startX_{}, startY_{};
     bool dragging_{};
     float stride() const;

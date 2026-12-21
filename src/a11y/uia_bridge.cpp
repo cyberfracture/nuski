@@ -8,13 +8,12 @@
 #include <nuski/gfx/text_layout.h>
 #ifdef _WIN32
 #include <atomic>
-#include <unordered_map>
 #include <unordered_set>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <UIAutomation.h>
+#include <uiautomation.h>
 #endif
 
 namespace nuski::a11y {
@@ -85,9 +84,8 @@ bool UiaProvider::supports(Action a) const {
 }
 #ifdef _WIN32
 namespace detail {
-void notifyUiaDelta(UiaBridge& bridge, const Snapshot& prev, const Snapshot& next,
+void notifyUiaDelta(UiaBridge& bridge, HWND hwnd, const Snapshot& prev, const Snapshot& next,
                     const ui::SemanticDelta& delta);
-void disconnectUiaBridge(const UiaBridge* bridge);
 } // namespace detail
 #endif
 
@@ -95,10 +93,10 @@ UiaBridge::UiaBridge(EventLoop& loop, ui::SemanticActionDispatcher dispatcher)
     : poster_(loop.poster()), dispatcher_(std::move(dispatcher)) {
 }
 UiaBridge::~UiaBridge() {
-#ifdef _WIN32
-    detail::disconnectUiaBridge(this);
-#endif
     detachLifetime();
+#ifdef _WIN32
+    setNativeWindow(nullptr);
+#endif
 }
 void UiaBridge::onSnapshot(const Snapshot& s, const ui::SemanticDelta* delta) {
     Snapshot prev;
@@ -108,7 +106,7 @@ void UiaBridge::onSnapshot(const Snapshot& s, const ui::SemanticDelta* delta) {
     }
 #ifdef _WIN32
     if (delta && s)
-        detail::notifyUiaDelta(*this, prev, s, *delta);
+        detail::notifyUiaDelta(*this, static_cast<HWND>(nativeWindow_.load()), prev, s, *delta);
 #else
     (void)prev;
     (void)delta;
@@ -194,20 +192,11 @@ Id navigate(const ui::SemanticSnapshot& s, const Node& n, NavigateDirection d) {
         return n.children.back();
     return 0;
 }
-std::mutex gBridgeWindowsMutex;
-std::unordered_map<const UiaBridge*, HWND> gBridgeWindows;
-
 double windowDpiScale(HWND hwnd) noexcept {
     if (!hwnd || !IsWindow(hwnd))
         return 1.0;
     const UINT dpi = GetDpiForWindow(hwnd);
     return dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
-}
-
-HWND bridgeWindow(const UiaBridge* bridge) {
-    std::lock_guard lock(gBridgeWindowsMutex);
-    auto it = gBridgeWindows.find(bridge);
-    return it == gBridgeWindows.end() ? nullptr : it->second;
 }
 
 HRESULT stringProperty(VARIANT* result, const std::string& s) {
@@ -731,12 +720,9 @@ void raiseAnnouncements(UiaBridge& bridge, HWND hwnd, const ui::SemanticSnapshot
 } // namespace
 
 namespace detail {
-void notifyUiaDelta(UiaBridge& bridge, const Snapshot& prev, const Snapshot& next,
+void notifyUiaDelta(UiaBridge& bridge, HWND hwnd, const Snapshot& prev, const Snapshot& next,
                     const ui::SemanticDelta& delta) {
-    if (!next || !UiaClientsAreListening())
-        return;
-    HWND hwnd = bridgeWindow(&bridge);
-    if (!hwnd || !IsWindow(hwnd))
+    if (!hwnd || !IsWindow(hwnd) || !UiaClientsAreListening())
         return;
     raiseStructureEvents(bridge, hwnd, prev, *next, delta);
     raiseUpsertChanges(bridge, hwnd, prev, *next, delta);
@@ -745,29 +731,25 @@ void notifyUiaDelta(UiaBridge& bridge, const Snapshot& prev, const Snapshot& nex
     raiseAnnouncements(bridge, hwnd, *next, delta);
 }
 
-void disconnectUiaBridge(const UiaBridge* bridge) {
-    bool hadWindow = false;
-    {
-        std::lock_guard lock(gBridgeWindowsMutex);
-        hadWindow = gBridgeWindows.erase(bridge) > 0;
-    }
-    if (hadWindow)
-        UiaDisconnectAllProviders();
-}
 } // namespace detail
+
+void UiaBridge::setNativeWindow(void* window) noexcept {
+    auto previous = static_cast<HWND>(nativeWindow_.exchange(window));
+    // Release the event-provider map for this HWND only. Other windows may
+    // still have live providers in the same process.
+    if (previous && previous != window)
+        UiaReturnRawElementProvider(previous, 0, 0, nullptr);
+}
 
 std::intptr_t UiaBridge::getObject(void* window, std::uintptr_t wParam, std::intptr_t lParam) {
     auto s = snapshot();
     auto hwnd = static_cast<HWND>(window);
     if (static_cast<LONG>(lParam) != UiaRootObjectId || !s || !s->rootId || !IsWindow(hwnd))
         return 0;
-    {
-        std::lock_guard lock(gBridgeWindowsMutex);
-        gBridgeWindows[this] = hwnd;
-    }
     auto p = new (std::nothrow) Provider(WeakRef<UiaBridge>(*this), hwnd, s->rootId, *s);
     if (!p)
         return 0;
+    setNativeWindow(window);
     auto result = UiaReturnRawElementProvider(hwnd, wParam, lParam, p);
     p->Release();
     return result;

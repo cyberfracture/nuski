@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
+#include <atomic>
 #include <mutex>
 #include <nuski/core/event_loop.h>
 #include <nuski/ui/semantics.h>
@@ -39,6 +40,10 @@ class UiaBridge : public ui::SemanticSnapshotObserver {
     std::intptr_t getObject(void* window, std::uintptr_t wParam, std::intptr_t lParam);
 #endif
   private:
+#ifdef _WIN32
+    void setNativeWindow(void* window) noexcept;
+    std::atomic<void*> nativeWindow_{};
+#endif
     mutable std::mutex snapshotMutex_;
     Snapshot snapshot_;
     EventLoop::Poster poster_;

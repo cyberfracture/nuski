@@ -6,6 +6,7 @@
 #include <nuski/ui/data_views.h>
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/virtual_list.h>
+#include "theme_names.h"
 
 #include <algorithm>
 #include <bit>
@@ -96,12 +97,19 @@ View a11yKindName(A11yUpdateKind kind) {
 }
 
 Theme parseTheme(View name) {
-    static constexpr View names[]{"System", "Midnight", "Graphite", "Nord", "SolarizedDark",
-                                  "Daylight", "Paper", "Sage", "Amber"};
-    static_assert(std::size(names) == static_cast<size_t>(Theme::Amber) + 1);
-    auto wanted = lower(name);
-    for (size_t i = 0; i < std::size(names); ++i)
-        if (lower(names[i]) == wanted) return Theme(i);
+    const auto wanted = lower(name);
+    if (wanted == "light") return Theme::Daylight;
+    if (wanted == "dark") return Theme::Midnight;
+    if (wanted == "highcontrast") return Theme::Graphite;
+    for (size_t i = 0; i < themeNames.size(); ++i)
+        if (lower(themeNames[i]) == wanted) return Theme(i);
+    throw invalid;
+}
+
+LayoutDirection parseDirection(View name) {
+    const auto wanted = lower(name);
+    if (wanted == "ltr") return LayoutDirection::Ltr;
+    if (wanted == "rtl") return LayoutDirection::Rtl;
     throw invalid;
 }
 
@@ -1088,19 +1096,18 @@ Object AgentBridge::cmdViewConfigure(const Object& params) {
     float nextScale = params.contains("scale") ? number(field(params, "scale")) : scale_;
     std::optional<Theme> nextTheme;
     if (params.contains("theme")) nextTheme = parseTheme(stringParam(params, "theme"));
-    auto direction = stringParam(params, "direction",
-                                 context_.baseDirection == LayoutDirection::Rtl ? "rtl" : "ltr");
-    if (direction != "ltr" && direction != "rtl") throw invalid;
+    const auto direction = parseDirection(stringParam(params, "direction",
+                                         context_.baseDirection == LayoutDirection::Rtl ? "rtl" : "ltr"));
     bool motion = boolParam(params, "reducedMotion", context_.reducedMotion);
     if (!configureViewport(nextW, nextH, nextScale)) throw invalid;
-    context_.baseDirection = direction == "rtl" ? LayoutDirection::Rtl : LayoutDirection::Ltr;
+    context_.baseDirection = direction;
     context_.reducedMotion = motion;
     if (nextTheme) context_.theme = themeTokens(*nextTheme);
     refresh(true);
     return {{"width", Integer(width_)},
             {"height", Integer(height_)},
             {"scale", double(scale_)},
-            {"direction", direction}, {"reducedMotion", motion},
+            {"direction", direction == LayoutDirection::Rtl ? "rtl" : "ltr"}, {"reducedMotion", motion},
             {"physicalWidth", Integer(pixels_.width())},
             {"physicalHeight", Integer(pixels_.height())}};
 }
@@ -1580,21 +1587,10 @@ void sweepAxis(const Object& params, const char* key, std::vector<T>& axis, Pars
     for (const auto& value : *values) axis.push_back(parse(value));
 }
 
-Theme sweepTheme(const Json& value) {
+View sweepName(const Json& value) {
     auto* name = value.getIf<std::string>();
     if (!name) throw invalid;
-    if (*name == "Daylight" || *name == "Light") return Theme::Daylight;
-    if (*name == "Midnight" || *name == "Dark") return Theme::Midnight;
-    if (*name == "Paper") return Theme::Paper;
-    // Graphite is the built-in near-black palette with near-white text.
-    if (*name == "HighContrast") return Theme::Graphite;
-    throw invalid;
-}
-
-LayoutDirection sweepDirection(const Json& value) {
-    if (value == Json("ltr")) return LayoutDirection::Ltr;
-    if (value == Json("rtl")) return LayoutDirection::Rtl;
-    throw invalid;
+    return *name;
 }
 
 SweepConfig sweepConfig(const Object& p) {
@@ -1609,8 +1605,8 @@ SweepConfig sweepConfig(const Object& p) {
         if (scale <= 0 || scale > 8) throw invalid;
         return scale;
     });
-    sweepAxis(p, "themes", cfg.themes, sweepTheme);
-    sweepAxis(p, "directions", cfg.directions, sweepDirection);
+    sweepAxis(p, "themes", cfg.themes, [](const Json& v) { return parseTheme(sweepName(v)); });
+    sweepAxis(p, "directions", cfg.directions, [](const Json& v) { return parseDirection(sweepName(v)); });
     cfg.height = unsigned(intParam(p, "height", 1, 16384, cfg.height));
     cfg.minShrinkWidth = unsigned(intParam(p, "minShrinkWidth", 1, 16384, cfg.minShrinkWidth));
     cfg.maxConfigs = intParam(p, "maxConfigs", 1, 32, 32);

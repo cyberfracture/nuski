@@ -342,6 +342,29 @@ void sweep(gfx::FontFace font) {
     call(bridge, "audit.sweep", {{"directions", Array{"bad"}}}, true);
 }
 
+void replaySweepSettings(gfx::FontFace font) {
+    UiContext ctx(font);
+    Button item("in");
+    AgentBridge bridge(item, ctx, 160, 40);
+    const Array themes{"System", "Midnight", "Graphite", "Nord", "SolarizedDark",
+                       "Daylight", "Paper", "Sage", "Amber"};
+    auto result = call(bridge, "audit.sweep", {{"widths", Array{160}}, {"height", 40},
+                                               {"themes", themes}, {"directions", Array{"Rtl"}},
+                                               {"minTargetSizePx", 64}, {"shrinkBreakingWidth", false}});
+    const auto& failures = as<Array>(get(result, "failures"));
+    CHECK(failures.size() == themes.size());
+    for (std::size_t i = 0; i < failures.size(); ++i) {
+        const auto& theme = get(failures[i], "theme");
+        const auto& direction = get(failures[i], "direction");
+        CHECK(theme == themes[i]);
+        CHECK(direction == Json("Rtl"));
+        auto view = call(bridge, "view.configure", {{"theme", theme}, {"direction", direction}});
+        CHECK(get(view, "direction") == Json("rtl"));
+    }
+    call(bridge, "audit.sweep", {{"themes", Array{"unknown"}}}, true);
+    call(bridge, "audit.sweep", {{"themes", Array{42}}}, true);
+}
+
 void sweepSchema(gfx::FontFace font) {
     UiContext ctx(font);
     Button item("in");
@@ -380,6 +403,7 @@ int main() {
         differences(font);
         sweep(font);
         sweepSchema(font);
+        replaySweepSettings(font);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

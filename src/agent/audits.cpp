@@ -5,6 +5,7 @@
 #include <nuski/ui/controls.h>
 #include <nuski/ui/scroll_area.h>
 #include <nuski/ui/virtual_list.h>
+#include "theme_names.h"
 
 #include <algorithm>
 #include <array>
@@ -1940,11 +1941,8 @@ void evaluateCombinations(SweepEnvironment& env, const std::vector<unsigned>& wi
 }
 
 std::string_view sweepThemeName(Theme theme) {
-    static constexpr std::array names{"System", "Midnight", "Graphite", "Nord", "SolarizedDark",
-                                      "Daylight", "Paper", "Sage", "Amber"};
     const auto index = static_cast<std::size_t>(theme);
-    if (index >= names.size()) return "Unknown";
-    return names[index];
+    return index < detail::themeNames.size() ? detail::themeNames[index] : "Unknown";
 }
 
 std::string_view sweepDirectionName(LayoutDirection direction) {

@@ -1,6 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 
+add_test(NAME fetchcontent_sdk COMMAND "${CMAKE_CTEST_COMMAND}"
+  --build-and-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fetchcontent" "${CMAKE_CURRENT_BINARY_DIR}/fetchcontent"
+  --build-generator "${CMAKE_GENERATOR}" --build-target source_consumer --build-noclean
+  --build-options "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}" "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+    -DCMAKE_JOB_POOLS=compile=2 -DCMAKE_JOB_POOL_COMPILE=compile
+  --test-command source_consumer)
+set_tests_properties(fetchcontent_sdk PROPERTIES RUN_SERIAL TRUE TIMEOUT 900)
+
 if(NUSKI_INSTALL)
   add_test(NAME installed_sdk COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_SOURCE_DIR}/tests/test_installed_sdk.py" "${CMAKE_BINARY_DIR}"

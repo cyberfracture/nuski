@@ -59,7 +59,7 @@ def required_tests(profile, platform, strict):
     if platform == "win32":
         names.add("win32_frame")
     if profile == "release":
-        names.add("installed_sdk")
+        names.update(("installed_sdk", "fetchcontent_sdk"))
     return names
 
 

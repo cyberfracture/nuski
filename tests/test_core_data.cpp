@@ -313,6 +313,12 @@ void testQueryAndFileUrl(const Path& root) {
     CHECK(parsed.toString() == "https://example.org/?flag&empty=&plus=a%2Bb#keep");
     parsed.setQueryParams({});
     CHECK(parsed.toString() == "https://example.org/#keep");
+    parsed.setQueryParams(expected);
+    CHECK(parsed.queryParams() == expected);
+    parsed.setQueryParams({{"", std::nullopt}});
+    CHECK(parsed.toString() == "https://example.org/?#keep");
+    parsed.setQueryParams({});
+    CHECK(!parsed.query);
 
     const auto path = root / "A file #100%.txt";
     auto file = Url::fromLocalPath(path);

@@ -312,8 +312,10 @@ std::vector<Url::QueryParam> Url::queryParams() const {
 }
 
 void Url::setQueryParams(const std::vector<QueryParam>& params) {
-    query.reset();
-    if (params.empty()) return;
+    if (params.empty()) {
+        query.reset();
+        return;
+    }
     auto& text = query.emplace();
     bool first = true;
     for (const auto& param : params) {

@@ -22,6 +22,13 @@ endif()
 option(NUSKI_INSTALL "Install Nuski headers, libraries, and CMake config" ${NUSKI_IS_TOP_LEVEL})
 
 if(APPLE)
+  # Let CMake de-duplicate static libraries for Apple's rescanning linker.
+  if(POLICY CMP0156)
+    cmake_policy(SET CMP0156 NEW)
+  endif()
+  if(POLICY CMP0179)
+    cmake_policy(SET CMP0179 NEW)
+  endif()
   enable_language(OBJCXX)
   set(CMAKE_OBJCXX_STANDARD 20)
   set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)

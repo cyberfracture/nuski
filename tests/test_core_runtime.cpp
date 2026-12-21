@@ -109,7 +109,7 @@ void testWeakConcurrentDetach() {
     std::promise<void> detached;
     auto finished = detached.get_future();
 
-    std::jthread caller([&] {
+    std::thread caller([&] {
         weak.invoke([&](Receiver& target) {
             entered.set_value();
             released.wait();
@@ -117,7 +117,7 @@ void testWeakConcurrentDetach() {
         });
     });
     entered.get_future().wait();
-    std::jthread destroyer([&] {
+    std::thread destroyer([&] {
         detaching.set_value();
         receiver.detachLifetime();
         detached.set_value();
@@ -127,6 +127,7 @@ void testWeakConcurrentDetach() {
     release.set_value();
     finished.get();
     caller.join();
+    destroyer.join();
     check(whileActive == std::future_status::timeout, "Detach waits for active callbacks");
     check(receiver.value == 1, "Active callback finished before detach");
     check(!weak.invoke([](Receiver&) {}), "No access is allowed after detach");
@@ -413,7 +414,7 @@ void testWakeHookScenarios() {
     // Bare wake() during blocking wait.
     bool enteredWakeWait = false;
     start = std::chrono::steady_clock::now();
-    std::jthread waker([&] {
+    std::thread waker([&] {
         enteredWakeWait = waiter.waitUntilWaiting(1);
         loop.wake();
     });
@@ -428,7 +429,7 @@ void testWakeHookScenarios() {
     bool enteredPostWait = false;
     bool postAccepted = false;
     start = std::chrono::steady_clock::now();
-    std::jthread poster([&] {
+    std::thread poster([&] {
         enteredPostWait = waiter.waitUntilWaiting(2);
         postAccepted = loop.post([&] { ++ran; });
     });
@@ -443,7 +444,7 @@ void testWakeHookScenarios() {
     // quit() interrupting unbounded blocking wait.
     bool enteredQuitWait = false;
     start = std::chrono::steady_clock::now();
-    std::jthread quitter([&] {
+    std::thread quitter([&] {
         enteredQuitWait = waiter.waitUntilWaiting(3);
         loop.quit();
     });
@@ -471,7 +472,7 @@ void testPostAtWaitBoundary() {
         // Simulate the gap after the native hook's last check and before sleep.
         waiter.wait(timeoutMs, [before] { return before; });
     }, [&] { waiter.signal(); });
-    std::jthread worker([&] {
+    std::thread worker([&] {
         ready.wait();
         loop.post([&] { ran = true; });
         posted.set_value();
@@ -502,7 +503,7 @@ void testWakeHookMultiThreadStress() {
     std::promise<void> go;
     const auto startSignal = go.get_future().share();
     const auto poster = loop.poster();
-    std::vector<std::jthread> workers;
+    std::vector<std::thread> workers;
     workers.reserve(workerCount);
     for (int w = 0; w < workerCount; ++w) {
         workers.emplace_back([&, startSignal] {
@@ -522,7 +523,7 @@ void testWakeHookMultiThreadStress() {
         check(std::chrono::steady_clock::now() - start < 2000ms,
               "Lost wakeup detected during multi-thread stress");
     }
-    workers.clear();
+    for (auto& worker : workers) worker.join();
     const auto elapsed = std::chrono::steady_clock::now() - start;
     check(rejected.load() == 0, "All stress posts accepted");
     check(completed.load() == totalPosts, "All stress posts executed");
@@ -844,7 +845,7 @@ void testReactiveDeepOrderAndThreadLocal() {
         mainObs.set(10);
         int workerImmediate = 0;
         int workerBatched = 0;
-        std::jthread worker([&] {
+        std::thread worker([&] {
             Observable<int> workerObs{1};
             auto workerComp = makeComputed([&] { return workerObs.get() * 3; }, workerObs);
             int workerLatest = 0;
@@ -1210,7 +1211,7 @@ void testReadinessSourceBlockingWake() {
     int ran = 0;
     bool enteredPostWait = false;
     start = std::chrono::steady_clock::now();
-    std::jthread poster([&] {
+    std::thread poster([&] {
         enteredPostWait = source->waiter.waitUntilWaiting(1);
         check(loop.post([&] { ++ran; }), "Cross-thread post accepted during ReadinessSource wait");
     });
@@ -1222,7 +1223,7 @@ void testReadinessSourceBlockingWake() {
 
     bool enteredQuitWait = false;
     start = std::chrono::steady_clock::now();
-    std::jthread quitter([&] {
+    std::thread quitter([&] {
         enteredQuitWait = source->waiter.waitUntilWaiting(2);
         loop.quit();
     });
@@ -1478,7 +1479,7 @@ void testIpcOversizedReceive() {
     RawIpcClient raw;
     auto peer = acceptRawClient(socketEndpoint.endpoint, server, raw);
     const std::string oversized(core::LocalSocket::maxMessageBytes + 1, 'x');
-    std::jthread writer([&] { (void)raw.writeAll(oversized); });
+    std::thread writer([&] { (void)raw.writeAll(oversized); });
     const auto result = peer->receiveResult(5000);
     const auto poisoned = peer->receiveResult(0);
     peer->close();

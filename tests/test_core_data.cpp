@@ -503,11 +503,12 @@ void testFileLock(const Path& root) {
     CHECK(contender.tryLock());
 
     FileLock waiter(path);
-    std::jthread release([&contender] {
+    std::thread release([&contender] {
         std::this_thread::sleep_for(15ms);
         contender.unlock();
     });
     CHECK(waiter.lock(1000));
+    release.join();
 }
 
 void testIpcJson(const Path& path) {
@@ -566,8 +567,8 @@ void testIpcConcurrent(const Path& path, Framing framing) {
     auto other = server.accept(5000);
     CHECK(other);
     const std::string big(LocalSocket::maxMessageBytes, 'x');
-    std::jthread sendBig([&] { CHECK(first.send(big, 5000)); });
-    std::jthread sendSmall([&] {
+    std::thread sendBig([&] { CHECK(first.send(big, 5000)); });
+    std::thread sendSmall([&] {
         CHECK(first.send("small", 5000));
         CHECK(second.send("independent", 5000));
     });

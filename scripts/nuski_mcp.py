@@ -5,6 +5,7 @@
 
 import argparse
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -245,8 +246,15 @@ class ProcessEndpoint(LineRpcEndpoint):
         replies = self.replies
         ring = self.stderr_ring
         done = self.stderr_done
-        threading.Thread(target=read_lines, args=(self.process.stdout, replies), daemon=True).start()
+        threading.Thread(target=self.drain_stdout, args=(self.process.stdout, replies), daemon=True).start()
         threading.Thread(target=self.drain_stderr, args=(self.process.stderr, ring, done), daemon=True).start()
+
+    @staticmethod
+    def drain_stdout(stream, replies) -> None:
+        # Keep writes and crash logs unbuffered. A frame reply can span several
+        # megabytes, and iterating the raw pipe reads one byte at a time.
+        with io.BufferedReader(stream) as lines:
+            read_lines(lines, replies)
 
     @staticmethod
     def drain_stderr(stream, ring: StderrRing, done: threading.Event) -> None:

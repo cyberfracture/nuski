@@ -4,6 +4,7 @@
 """End-to-end tests for scripts/nuski_mcp.py and the Apex agent bridge."""
 
 import base64
+import io
 import json
 import os
 from pathlib import Path
@@ -13,24 +14,61 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import nuski_mcp
+
 MCP_SCRIPT = ROOT / "scripts" / "nuski_mcp.py"
 TOOL_NAMES = ["nuski_observe", "nuski_act", "nuski_audit", "nuski_frame", "nuski_session"]
 
 
 def find_apex_binary():
     env = os.environ.get("NUSKI_APEX_BIN")
-    candidates = [Path(env)] if env else []
-    candidates.extend([
+    if env:
+        binary = Path(env)
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise FileNotFoundError(f"NUSKI_APEX_BIN is not executable: {binary}")
+        return binary
+    candidates = [
         ROOT / "build" / "sanitize" / "nuski_gallery_apex",
         ROOT / "build" / "release" / "nuski_gallery_apex",
-    ])
+    ]
     for candidate in candidates:
         if candidate and candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     return None
+
+
+class CountingPipe(io.RawIOBase):
+    def __init__(self, data):
+        self.source = io.BytesIO(data)
+        self.reads = 0
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.reads += 1
+        return self.source.readinto(buffer)
+
+
+class TestProcessTransport(unittest.TestCase):
+    def test_mcp_reads_frame_replies_in_blocks(self):
+        frame = b'{"image":"' + b"A" * 65536 + b'"}\n'
+        follow_up = b'{"id":2}\n'
+        pipe = CountingPipe(frame + follow_up)
+        child = SimpleNamespace(stdout=pipe, stderr=io.BytesIO())
+        endpoint = nuski_mcp.ProcessEndpoint(Path("mock"), [], None, 5)
+        with patch.object(nuski_mcp.subprocess, "Popen", return_value=child):
+            endpoint.start()
+        self.assertEqual(frame, endpoint.replies.get(timeout=5))
+        self.assertEqual(follow_up, endpoint.replies.get(timeout=5))
+        self.assertIsNone(endpoint.replies.get(timeout=5))
+        self.assertLess(pipe.reads, 32, "Frame replies must not issue a raw read for every byte")
 
 
 class McpClient:

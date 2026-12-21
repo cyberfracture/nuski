@@ -280,6 +280,14 @@ void updateWal(const Path& path, View bytes = {}) {
 }
 #endif
 
+template<class Visit>
+void forEachPrefix(const Index& data, View prefix, Visit visit) {
+    for (auto it = data.lower_bound(prefix); it != data.end(); ++it) {
+        if (!it->first.starts_with(prefix)) break;
+        visit(it->second);
+    }
+}
+
 struct Watch {
     std::string prefix;
     EventLoop* identity;
@@ -305,17 +313,16 @@ std::optional<core::JsonValue> Snapshot::getJson(View key) const {
 
 Entries Snapshot::prefix(View prefix) const {
     Entries result;
-    for (auto it = data_->lower_bound(prefix); it != data_->end(); ++it) {
-        if (!it->first.starts_with(prefix)) break;
-        result.push_back(it->second);
-    }
+    forEachPrefix(*data_, prefix, [&](const StoreEntry& row) { result.push_back(row); });
     return result;
 }
 
 Documents Snapshot::jsonPrefix(View prefix) const {
     Documents docs;
-    for (const auto& row : this->prefix(prefix))
-        if (row.json) docs.emplace(row.key, core::JsonValue::parse(row.value).value());
+    forEachPrefix(*data_, prefix, [&](const StoreEntry& row) {
+        if (row.json)
+            docs.emplace_hint(docs.end(), row.key, core::JsonValue::parse(row.value).value());
+    });
     return docs;
 }
 

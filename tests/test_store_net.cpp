@@ -124,6 +124,22 @@ void checkpoint() {
     check(!before.get("b"));
 }
 
+void mixedPrefixes() {
+    Temp file;
+    Store db(file.wal);
+    db.commit(Transaction().putJson("a", 1).put("a/blob", "x\0y"s).putJson("a/id", 2)
+                  .put("a/raw", "true").putJson("a/z", false).putJson("ab/id", 3));
+    const auto snap = db.snapshot();
+    const auto rows = snap.prefix("a/");
+    check(rows.size() == 4 && rows.front().value == "x\0y"s && rows.back().key == "a/z");
+    const auto docs = snap.jsonPrefix("a/");
+    check(docs.size() == 2 && docs.at("a/id") == 2 && docs.at("a/z") == false);
+    check(snap.jsonPrefix("").size() == 4 && snap.jsonPrefix("a/x").empty());
+    db.commit(Transaction().put("a/id", "2").erase("a/z"));
+    check(db.snapshot().jsonPrefix("a/").empty());
+    check(snap.jsonPrefix("a/") == docs);
+}
+
 void liveQueries() {
     Temp file;
     Store db(file.wal);
@@ -512,6 +528,7 @@ int main() {
     try {
         walCuts();
         checkpoint();
+        mixedPrefixes();
         liveQueries();
         concurrentSnapshots();
         droppedWatch();

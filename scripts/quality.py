@@ -114,7 +114,9 @@ def suite(profile, jobs, strict):
     build = OUTPUT / preset
     configure(preset, build)
     target = ["--target", "nuski_smoke"] if profile == "smoke" else []
-    run("cmake", "--build", build, "--parallel", str(jobs), *target)
+    # Let Ninja report independent compiler failures in a single CI run.
+    diagnostics = ["--", "-k", "0"] if os.environ.get("CI") == "true" else []
+    run("cmake", "--build", build, "--parallel", str(jobs), *target, *diagnostics)
     report = build / f"{profile}.xml"
     report.unlink(missing_ok=True)
     env = os.environ.copy()

@@ -314,6 +314,12 @@ private:
         out_ += brackets.back();
     }
 
+    static const JsonValue::Object& objectOrEmpty(const JsonValue& value) {
+        static const JsonValue::Object empty;
+        const auto* obj = value.getIf<JsonValue::Object>();
+        return obj ? *obj : empty;
+    }
+
     void append(const JsonValue& value, unsigned depth) {
         switch (value.type()) {
         case JsonValue::Type::Null: out_ += "null"; break;
@@ -326,7 +332,7 @@ private:
                       [&](const JsonValue& entry) { append(entry, depth + 1); });
             break;
         case JsonValue::Type::Object:
-            container(*value.getIf<JsonValue::Object>(), depth, "{}",
+            container(objectOrEmpty(value), depth, "{}",
                       [&](const auto& entry) {
                           quote(entry.first);
                           out_ += indent_ == 0 ? ":" : ": ";
@@ -341,6 +347,34 @@ private:
 };
 
 } // namespace
+
+namespace detail {
+
+JsonObjectBox::JsonObjectBox(Object value) : ptr(std::make_unique<Object>(std::move(value))) {}
+
+JsonObjectBox::JsonObjectBox(const JsonObjectBox& other)
+    : ptr(std::make_unique<Object>(other.ptr ? *other.ptr : Object{})) {}
+
+JsonObjectBox::JsonObjectBox(JsonObjectBox&& other) noexcept = default;
+
+JsonObjectBox& JsonObjectBox::operator=(const JsonObjectBox& other) {
+    if (this != &other) ptr = std::make_unique<Object>(other.ptr ? *other.ptr : Object{});
+    return *this;
+}
+
+JsonObjectBox& JsonObjectBox::operator=(JsonObjectBox&& other) noexcept = default;
+
+JsonObjectBox::~JsonObjectBox() = default;
+
+bool JsonObjectBox::operator==(const JsonObjectBox& other) const {
+    if (!ptr && !other.ptr) return true;
+    if (!ptr || !other.ptr) return ptr ? ptr->empty() : other.ptr->empty();
+    return *ptr == *other.ptr;
+}
+
+} // namespace detail
+
+JsonValue::JsonValue(Object value) : value_(detail::JsonObjectBox(std::move(value))) {}
 
 std::optional<JsonValue> JsonValue::parse(std::string_view text, ParseError* error) {
     JsonParseOptions legacy;

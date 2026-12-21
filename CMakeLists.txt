@@ -28,7 +28,7 @@ endif()
 
 include(CheckIPOSupported)
 check_ipo_supported(RESULT nuski_ipo_supported OUTPUT nuski_ipo_error)
-if(nuski_ipo_supported AND NOT NUSKI_SANITIZERS AND CMAKE_BUILD_TYPE STREQUAL "Release")
+if(NUSKI_IS_TOP_LEVEL AND nuski_ipo_supported AND NOT NUSKI_SANITIZERS AND CMAKE_BUILD_TYPE STREQUAL "Release")
   set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 endif()
 

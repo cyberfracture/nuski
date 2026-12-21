@@ -228,6 +228,32 @@ void testFloatCharsFormat() {
     CHECK(fmtPrec(0.5, std::chars_format::general, 4) == "0.5");
 }
 
+void testJsonObjectArrayCopyAndMove() {
+    std::string payload = "[";
+    for (int i = 0; i < 100; ++i) {
+        if (i > 0) payload += ',';
+        payload += R"({"name":"item-)" + std::to_string(i) + R"(","files":["f.json"],"count":1,"fail":false})";
+    }
+    payload += ']';
+    const auto parsed = json(payload);
+    const auto* arr = parsed.getIf<JsonValue::Array>();
+    CHECK(arr && arr->size() == 100);
+    std::vector<JsonValue::Object> copied;
+    for (const auto& entry : *arr) {
+        const auto* obj = entry.getIf<JsonValue::Object>();
+        CHECK(obj && obj->size() == 4);
+        copied.push_back(*obj);
+    }
+    CHECK(copied.size() == 100);
+    CHECK(*copied[99].at("name").getIf<std::string>() == "item-99");
+    JsonValue original(JsonValue::Object{{"k", "v"}});
+    JsonValue moved(std::move(original));
+    CHECK(moved.serialize() == R"({"k":"v"})");
+    CHECK(original.serialize() == "{}");
+    const JsonValue movedCopy(original);
+    CHECK(movedCopy == JsonValue(JsonValue::Object{}));
+}
+
 Url url(std::string_view text) {
     auto parsed = Url::parse(text);
     CHECK(parsed);
@@ -769,6 +795,7 @@ int main(int argc, char** argv) {
     testJsonWriterErrors();
     testFloatCharsParse();
     testFloatCharsFormat();
+    testJsonObjectArrayCopyAndMove();
     testUrlComponents();
     testUrlResolution();
     testQueryAndFileUrl(temp.path);

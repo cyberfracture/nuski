@@ -232,7 +232,10 @@ template <class T>
 requires std::is_floating_point_v<T>
 inline std::from_chars_result fromCharsFloat(const char* first, const char* last,
                                              T& value) noexcept {
-    return std::from_chars(first, last, value);
+    T parsed{};
+    const auto res = std::from_chars(first, last, parsed);
+    if (res.ec == std::errc{}) value = parsed;
+    return res;
 }
 
 inline std::to_chars_result toCharsFloat(char* first, char* last, double value) noexcept {

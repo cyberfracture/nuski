@@ -6,14 +6,35 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace nuski::core {
+
+class JsonValue;
+
+namespace detail {
+
+struct JsonObjectBox {
+    using Object = std::map<std::string, JsonValue>;
+    std::unique_ptr<Object> ptr;
+
+    explicit JsonObjectBox(Object value);
+    JsonObjectBox(const JsonObjectBox& other);
+    JsonObjectBox(JsonObjectBox&& other) noexcept;
+    JsonObjectBox& operator=(const JsonObjectBox& other);
+    JsonObjectBox& operator=(JsonObjectBox&& other) noexcept;
+    ~JsonObjectBox();
+    bool operator==(const JsonObjectBox& other) const;
+};
+
+} // namespace detail
 
 struct ParseError {
     std::string message;
@@ -43,11 +64,25 @@ public:
     JsonValue(std::string_view value) : value_(std::string(value)) {}
     JsonValue(std::string value) : value_(std::move(value)) {}
     JsonValue(Array value) : value_(std::move(value)) {}
-    JsonValue(Object value) : value_(std::move(value)) {}
+    JsonValue(Object value);
 
     Type type() const noexcept { return static_cast<Type>(value_.index()); }
-    template<class T> const T* getIf() const noexcept { return std::get_if<T>(&value_); }
-    template<class T> T* getIf() noexcept { return std::get_if<T>(&value_); }
+    template<class T> const T* getIf() const noexcept {
+        if constexpr (std::is_same_v<T, Object>) {
+            const auto* box = std::get_if<detail::JsonObjectBox>(&value_);
+            return box ? box->ptr.get() : nullptr;
+        } else {
+            return std::get_if<T>(&value_);
+        }
+    }
+    template<class T> T* getIf() noexcept {
+        if constexpr (std::is_same_v<T, Object>) {
+            auto* box = std::get_if<detail::JsonObjectBox>(&value_);
+            return box ? box->ptr.get() : nullptr;
+        } else {
+            return std::get_if<T>(&value_);
+        }
+    }
     bool operator==(const JsonValue&) const = default;
 
     static std::optional<JsonValue> parse(std::string_view text, ParseError* error = nullptr);
@@ -58,7 +93,9 @@ public:
     std::string serialize(unsigned indent = 0) const;
 
 private:
-    std::variant<std::monostate, bool, std::int64_t, double, std::string, Array, Object> value_;
+    std::variant<std::monostate, bool, std::int64_t, double, std::string, Array,
+                 detail::JsonObjectBox>
+        value_;
 };
 
 } // namespace nuski::core

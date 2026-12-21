@@ -15,6 +15,12 @@ target_compile_definitions(test_os_edge_cases_window PRIVATE
   NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_os_edge_cases_window COMMAND test_os_edge_cases_window)
 
+if(WIN32)
+  add_executable(test_win32_frame tests/test_win32_frame.cpp)
+  target_link_libraries(test_win32_frame PRIVATE Nuski::window nuski_warnings user32)
+  add_test(NAME win32_frame COMMAND test_win32_frame)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(Python3_FOUND)
     add_test(NAME wayland_input COMMAND "${Python3_EXECUTABLE}"

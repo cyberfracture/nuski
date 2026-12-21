@@ -508,6 +508,12 @@ void splitInteraction(const gfx::FontFace& face, LayoutDirection direction) {
     s.click(b.primary);
     s.click(b.menu);
     check(defaults == 1 && !s.root.top());
+    b.setLoading(false);
+    b.states.enabled = false;
+    s.frame();
+    s.click(b.primary);
+    s.click(b.menu);
+    check(!b.menu.open(s.ctx) && defaults == 1 && !s.root.top());
 }
 
 enum class Decision { Accept, Cancel, Escape, Explicit };
@@ -530,6 +536,7 @@ void confirmation(const gfx::FontFace& face, Decision decision) {
     dialog->keep(dialog->finished.connect([&](bool accepted) { results.push_back(accepted); }));
     s.root.push(std::move(dialog), s.ctx);
     s.frame();
+    check(s.ctx.focusVisible());
     check(s.ctx.focused() == (destructive ? &cancel : &confirm));
     if (decision == Decision::Explicit) {
         s.ctx.focus(nullptr);

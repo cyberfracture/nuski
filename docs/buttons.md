@@ -30,7 +30,7 @@ auto settingsActions() {
 }
 ```
 
-With the direct API, set `button.variant` and `button.buttonSize`. A button paints its `accessibleName`. Use a meaningful tooltip for `ToolButton`, which uses it as its accessible name even in icon-only mode. Set `showTextBesideIcon` to display the name next to the glyph or scale-aware mask.
+With the direct API, set `button.variant` and `button.buttonSize`. A button paints its `accessibleName`. Use a meaningful tooltip for `ToolButton`, which uses it as its accessible name even in icon-only mode. Set `showTextBesideIcon` to display the name next to the glyph or scale-aware mask. A captioned tool button can grow beyond its preferred width to fit the text. Set `maxSize.width` for a hard limit.
 
 ## Choose the interaction
 
@@ -39,7 +39,7 @@ With the direct API, set `button.variant` and `button.buttonSize`. A button pain
 - **MenuButton** builds a fresh `PopupMenu` on each opening. `triggered` receives the selected command key. Dismissing the menu emits no command.
 - **SplitButton** has two focus targets. `primary.clicked` runs the default action and `menu.triggered` receives an alternative. The DSL routes these to `.onClick` and `.onTriggered`. A split button with ID `files/export` supplies `files/export/primary` and `files/export/options`. Set `menu.accessibleName` for a localized label.
 
-Put menu controls inside an `OverlayStack`. Tab reaches each action. Return and Space activate the focused control. Down or F4 opens a menu and Escape closes it. Left and Right move between split targets, following the layout direction. A split menu opens on the trailing side.
+Put menu controls inside an `OverlayStack`. Tab reaches each action. Return and Space activate the focused control. Down or F4 opens a menu and Escape closes it. Left and Right move between split targets, following the layout direction. The arrow sits on the trailing side. The popup anchors to the whole split button and adjusts to fit the window.
 
 ```cpp
 #include <nuski/ui/dsl.h>

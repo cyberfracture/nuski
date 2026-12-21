@@ -136,10 +136,10 @@ struct Codes {
 
 Codes fixedCodes() {
     std::array<Byte, 288> lengths{};
-    std::fill_n(lengths.begin(), 144, 8);
-    std::fill_n(lengths.begin() + 144, 112, 9);
-    std::fill_n(lengths.begin() + 256, 24, 7);
-    std::fill_n(lengths.begin() + 280, 8, 8);
+    std::fill_n(lengths.begin(), 144, Byte{8});
+    std::fill_n(lengths.begin() + 144, 112, Byte{9});
+    std::fill_n(lengths.begin() + 256, 24, Byte{7});
+    std::fill_n(lengths.begin() + 280, 8, Byte{8});
     std::array<Byte, 32> distanceLengths{};
     distanceLengths.fill(5);
     Codes result;

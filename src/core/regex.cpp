@@ -227,7 +227,7 @@ public:
     bool run(Index first, bool search) {
         active_.push_back(first);
         for (Index position = 0;; ++position) {
-            std::ranges::fill(seen_, 0);
+            std::ranges::fill(seen_, static_cast<unsigned char>(0));
             if (search && position != 0) active_.push_back(first);
             if (step(position) && (search || position == text_.size())) return true;
             if (position == text_.size()) return false;

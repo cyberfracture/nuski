@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/rich_controls.h>
 #include <nuski/ui/scroll_area.h>
+#include "text_metrics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -122,8 +123,7 @@ void drawStyledText(Painter& p, UiContext& c, RectF box, std::string_view text, 
     auto run = shapeSpan(c, text, size, span);
     auto m = c.fontCollection(span.code).primary().metrics();
     float px = size * c.scale;
-    float ascentSum = m.units_per_em ? float(m.ascent + m.descent) * px / m.units_per_em : px * 0.7f;
-    float baseline = phys.y + (phys.height + ascentSum) * 0.5f;
+    const float baseline = detail::centeredBaseline(phys, m, px);
     p.pushClip(phys);
     c.glyphs.draw(p, run, phys.x, baseline, px, color, span.code);
     p.popClip();

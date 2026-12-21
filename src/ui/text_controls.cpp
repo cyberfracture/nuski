@@ -3,6 +3,7 @@
 #include <nuski/ui/text_controls.h>
 
 #include "../gfx/text_wrap.h"
+#include "text_metrics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -256,13 +257,6 @@ std::string formatDisplayLine(std::string_view line, bool passwordMode, bool wit
     return shown;
 }
 
-float textBaseline(const UiContext& c, const gfx::FontCollection& fonts, RectF physBox,
-                   float pxSize) noexcept {
-    const auto m = fonts.primary().metrics();
-    const float px = pxSize * c.scale;
-    const float ascentSum = m.units_per_em ? float(m.ascent + m.descent) * px / m.units_per_em : px * 0.7f;
-    return physBox.y + (physBox.height + ascentSum) * 0.5f;
-}
 } // namespace
 
 void GapBuffer::moveGap(size_t at) {
@@ -1107,8 +1101,9 @@ void LineEdit::paintLine(Painter& p, UiContext& c, RectF box, const VisualLine& 
     const float align = lineAlignOffset(run, textBounds().width, c.scale);
     const float lineOriginX = box.x + align;
     paintSelection(p, c, box, lineOriginX, run, start, line, glyphBytes);
-    const float baseline = textBaseline(c, textFonts(c), c.physical(box), 14.f);
-    c.glyphs.draw(p, run, lineOriginX * c.scale, baseline, 14.f * c.scale, c.theme.text, monospace);
+    const float px = 14.f * c.scale;
+    const float baseline = detail::centeredBaseline(c.physical(box), textFonts(c).primary().metrics(), px);
+    c.glyphs.draw(p, run, lineOriginX * c.scale, baseline, px, c.theme.text, monospace);
     if (hasCaret) paintCaret(p, c, box, lineOriginX, run, relCursor, line, glyphBytes);
 }
 
@@ -1119,9 +1114,9 @@ void LineEdit::paintPlaceholder(Painter& p, UiContext& c, RectF box) {
     const auto& fonts = textFonts(c);
     const auto run = gfx::TextLayout::shape(placeholder, fonts, 14, params, c.scale);
     const float align = lineAlignOffset(run, box.width, c.scale);
-    const float baseline = textBaseline(c, fonts, c.physical(box), 14.f);
-    c.glyphs.draw(p, run, (box.x + align) * c.scale, baseline, 14.f * c.scale, c.theme.textMuted,
-                  monospace);
+    const float px = 14.f * c.scale;
+    const float baseline = detail::centeredBaseline(c.physical(box), fonts.primary().metrics(), px);
+    c.glyphs.draw(p, run, (box.x + align) * c.scale, baseline, px, c.theme.textMuted, monospace);
 }
 
 void LineEdit::paintChrome(Painter& p, UiContext& c) {

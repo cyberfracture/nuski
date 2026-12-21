@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/overlays.h>
 #include <nuski/ui/text_controls.h>
+#include "text_metrics.h"
+
 #include <array>
 #include <bit>
 #include <chrono>
@@ -196,11 +198,6 @@ bool usableMaskImage(const std::optional<gfx::MaskImage>& image) noexcept {
 std::string iconMaskKey(const std::string& key, bool provider, unsigned px) {
     if (!provider) return key;
     return key + "@" + std::to_string(px);
-}
-
-float textAscentSum(const gfx::FontMetrics& m, float px) noexcept {
-    if (!m.units_per_em) return px * 0.7f;
-    return float(m.ascent + m.descent) * px / m.units_per_em;
 }
 
 void drawTextRun(Painter& p, GlyphAtlasCache& glyphs, RectF clip, const gfx::ShapedRun& run,
@@ -945,8 +942,7 @@ bool UiContext::text(Painter& p, RectF box, std::string_view s, Color color, flo
     }
     auto m = glyphs.fonts.primary().metrics();
     float px = size * scale;
-    float ascentSum = textAscentSum(m, px);
-    float baseline = b.y + (b.height + ascentSum) * 0.5f;
+    const float baseline = detail::centeredBaseline(b, m, px);
     float x = centered ? b.x + (b.width - float(run->width())) * 0.5f : b.x;
     bool needClip = clipped || !textFitsBox(b, *run, m, px);
     drawTextRun(p, glyphs, b, *run, x, baseline, px, color, needClip);

@@ -15,6 +15,8 @@ class ThreadPool;
 
 namespace nuski::gfx {
 
+namespace detail { struct PixelBox; }
+
 enum class FramebufferFormat { RGBA8, BGRA8 };
 
 // Coverage remap round(255 * pow(i / 255, 1 / 1.45)). Upload the same bytes for GPU glyphs.
@@ -57,15 +59,6 @@ public:
     std::uint64_t frameDigest() const; // FNV-1a over bytes in framebuffer order.
 
 private:
-    struct ScanBox {
-        int left{}, right{}, top{}, bottom{};
-        bool empty() const { return left >= right || top >= bottom; }
-        ScanBox intersected(ScanBox other) const {
-            return {std::max(left, other.left), std::min(right, other.right),
-                    std::max(top, other.top), std::min(bottom, other.bottom)};
-        }
-    };
-
     struct PrimBin {
         std::uint32_t primIndex{};
         unsigned tx0{}, tx1{}, ty0{}, ty1{};
@@ -80,27 +73,20 @@ private:
 
     struct SharedBandState;
 
-    static constexpr unsigned kTileSize = 64;
     static constexpr unsigned kParallelTileThreshold = 16;
     static constexpr unsigned kMaxParallelBands = 8;
     static constexpr std::size_t kMaxBinEntries = 4u * 1024u * 1024u;
     static constexpr std::uint32_t kNoOpaqueFloor = ~std::uint32_t{0};
 
-    void clearBox(ScanBox box, Rgba8 premultiplied);
-    bool canUseFastClip(const DrawList& list, std::uint16_t clipId) const;
-    ScanBox primScanBox(const DrawList& list, const DrawPrim& prim, bool fastClip) const;
-    void draw(const DrawList& list, const DrawPrim& prim, const SkylineAtlas& atlas, ScanBox clip);
-    ScanBox tileBox(unsigned tx, unsigned ty) const;
-    void buildClipHashes(const DrawList& list);
-    void hashPrimitivesToTiles(const DrawList& list, const SkylineAtlas& masks,
-                               const SkylineAtlas& sprites, Rgba8 clearColor);
-    unsigned collectDirtyTiles();
+    void clearBox(detail::PixelBox box, Rgba8 premultiplied);
+    void draw(const DrawList& list, const DrawPrim& prim, const SkylineAtlas& atlas, detail::PixelBox clip);
+    detail::PixelBox tileBox(unsigned tx, unsigned ty) const;
     void clearDirtyTiles(Rgba8 premultiplied);
     bool buildTileBins(const DrawList& list, bool onlyDirty);
     std::size_t countPrimInTiles(const DrawList& list, const DrawPrim& prim,
                                  std::uint32_t primIndex, bool onlyDirty);
     std::size_t incrementTileCounts(const PrimBin& bin, bool onlyDirty);
-    void computeOpaqueCover(const DrawPrim& prim, bool fastClip, ScanBox box, PrimBin& out) const;
+    void computeOpaqueCover(const DrawPrim& prim, bool fastClip, detail::PixelBox box, PrimBin& out) const;
     void scatterPrimBin(const PrimBin& bin, bool onlyDirty);
     void renderTile(const DrawList& list, const SkylineAtlas& masks, const SkylineAtlas& sprites,
                     std::uint32_t clearPacked, unsigned tx, unsigned ty);

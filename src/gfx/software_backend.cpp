@@ -5,6 +5,7 @@
 #include "nuski/core/thread_pool.h"
 #include "nuski/gfx/damage_plan.h"
 #include "nuski/gfx/sdf_common.h"
+#include "raster_bounds.h"
 #include "simd_dispatch.h"
 
 #include <algorithm>
@@ -40,15 +41,8 @@
 namespace nuski::gfx {
 namespace {
 
-struct PixelBox {
-    int left{}, right{}, top{}, bottom{};
-
-    bool empty() const noexcept { return left >= right || top >= bottom; }
-    PixelBox intersected(PixelBox other) const noexcept {
-        return {std::max(left, other.left), std::min(right, other.right),
-                std::max(top, other.top), std::min(bottom, other.bottom)};
-    }
-};
+using detail::PixelBox;
+constexpr unsigned kTileSize = DamageTracker::kTileSize;
 
 struct FrameTarget {
     std::uint8_t* pixels{};
@@ -440,44 +434,6 @@ Rgba8 shade(const DrawPrim& p, float x, float y, const Texture& texture) {
             sdf::sdCapsule(x, y, p.p0, p.p1, p.p2, p.p3, p.param_8_8 / 256.0f))));
     }
     return {};
-}
-
-int clampLimitInt(unsigned limit) noexcept {
-    return static_cast<int>(
-        std::min<unsigned>(limit, static_cast<unsigned>(std::numeric_limits<int>::max())));
-}
-
-int scanStart(float value, unsigned limit) noexcept {
-    const int maxLimit = clampLimitInt(limit);
-    if (!std::isfinite(value)) {
-        return !std::isnan(value) && std::signbit(value) ? 0 : maxLimit;
-    }
-    return static_cast<int>(std::clamp(std::floor(double(value) - 0.5), 0.0, double(maxLimit)));
-}
-
-int scanEnd(float value, unsigned limit) noexcept {
-    const int maxLimit = clampLimitInt(limit);
-    if (!std::isfinite(value)) {
-        return !std::isnan(value) && !std::signbit(value) ? maxLimit : 0;
-    }
-    return static_cast<int>(std::clamp(std::ceil(double(value) + 0.5), 0.0, double(maxLimit)));
-}
-
-int clipEdge(float value, unsigned limit) noexcept {
-    const int maxLimit = clampLimitInt(limit);
-    if (!std::isfinite(value)) {
-        return !std::isnan(value) && !std::signbit(value) ? maxLimit : 0;
-    }
-    return static_cast<int>(std::clamp(std::ceil(double(value) - 0.5), 0.0, double(maxLimit)));
-}
-
-bool hasFinitePrimBounds(const DrawPrim& p) noexcept {
-    return std::isfinite(p.x0) && std::isfinite(p.y0) &&
-           std::isfinite(p.x1) && std::isfinite(p.y1);
-}
-
-bool hasNanClip(RectF b) noexcept {
-    return std::isnan(b.x) || std::isnan(b.y) || std::isnan(b.width) || std::isnan(b.height);
 }
 
 bool safeInteriorCoord(float v) {
@@ -1049,11 +1005,10 @@ bool SoftwareBackend::resize(unsigned width, unsigned height, FramebufferFormat 
     if (width == width_ && height == height_ && format == format_ && !pixels_.empty()) {
         return true;
     }
-    constexpr unsigned maxPixels = 64 * 1024 * 1024;
     hasCachedFrame_ = false;
     tileHashes_.clear();
     damagedRects_.clear();
-    if (height == 0 || width == 0 || width > maxPixels / height) {
+    if (!DamageTracker::validDimensions(width, height)) {
         width_ = height_ = tilesX_ = tilesY_ = 0;
         pixels_.clear();
         return false;
@@ -1067,53 +1022,32 @@ bool SoftwareBackend::resize(unsigned width, unsigned height, FramebufferFormat 
     return true;
 }
 
-void SoftwareBackend::clearBox(ScanBox box, Rgba8 premultiplied) {
+void SoftwareBackend::clearBox(PixelBox box, Rgba8 premultiplied) {
     if (box.empty()) return;
     const FrameTarget target{pixels_.data(), width_, height_, format_};
-    fillBoxPacked(target, {box.left, box.right, box.top, box.bottom},
-                  packFramebufferColor(premultiplied, format_));
-}
-
-bool SoftwareBackend::canUseFastClip(const DrawList& list, std::uint16_t clipId) const {
-    return !list.clipHasRoundedAncestor(clipId) && width_ <= 8388608u && height_ <= 8388608u;
-}
-
-SoftwareBackend::ScanBox SoftwareBackend::primScanBox(const DrawList& list, const DrawPrim& p,
-                                                      bool fastClip) const {
-    if (!hasFinitePrimBounds(p)) return {};
-    const auto b = list.clipBounds(p.clip_id);
-    if (hasNanClip(b)) return {};
-    if (fastClip) {
-        return {std::max(scanStart(p.x0, width_), clipEdge(b.x, width_)),
-                std::min(scanEnd(p.x1, width_), clipEdge(b.right(), width_)),
-                std::max(scanStart(p.y0, height_), clipEdge(b.y, height_)),
-                std::min(scanEnd(p.y1, height_), clipEdge(b.bottom(), height_))};
-    }
-    return {scanStart(std::max(b.x, p.x0), width_), scanEnd(std::min(b.right(), p.x1), width_),
-            scanStart(std::max(b.y, p.y0), height_), scanEnd(std::min(b.bottom(), p.y1), height_)};
+    fillBoxPacked(target, box, packFramebufferColor(premultiplied, format_));
 }
 
 void SoftwareBackend::draw(const DrawList& list, const DrawPrim& p,
-                           const SkylineAtlas& atlas, ScanBox clip) {
-    const bool fastClip = canUseFastClip(list, p.clip_id);
-    const auto box = primScanBox(list, p, fastClip).intersected(clip);
+                           const SkylineAtlas& atlas, PixelBox clip) {
+    const auto [bounds, fastClip] = detail::rasterBounds(list, p, width_, height_);
+    const auto box = bounds.intersected(clip);
     if (box.empty()) return;
     const FrameTarget target{pixels_.data(), width_, height_, format_};
-    const PixelBox pbox{box.left, box.right, box.top, box.bottom};
     if (fastClip && p.kind == std::uint8_t(PrimKind::RoundedRect)) {
-        drawRoundedRectFast(target, p, pbox);
+        drawRoundedRectFast(target, p, box);
         return;
     }
     const Texture texture = makeTexture(p, atlas);
     if (fastClip) {
         if (const auto glyph = matchExact1to1Glyph(p, texture); glyph.valid) {
-            drawGlyphExact1to1(target, p, glyph, texture, pbox);
+            drawGlyphExact1to1(target, p, glyph, texture, box);
             return;
         }
-        drawGeneralFast(target, p, texture, pbox);
+        drawGeneralFast(target, p, texture, box);
         return;
     }
-    drawClipped(target, list, p, texture, pbox);
+    drawClipped(target, list, p, texture, box);
 }
 
 void SoftwareBackend::drawRange(const DrawList& list, std::size_t begin, std::size_t end,
@@ -1123,7 +1057,7 @@ void SoftwareBackend::drawRange(const DrawList& list, std::size_t begin, std::si
     const std::size_t clampedEnd = std::min(end, prims.size());
     if (begin >= clampedEnd) return;
     hasCachedFrame_ = false;
-    const ScanBox full{0, int(width_), 0, int(height_)};
+    const PixelBox full{0, int(width_), 0, int(height_)};
     for (std::size_t i = begin; i < clampedEnd; ++i) {
         const auto& prim = prims[i];
         const auto& atlas = prim.kind == std::uint8_t(PrimKind::GlyphMask) ? masks : sprites;
@@ -1131,26 +1065,11 @@ void SoftwareBackend::drawRange(const DrawList& list, std::size_t begin, std::si
     }
 }
 
-SoftwareBackend::ScanBox SoftwareBackend::tileBox(unsigned tx, unsigned ty) const {
+PixelBox SoftwareBackend::tileBox(unsigned tx, unsigned ty) const {
     const unsigned x0 = tx * kTileSize;
     const unsigned y0 = ty * kTileSize;
     return {int(x0), int(std::min(x0 + kTileSize, width_)),
             int(y0), int(std::min(y0 + kTileSize, height_))};
-}
-
-void SoftwareBackend::buildClipHashes(const DrawList& list) {
-    DamageTracker::buildClipHashes(list, clipHashes_);
-}
-
-void SoftwareBackend::hashPrimitivesToTiles(const DrawList& list, const SkylineAtlas& masks,
-                                            const SkylineAtlas& sprites, Rgba8 clearColor) {
-    DamageTracker::computeTileHashes(list, masks, sprites, clearColor, width_, height_,
-                                     static_cast<std::uint64_t>(format_), clipHashes_,
-                                     nextTileHashes_);
-}
-
-unsigned SoftwareBackend::collectDirtyTiles() {
-    return DamageTracker::diffTileHashes(tileHashes_, nextTileHashes_, dirtyTiles_);
 }
 
 void SoftwareBackend::clearDirtyTiles(Rgba8 premultiplied) {
@@ -1175,11 +1094,10 @@ std::size_t SoftwareBackend::incrementTileCounts(const PrimBin& bin, bool onlyDi
     return added;
 }
 
-void SoftwareBackend::computeOpaqueCover(const DrawPrim& p, bool fastClip, ScanBox box,
+void SoftwareBackend::computeOpaqueCover(const DrawPrim& p, bool fastClip, PixelBox box,
                                          PrimBin& out) const {
     if (!isOpaqueSolidInterior(p, fastClip)) return;
-    const PixelBox inner = computeRectInterior(p, width_, height_,
-                                               {box.left, box.right, box.top, box.bottom});
+    const PixelBox inner = computeRectInterior(p, width_, height_, box);
     if (inner.empty()) return;
     const unsigned covTx0 = (unsigned(inner.left) + kTileSize - 1) / kTileSize;
     const unsigned covTx1 = coveredTileEnd(inner.right, width_, tilesX_, kTileSize);
@@ -1196,8 +1114,7 @@ void SoftwareBackend::computeOpaqueCover(const DrawPrim& p, bool fastClip, ScanB
 
 std::size_t SoftwareBackend::countPrimInTiles(const DrawList& list, const DrawPrim& p,
                                               std::uint32_t primIndex, bool onlyDirty) {
-    const bool fastClip = canUseFastClip(list, p.clip_id);
-    const auto box = primScanBox(list, p, fastClip);
+    const auto [box, fastClip] = detail::rasterBounds(list, p, width_, height_);
     if (box.empty()) return 0;
     PrimBin bin{};
     bin.primIndex = primIndex;
@@ -1259,16 +1176,15 @@ void SoftwareBackend::renderTile(const DrawList& list, const SkylineAtlas& masks
                                  const SkylineAtlas& sprites, std::uint32_t clearPacked,
                                  unsigned tx, unsigned ty) {
     const std::size_t idx = std::size_t(ty) * tilesX_ + tx;
-    const ScanBox tb = tileBox(tx, ty);
+    const PixelBox tb = tileBox(tx, ty);
     const std::uint32_t end = tileOffsets_[idx + 1];
     std::uint32_t start = tileOffsets_[idx];
     const FrameTarget target{pixels_.data(), width_, height_, format_};
-    const PixelBox pbox{tb.left, tb.right, tb.top, tb.bottom};
     if (tileOpaqueFloor_[idx] != kNoOpaqueFloor) {
-        fillBoxPacked(target, pbox, tileOpaqueColor_[idx]);
+        fillBoxPacked(target, tb, tileOpaqueColor_[idx]);
         start = tileOpaqueFloor_[idx] + 1;
     } else {
-        fillBoxPacked(target, pbox, clearPacked);
+        fillBoxPacked(target, tb, clearPacked);
     }
     const auto prims = list.prims();
     for (std::uint32_t pos = start; pos < end; ++pos) {
@@ -1349,7 +1265,7 @@ void SoftwareBackend::executeTileBands(const DrawList& list, const SkylineAtlas&
 
 void SoftwareBackend::renderFullFrameSerial(const DrawList& list, const SkylineAtlas& masks,
                                             const SkylineAtlas& sprites, Rgba8 clearPremul) {
-    const ScanBox full{0, int(width_), 0, int(height_)};
+    const PixelBox full{0, int(width_), 0, int(height_)};
     clearBox(full, clearPremul);
     for (const auto& prim : list.prims()) {
         const auto& atlas = prim.kind == std::uint8_t(PrimKind::GlyphMask) ? masks : sprites;
@@ -1361,8 +1277,7 @@ void SoftwareBackend::renderDirtyTilesSerial(const DrawList& list, const Skyline
                                              const SkylineAtlas& sprites, Rgba8 clearPremul) {
     clearDirtyTiles(clearPremul);
     for (const auto& prim : list.prims()) {
-        const bool fastClip = canUseFastClip(list, prim.clip_id);
-        const auto box = primScanBox(list, prim, fastClip);
+        const auto box = detail::rasterBounds(list, prim, width_, height_).box;
         if (box.empty()) continue;
         const auto& atlas = prim.kind == std::uint8_t(PrimKind::GlyphMask) ? masks : sprites;
         const unsigned tx0 = unsigned(box.left) / kTileSize;
@@ -1438,7 +1353,8 @@ void SoftwareBackend::renderIncremental(const DrawList& list, const SkylineAtlas
         damagedRects_.clear();
         return;
     }
-    hashPrimitivesToTiles(list, masks, sprites, clearColor);
+    DamageTracker::computeTileHashes(list, masks, sprites, clearColor, width_, height_,
+                                     static_cast<std::uint64_t>(format_), clipHashes_, nextTileHashes_);
     const std::size_t tileCount = nextTileHashes_.size();
     const bool fullFallback = !hasCachedFrame_ || tileHashes_.size() != tileCount ||
                               cachedClearColor_ != clearColor;
@@ -1446,7 +1362,7 @@ void SoftwareBackend::renderIncremental(const DrawList& list, const SkylineAtlas
         hasCachedFrame_ = false;
         renderFullFrame(list, masks, sprites, clearColor);
     } else {
-        const unsigned dirtyCount = collectDirtyTiles();
+        const auto dirtyCount = DamageTracker::diffTileHashes(tileHashes_, nextTileHashes_, dirtyTiles_);
         if (dirtyCount == 0) {
             damagedRects_.clear();
             return;

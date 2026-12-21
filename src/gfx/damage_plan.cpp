@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/damage_plan.h"
+#include "raster_bounds.h"
 
 #include <algorithm>
 #include <bit>
@@ -13,11 +14,6 @@ namespace {
 
 struct IntBox {
     unsigned x0{}, y0{}, x1{}, y1{};
-};
-
-struct ScanBounds {
-    int left{}, right{}, top{}, bottom{};
-    bool empty() const noexcept { return left >= right || top >= bottom; }
 };
 
 constexpr std::uint64_t kFnvOffset = 14695981039346656037ull;
@@ -51,64 +47,6 @@ std::uint64_t hashPrim(const DrawPrim& p, std::uint64_t clipHash,
         h = mixHash(h, sprites.pageEpoch(p.atlas_page));
     }
     return h;
-}
-
-int clampLimitInt(unsigned limit) noexcept {
-    return static_cast<int>(
-        std::min<unsigned>(limit, static_cast<unsigned>(std::numeric_limits<int>::max())));
-}
-
-int scanStart(float value, unsigned limit) noexcept {
-    const int maxLimit = clampLimitInt(limit);
-    if (!std::isfinite(value)) {
-        return !std::isnan(value) && std::signbit(value) ? 0 : maxLimit;
-    }
-    return static_cast<int>(std::clamp(std::floor(double(value) - 0.5), 0.0, double(maxLimit)));
-}
-
-int scanEnd(float value, unsigned limit) noexcept {
-    const int maxLimit = clampLimitInt(limit);
-    if (!std::isfinite(value)) {
-        return !std::isnan(value) && !std::signbit(value) ? maxLimit : 0;
-    }
-    return static_cast<int>(std::clamp(std::ceil(double(value) + 0.5), 0.0, double(maxLimit)));
-}
-
-int clipEdge(float value, unsigned limit) noexcept {
-    const int maxLimit = clampLimitInt(limit);
-    if (!std::isfinite(value)) {
-        return !std::isnan(value) && !std::signbit(value) ? maxLimit : 0;
-    }
-    return static_cast<int>(std::clamp(std::ceil(double(value) - 0.5), 0.0, double(maxLimit)));
-}
-
-bool hasFinitePrimBounds(const DrawPrim& p) noexcept {
-    return std::isfinite(p.x0) && std::isfinite(p.y0) &&
-           std::isfinite(p.x1) && std::isfinite(p.y1);
-}
-
-bool hasNanClip(RectF b) noexcept {
-    return std::isnan(b.x) || std::isnan(b.y) || std::isnan(b.width) || std::isnan(b.height);
-}
-
-bool canUseFastClip(const DrawList& list, std::uint16_t clipId,
-                    unsigned width, unsigned height) noexcept {
-    return !list.clipHasRoundedAncestor(clipId) && width <= 8388608u && height <= 8388608u;
-}
-
-ScanBounds primScanBounds(const DrawList& list, const DrawPrim& p,
-                          unsigned width, unsigned height) noexcept {
-    if (!hasFinitePrimBounds(p)) return {};
-    const auto b = list.clipBounds(p.clip_id);
-    if (hasNanClip(b)) return {};
-    if (canUseFastClip(list, p.clip_id, width, height)) {
-        return {std::max(scanStart(p.x0, width), clipEdge(b.x, width)),
-                std::min(scanEnd(p.x1, width), clipEdge(b.right(), width)),
-                std::max(scanStart(p.y0, height), clipEdge(b.y, height)),
-                std::min(scanEnd(p.y1, height), clipEdge(b.bottom(), height))};
-    }
-    return {scanStart(std::max(b.x, p.x0), width), scanEnd(std::min(b.right(), p.x1), width),
-            scanStart(std::max(b.y, p.y0), height), scanEnd(std::min(b.bottom(), p.y1), height)};
 }
 
 float roundDown(std::int64_t v) noexcept {
@@ -214,7 +152,7 @@ void reduceBoxesToLimit(std::vector<IntBox>& boxes, std::size_t maxRects) noexce
 }
 
 void mixPrimIntoTiles(std::vector<std::uint64_t>& tileHashes, unsigned tilesX,
-                      unsigned tilesY, ScanBounds box, std::uint64_t primHash) noexcept {
+                      unsigned tilesY, detail::PixelBox box, std::uint64_t primHash) noexcept {
     const unsigned tx0 = unsigned(box.left) / DamageTracker::kTileSize;
     const unsigned tx1 = unsigned(box.right - 1) / DamageTracker::kTileSize;
     const unsigned ty0 = unsigned(box.top) / DamageTracker::kTileSize;
@@ -270,7 +208,7 @@ void DamageTracker::computeTileHashes(const DrawList& list, const SkylineAtlas& 
     const std::uint64_t seed = mixHash(mixHash(kFnvOffset, clearColor.pack()), surfaceEpoch);
     outTileHashes.assign(static_cast<std::size_t>(tileCount64), seed);
     for (const auto& prim : list.prims()) {
-        const ScanBounds box = primScanBounds(list, prim, width, height);
+        const auto box = detail::rasterBounds(list, prim, width, height).box;
         if (box.empty()) continue;
         const std::uint64_t ph = hashPrim(prim, clipHashes[prim.clip_id], masks, sprites);
         mixPrimIntoTiles(outTileHashes, tilesX, tilesY, box, ph);

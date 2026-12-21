@@ -1,5 +1,7 @@
 add_executable(test_gpu_parity tests/test_gpu_parity.cpp)
-target_link_libraries(test_gpu_parity PRIVATE nuski_gpu nuski_gfx nuski_core nuski_warnings)
+target_link_libraries(test_gpu_parity PRIVATE nuski_gpu Nuski::ui nuski_gfx nuski_core nuski_warnings)
+target_compile_definitions(test_gpu_parity PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_gpu_hybrid COMMAND test_gpu_parity --hybrid)
 add_test(NAME test_gpu_parity COMMAND test_gpu_parity)
 set_tests_properties(test_gpu_parity PROPERTIES SKIP_RETURN_CODE 77)

@@ -3,6 +3,7 @@
 #include "nuski/gpu/gpu_presenter.h"
 #include "nuski/gfx/painter.h"
 #include "nuski/gfx/software_backend.h"
+#include "nuski/ui/overlays.h"
 #include "nuski/window/window.h"
 #include "../src/gpu/frame_ring.h"
 
@@ -1053,6 +1054,34 @@ void testClippedQuads(window::Presenter* presenter, Scene& scene) {
     }
 }
 
+void testButtonChrome(window::Presenter& presenter) {
+    using namespace ui;
+    auto font = FontFace::loadFile(NUSKI_TEST_FONT);
+    require(font.has_value(), "button parity font unavailable");
+    UiContext ctx(*font);
+    DrawList list;
+    FlexBox row(Direction::Row, 6, 4);
+    row.align = Align::Center;
+    auto& save = row.emplace<Button>("Save", ButtonVariant::Primary);
+    row.emplace<Button>("Sync").setLoading(true);
+    row.emplace<Button>("Add", ButtonVariant::Outline).buttonSize = ButtonSize::Compact;
+    row.emplace<ToggleButton>("Pin", true, ButtonVariant::Ghost);
+    row.emplace<Button>("Edit", ButtonVariant::AccentText).hovered = true;
+    row.emplace<Button>("Delete", ButtonVariant::Danger).states.pressed = true;
+    row.emplace<SplitButton>("Run", [](PopupMenu& menu) { menu.addItem("all", "Run all"); });
+    ctx.RenderFrame(row, list, 520, 49);
+    ctx.focus(&save, FocusReason::Keyboard);
+    for (float scale : {1.f, 1.25f, 1.5f, 2.f}) {
+        const auto w = unsigned(520 * scale), h = unsigned(std::ceil(49 * scale));
+        require(presenter.resize(w, h, scale), "button frame resize failed");
+        for (auto theme : {Theme::Daylight, Theme::Midnight, Theme::SolarizedDark}) {
+            ctx.theme = themeTokens(theme);
+            ctx.RenderFrame(row, list, 520, 49, scale);
+            parityAt(presenter, list, ctx.glyphs.atlas, ctx.sprites.atlas, w, h);
+        }
+    }
+}
+
 int hardware(Scene& scene) {
     auto info = gpu::queryGpuInfo();
     if (!info.available) {
@@ -1091,6 +1120,7 @@ int hardware(Scene& scene) {
     parityAt(*presenter, combined.list, combined.masks, combined.sprites, width, height);
     testClipFallbackRecovery(scene);
     testRapidResize(*presenter, scene);
+    testButtonChrome(*presenter);
     return 0;
 }
 } // namespace

@@ -195,6 +195,92 @@ const gfx::Image* bestIcon(std::span<const gfx::Image> icons, int size) {
     return best;
 }
 
+// Called only after encodePng has validated RGBA dimensions and buffer size.
+std::vector<std::uint8_t> clipboardDib(const gfx::Image& image) {
+    if (!image.width || !image.height ||
+        image.pixels.size() != std::size_t(image.width) * image.height * 4u)
+        return {};
+    BITMAPINFOHEADER header{};
+    header.biSize = sizeof header;
+    header.biWidth = LONG(image.width);
+    header.biHeight = -LONG(image.height); // top down
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    header.biCompression = BI_RGB;
+    header.biSizeImage = DWORD(image.pixels.size());
+    std::vector<std::uint8_t> dib(sizeof header + image.pixels.size());
+    std::memcpy(dib.data(), &header, sizeof header);
+    auto* dst = dib.data() + sizeof header;
+    for (std::size_t i = 0; i < image.pixels.size(); i += 4) {
+        dst[i] = image.pixels[i + 2];
+        dst[i + 1] = image.pixels[i + 1];
+        dst[i + 2] = image.pixels[i];
+        // BI_RGB reserves the high byte. The PNG format preserves alpha.
+        dst[i + 3] = 255;
+    }
+    return dib;
+}
+
+bool validDibHeader(const BITMAPINFOHEADER& h, std::size_t size) {
+    return h.biSize >= sizeof h && h.biSize <= size && h.biPlanes == 1 &&
+           h.biWidth > 0 && h.biHeight != 0 && h.biHeight != LONG_MIN &&
+           h.biCompression == BI_RGB && (h.biBitCount == 24 || h.biBitCount == 32);
+}
+
+std::optional<gfx::Image> decodeDib(ClipboardBytes dib) {
+    BITMAPINFOHEADER h{};
+    if (dib.size() < sizeof h) return {};
+    std::memcpy(&h, dib.data(), sizeof h);
+    if (!validDibHeader(h, dib.size())) return {};
+    const unsigned width = unsigned(h.biWidth);
+    const unsigned height = unsigned(std::abs(h.biHeight));
+    if (width > 16u * 1024u * 1024u / height) return {};
+    const unsigned step = h.biBitCount / 8u;
+    const std::size_t stride = (width * step + 3u) & ~3u;
+    if (h.biClrUsed > (dib.size() - h.biSize) / sizeof(RGBQUAD)) return {};
+    const auto pixels = dib.subspan(h.biSize + h.biClrUsed * sizeof(RGBQUAD));
+    if (height > pixels.size() / stride) return {};
+    gfx::Image image{width, height, std::vector<std::uint8_t>(width * height * 4u)};
+    auto* out = image.pixels.data();
+    for (unsigned y = 0; y < height; ++y) {
+        const auto* row = pixels.data() + (h.biHeight < 0 ? y : height - 1 - y) * stride;
+        for (unsigned x = 0; x < width; ++x, row += step) {
+            *out++ = row[2];
+            *out++ = row[1];
+            *out++ = row[0];
+            *out++ = 255;
+        }
+    }
+    return image;
+}
+
+// GlobalSize can include allocator padding. Locate the end of the PNG
+// before passing it to the strict decoder, which checks every chunk and CRC.
+ClipboardBytes pngPayload(ClipboardBytes bytes) {
+    std::size_t offset = 8;
+    while (offset <= bytes.size() && bytes.size() - offset >= 12) {
+        const auto* p = bytes.data() + offset;
+        const auto size = (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) |
+                          (std::uint32_t(p[2]) << 8) | p[3];
+        if (size > bytes.size() - offset - 12) break;
+        offset += std::size_t(size) + 12;
+        if (std::memcmp(p + 4, "IEND", 4) == 0) return bytes.first(offset);
+    }
+    return {};
+}
+
+std::optional<gfx::Image> readClipboardImage(UINT format) {
+    constexpr std::size_t kMaxClipboardImageBytes = 16u * 1024u * 1024u;
+    if (!format) return {};
+    HGLOBAL block = GetClipboardData(format);
+    GlobalLockGuard locked(block);
+    if (!locked) return {};
+    const std::size_t size = GlobalSize(block);
+    if (size == 0 || size > kMaxClipboardImageBytes) return {};
+    const ClipboardBytes bytes{static_cast<const std::uint8_t*>(locked.ptr), size};
+    return format == CF_DIB ? decodeDib(bytes) : gfx::decodePng(pngPayload(bytes));
+}
+
 std::string normalizeToCrlf(std::string_view text) {
     std::string out;
     out.reserve(text.size());
@@ -535,7 +621,7 @@ class WinWindow final : public detail::HeadlessWindow {
         if (msg == WM_NCDESTROY && self) {
             SetWindowLongPtrW(h, GWLP_USERDATA, 0);
             self->hwnd = nullptr;
-            if (!self->isClosed()) self->close();
+            self->finishClose();
             self = nullptr;
         }
         if (self) return self->message(msg, w, l);
@@ -782,7 +868,7 @@ class WinWindow final : public detail::HeadlessWindow {
     }
     LRESULT message(UINT msg, WPARAM w, LPARAM l) {
         switch (msg) {
-        case WM_CLOSE: close(); break;
+        case WM_CLOSE: close(); return 0; // Never let DefWindowProc destroy a vetoed window.
         case WM_SIZE: handleSize(w); break;
         case WM_GETMINMAXINFO: handleGetMinMaxInfo(l); break;
         case WM_DPICHANGED: handleDpiChanged(l); break;
@@ -843,8 +929,8 @@ public:
         return true;
     }
     WinStyle windowStyle() const {
-        WinStyle out{config_.decorated ? WS_OVERLAPPEDWINDOW : WS_POPUP,
-                     owner ? WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE : 0};
+        WinStyle out{static_cast<DWORD>(config_.decorated ? WS_OVERLAPPEDWINDOW : WS_POPUP),
+                     static_cast<DWORD>(owner ? WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE : 0)};
         if (!config_.resizable) out.style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
         return out;
     }
@@ -911,6 +997,24 @@ public:
         ImmSetCandidateWindow(context, &cand);
         ImmReleaseContext(hwnd, context);
     }
+    bool isVisible() const noexcept override {
+        return !isClosed() && hwnd && IsWindowVisible(hwnd);
+    }
+    bool isExposed() const noexcept override {
+        if (!isVisible() || IsIconic(hwnd)) return false;
+        DWORD cloaked{};
+        return FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) ||
+               cloaked == 0;
+    }
+    gfx::RectF availableWorkArea() const noexcept override {
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof monitor;
+        if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
+            return Window::availableWorkArea();
+        const auto& area = monitor.rcWork;
+        return {float(area.left) / scale(), float(area.top) / scale(),
+                float(area.right - area.left) / scale(), float(area.bottom - area.top) / scale()};
+    }
     void show() override {
         if (isClosed()) return;
         config_.visible = true;
@@ -959,6 +1063,28 @@ public:
         HeadlessWindow::setFullscreen(fullscreen);
     }
 
+    void setClipboardImage(const gfx::Image& image) override {
+        if (!hwnd) return;
+        auto png = gfx::encodePng(image);
+        if (png.empty()) return;
+        detail::ClipboardWipe wipePng{png};
+        auto dib = clipboardDib(image);
+        detail::ClipboardWipe wipeDib{dib};
+        ClipboardGuard clip(hwnd);
+        if (!clip || !EmptyClipboard()) return;
+        ownsClipboard_ = false;
+        const bool sentPng = publishBytes(RegisterClipboardFormatW(L"PNG"), png);
+        const bool sentDib = publishBytes(CF_DIB, dib);
+        if (sentPng || sentDib) recordClipboardWrite();
+    }
+    std::optional<gfx::Image> clipboardImage() const override {
+        if (!hwnd) return {};
+        ClipboardGuard clip(hwnd);
+        if (!clip) return {};
+        auto image = readClipboardImage(RegisterClipboardFormatW(L"PNG"));
+        if (image) return image;
+        return readClipboardImage(CF_DIB);
+    }
     void setClipboardText(std::string_view text) override {
         if (!hwnd || text.size() > INT_MAX) return;
         auto normalized = normalizeToCrlf(text);

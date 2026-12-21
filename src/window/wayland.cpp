@@ -100,19 +100,20 @@ constexpr Message configure{"configure", "u", emptyTypes};
 constexpr Message shellOps[] = {destroy, {"create_positioner","n",emptyTypes},
     {"get_xdg_surface","no",emptyTypes}, {"pong","u",emptyTypes}};
 constexpr Message ping{"ping","u",emptyTypes};
-constexpr Interface shell{"xdg_wm_base",1,4,shellOps,1,&ping};
+constexpr Interface shell{"xdg_wm_base",6,4,shellOps,1,&ping};
 constexpr Message surfaceOps[] = {destroy, {"get_toplevel","n",emptyTypes},
     {"get_popup","n?oo",emptyTypes}, {"set_window_geometry","iiii",emptyTypes},
     {"ack_configure","u",emptyTypes}};
-constexpr Interface xdgSurface{"xdg_surface",1,5,surfaceOps,1,&configure};
+constexpr Interface xdgSurface{"xdg_surface",6,5,surfaceOps,1,&configure};
 constexpr Message positionerOps[] = {destroy, {"set_size","ii",emptyTypes},
     {"set_anchor_rect","iiii",emptyTypes}, {"set_anchor","u",emptyTypes},
     {"set_gravity","u",emptyTypes}, {"set_constraint_adjustment","u",emptyTypes},
     {"set_offset","ii",emptyTypes}};
-constexpr Interface positionerType{"xdg_positioner",1,7,positionerOps,0,nullptr};
+constexpr Interface positionerType{"xdg_positioner",6,7,positionerOps,0,nullptr};
 constexpr Message popupOps[] = {destroy, {"grab","ou",emptyTypes}};
-constexpr Message popupEvents[] = {{"configure","iiii",emptyTypes}, {"popup_done","",emptyTypes}};
-constexpr Interface popupType{"xdg_popup",1,2,popupOps,2,popupEvents};
+constexpr Message popupEvents[] = {{"configure","iiii",emptyTypes}, {"popup_done","",emptyTypes},
+    {"repositioned","3u",emptyTypes}};
+constexpr Interface popupType{"xdg_popup",6,2,popupOps,3,popupEvents};
 
 constexpr Message topOps[] = {destroy, {"set_parent","?o",emptyTypes},
     {"set_title","s",emptyTypes}, {"set_app_id","s",emptyTypes},
@@ -121,8 +122,9 @@ constexpr Message topOps[] = {destroy, {"set_parent","?o",emptyTypes},
     {"set_maximized","",emptyTypes}, {"unset_maximized","",emptyTypes},
     {"set_fullscreen","?o",emptyTypes}, {"unset_fullscreen","",emptyTypes},
     {"set_minimized","",emptyTypes}};
-constexpr Message topEvents[] = {{"configure","iia",emptyTypes}, {"close","",emptyTypes}};
-constexpr Interface toplevel{"xdg_toplevel",1,14,topOps,2,topEvents};
+constexpr Message topEvents[] = {{"configure","iia",emptyTypes}, {"close","",emptyTypes},
+    {"configure_bounds","4ii",emptyTypes}, {"wm_capabilities","5a",emptyTypes}};
+constexpr Interface toplevel{"xdg_toplevel",6,14,topOps,4,topEvents};
 
 constexpr Message fractionalOps[] = {destroy, {"get_fractional_scale","no",emptyTypes}};
 constexpr Interface fractionalManager{"wp_fractional_scale_manager_v1",1,2,fractionalOps,0,nullptr};
@@ -366,6 +368,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     WaylandTarget *pointerFocus{}, *keyboardFocus{}, *textFocus{}, *dragFocus{};
     std::string clipboard_;
     std::uint64_t clipboardToken_{};
+    bool clipboardIsPng_{};
     U grabSerial{};
     Api api;
     // libwayland checks incoming object arguments against the loaded core
@@ -382,6 +385,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     Proxy *dataMgr{}, *device{}, *source{}, *selection{}, *dragOffer_{};
     struct OfferInfo {
         std::string textMime;
+        bool hasPng{};
         bool hasUriList{false};
     };
     std::map<Proxy*, OfferInfo> offers;
@@ -435,7 +439,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     void global(Proxy*, Arg* args) {
         struct Binding { const Interface* type; Proxy** slot; U version = 1; };
         const Binding bindings[] = {
-            {api.compositor,&compositor,4}, {api.shm,&shm}, {&shell,&wm},
+            {api.compositor,&compositor,4}, {api.shm,&shm}, {&shell,&wm,6},
             {&fractionalManager,&fractionMgr}, {&viewporter,&views}, {&activation,&activationMgr},
             {&decoManager,&decorMgr}, {api.seat,&seat,5}, {&inputManager,&inputMgr},
             {api.dataManager,&dataMgr,3}, {&cursorManager,&cursorMgr}};
@@ -701,6 +705,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     }
 
     static constexpr const char* mime = "text/plain;charset=utf-8";
+    static constexpr const char* pngMime = "image/png";
     void offer(Proxy*, Arg* args) {
         offers.emplace(args[0].object, OfferInfo{});
         listen<&WaylandDisplay::format, nullptr, nullptr>(args[0].object);
@@ -711,6 +716,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         auto& info = offers[object];
         if (type == mime || (info.textMime.empty() && type == "text/plain")) info.textMime = type;
         if (type == "text/uri-list") info.hasUriList = true;
+        if (type == pngMime) info.hasPng = true;
     }
     void discard(Proxy* object) {
         if (object && offers.erase(object)) api.release(object, 2);
@@ -833,13 +839,17 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     }
     void releaseClipboard() {
         detail::wipeString(clipboard_);
+        clipboardIsPng_ = false;
         api.release(source, 1);
         while (!transfers.empty()) finishTransfer(transfers.begin()->first);
     }
     void selected(Proxy*, Arg* args) {
         discard(selection);
         selection = args[0].object;
-        if (!selection && !source) detail::wipeString(clipboard_);
+        if (!selection && !source) {
+            detail::wipeString(clipboard_);
+            clipboardIsPng_ = false;
+        }
     }
     void cancelled(Proxy* object, Arg*) {
         if (source == object) releaseClipboard();
@@ -862,7 +872,8 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         const int fd = args[1].fd;
         if (object != source || !args[0].s) return void(::close(fd));
         const std::string_view type(args[0].s);
-        if (type != mime && type != "text/plain") return void(::close(fd));
+        if (clipboardIsPng_ ? type != pngMime : (type != mime && type != "text/plain"))
+            return void(::close(fd));
         const int flags = fcntl(fd, F_GETFL, 0);
         if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return void(::close(fd));
         const auto id = loop_->addFdWatch(fd, false, [this, fd] { writeTransfer(fd); });
@@ -927,7 +938,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (pumpEvents()) return;
         removeDisplayWatches();
         for (const auto& target : snapshotTargets()) {
-            target.invoke([](WaylandTarget& w) { w.close(); });
+            target.invoke([](WaylandTarget& w) { w.finishClose(); });
         }
     }
     void setupInput() {
@@ -976,16 +987,17 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     bool canSetClipboard() const noexcept {
         return device && dataMgr && serial && !keyboardIdle();
     }
-    void setClipboardText(std::string_view text) {
+    void setClipboard(std::string_view bytes, bool png) {
         if (!canSetClipboard()) return;
         auto* next = api.make(dataMgr, 0, api.source);
         if (!next) return;
         releaseClipboard();
         source = next;
-        clipboard_ = text;
+        clipboard_ = bytes;
+        clipboardIsPng_ = png;
         listen<nullptr, &WaylandDisplay::sendSelection, &WaylandDisplay::cancelled>(source);
-        api.send(source, 0, mime);
-        api.send(source, 0, "text/plain");
+        api.send(source, 0, png ? pngMime : mime);
+        if (!png) api.send(source, 0, "text/plain");
         api.send(device, 1, source, serial);
         if (!flush()) return releaseClipboard();
         detail::advanceClipboardToken(clipboardToken_);
@@ -1002,13 +1014,17 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         detail::advanceClipboardToken(clipboardToken_);
         return true;
     }
-    std::string clipboardText() const {
-        if (source || !selection) return clipboard_;
+    std::string clipboardData(bool png) const {
+        if (source || !selection) return png == clipboardIsPng_ ? clipboard_ : std::string{};
         auto it = offers.find(selection);
-        if (it == offers.end() || it->second.textMime.empty()) return {};
+        if (it == offers.end()) return {};
+        if (png ? !it->second.hasPng : it->second.textMime.empty()) return {};
+        return receiveClipboard(png ? pngMime : it->second.textMime.c_str());
+    }
+    std::string receiveClipboard(const char* type) const {
         int fds[2];
         if (pipe2(fds, O_CLOEXEC) != 0) return {};
-        api.marshal(selection, 1, nullptr, api.version(selection), 0, it->second.textMime.c_str(), fds[1]);
+        api.marshal(selection, 1, nullptr, api.version(selection), 0, type, fds[1]);
         ::close(fds[1]);
         std::string result;
         if (flushSelectionRequest()) result = readSelection(fds[0]);
@@ -1057,6 +1073,8 @@ class WaylandWindow final : public WaylandTarget {
     Proxy *surface{}, *xdg{}, *top{}, *popup{}, *decor{}, *fraction{}, *view{};
     U nextWidth{}, nextHeight{}, scale120_{};
     bool mapped{}, grabbed{};
+    bool suspended_{};
+    gfx::RectF bounds_{};
     bool flush() { return session->flush(); }
     std::map<Proxy*, std::function<void(std::string)>> tokens;
     Buffer buffers[2];
@@ -1074,16 +1092,21 @@ class WaylandWindow final : public WaylandTarget {
         }, this, nullptr);
     }
 
+    void configureBounds(Proxy*, Arg* args) {
+        bounds_ = {0, 0, float(args[0].i), float(args[1].i)};
+    }
     void sizeHint(Proxy*, Arg* args) {
         nextWidth = args[0].i > 0 ? U(args[0].i) : logicalWidth();
         nextHeight = args[1].i > 0 ? U(args[1].i) : logicalHeight();
-        if (!args[2].a || !args[2].a->data) return;
+        suspended_ = false;
+        if (!args[2].a || !args[2].a->data) return emitWindowState({});
         bool maxState{}, fullState{};
         const auto* begin = static_cast<const U*>(args[2].a->data);
         const auto* end = begin + args[2].a->size / sizeof(U);
         for (const U* it = begin; it != end; ++it) {
             if (*it == 1) maxState = true;
             else if (*it == 2) fullState = true;
+            else if (*it == 9) suspended_ = true; // xdg_toplevel.state.suspended (v6)
         }
         emitWindowState({false, maxState, fullState});
     }
@@ -1130,7 +1153,10 @@ class WaylandWindow final : public WaylandTarget {
         scale120_ = std::clamp(args[0].u, 30u, 1920u);
         updateSize(logicalWidth(), logicalHeight(), float(scale120_) / 120.f);
     }
-    void closing(Proxy*, Arg*) { close(); }
+    void closing(Proxy* object, Arg*) {
+        if (object == popup) return finishClose(); // popup_done is a dismissal
+        close();
+    }
     void tokenDone(Proxy* token, Arg* args) {
         auto node = tokens.extract(token);
         api.release(token, 4);
@@ -1261,7 +1287,8 @@ class WaylandWindow final : public WaylandTarget {
     bool setupTop() {
         top = api.make(xdg, 1, &toplevel);
         if (!top) return false;
-        listen<&WaylandWindow::sizeHint, &WaylandWindow::closing>(top);
+        listen<&WaylandWindow::sizeHint, &WaylandWindow::closing,
+               &WaylandWindow::configureBounds, nullptr>(top);
         setupRemap();
         decor = api.make(session->decorMgr, 1, &decoration, top);
         api.send(decor, 1, config_.decorated ? 2u : 1u);
@@ -1328,6 +1355,14 @@ public:
         return flush();
     }
 
+    bool isExposed() const noexcept override {
+        // GPU presenters can attach buffers independently of the SHM path.
+        return HeadlessWindow::isExposed() && !suspended_;
+    }
+    gfx::RectF availableWorkArea() const noexcept override {
+        // Wayland reports recommended bounds but no global screen origin.
+        return bounds_.empty() ? Window::availableWorkArea() : bounds_;
+    }
     void show() override {
         if (!ready_ && !isClosed()) {
             if (top) setupRemap();
@@ -1350,7 +1385,8 @@ public:
             flush();
             return;
         }
-        if (!mapped) return;
+        // A GPU presenter may have mapped the surface without using SHM.
+        if (!mapped && !(isClosed() && ready_)) return;
         api.send(surface, 1, nullptr, 0, 0);
         api.send(surface, 6);
         mapped = ready_ = false;
@@ -1420,8 +1456,18 @@ public:
     bool clearClipboard(std::uint64_t expectedToken) override {
         return session->clearClipboard(expectedToken);
     }
-    void setClipboardText(std::string_view text) override { session->setClipboardText(text); }
-    std::string clipboardText() const override { return session->clipboardText(); }
+    void setClipboardText(std::string_view text) override { session->setClipboard(text, false); }
+    std::string clipboardText() const override { return session->clipboardData(false); }
+    void setClipboardImage(const gfx::Image& image) override {
+        auto png = gfx::encodePng(image);
+        detail::ClipboardWipe wipePng{png};
+        if (!png.empty()) session->setClipboard({reinterpret_cast<const char*>(png.data()), png.size()}, true);
+    }
+    std::optional<gfx::Image> clipboardImage() const override {
+        auto png = session->clipboardData(true);
+        detail::ClipboardWipe wipePng{png};
+        return gfx::decodePng({reinterpret_cast<const std::uint8_t*>(png.data()), png.size()});
+    }
 
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, U w, U h) override {
         return commitSoftwarePixels(bytes, w, h, {});

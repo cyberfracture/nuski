@@ -152,14 +152,15 @@ bool validRasterRequest(float px, unsigned phase) {
 }
 
 std::uint64_t quantizeGlyphPx(float px) noexcept {
-    return static_cast<std::uint64_t>(std::clamp<long long>(std::llround(double(px) * 64.0), 0, 0x3fffff));
+    return static_cast<std::uint64_t>(std::clamp<long long>(std::llround(double(px) * 64.0), 0, 0xfffff));
 }
 
 std::uint64_t packGlyphKey(std::uint32_t faceId, std::uint16_t glyphId, std::uint64_t pxQ,
-                           unsigned phase) noexcept {
-    return (static_cast<std::uint64_t>(faceId & 0xffffffu) << 40) |
-           (static_cast<std::uint64_t>(glyphId) << 24) |
-           (pxQ << 2) |
+                           unsigned phase, bool monospace) noexcept {
+    return (static_cast<std::uint64_t>(monospace) << 63) |
+           (static_cast<std::uint64_t>(faceId & 0x1ffffffu) << 38) |
+           (static_cast<std::uint64_t>(glyphId) << 22) |
+           ((pxQ & 0xfffffu) << 2) |
            static_cast<std::uint64_t>(phase & 0x3u);
 }
 
@@ -687,13 +688,20 @@ std::optional<gfx::AtlasRegion> GlyphAtlasCache::allocateAtlasRegion(unsigned w,
     return region;
 }
 
+void GlyphAtlasCache::setMonospaceFont(gfx::FontFace face) {
+    monospaceFonts_.emplace(std::move(face));
+    invalidateGlyphMap();
+}
+
 const GlyphAtlasCache::Glyph* GlyphAtlasCache::lookup(std::uint32_t faceId, std::uint16_t id,
-                                                      float px, std::uint64_t pxQ, unsigned phase) {
+                                                      float px, std::uint64_t pxQ, unsigned phase,
+                                                      const gfx::FontCollection& collection,
+                                                      bool monospace) {
     if (phase >= 4) return nullptr;
-    const auto key = packGlyphKey(faceId, id, pxQ, phase);
+    const auto key = packGlyphKey(faceId, id, pxQ, phase, monospace);
     if (const auto* hit = findGlyph(key)) return hit;
     ++rasterizations;
-    auto bitmap = fonts.face(faceId).rasterize(id, px, phase);
+    auto bitmap = collection.face(faceId).rasterize(id, px, phase);
     if (bitmap.width <= 0 || bitmap.height <= 0) {
         return &storeGlyph(key, Glyph{{}, 0, 0, 0.f, 0.f, true});
     }
@@ -708,8 +716,10 @@ const GlyphAtlasCache::Glyph* GlyphAtlasCache::lookup(std::uint32_t faceId, std:
 }
 
 void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float baseline, float px,
-                           Color color) {
+                           Color color, bool monospace) {
     syncFontRevision();
+    const bool useMonospace = monospace && monospaceFonts_.has_value();
+    const auto& collection = useMonospace ? *monospaceFonts_ : fonts;
     const auto tint = UiContext::rgba(color);
     if (!validRasterRequest(px, 0)) {
         countMissingGlyphs(run, missingGlyphs);
@@ -726,7 +736,7 @@ void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float
         }
         if (!std::isfinite(pos)) continue;
         const auto phase = static_cast<unsigned>((pos - std::floor(pos)) * 4);
-        const auto* glyph = lookup(g.face_id, g.glyph_id, px, pxQ, phase);
+        const auto* glyph = lookup(g.face_id, g.glyph_id, px, pxQ, phase, collection, useMonospace);
         if (!glyph || glyph->empty) continue;
         const RectF b{float(std::floor(pos)) + glyph->left,
                       std::round(baseline - g.offset_y / 64.f) - glyph->top,
@@ -855,6 +865,17 @@ std::uint32_t UiContext::addFallbackFont(gfx::FontFace face) {
     return id;
 }
 
+void UiContext::setMonospaceFont(gfx::FontFace face) {
+    glyphs.setMonospaceFont(std::move(face));
+}
+
+const gfx::FontCollection& UiContext::fontCollection(bool monospace) const {
+    if (monospace) {
+        if (const auto* fonts = glyphs.monospaceFonts()) return *fonts;
+    }
+    return glyphs.fonts;
+}
+
 namespace {
 float textScale(float scale) noexcept {
     return static_cast<float>(std::max(1., std::round(double(sanitizeScale(scale)) * 1024)) / 1024);
@@ -904,9 +925,11 @@ float UiContext::width(std::string_view s, float size) const {
     return float(shapeCached(s, size).width() / textScale(scale));
 }
 
-gfx::ParagraphLayout UiContext::wrapText(std::string_view s, float size, float maxWidth) const {
-    auto clean = sanitizeForFont(s, glyphs.fonts);
-    return gfx::TextLayout::wrap(clean ? std::string_view(*clean) : s, glyphs.fonts, size,
+gfx::ParagraphLayout UiContext::wrapText(std::string_view s, float size, float maxWidth,
+                                         bool monospace) const {
+    const auto& fonts = fontCollection(monospace);
+    auto clean = sanitizeForFont(s, fonts);
+    return gfx::TextLayout::wrap(clean ? std::string_view(*clean) : s, fonts, size,
                                  double(maxWidth) * scale, shapeParamsFor(baseDirection), scale);
 }
 

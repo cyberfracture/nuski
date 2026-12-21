@@ -27,7 +27,7 @@ struct WindowManager::Impl : WeakAnchor {
         for (auto& slot : slots) {
             if (!slot.window) continue;
             if (auto* parent = lookup(slot.parent)) ++parent->remainingChildren;
-            else slot.window->close();
+            else static_cast<detail::HeadlessWindow&>(*slot.window).finishClose();
         }
         // Slot reuse breaks creation order. Release each popup after its last child.
         for (auto& slot : slots) {
@@ -151,8 +151,9 @@ std::size_t WindowManager::topLevelCount() const noexcept { return impl_->roots;
 bool WindowManager::close(WindowHandle handle) {
     auto* window = get(handle);
     if (!window || window->isClosed()) return false;
+    const WeakRef<Impl> self(*impl_);
     window->close();
-    return true;
+    return self.alive() && state(handle) == WindowState::Closing;
 }
 
 void WindowManager::quitOnLastWindowClosed(bool enabled) noexcept { impl_->autoQuit = enabled; }

@@ -114,7 +114,10 @@ public:
 
     std::optional<gfx::RectF> popupRect() const noexcept override { return popupRect_; }
     bool configuredForDisplay() const noexcept { return ready_; }
-    bool isVisible() const noexcept { return config_.visible; }
+    bool isVisible() const noexcept override { return !closed_ && config_.visible; }
+    bool isExposed() const noexcept override {
+        return isVisible() && ready_ && !state_.minimized && physicalWidth() && physicalHeight();
+    }
     std::function<void()> onConfigured, onClosed;
 
     std::unique_ptr<Window> addPopup(const PopupConfig& config, EventLoop& loop) const {
@@ -153,8 +156,24 @@ public:
         requestFrame();
     }
     void hide() override { config_.visible = false; }
+    void setCloseInterceptor(CloseInterceptor callback) override {
+        interceptor_ = callback ? std::make_shared<CloseInterceptor>(std::move(callback)) : nullptr;
+    }
     void close() override { injectEvent(CloseEvent{}); }
     bool isClosed() const noexcept override { return closed_; }
+
+    // Also used for irreversible native surface loss and parent teardown.
+    void finishClose() {
+        if (closed_) return;
+        closed_ = true;
+        dismissChildren();
+        hide();
+        // Queue retirement behind the final user callback. An immediate
+        // callback on a standalone window may destroy the window.
+        auto retire = onClosed;
+        deliver(CloseEvent{});
+        if (retire) retire();
+    }
 
     void minimize() override {
         if (closed_) return;
@@ -198,6 +217,15 @@ public:
         advanceClipboardToken(clipboardToken_);
     }
     std::string clipboardText() const override { return clipboard_; }
+    std::optional<gfx::Image> clipboardImage() const override { return clipboardImage_; }
+    void setClipboardImage(const gfx::Image& image) override {
+        if (!image.width || !image.height || image.width > SIZE_MAX / 4 / image.height ||
+            image.pixels.size() != std::size_t(image.width) * image.height * 4) return;
+        wipeClipboard();
+        clipboardImage_ = image;
+        ownsClipboard_ = true;
+        advanceClipboardToken(clipboardToken_);
+    }
     std::uint64_t clipboardChangeToken() const override { return clipboardToken_; }
     bool ownsClipboard(std::uint64_t expectedToken) const override {
         return expectedToken != 0 && ownsClipboard_ && expectedToken == clipboardToken_;
@@ -216,17 +244,7 @@ public:
             resize(*size);
             return deliver(currentSize());
         }
-        if (std::holds_alternative<CloseEvent>(event)) {
-            closed_ = true;
-            dismissChildren();
-            hide();
-            // Queue retirement behind the final user callback, independently
-            // of whether the application has installed or replaced it.
-            if (onClosed) {
-                deliver(event);
-                return onClosed();
-            }
-        }
+        if (std::holds_alternative<CloseEvent>(event)) return requestClose();
         deliver(event);
     }
 
@@ -235,6 +253,7 @@ public:
     }
     void injectPlatformEvent(const PlatformEvent& event) override {
         if (closed_) return;
+        if (auto* state = std::get_if<WindowStateEvent>(&event)) state_ = *state;
         deliverPlatform(event);
     }
 
@@ -269,7 +288,7 @@ protected:
         while (!children_.empty()) {
             auto child = children_.back();
             children_.pop_back();
-            child.invoke([](HeadlessWindow& w) { w.close(); });
+            child.invoke([](HeadlessWindow& w) { w.finishClose(); });
         }
     }
 
@@ -320,8 +339,7 @@ protected:
         if (state_.minimized == next.minimized && state_.maximized == next.maximized &&
             state_.fullscreen == next.fullscreen)
             return;
-        state_ = next;
-        injectPlatformEvent(state_);
+        injectPlatformEvent(next);
     }
 
     void deliver(const InputEvent& event) {
@@ -354,9 +372,36 @@ private:
     void wipeClipboard() noexcept {
         ownsClipboard_ = false;
         wipeString(clipboard_);
+        if (clipboardImage_) {
+            auto& pixels = clipboardImage_->pixels;
+            wipeBytes(pixels.data(), pixels.size());
+            clipboardImage_.reset();
+        }
     }
 
+    void requestClose() {
+        if (checkingClose_) return;
+        // Keep a mutable callable alive even if it replaces itself.
+        auto callback = interceptor_;
+        if (!callback) return finishClose();
+        const WeakRef<HeadlessWindow> self(*this);
+        checkingClose_ = true;
+        bool allow = false;
+        try {
+            allow = (*callback)();
+        } catch (...) {
+            // Never unwind through a native dispatcher. Treat failure as a veto.
+        }
+        self.invoke([allow](HeadlessWindow& w) {
+            w.checkingClose_ = false;
+            if (allow) w.finishClose();
+        });
+    }
+
+    std::shared_ptr<CloseInterceptor> interceptor_;
+    bool checkingClose_{};
     std::size_t iconCount_{};
+    std::optional<gfx::Image> clipboardImage_;
     mutable std::vector<WeakRef<HeadlessWindow>> children_;
     EventCallback callback_;
     PlatformEventCallback platformCallback_;

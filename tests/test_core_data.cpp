@@ -517,7 +517,7 @@ int execChildProcess(int argc, char** argv) {
     if (argc < 2) return 2;
     const std::string_view mode(argv[1]);
     if (mode == "--exec-basic") {
-        const std::string input(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
+        const std::string input{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
         std::cout << "out:" << input;
         std::cerr << "err";
         return 23;

@@ -228,9 +228,13 @@ Color Widget::focusRingColor(const UiContext& c) const {
                                                        t.surfaceHover, t.surfacePressed}, 3.0);
 }
 
+bool Widget::showFocusRing(const UiContext& c) const {
+    return c.focusVisible();
+}
+
 bool Widget::shouldPaintFocusRing(const UiContext& c) const {
     if (!states.focused) return false;
-    return focusVisual == FocusVisual::Always || (focusVisual == FocusVisual::Auto && c.focusVisible());
+    return focusVisual == FocusVisual::Always || (focusVisual == FocusVisual::Auto && showFocusRing(c));
 }
 
 std::uint32_t Widget::SemanticId::drawTag() const {

@@ -176,6 +176,7 @@ protected:
     virtual void paintChildren(Painter&, UiContext&);
     virtual void paintForeground(Painter&, UiContext&) {}
     virtual Color focusRingColor(const UiContext&) const;
+    virtual bool showFocusRing(const UiContext&) const;
 
 private:
     friend class UiContext;

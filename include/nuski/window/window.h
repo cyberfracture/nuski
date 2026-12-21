@@ -83,6 +83,7 @@ class Window {
 public:
     using EventCallback = std::function<void(const InputEvent&)>;
     using PlatformEventCallback = std::function<void(const PlatformEvent&)>;
+    using CloseInterceptor = std::function<bool()>;
 
     virtual ~Window() = default;
 
@@ -100,8 +101,18 @@ public:
     virtual void setImeCursorRect(nuski::gfx::RectF logicalRect) = 0;
     virtual void show() = 0;
     virtual void hide() = 0;
+    // Called synchronously on a close request. Return false to veto, or
+    // install an empty callback to clear. Owner destruction is unconditional.
+    virtual void setCloseInterceptor(CloseInterceptor) {}
     virtual void close() = 0;
     virtual bool isClosed() const noexcept = 0;
+    // A shown window may be unexposed while minimized or fully obscured.
+    virtual bool isVisible() const noexcept { return !isClosed(); }
+    virtual bool isExposed() const noexcept { return isVisible(); }
+    // Logical desktop coordinates, falling back to local bounds when unknown.
+    virtual gfx::RectF availableWorkArea() const noexcept {
+        return {0, 0, float(logicalWidth()), float(logicalHeight())};
+    }
     virtual void requestFrame() = 0;
     virtual void minimize() {}
     virtual void setMaximized(bool maximized) { (void)maximized; }
@@ -115,6 +126,8 @@ public:
 
     virtual void setClipboardText(std::string_view utf8) = 0;
     virtual std::string clipboardText() const = 0;
+    virtual std::optional<gfx::Image> clipboardImage() const { return std::nullopt; }
+    virtual void setClipboardImage(const gfx::Image&) {}
     // Capture after a write. Zero never authorizes clearing, even for an empty clipboard.
     virtual std::uint64_t clipboardChangeToken() const { return 0; }
     virtual bool ownsClipboard(std::uint64_t expectedToken) const {

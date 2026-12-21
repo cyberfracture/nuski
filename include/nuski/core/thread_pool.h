@@ -18,7 +18,8 @@ using Future = std::future<T>;
 
 class ThreadPool {
 public:
-    explicit ThreadPool(std::size_t workers = 2, std::size_t queueCapacity = 256);
+    explicit ThreadPool(std::size_t workers = 2, std::size_t queueCapacity = 256,
+                        std::size_t stackSizeBytes = 0);
     // Drains the queue and joins the workers. Destroy the pool outside its jobs.
     ~ThreadPool();
     ThreadPool(const ThreadPool&) = delete;
@@ -64,7 +65,8 @@ private:
 
 class SerialLane final : private ThreadPool {
 public:
-    explicit SerialLane(std::size_t queueCapacity = 256) : ThreadPool(1, queueCapacity) {}
+    explicit SerialLane(std::size_t queueCapacity = 256, std::size_t stackSizeBytes = 0)
+        : ThreadPool(1, queueCapacity, stackSizeBytes) {}
     using ThreadPool::submit;
     using ThreadPool::submitTo;
 };

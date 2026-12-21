@@ -57,7 +57,7 @@ std::size_t utf8Size(std::string_view bytes) {
 
 class Parser {
 public:
-    explicit Parser(std::string_view text) : text_(text) {}
+    Parser(std::string_view text, JsonParseOptions options) : text_(text), options_(options) {}
 
     JsonValue parse() {
         auto value = parseValue(0);
@@ -100,7 +100,7 @@ private:
         return value;
     }
 
-    JsonValue parseValue(unsigned depth) {
+    JsonValue parseValue(std::size_t depth) {
         skipSpace();
         switch (peek()) {
         case 'n': return literal("null", nullptr);
@@ -113,8 +113,8 @@ private:
         }
     }
 
-    JsonValue array(unsigned depth) {
-        if (depth == JsonValue::maxDepth) fail("Maximum JSON nesting depth exceeded");
+    JsonValue array(std::size_t depth) {
+        if (depth >= options_.maxDepth) fail("Maximum JSON nesting depth exceeded");
         ++pos_;
         skipSpace();
         JsonValue::Array values;
@@ -127,8 +127,15 @@ private:
         fail("Expected ',' or ']' in array");
     }
 
-    JsonValue object(unsigned depth) {
-        if (depth == JsonValue::maxDepth) fail("Maximum JSON nesting depth exceeded");
+    void insertObjectValue(JsonValue::Object& values, std::string key, JsonValue value) {
+        if (options_.rejectDuplicateKeys && values.contains(key)) {
+            fail("Duplicate object key");
+        }
+        values.insert_or_assign(std::move(key), std::move(value));
+    }
+
+    JsonValue object(std::size_t depth) {
+        if (depth >= options_.maxDepth) fail("Maximum JSON nesting depth exceeded");
         ++pos_;
         skipSpace();
         JsonValue::Object values;
@@ -139,7 +146,7 @@ private:
             auto key = string();
             skipSpace();
             if (!take(':')) fail("Expected ':' after object key");
-            values.insert_or_assign(std::move(key), parseValue(depth + 1));
+            insertObjectValue(values, std::move(key), parseValue(depth + 1));
             skipSpace();
             if (take('}')) return values;
         } while (take(','));
@@ -233,6 +240,7 @@ private:
     }
 
     std::string_view text_;
+    JsonParseOptions options_;
     std::size_t pos_ = 0;
 };
 
@@ -333,9 +341,16 @@ private:
 } // namespace
 
 std::optional<JsonValue> JsonValue::parse(std::string_view text, ParseError* error) {
+    JsonParseOptions legacy;
+    legacy.maxDepth = JsonValue::maxDepth;
+    return parse(text, legacy, error);
+}
+
+std::optional<JsonValue> JsonValue::parse(std::string_view text, const JsonParseOptions& options,
+                                          ParseError* error) {
     if (error) *error = {};
     try {
-        return Parser(text).parse();
+        return Parser(text, options).parse();
     } catch (const ParseError& failure) {
         if (error) *error = failure;
         return std::nullopt;

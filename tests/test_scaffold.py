@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,8 +23,24 @@ def run_scaffold(*args) -> subprocess.CompletedProcess:
 
 
 def compile_command(source: Path) -> list[str]:
+    compiler = CXX
+    if os.name == "nt" and compiler == "c++" and shutil.which("c++") is None and shutil.which("cl"):
+        compiler = "cl"
+    if Path(compiler).stem.lower() == "cl":
+        return [
+            compiler,
+            "/nologo",
+            "/std:c++20",
+            "/Zs",
+            "/W4",
+            "/utf-8",
+            "/permissive-",
+            "/EHsc",
+            f"/I{ROOT / 'include'}",
+            str(source),
+        ]
     return [
-        CXX,
+        compiler,
         "-std=c++20",
         "-fsyntax-only",
         "-Wall",

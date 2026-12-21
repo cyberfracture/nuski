@@ -72,6 +72,7 @@ set(NUSKI_UI_SOURCES "")
 set(NUSKI_AGENT_SOURCES "")
 set(NUSKI_I18N_SOURCES "")
 set(NUSKI_A11Y_SOURCES "")
+set(NUSKI_DESKTOP_SOURCES "")
 set(NUSKI_DOCK_SOURCES "")
 set(NUSKI_CANVAS_SOURCES "")
 set(NUSKI_PDF_SOURCES "")
@@ -92,6 +93,7 @@ foreach(frag
   src/agent/agent.cmake
   src/i18n/i18n.cmake
   src/a11y/a11y.cmake
+  src/desktop/desktop.cmake
   src/dock/dock.cmake
   src/canvas/canvas.cmake
   src/pdf/pdf.cmake
@@ -217,6 +219,14 @@ endfunction()
 
 nuski_add_optional_module(nuski_i18n i18n NUSKI_I18N_SOURCES nuski_core)
 nuski_add_optional_module(nuski_a11y a11y NUSKI_A11Y_SOURCES nuski_ui nuski_core)
+nuski_add_optional_module(nuski_desktop desktop NUSKI_DESKTOP_SOURCES nuski_core nuski_gfx)
+if(TARGET nuski_desktop)
+  if(APPLE)
+    target_link_libraries(nuski_desktop PRIVATE "-framework AppKit")
+  elseif(WIN32)
+    target_link_libraries(nuski_desktop PRIVATE shell32 user32 gdi32)
+  endif()
+endif()
 nuski_add_optional_module(nuski_dock dock NUSKI_DOCK_SOURCES nuski_ui nuski_window)
 nuski_add_optional_module(nuski_canvas canvas NUSKI_CANVAS_SOURCES nuski_ui nuski_gfx)
 nuski_add_optional_module(nuski_pdf pdf NUSKI_PDF_SOURCES nuski_gfx nuski_core)
@@ -277,6 +287,7 @@ if(NUSKI_BUILD_TESTS)
     tests/semantics.cmake
     tests/i18n.cmake
     tests/a11y.cmake
+    tests/desktop.cmake
     tests/dock.cmake
     tests/layout_spring_dsl.cmake
     tests/canvas.cmake

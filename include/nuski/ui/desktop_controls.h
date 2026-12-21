@@ -80,7 +80,9 @@ class TabBar : public FlexBox {
 public:
     TabBar();
 
-    Button& addTab(std::string key, std::string label);
+    Button& addTab(std::string key, std::string label, bool closable = false);
+    bool removeTab(std::string_view key);
+    void clearTabs();
     void select(std::size_t index);
     bool selectKey(std::string_view key);
     std::size_t currentIndex() const noexcept { return current_; }
@@ -88,6 +90,7 @@ public:
     std::size_t tabCount() const noexcept { return keys_.size(); }
 
     Signal<std::string> changed;
+    Signal<std::string> closeRequested;
 
     void paint(Painter& p, UiContext& c) override;
     bool onKey(const KeyEvent& e, UiContext& c) override;
@@ -98,8 +101,10 @@ private:
     std::size_t focusedTabIndex(const UiContext& c) const;
     Widget* tabWidget(std::size_t index) const;
     void syncSelectedStates();
+    void retireTabButton(Button*);
 
     std::vector<std::string> keys_;
+    std::vector<WeakRef<Button>> tabs_;
     std::size_t current_{kNone};
 };
 
@@ -113,9 +118,12 @@ public:
 
     Direction direction{Direction::Row};
     float minPaneSize{80.f};
+    std::optional<float> minFirst, minSecond; // Unset panes inherit minPaneSize.
+    bool secondVisible{true};
 
     float ratio() const noexcept { return ratio_; }
     void setRatio(float ratio);
+    void setSecondVisible(bool visible);
     Widget* first() const noexcept;
     Widget* second() const noexcept;
     RectF dividerBounds() const;
@@ -139,7 +147,7 @@ private:
         RectF second;
     };
 
-    float effectiveRatio(float totalSpan) const;
+    float firstPaneSize(float usable, float ratio) const;
     Layout computeLayout(RectF box) const;
     void syncValueString();
     bool stepKey(Key key);

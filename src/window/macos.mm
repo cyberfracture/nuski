@@ -426,6 +426,22 @@ public:
         const bool maximized = !minimized_ && !fullscreen_ && window && window.isZoomed != NO;
         emitWindowState({minimized_, maximized, fullscreen_});
     }
+    bool isVisible() const noexcept override {
+        return HeadlessWindow::isVisible() && (window.isVisible || window.isMiniaturized);
+    }
+    bool isExposed() const noexcept override {
+        return isVisible() && !window.isMiniaturized &&
+               (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    }
+    gfx::RectF availableWorkArea() const noexcept override {
+        NSScreen* screen = window.screen ? window.screen : NSScreen.mainScreen;
+        if (!screen) return Window::availableWorkArea();
+        const NSRect area = screen.visibleFrame;
+        // AppKit's desktop origin is at the bottom left of the primary screen.
+        NSScreen* primary = NSScreen.screens.firstObject;
+        return {float(NSMinX(area)), float(NSMaxY(primary.frame) - NSMaxY(area)),
+                float(NSWidth(area)), float(NSHeight(area))};
+    }
     void show() override {
         if (isClosed()) return;
         if (popupRect_) [window orderFront:nil];
@@ -520,6 +536,25 @@ public:
             return stringBytes([[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]);
         }
     }
+    void setClipboardImage(const gfx::Image& image) override {
+        @autoreleasepool {
+            auto png = gfx::encodePng(image);
+            ClipboardWipe wipePng{png};
+            if (png.empty()) return;
+            NSData* data = [NSData dataWithBytes:png.data() length:png.size()];
+            auto board = [NSPasteboard generalPasteboard];
+            [board clearContents];
+            recordClipboardWrite([board setData:data forType:NSPasteboardTypePNG]);
+        }
+    }
+    std::optional<gfx::Image> clipboardImage() const override {
+        @autoreleasepool {
+            constexpr std::size_t kMaxClipboardImageBytes = 16u * 1024u * 1024u;
+            NSData* data = [[NSPasteboard generalPasteboard] dataForType:NSPasteboardTypePNG];
+            if (!data.length || data.length > kMaxClipboardImageBytes) return {};
+            return gfx::decodePng({static_cast<const std::uint8_t*>(data.bytes), data.length});
+        }
+    }
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsigned w, unsigned h) override {
         if (!validFrame(bytes, w, h)) return false;
         NSData* copy = [NSData dataWithBytes:bytes.data() length:bytes.size()];
@@ -549,6 +584,9 @@ public:
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)windowShouldClose:(NSWindow*)sender {
+    // The shared close path handles the veto and orders out an accepted
+    // window. Keep native destruction tied to the C++ owner's lifetime.
+    (void)sender;
     if (_owner) _owner->close();
     return NO;
 }

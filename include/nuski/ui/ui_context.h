@@ -85,9 +85,14 @@ public:
     std::uint64_t allocationFailures{};
     std::uint64_t pageEvictions{};
     std::uint32_t addFallback(gfx::FontFace face) { return fonts.addFace(std::move(face)); }
+    void setMonospaceFont(gfx::FontFace face);
+    const gfx::FontCollection* monospaceFonts() const noexcept {
+        return monospaceFonts_ ? &*monospaceFonts_ : nullptr;
+    }
     std::uint64_t glyphMapGeneration() const noexcept { return glyphMapGeneration_; }
     void invalidateGlyphMap() const;
-    void draw(Painter&, const gfx::ShapedRun&, float x, float baseline, float px, Color);
+    void draw(Painter&, const gfx::ShapedRun&, float x, float baseline, float px, Color,
+              bool monospace = false);
     std::optional<gfx::AtlasRegion> mask(std::string key, const gfx::MaskImage&);
 
 private:
@@ -110,7 +115,8 @@ private:
     const Glyph& storeGlyph(std::uint64_t key, const Glyph& glyph);
     std::optional<gfx::AtlasRegion> allocateAtlasRegion(unsigned w, unsigned h);
     const Glyph* lookup(std::uint32_t faceId, std::uint16_t id, float px, std::uint64_t pxQ,
-                        unsigned phase);
+                        unsigned phase, const gfx::FontCollection& collection, bool monospace);
+    std::optional<gfx::FontCollection> monospaceFonts_;
     mutable std::uint64_t cacheRevision_{0};
     mutable std::uint64_t glyphMapGeneration_{0};
     mutable std::vector<GlyphSlot> entries_;
@@ -228,6 +234,12 @@ public:
         return glyphs.fonts.faceCount() > 0 ? glyphs.fonts.face(0) : glyphs.font;
     }
     std::uint32_t addFallbackFont(gfx::FontFace face);
+    void setMonospaceFont(gfx::FontFace face);
+    std::optional<gfx::FontFace> monospaceFont() const {
+        if (const auto* fonts = glyphs.monospaceFonts()) return fonts->primary();
+        return std::nullopt;
+    }
+    const gfx::FontCollection& fontCollection(bool monospace) const;
     EventLoop* loop;
     window::Window* window{};
     window::Presenter* presenter{};
@@ -285,7 +297,8 @@ public:
     float width(std::string_view, float size = 14) const;
     // Wraps sanitized display text; byte offsets in the returned ParagraphLayout
     // refer to the sanitized display string rather than raw input bytes.
-    gfx::ParagraphLayout wrapText(std::string_view, float size, float maxWidth) const;
+    gfx::ParagraphLayout wrapText(std::string_view, float size, float maxWidth,
+                                  bool monospace = false) const;
     bool text(Painter&, RectF, std::string_view, Color, float size = 14, bool centered = false,
               bool ellipsis = true);
     static gfx::Rgba8 rgba(Color c) { return gfx::Rgba8::unpack(c.rgba8()); }

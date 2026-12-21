@@ -39,8 +39,10 @@ protected:
 class ToolButton : public Button {
 public:
     ToolButton(std::string glyph, std::string tooltip);
+    bool showTextBesideIcon{false};
     void setMask(std::string key, gfx::MaskImage image);
     void setMaskProvider(std::string baseKey, std::function<gfx::MaskImage(unsigned)> provider);
+    SizeF measure(float, float) override;
     void paint(Painter&, UiContext&) override;
 
 private:

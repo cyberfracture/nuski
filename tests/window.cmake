@@ -1,10 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+
 add_executable(test_window tests/test_window.cpp)
 target_link_libraries(test_window PRIVATE nuski_window nuski_warnings)
 add_test(NAME window COMMAND test_window)
 
-add_executable(test_window_icon_clipboard tests/test_window_icon_clipboard.cpp)
-target_link_libraries(test_window_icon_clipboard PRIVATE nuski_window nuski_warnings)
-add_test(NAME test_window_icon_clipboard COMMAND test_window_icon_clipboard)
+add_executable(test_window_close_clipboard tests/test_window_close_clipboard.cpp)
+target_link_libraries(test_window_close_clipboard PRIVATE Nuski::window nuski_warnings)
+add_test(NAME test_window_close_clipboard COMMAND test_window_close_clipboard)
 
 add_executable(test_os_edge_cases_window tests/test_os_edge_cases_window.cpp)
 target_link_libraries(test_os_edge_cases_window PRIVATE Nuski::window Nuski::ui Nuski::gfx Nuski::core nuski_warnings)

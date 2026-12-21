@@ -21,6 +21,11 @@ struct ParseError {
     std::size_t column = 1;
 };
 
+struct JsonParseOptions {
+    bool rejectDuplicateKeys = false;
+    std::size_t maxDepth = 64;
+};
+
 class JsonValue {
 public:
     using Array = std::vector<JsonValue>;
@@ -46,6 +51,8 @@ public:
     bool operator==(const JsonValue&) const = default;
 
     static std::optional<JsonValue> parse(std::string_view text, ParseError* error = nullptr);
+    static std::optional<JsonValue> parse(std::string_view text, const JsonParseOptions& options,
+                                          ParseError* error = nullptr);
     // A positive indent specifies spaces per nesting level. Invalid UTF-8,
     // nonfinite doubles and excessive nesting throw std::invalid_argument.
     std::string serialize(unsigned indent = 0) const;

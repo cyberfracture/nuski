@@ -1,23 +1,95 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/window/window_manager.h>
 #include "../src/window/platform_logic.h"
-#include <nuski/window/window.h>
 
 #include <array>
-#include <cstdint>
-#include <cstdio>
 #include <cstdlib>
-#include <string>
-#include <vector>
+#include <iostream>
 
+namespace {
 using namespace nuski;
 using namespace nuski::window;
 
-namespace {
 void require(bool value, const char* reason) {
     if (value) return;
-    std::fprintf(stderr, "FAIL: %s\n", reason);
-    std::exit(1);
+    std::cerr << reason << '\n';
+    std::abort();
+}
+
+void managedClose() {
+    HeadlessEventLoop loop;
+    WindowManager manager(loop);
+    WindowConfig config;
+    config.width = config.height = 2;
+    const auto handle = manager.createHeadless(config);
+    auto* window = manager.get(handle);
+    const auto child = manager.createPopup(handle);
+    int attempts = 0, events = 0;
+    window->setEventCallback([&](const InputEvent& event) {
+        if (std::holds_alternative<CloseEvent>(event)) ++events;
+    });
+    window->setCloseInterceptor([&] {
+        require(!window->isClosed() && window->isExposed(), "intercept before hide");
+        require(manager.state(handle) == WindowState::Visible, "intercept before retirement");
+        return ++attempts > 1;
+    });
+    require(!manager.close(handle), "manager reports veto");
+    require(attempts == 1, "synchronous veto");
+    loop.run();
+    require(events == 0 && !window->isClosed(), "veto suppresses close event");
+    require(manager.state(handle) == WindowState::Visible, "veto preserves manager state");
+    require(manager.state(child) == WindowState::Visible, "veto preserves popup");
+    const std::uint8_t frame[16]{};
+    require(window->commitSoftwarePixels(frame, 2, 2), "can still present after veto");
+    require(manager.close(handle), "later close accepted");
+    require(window->isClosed() && !window->isVisible() && !window->isExposed(), "closed immediately");
+    require(manager.state(handle) == WindowState::Closing, "closing before dispatch");
+    window->close();
+    loop.run();
+    require(events == 1 && attempts == 2, "one final event");
+    require(manager.state(handle) == WindowState::Retired && !manager.get(child), "retired hierarchy");
+}
+
+void injectedClose() {
+    auto window = Window::createHeadless({});
+    int events = 0;
+    window->setEventCallback([&](const InputEvent& event) {
+        if (std::holds_alternative<CloseEvent>(event)) ++events;
+    });
+    window->setCloseInterceptor([&] {
+        window->setCloseInterceptor({});
+        window->close();
+        return false;
+    });
+    window->injectEvent(CloseEvent{});
+    require(!window->isClosed() && events == 0, "veto survives recursive close");
+    window->injectEvent(CloseEvent{});
+    require(window->isClosed() && events == 1, "cleared interceptor permits close");
+}
+
+void visibilityAndWorkArea() {
+    WindowConfig config;
+    config.visible = false;
+    config.scale = 2;
+    auto window = Window::createHeadless(config);
+    require(!window->isVisible() && !window->isExposed(), "initially hidden");
+    window->show();
+    require(window->isVisible() && window->isExposed(), "shown");
+    window->minimize();
+    require(window->isVisible() && !window->isExposed(), "minimized");
+    window->show();
+    require(window->isExposed(), "restored");
+    window->injectPlatformEvent(WindowStateEvent{true, false, false});
+    require(!window->isExposed(), "injected minimize");
+    window->injectPlatformEvent(WindowStateEvent{});
+    require(window->isExposed(), "injected restore");
+    window->injectEvent(ResizeEvent{320, 200, 640, 400, 2});
+    const auto area = window->availableWorkArea();
+    require(area.x == 0 && area.y == 0 && area.width == 320 && area.height == 200,
+            "resized logical bounds");
+    window->hide();
+    require(!window->isVisible() && !window->isExposed(), "hidden");
 }
 
 void windowIcons() {
@@ -50,7 +122,7 @@ void textClipboardOwnership() {
     require(token != 0 && window->ownsClipboard(token), "text owned after copy");
     require(!window->clearClipboard(0) && window->clipboardText() == "123456", "reject zero");
     require(window->clearClipboard(token), "owner can clear");
-    require(window->clipboardText().empty(), "empty after clear");
+    require(window->clipboardText().empty() && !window->clipboardImage(), "empty after clear");
     require(!window->ownsClipboard(token) && !window->clearClipboard(token), "cannot clear twice");
     const auto cleared = window->clipboardChangeToken();
     require(cleared != token && !window->ownsClipboard(cleared), "clear advances without ownership");
@@ -66,6 +138,43 @@ void repeatedClipboardWrites() {
     require(!window->ownsClipboard(first) && !window->clearClipboard(first), "reject stale token");
     require(window->clipboardText() == "identical", "stale clear preserves new copy");
     require(window->clearClipboard(second), "new token still works");
+}
+
+void imageClipboardOwnership() {
+    auto window = Window::createHeadless({});
+    window->setClipboardText("previous");
+    const auto text = window->clipboardChangeToken();
+    const gfx::Image image{1, 1, {1, 2, 3, 4}};
+    window->setClipboardImage(image);
+    const auto first = window->clipboardChangeToken();
+    require(first != text && window->ownsClipboard(first), "image replaces text token");
+    require(!window->ownsClipboard(text) && !window->clearClipboard(text), "reject text token");
+    window->setClipboardImage(image);
+    const auto second = window->clipboardChangeToken();
+    require(second != first && !window->clearClipboard(first), "identical image renews ownership");
+    window->setClipboardImage({1, 1, {}});
+    const auto pasted = window->clipboardImage();
+    require(pasted && pasted->pixels == image.pixels, "failed writes and stale clears preserve image");
+    require(window->clearClipboard(second) && !window->clipboardImage(), "clear image");
+    require(!window->clearClipboard(second), "image token retired");
+}
+
+void imageClipboard() {
+    auto window = Window::createHeadless({});
+    require(!window->clipboardImage(), "empty clipboard");
+    window->setClipboardText("previous");
+    gfx::Image image{2, 1, {1, 2, 3, 0, 4, 5, 6, 127}};
+    const auto expected = image.pixels;
+    window->setClipboardImage(image);
+    image.pixels.clear();
+    auto result = window->clipboardImage();
+    require(result && result->width == 2 && result->height == 1, "image dimensions");
+    require(result->pixels == expected && window->clipboardText().empty(), "straight RGBA copy");
+    result->pixels.clear();
+    require(window->clipboardImage()->pixels == expected, "independent paste");
+    require(!Window::createHeadless({})->clipboardImage(), "per-window clipboard");
+    window->setClipboardText("replacement");
+    require(!window->clipboardImage(), "text replaces image");
 }
 
 void wipeHelpers() {
@@ -142,9 +251,14 @@ void outgoingIncrCancelAllAndDestructor() {
 } // namespace
 
 int main() {
+    managedClose();
+    injectedClose();
+    visibilityAndWorkArea();
     windowIcons();
     textClipboardOwnership();
     repeatedClipboardWrites();
+    imageClipboardOwnership();
+    imageClipboard();
     wipeHelpers();
     outgoingIncrWipeOnCompletion();
     outgoingIncrWipeOnCancelAndOverwrite();

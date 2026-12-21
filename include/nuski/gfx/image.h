@@ -37,6 +37,8 @@ struct PathStroke {
 };
 
 std::optional<Image> decodePng(std::span<const std::uint8_t> png);
+// Straight RGBA8. Reject axes above 16384 and images above 16 megapixels.
+std::optional<Image> decodeJpeg(std::span<const std::uint8_t> jpeg);
 std::vector<std::uint8_t> encodePng(const Image& image);
 std::optional<Image> rasterizeSvg(std::string_view svg, unsigned width, unsigned height);
 std::optional<MaskImage> rasterizeSvgMask(std::string_view svg, unsigned width, unsigned height);

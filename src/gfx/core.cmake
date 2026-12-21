@@ -3,6 +3,7 @@ list(APPEND NUSKI_GFX_SOURCES
   src/gfx/painter.cpp
   src/gfx/atlas.cpp
   src/gfx/png.cpp
+  src/gfx/jpeg.cpp
   src/gfx/tiny_svg.cpp
   src/gfx/damage_plan.cpp
   src/gfx/software_spans_avx2.cpp

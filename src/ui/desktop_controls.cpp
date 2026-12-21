@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <utility>
 
 namespace nuski::ui {
@@ -78,14 +79,30 @@ Color tabForeground(const ThemeTokens& t, const SemanticStates& states, bool hov
 
 class TabItem final : public Button {
 public:
-    TabItem(std::string key, std::string label) : Button(std::move(label), ButtonVariant::Ghost) {
+    TabItem(std::string key, std::string label, bool closable, std::function<void()> close)
+        : Button(std::move(label), ButtonVariant::Ghost), close_(std::move(close)), closable_(closable) {
         role = SemanticRole::Tab;
         value = std::move(key);
         flexShrink = 0;
     }
 
+    RectF closeBounds() const {
+        return {bounds.right() - 24.f, bounds.y + (bounds.height - 20.f) * 0.5f, 20.f, 20.f};
+    }
+
     SizeF measure(float, float) override {
-        return sized({std::max(48.f, textWidth(accessibleName) + 28.f), 34.f});
+        const float extra = closable_ ? 20.f : 0.f;
+        return sized({std::max(48.f, textWidth(accessibleName) + 28.f + extra), 34.f});
+    }
+
+    void paintClose(Painter& p, UiContext& c) {
+        const auto box = closeBounds();
+        if (closePressed_ || closeHovered_)
+            c.fill(p, inset(box, 1.f, 1.f), closePressed_ ? c.theme.surfacePressed : c.theme.surfaceHover, 8);
+        const auto r = c.physical(inset(box, 6.f, 6.f));
+        const auto color = UiContext::rgba(closeHovered_ ? c.theme.text : c.theme.textSecondary);
+        p.drawCapsule({r.x, r.y}, {r.right(), r.bottom()}, c.scale, color);
+        p.drawCapsule({r.right(), r.y}, {r.x, r.bottom()}, c.scale, color);
     }
 
     void paint(Painter& p, UiContext& c) override {
@@ -93,12 +110,44 @@ public:
         Color bg = tabBackground(t, states, hovered);
         if (bg.a > 0) c.fill(p, bounds, bg, 6);
         Color fg = tabForeground(t, states, hovered);
-        textTruncated = c.text(p, inset(bounds, 10, 0), accessibleName, fg, 14, true);
+        auto textBox = inset(bounds, 10, 0);
+        if (closable_) textBox.width = std::max(0.f, textBox.width - 18.f);
+        textTruncated = c.text(p, textBox, accessibleName, fg, 14, true);
+        if (closable_) paintClose(p, c);
         if (states.selected) {
             float barW = std::max(0.f, bounds.width - 12.f);
             c.fill(p, {bounds.x + 6.f, bounds.bottom() - 3.f, barW, 3.f}, t.accent, 1.5f);
         }
     }
+
+    bool onPointer(const PointerButtonEvent& e, UiContext& c) override {
+        if (e.button != MouseButton::Left || !closable_) return Button::onPointer(e, c);
+        const bool over = contains(closeBounds(), e.x, e.y);
+        if (e.pressed) {
+            closePressed_ = over;
+            if (over) return true;
+            return Button::onPointer(e, c);
+        }
+        if (!std::exchange(closePressed_, false)) return Button::onPointer(e, c);
+        if (over && close_) close_();
+        return true;
+    }
+
+    bool onMove(const PointerMoveEvent& e, UiContext& c) override {
+        const bool over = closable_ && contains(closeBounds(), e.x, e.y);
+        const bool hoverChanged = std::exchange(closeHovered_, over) != over;
+        return Button::onMove(e, c) || hoverChanged;
+    }
+
+    void onCancel() override {
+        closePressed_ = closeHovered_ = false;
+        Button::onCancel();
+    }
+
+private:
+    std::function<void()> close_;
+    bool closable_{};
+    bool closePressed_{}, closeHovered_{};
 };
 
 class ToastCard final : public Widget {
@@ -403,12 +452,15 @@ TabBar::TabBar() : FlexBox(Direction::Row, 4.f, 0.f) {
     role = SemanticRole::TabList;
 }
 
-Button& TabBar::addTab(std::string key, std::string label) {
-    auto& item = emplace<TabItem>(key, std::move(label));
+Button& TabBar::addTab(std::string key, std::string label, bool closable) {
+    auto close = [owner = WeakRef<TabBar>(*this), key] {
+        owner.invoke([&](TabBar& bar) { bar.closeRequested.emit(key); });
+    };
+    auto& item = emplace<TabItem>(key, std::move(label), closable, std::move(close));
     item.semanticId = semanticId.empty() ? key : semanticId + "/" + key;
-    std::size_t idx = keys_.size();
+    item.keep(item.clicked.connect(WeakRef<TabBar>(*this), [key](TabBar& bar) { bar.selectKey(key); }));
     keys_.push_back(std::move(key));
-    item.keep(item.clicked.connect(WeakRef<TabBar>(*this), [idx](TabBar& bar) { bar.select(idx); }));
+    tabs_.push_back(WeakRef<Button>(item));
     if (current_ == kNone) {
         current_ = 0;
         syncSelectedStates();
@@ -416,9 +468,59 @@ Button& TabBar::addTab(std::string key, std::string label) {
     return item;
 }
 
+namespace {
+Button* resolveTabButton(const WeakRef<Button>& ref) {
+    Button* result = nullptr;
+    ref.invoke([&](Button& button) { result = &button; });
+    return result;
+}
+
+} // namespace
+
+void TabBar::retireTabButton(Button* button) {
+    if (!button) return;
+    if (auto* c = contextPtr()) {
+        c->destroyLater(*button);
+        return;
+    }
+    if (button->parent() == this) take(*button);
+}
+
+bool TabBar::removeTab(std::string_view key) {
+    const auto it = std::ranges::find(keys_, key);
+    if (it == keys_.end()) return false;
+    const std::size_t index = std::size_t(it - keys_.begin());
+    Button* button = resolveTabButton(tabs_[index]);
+    const bool wasCurrent = index == current_;
+    keys_.erase(it);
+    tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(index));
+    if (keys_.empty()) {
+        current_ = kNone;
+    } else if (index < current_) {
+        --current_;
+    } else if (wasCurrent) {
+        current_ = std::min(index, keys_.size() - 1);
+    }
+    syncSelectedStates();
+    retireTabButton(button);
+    if (wasCurrent && current_ != kNone) changed.emit(keys_[current_]);
+    return true;
+}
+
+void TabBar::clearTabs() {
+    std::vector<Button*> buttons;
+    for (const auto& ref : tabs_) buttons.push_back(resolveTabButton(ref));
+    keys_.clear();
+    tabs_.clear();
+    current_ = kNone;
+    Widget::value.clear();
+    for (auto* button : buttons) retireTabButton(button);
+}
+
 void TabBar::syncSelectedStates() {
-    for (std::size_t i = 0; i < children().size(); ++i)
-        children()[i]->states.selected = (i == current_);
+    for (std::size_t i = 0; i < tabs_.size(); ++i) {
+        if (auto* button = resolveTabButton(tabs_[i])) button->states.selected = (i == current_);
+    }
     Widget::value = current_ < keys_.size() ? keys_[current_] : std::string{};
 }
 
@@ -446,13 +548,13 @@ std::string_view TabBar::currentKey() const noexcept {
 
 std::size_t TabBar::focusedTabIndex(const UiContext& c) const {
     auto* focused = c.focused();
-    for (std::size_t i = 0; i < children().size(); ++i)
-        if (children()[i].get() == focused) return i;
+    for (std::size_t i = 0; i < tabs_.size(); ++i)
+        if (resolveTabButton(tabs_[i]) == focused) return i;
     return current_ < keys_.size() ? current_ : 0;
 }
 
 Widget* TabBar::tabWidget(std::size_t index) const {
-    return index < children().size() ? children()[index].get() : nullptr;
+    return index < tabs_.size() ? resolveTabButton(tabs_[index]) : nullptr;
 }
 
 void TabBar::paint(Painter& p, UiContext& c) {
@@ -503,35 +605,33 @@ Widget* Splitter::second() const noexcept {
     return children().size() >= 2 ? children()[1].get() : nullptr;
 }
 
-float Splitter::effectiveRatio(float totalSpan) const {
-    float usable = std::max(0.f, totalSpan - dividerThickness);
-    float lo = 0.1f;
-    float hi = 0.9f;
-    if (usable > 0.f && minPaneSize > 0.f) {
-        float minR = std::min(0.5f, minPaneSize / usable);
-        lo = std::max(lo, minR);
-        hi = std::min(hi, 1.f - minR);
-        if (lo > hi) return 0.5f;
-    }
-    return std::clamp(ratio_, lo, hi);
+float Splitter::firstPaneSize(float usable, float ratio) const {
+    const float lower = std::max(0.f, minFirst.value_or(minPaneSize));
+    const float upper = usable - std::max(0.f, minSecond.value_or(minPaneSize));
+    if (lower > upper) return usable * 0.5f;
+    return std::clamp(usable * ratio, lower, upper);
 }
 
 Splitter::Layout Splitter::computeLayout(RectF box) const {
+    if (!secondVisible) {
+        RectF empty{box.right(), box.bottom(), 0.f, 0.f};
+        return {box, empty, empty};
+    }
     if (direction == Direction::Row) {
         float usable = std::max(0.f, box.width - dividerThickness);
-        float firstW = std::floor(usable * effectiveRatio(box.width));
+        float firstW = firstPaneSize(usable, ratio_);
         float divW = std::min(dividerThickness, std::max(0.f, box.width - firstW));
         RectF r1{box.x, box.y, firstW, box.height};
         RectF div{box.x + firstW, box.y, divW, box.height};
-        RectF r2{div.right(), box.y, std::max(0.f, box.right() - div.right()), box.height};
+        RectF r2{div.right(), box.y, usable - firstW, box.height};
         return {r1, div, r2};
     }
     float usable = std::max(0.f, box.height - dividerThickness);
-    float firstH = std::floor(usable * effectiveRatio(box.height));
+    float firstH = firstPaneSize(usable, ratio_);
     float divH = std::min(dividerThickness, std::max(0.f, box.height - firstH));
     RectF r1{box.x, box.y, box.width, firstH};
     RectF div{box.x, box.y + firstH, box.width, divH};
-    RectF r2{box.x, div.bottom(), box.width, std::max(0.f, box.bottom() - div.bottom())};
+    RectF r2{box.x, div.bottom(), box.width, usable - firstH};
     return {r1, div, r2};
 }
 
@@ -539,30 +639,40 @@ void Splitter::syncValueString() {
     Widget::value = std::to_string(std::lround(ratio_ * 100.f)) + "%";
 }
 
+void Splitter::setSecondVisible(bool visible) {
+    if (secondVisible == visible) return;
+    secondVisible = visible;
+    if (auto* pane = second()) pane->visible = visible;
+    if (!visible) {
+        if (auto* c = contextPtr(); c && c->captured() == this)
+            c->cancelCapture();
+        else
+            onCancel();
+    }
+    if (!bounds.empty()) arrange(bounds);
+}
+
 void Splitter::setRatio(float nextRatio) {
     if (!std::isfinite(nextRatio)) return;
-    float span = direction == Direction::Row ? bounds.width : bounds.height;
+    const float usable = (direction == Direction::Row ? bounds.width : bounds.height) - dividerThickness;
     float clamped = std::clamp(nextRatio, 0.1f, 0.9f);
-    if (span > dividerThickness) {
-        float prev = ratio_;
-        ratio_ = clamped;
-        clamped = effectiveRatio(span);
-        ratio_ = prev;
-    }
-    if (clamped == ratio_) return;
+    if (usable > 0.f) clamped = firstPaneSize(usable, clamped) / usable;
+    const bool changed = clamped != ratio_;
     ratio_ = clamped;
-    syncValueString();
     if (!bounds.empty()) arrange(bounds);
+    if (!changed) return;
+    syncValueString();
     ratioChanged.emit(ratio_);
 }
 
 RectF Splitter::dividerBounds() const {
-    return computeLayout(bounds).divider;
+    return secondVisible ? computeLayout(bounds).divider : RectF{};
 }
 
 SizeF Splitter::measure(float availW, float availH) {
     SizeF a = first() && first()->visible ? first()->measureCached(availW, availH) : SizeF{};
-    SizeF b = second() && second()->visible ? second()->measureCached(availW, availH) : SizeF{};
+    SizeF b = secondVisible && second() && second()->visible ? second()->measureCached(availW, availH) : SizeF{};
+    if (!secondVisible) return sized({a.width, a.height});
     if (direction == Direction::Row)
         return sized({a.width + b.width + dividerThickness, std::max(a.height, b.height)});
     return sized({std::max(a.width, b.width), a.height + b.height + dividerThickness});
@@ -572,7 +682,7 @@ void Splitter::arrange(RectF box) {
     setBounds(box);
     auto layout = computeLayout(box);
     if (auto* a = first(); a && a->visible) a->arrange(layout.first);
-    if (auto* b = second(); b && b->visible) b->arrange(layout.second);
+    if (auto* b = second(); b && (b->visible || !secondVisible)) b->arrange(layout.second);
 }
 
 Widget* Splitter::hitTest(float x, float y) {
@@ -597,6 +707,7 @@ void paintDividerFocus(Painter& p, UiContext& c, const Splitter& splitter) {
 } // namespace
 
 void Splitter::paint(Painter& p, UiContext& c) {
+    if (!secondVisible) return;
     const auto& t = c.theme;
     auto div = dividerBounds();
     const bool hot = hovered && overDivider_;
@@ -613,7 +724,7 @@ void Splitter::paint(Painter& p, UiContext& c) {
 }
 
 bool Splitter::onPointer(const PointerButtonEvent& e, UiContext&) {
-    if (e.button != MouseButton::Left) return false;
+    if (e.button != MouseButton::Left || !secondVisible) return false;
     bool over = contains(dividerBounds(), e.x, e.y);
     overDivider_ = over;
     if (e.pressed) {
@@ -629,6 +740,7 @@ bool Splitter::onPointer(const PointerButtonEvent& e, UiContext&) {
 }
 
 bool Splitter::onMove(const PointerMoveEvent& e, UiContext&) {
+    if (!secondVisible) return false;
     bool over = contains(dividerBounds(), e.x, e.y);
     bool hoverChanged = std::exchange(overDivider_, over) != over;
     if (!dragging_) return hoverChanged;
@@ -668,7 +780,7 @@ bool Splitter::stepKey(Key key) {
 }
 
 bool Splitter::onKey(const KeyEvent& e, UiContext&) {
-    return stepKey(e.key);
+    return secondVisible && stepKey(e.key);
 }
 
 // --- ImageView ---

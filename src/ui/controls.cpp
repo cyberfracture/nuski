@@ -25,7 +25,7 @@ void paintWrappedLabel(Painter& p, UiContext& c, RectF bounds, std::string_view 
     }
     if (truncated) p.popClip();
 }
-float clampWrapWidth(float value, float low, float high) {
+float clampWidth(float value, float low, float high) {
     float lo = low > 0.f ? low : 0.f;
     float hi = high >= lo ? high : lo;
     return std::min(hi, std::max(lo, value));
@@ -37,7 +37,7 @@ float labelWrapWidth(float availW, float preferredW, float minW, float maxW) {
     if (preferredW > 0.f && std::isfinite(preferredW))
         base = base > 0.f ? std::min(preferredW, base) : preferredW;
     if (!(base > 0.f)) return 0.f;
-    return clampWrapWidth(base, minW, maxW);
+    return clampWidth(base, minW, maxW);
 }
 } // namespace
 
@@ -137,10 +137,15 @@ void Button::activate(UiContext&) {
     clicked.emit();
 }
 
+namespace {
+constexpr float toolIconSlot = 34.f;
+constexpr float toolPadding = 7.f;
+} // namespace
+
 ToolButton::ToolButton(std::string glyph, std::string tip)
     : Button(tip, ButtonVariant::Ghost), glyph_(std::move(glyph)) {
     tooltip = std::move(tip);
-    preferred = {34, 34};
+    preferred = {toolIconSlot, toolIconSlot};
 }
 void ToolButton::setMask(std::string key, gfx::MaskImage image) {
     mask_.set(std::move(key), std::move(image));
@@ -148,10 +153,25 @@ void ToolButton::setMask(std::string key, gfx::MaskImage image) {
 void ToolButton::setMaskProvider(std::string baseKey, std::function<gfx::MaskImage(unsigned)> provider) {
     mask_.setProvider(std::move(baseKey), std::move(provider));
 }
+SizeF ToolButton::measure(float, float) {
+    auto size = sized({toolIconSlot, toolIconSlot});
+    if (showTextBesideIcon && !accessibleName.empty()) {
+        const float width = toolIconSlot + std::ceil(textWidth(accessibleName)) + toolPadding;
+        size.width = clampWidth(std::max(size.width, width), minSize.width, maxSize.width);
+    }
+    return size;
+}
 void ToolButton::paint(Painter& p, UiContext& c) {
     auto color = foreground(c);
     paintBackground(p, c, 6);
-    if (!mask_.draw(p, c, inset(bounds, 7, 7), color)) c.text(p, bounds, glyph_, color, 17, true);
+    const bool caption = showTextBesideIcon && !accessibleName.empty();
+    auto icon = bounds;
+    if (caption) icon.width = std::min(bounds.width, toolIconSlot);
+    if (!mask_.draw(p, c, inset(icon, toolPadding, toolPadding), color))
+        c.text(p, icon, glyph_, color, 17, true);
+    const RectF label{icon.right(), bounds.y, std::max(0.f, bounds.width - icon.width - toolPadding),
+                      bounds.height};
+    textTruncated = caption && c.text(p, label, accessibleName, color);
 }
 
 ToggleSwitch::ToggleSwitch(std::string caption, bool checked)

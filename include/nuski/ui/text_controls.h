@@ -37,6 +37,8 @@ public:
     bool clearable{};
     bool readOnly{false};
     bool passwordMode{false};
+    bool monospace{false};
+    bool wordWrap{false};
     void setLeadingMask(std::string baseKey, IconMask::Provider provider);
     window::CursorShape cursorShape() const override;
     Signal<> enterPressed, escapePressed;
@@ -53,6 +55,12 @@ public:
     bool onText(const window::TextInputEvent&, UiContext&) override;
     bool onPreedit(const window::ImePreeditEvent&, UiContext&) override;
     void onFocus(bool) override;
+    bool showFocusRing(const UiContext&) const override;
+
+    struct VisualLine {
+        size_t logicalStart{}, start{}, end{};
+        bool final{true};
+    };
 
 protected:
     LineEdit(std::string text, bool multiline);
@@ -96,17 +104,28 @@ private:
     bool ctrlEdit(const KeyEvent&, UiContext&);
     bool editKey(const KeyEvent&, UiContext&);
     bool navigate(const KeyEvent&, UiContext&);
+    size_t lineBoundary(bool home, UiContext&) const;
     bool verticalKey(const KeyEvent&, UiContext&);
     size_t stepVisualHorizontal(int visualDelta, UiContext&, gfx::CaretAffinity&) const;
     size_t collapseVisualSelection(int visualDelta, UiContext&, gfx::CaretAffinity&) const;
     void selectAtPointer(const PointerButtonEvent&, UiContext&);
     int pageLines() const;
-    size_t moveVertical(int lineDelta, UiContext&) const;
+    std::pair<size_t, gfx::CaretAffinity> moveVertical(int lineDelta, UiContext&) const;
+    std::pair<size_t, gfx::CaretAffinity> moveVisualVertical(int lineDelta, UiContext&) const;
+    bool useWrap() const noexcept;
+    const gfx::FontCollection& textFonts(UiContext&) const;
+    std::vector<VisualLine> visualLines(UiContext&) const;
+    size_t visualLineIndex(const std::vector<VisualLine>&, size_t pos) const;
+    std::pair<size_t, float> caretVisual(UiContext&) const;
     gfx::ShapedRun shapeLine(std::string_view line, bool withPreedit, size_t relCursor,
                              UiContext&, size_t& glyphBytes) const;
     float lineAlignOffset(const gfx::ShapedRun&, float availWidth, float scale) const noexcept;
+    std::pair<size_t, gfx::CaretAffinity> hitRangeStop(size_t start, size_t end, float x,
+                                                        UiContext&) const;
     std::pair<size_t, gfx::CaretAffinity> hitLineStop(size_t start, float x, UiContext&) const;
     std::pair<size_t, gfx::CaretAffinity> hitStop(float x, float y, UiContext&) const;
+    float rangeCaretX(size_t start, size_t end, size_t pos, bool withPreedit, UiContext&,
+                      gfx::CaretAffinity affinity) const;
     float lineCaretX(size_t start, size_t pos, bool withPreedit, UiContext&,
                      gfx::CaretAffinity affinity) const;
     size_t toDisplayOffset(std::string_view line, size_t relByte, size_t glyphBytes) const;
@@ -118,7 +137,7 @@ private:
                         size_t start, std::string_view line, size_t glyphBytes);
     void paintCaret(Painter&, UiContext&, RectF, float lineOriginX, const gfx::ShapedRun&,
                     size_t relCursor, std::string_view line, size_t glyphBytes);
-    void paintLine(Painter&, UiContext&, RectF, size_t, std::string_view);
+    void paintLine(Painter&, UiContext&, RectF, const VisualLine&, bool hasCaret);
     void paintPlaceholder(Painter&, UiContext&, RectF);
 };
 

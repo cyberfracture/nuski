@@ -12,6 +12,16 @@ namespace nuski::window::detail {
 
 void registerSurface(NativeSurfaceHandle, WeakRef<Window>);
 
+inline void advanceClipboardToken(std::uint64_t& token) noexcept {
+    if (++token == 0) ++token;
+}
+
+template<class Buffer>
+struct ClipboardWipe {
+    Buffer& buffer;
+    ~ClipboardWipe() { wipeBytes(buffer.data(), buffer.size() * sizeof(typename Buffer::value_type)); }
+};
+
 inline float validScale(float scale) {
     if (!std::isfinite(scale) || scale <= 0.f) return 1.f;
     return std::clamp(scale, 0.25f, 16.0f);
@@ -97,6 +107,7 @@ public:
         resize({config.width, config.height, 0, 0, config.scale});
     }
     ~HeadlessWindow() override {
+        wipeClipboard();
         detachLifetime();
         dismissChildren();
     }
@@ -129,6 +140,9 @@ public:
     float scale() const noexcept override { return handle_.scale; }
 
     void setTitle(std::string_view title) override { config_.title = title; }
+    void setIcon(std::span<const gfx::Image> icons) override {
+        iconCount_ = std::count_if(icons.begin(), icons.end(), validIcon);
+    }
     void setCursor(CursorShape shape) override { cursor_ = shape; }
     void setImeCursorRect(gfx::RectF rect) override { ime_ = rect; }
     void show() override {
@@ -177,8 +191,23 @@ public:
         if (cb) cb({});
     }
 
-    void setClipboardText(std::string_view text) override { clipboard_ = text; }
+    void setClipboardText(std::string_view text) override {
+        wipeClipboard();
+        clipboard_ = text;
+        ownsClipboard_ = true;
+        advanceClipboardToken(clipboardToken_);
+    }
     std::string clipboardText() const override { return clipboard_; }
+    std::uint64_t clipboardChangeToken() const override { return clipboardToken_; }
+    bool ownsClipboard(std::uint64_t expectedToken) const override {
+        return expectedToken != 0 && ownsClipboard_ && expectedToken == clipboardToken_;
+    }
+    bool clearClipboard(std::uint64_t expectedToken) override {
+        if (!ownsClipboard(expectedToken)) return false;
+        wipeClipboard();
+        advanceClipboardToken(clipboardToken_);
+        return true;
+    }
 
     void setEventCallback(EventCallback callback) override { callback_ = std::move(callback); }
     void injectEvent(const InputEvent& event) override {
@@ -317,9 +346,17 @@ protected:
     CursorShape cursor_{};
     gfx::RectF ime_{};
     std::string clipboard_;
+    std::uint64_t clipboardToken_{};
+    bool ownsClipboard_{};
     WindowStateEvent state_{};
 
 private:
+    void wipeClipboard() noexcept {
+        ownsClipboard_ = false;
+        wipeString(clipboard_);
+    }
+
+    std::size_t iconCount_{};
     mutable std::vector<WeakRef<HeadlessWindow>> children_;
     EventCallback callback_;
     PlatformEventCallback platformCallback_;

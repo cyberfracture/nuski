@@ -19,6 +19,7 @@ elseif(APPLE)
   list(APPEND NUSKI_WINDOW_SOURCES src/window/macos.mm)
   set_source_files_properties(src/window/macos.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 elseif(UNIX)
-  list(APPEND NUSKI_WINDOW_SOURCES src/window/wayland.cpp src/window/xcb.cpp)
+  list(APPEND NUSKI_WINDOW_SOURCES src/window/wayland.cpp src/window/xcb.cpp
+    src/window/portal_dialog.cpp)
 endif()
 cmake_language(DEFER CALL nuski_link_window_platform)

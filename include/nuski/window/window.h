@@ -5,6 +5,7 @@
 #include "nuski/core/event_loop.h"
 #include "nuski/core/theme.h"
 #include "nuski/core/thread_pool.h"
+#include "nuski/gfx/image.h"
 #include "nuski/gfx/types.h"
 #include "nuski/window/input.h"
 #include "nuski/window/presenter.h"
@@ -93,6 +94,8 @@ public:
     virtual float scale() const noexcept = 0;
 
     virtual void setTitle(std::string_view title) = 0;
+    // Straight-alpha RGBA8. Empty or entirely invalid input restores the default icon.
+    virtual void setIcon(std::span<const gfx::Image> icons) { (void)icons; }
     virtual void setCursor(CursorShape shape) = 0;
     virtual void setImeCursorRect(nuski::gfx::RectF logicalRect) = 0;
     virtual void show() = 0;
@@ -112,6 +115,16 @@ public:
 
     virtual void setClipboardText(std::string_view utf8) = 0;
     virtual std::string clipboardText() const = 0;
+    // Capture after a write. Zero never authorizes clearing, even for an empty clipboard.
+    virtual std::uint64_t clipboardChangeToken() const { return 0; }
+    virtual bool ownsClipboard(std::uint64_t expectedToken) const {
+        (void)expectedToken;
+        return false;
+    }
+    virtual bool clearClipboard(std::uint64_t expectedToken) {
+        (void)expectedToken;
+        return false;
+    }
 
     virtual void setEventCallback(EventCallback callback) = 0;
     // Headless helper to inject synthetic input events deterministically.
@@ -153,6 +166,21 @@ std::optional<std::string> saveFileDialog(const Window* parent, const FileDialog
 std::optional<std::string> selectFolderDialog(const Window* parent, const FileDialogOptions& options);
 
 namespace detail {
+inline bool validIcon(const gfx::Image& image) noexcept {
+    return image.width > 0 && image.width <= 1024 && image.height > 0 && image.height <= 1024 &&
+           image.pixels.size() == std::size_t(image.width) * image.height * 4u;
+}
+
+inline void wipeBytes(void* data, std::size_t size) noexcept {
+    auto* bytes = static_cast<volatile unsigned char*>(data);
+    for (std::size_t i = 0; i < size; ++i) bytes[i] = 0;
+}
+
+inline void wipeString(std::string& s) noexcept {
+    wipeBytes(s.data(), s.size());
+    s.clear();
+}
+
 template<class T, class Work, class Done>
 [[nodiscard]] Future<bool> postFileDialogToMainLoop(EventLoop& loop, WeakRef<T> receiver,
                                                     Work&& work, Done&& done) {

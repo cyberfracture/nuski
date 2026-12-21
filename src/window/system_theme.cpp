@@ -16,6 +16,7 @@
 #include <fstream>
 #include <utility>
 #if defined(__linux__)
+#include "portal_dialog.h"
 #include <cerrno>
 #include <sys/inotify.h>
 #include <unistd.h>
@@ -234,7 +235,13 @@ bool sameThemeInfo(const SystemThemeInfo& a, const SystemThemeInfo& b) noexcept 
 #endif
 } // namespace
 
-std::vector<std::string> openFileDialog(const Window*, const FileDialogOptions& opts) {
+std::vector<std::string> openFileDialog([[maybe_unused]] const Window* parent,
+                                        const FileDialogOptions& opts) {
+#if defined(__linux__)
+    auto portal = detail::portalOpenFileDialog(parent, opts);
+    if (portal.status == detail::PortalStatus::Selected) return std::move(portal.paths);
+    if (portal.status == detail::PortalStatus::Cancelled) return {};
+#endif
     std::vector<std::string> args{"--file-selection", "--title=" + opts.title};
     const auto zenityPath = buildStartPath(opts, true);
     if (!zenityPath.empty()) args.push_back("--filename=" + zenityPath);
@@ -253,7 +260,15 @@ std::vector<std::string> openFileDialog(const Window*, const FileDialogOptions& 
     return detail::parseOpenDialogOutput(std::move(output), opts.multiple);
 }
 
-std::optional<std::string> saveFileDialog(const Window*, const FileDialogOptions& opts) {
+std::optional<std::string> saveFileDialog([[maybe_unused]] const Window* parent,
+                                          const FileDialogOptions& opts) {
+#if defined(__linux__)
+    auto portal = detail::portalSaveFileDialog(parent, opts);
+    if (portal.status != detail::PortalStatus::Unavailable) {
+        if (portal.paths.empty()) return std::nullopt;
+        return std::move(portal.paths.front());
+    }
+#endif
     std::vector<std::string> args{"--file-selection", "--save", "--title=" + opts.title};
     const auto startPath = buildStartPath(opts, true);
     if (!startPath.empty()) args.push_back("--filename=" + startPath);
@@ -269,7 +284,15 @@ std::optional<std::string> saveFileDialog(const Window*, const FileDialogOptions
     return detail::stripSingleDialogResult(std::move(output));
 }
 
-std::optional<std::string> selectFolderDialog(const Window*, const FileDialogOptions& opts) {
+std::optional<std::string> selectFolderDialog([[maybe_unused]] const Window* parent,
+                                              const FileDialogOptions& opts) {
+#if defined(__linux__)
+    auto portal = detail::portalSelectFolderDialog(parent, opts);
+    if (portal.status != detail::PortalStatus::Unavailable) {
+        if (portal.paths.empty()) return std::nullopt;
+        return std::move(portal.paths.front());
+    }
+#endif
     std::vector<std::string> args{"--file-selection", "--directory", "--title=" + opts.title};
     if (!opts.initialDir.empty()) {
         const bool hasSlash = opts.initialDir.back() == '/';

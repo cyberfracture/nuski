@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -287,7 +288,7 @@ void configureSavePanel(NSSavePanel* panel, const FileDialogOptions& options,
     if (withFilters) applyCocoaFilters(panel, options.filters);
 }
 
-void useColor(Color& target, NSColor* color) {
+void useColor(nuski::Color& target, NSColor* color) {
     NSColor* rgb = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
     if (!rgb) return;
     auto byte = [](CGFloat c) { return std::uint8_t(std::round(std::clamp(double(c),0.,1.) * 255)); };
@@ -341,6 +342,12 @@ class CocoaWindow final : public HeadlessWindow {
     std::shared_ptr<CocoaSession> session_;
     bool minimized_{};
     bool fullscreen_{};
+    std::uint64_t ownedClipboardToken_{};
+
+    void recordClipboardWrite(bool success) {
+        ownsClipboard_ = success;
+        ownedClipboardToken_ = success ? clipboardChangeToken() : 0;
+    }
 
 public:
     CocoaWindow(const WindowConfig& config, EventLoop& loop) : HeadlessWindow(config, &loop) {}
@@ -450,6 +457,29 @@ public:
         show();
     }
     void setTitle(std::string_view value) override { window.title = cocoaString(value); }
+    void setIcon(std::span<const gfx::Image> icons) override {
+        const gfx::Image* largest{};
+        for (const auto& icon : icons) {
+            if (validIcon(icon) && (!largest || icon.pixels.size() > largest->pixels.size()))
+                largest = &icon;
+        }
+        if (!largest) {
+            [NSApp setApplicationIconImage:nil];
+            return;
+        }
+        @autoreleasepool {
+            NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:nullptr pixelsWide:largest->width pixelsHigh:largest->height
+                bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+                bytesPerRow:largest->width * 4u bitsPerPixel:32];
+            if (!rep.bitmapData) return;
+            std::memcpy(rep.bitmapData, largest->pixels.data(), largest->pixels.size());
+            NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(largest->width, largest->height)];
+            [image addRepresentation:rep];
+            [NSApp setApplicationIconImage:image];
+        }
+    }
     void setCursor(CursorShape shape) override {
         NSCursor* cursors[]{NSCursor.arrowCursor,NSCursor.pointingHandCursor,NSCursor.IBeamCursor,
             NSCursor.openHandCursor,NSCursor.closedHandCursor,NSCursor.resizeLeftRightCursor,
@@ -461,12 +491,34 @@ public:
         [view.inputContext invalidateCharacterCoordinates];
     }
     void setClipboardText(std::string_view value) override {
-        auto board = [NSPasteboard generalPasteboard];
-        [board clearContents];
-        [board setString:cocoaString(value) forType:NSPasteboardTypeString];
+        @autoreleasepool {
+            auto board = [NSPasteboard generalPasteboard];
+            [board clearContents];
+            recordClipboardWrite([board setString:cocoaString(value) forType:NSPasteboardTypeString]);
+        }
+    }
+    std::uint64_t clipboardChangeToken() const override {
+        @autoreleasepool {
+            return static_cast<std::uint64_t>([NSPasteboard generalPasteboard].changeCount) + 1u;
+        }
+    }
+    bool ownsClipboard(std::uint64_t expectedToken) const override {
+        return expectedToken != 0 && ownsClipboard_ && expectedToken == ownedClipboardToken_ &&
+               clipboardChangeToken() == expectedToken;
+    }
+    bool clearClipboard(std::uint64_t expectedToken) override {
+        @autoreleasepool {
+            auto board = [NSPasteboard generalPasteboard];
+            if (!ownsClipboard(expectedToken)) return false;
+            [board clearContents];
+            ownsClipboard_ = false;
+            return true;
+        }
     }
     std::string clipboardText() const override {
-        return stringBytes([[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]);
+        @autoreleasepool {
+            return stringBytes([[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]);
+        }
     }
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsigned w, unsigned h) override {
         if (!validFrame(bytes, w, h)) return false;
@@ -474,7 +526,9 @@ public:
         auto provider = CGDataProviderCreateWithCFData((__bridge CFDataRef)copy);
         auto space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         auto image = CGImageCreate(w,h,8,32,w * 4,space,
-            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,provider,nullptr,false,
+            static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Little) |
+                static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedFirst),
+            provider,nullptr,false,
             kCGRenderingIntentDefault);
         view.layer.contents = (__bridge id)image;
         CGColorSpaceRelease(space);
@@ -568,7 +622,8 @@ public:
     readCocoaThemeForAppearance(info, self.effectiveAppearance);
     _owner->injectPlatformEvent(ThemeChangedEvent{
         info.dark,
-        SystemPalette{info.dark, info.windowBg, info.surfaceBg, info.text, info.muted, info.accent},
+        nuski::SystemPalette{info.dark, info.windowBg, info.surfaceBg, info.text, info.muted,
+                             info.accent},
     });
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {

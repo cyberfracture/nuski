@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/image.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 
@@ -12,8 +13,8 @@ using Byte = std::uint8_t;
 using Bytes = std::span<const Byte>;
 using Buffer = std::vector<Byte>;
 constexpr std::array<Byte, 8> signature{137, 80, 78, 71, 13, 10, 26, 10};
-constexpr std::size_t maxPixels = 16 * 1024 * 1024;
-constexpr std::size_t maxFile = 96 * 1024 * 1024;
+constexpr std::size_t maxEncodePixels = 16 * 1024 * 1024;
+constexpr std::size_t maxDecodeBytes = 128 * 1024 * 1024;
 
 std::uint32_t be32(Bytes bytes) {
     return (std::uint32_t(bytes[0]) << 24) | (std::uint32_t(bytes[1]) << 16) |
@@ -286,12 +287,15 @@ constexpr auto trns = tag('t', 'R', 'N', 'S');
 constexpr unsigned channelCounts[]{1, 0, 3, 1, 2, 0, 4};
 
 struct PngData {
-    unsigned width{}, height{}, type{}, channels{};
+    unsigned width{}, height{}, type{}, channels{}, depth{};
     bool interlaced{}, foundPixels{}, finishedPixels{}, seenTransparency{};
     std::vector<Rgba8> palette;
-    std::array<unsigned, 3> transparent{256, 256, 256};
+    std::array<unsigned, 3> transparent{};
     Buffer compressed;
 
+    std::size_t rowBytes(unsigned columns) const {
+        return std::size_t((std::uint64_t(columns) * channels * depth + 7) / 8);
+    }
     bool header(Bytes chunk);
     bool setPalette(Bytes chunk);
     bool setPaletteTransparency(Bytes chunk);
@@ -299,23 +303,33 @@ struct PngData {
     bool consume(std::uint32_t kind, Bytes chunk);
 };
 
-bool validSize(unsigned width, unsigned height) {
-    return width != 0 && height != 0 && width <= maxPixels / height;
+bool validDecodeSize(unsigned width, unsigned height) {
+    return width != 0 && height != 0 && width <= 32768 && height <= 32768 &&
+           std::uint64_t(width) * height <= 25'000'000;
+}
+
+bool validDepth(unsigned type, unsigned depth) {
+    if (depth == 8) return true;
+    if (depth == 16) return type != 3;
+    return (type == 0 || type == 3) && (depth == 1 || depth == 2 || depth == 4);
 }
 
 bool PngData::header(Bytes chunk) {
-    if (chunk.size() != 13 || chunk[8] != 8 || chunk[9] > 6) return false;
+    if (chunk.size() != 13 || chunk[9] > 6) return false;
     width = be32(chunk);
     height = be32(chunk.subspan(4));
+    depth = chunk[8];
     type = chunk[9];
     channels = channelCounts[type];
     interlaced = chunk[12] == 1;
-    return validSize(width, height) && channels != 0 && chunk[10] == 0 && chunk[11] == 0 && chunk[12] <= 1;
+    return validDecodeSize(width, height) && channels != 0 && validDepth(type, depth) &&
+           chunk[10] == 0 && chunk[11] == 0 && chunk[12] <= 1;
 }
 
 bool PngData::setPalette(Bytes chunk) {
     if (foundPixels || seenTransparency || !palette.empty() || type == 0 || type == 4) return false;
-    if (chunk.empty() || chunk.size() > 768 || chunk.size() % 3 != 0) return false;
+    const unsigned entries = std::min(256u, 1u << depth);
+    if (chunk.empty() || chunk.size() > entries * 3 || chunk.size() % 3 != 0) return false;
     for (std::size_t i = 0; i < chunk.size(); i += 3)
         palette.push_back({chunk[i], chunk[i + 1], chunk[i + 2], 255});
     return true;
@@ -352,7 +366,7 @@ bool PngData::consume(std::uint32_t kind, Bytes chunk) {
 }
 
 bool validSignature(Bytes bytes) {
-    return bytes.size() >= signature.size() && bytes.size() <= maxFile &&
+    return bytes.size() >= signature.size() && bytes.size() <= maxDecodeBytes &&
            std::equal(signature.begin(), signature.end(), bytes.begin());
 }
 
@@ -397,37 +411,59 @@ unsigned predictor(Byte filter, unsigned a, unsigned b, unsigned c) {
     }
 }
 
-bool unfilter(Byte filter, std::span<Byte> row, Bytes previous, unsigned channels) {
+bool unfilter(Byte filter, std::span<Byte> row, Bytes previous, unsigned stride) {
     if (filter > 4) return false;
     for (std::size_t i = 0; i < row.size(); ++i) {
-        const unsigned left = i >= channels ? row[i - channels] : 0;
-        const unsigned topLeft = i >= channels ? previous[i - channels] : 0;
+        const unsigned left = i >= stride ? row[i - stride] : 0;
+        const unsigned topLeft = i >= stride ? previous[i - stride] : 0;
         row[i] = Byte(row[i] + predictor(filter, left, previous[i], topLeft));
     }
     return true;
 }
 
-Rgba8 rgbPixel(const PngData& png, Bytes pixel) {
-    const bool transparent = pixel[0] == png.transparent[0] && pixel[1] == png.transparent[1] &&
-                             pixel[2] == png.transparent[2];
-    return {pixel[0], pixel[1], pixel[2], Byte(transparent ? 0 : 255)};
+unsigned sample(Bytes row, unsigned index, unsigned depth) {
+    if (depth == 8) return row[index];
+    if (depth == 16) return be16(row.subspan(index * 2));
+    const unsigned bit = index * depth;
+    return (row[bit / 8] >> (8 - depth - bit % 8)) & ((1u << depth) - 1);
 }
 
-bool expandPixel(const PngData& png, Bytes pixel, Byte* dest) {
+Rgba8 grayPixel(const PngData& png, Bytes row, unsigned x) {
+    const unsigned value = sample(row, x, png.depth);
+    const bool transparent = png.seenTransparency && value == png.transparent[0];
+    const Byte gray = png.depth == 16 ? Byte(value >> 8) : Byte(value * 255 / ((1u << png.depth) - 1));
+    return {gray, gray, gray, Byte(transparent ? 0 : 255)};
+}
+
+Rgba8 rgbPixel(const PngData& png, Bytes row, unsigned x) {
+    const unsigned i = x * 3;
+    const unsigned r = sample(row, i, png.depth);
+    const unsigned g = sample(row, i + 1, png.depth);
+    const unsigned b = sample(row, i + 2, png.depth);
+    const bool transparent = png.seenTransparency && std::array{r, g, b} == png.transparent;
+    const unsigned shift = png.depth - 8;
+    return {Byte(r >> shift), Byte(g >> shift), Byte(b >> shift), Byte(transparent ? 0 : 255)};
+}
+
+Rgba8 alphaPixel(const PngData& png, Bytes row, unsigned x) {
+    const unsigned step = png.depth / 8;
+    const auto pixel = row.subspan(x * png.channels * step);
+    if (png.type == 4) return {pixel[0], pixel[0], pixel[0], pixel[step]};
+    return {pixel[0], pixel[step], pixel[2 * step], pixel[3 * step]};
+}
+
+bool expandPixel(const PngData& png, Bytes row, unsigned x, Byte* dest) {
     Rgba8 color;
     switch (png.type) {
-    case 0:
-        color = {pixel[0], pixel[0], pixel[0], Byte(pixel[0] == png.transparent[0] ? 0 : 255)};
+    case 0: color = grayPixel(png, row, x); break;
+    case 2: color = rgbPixel(png, row, x); break;
+    case 3: {
+        const auto index = sample(row, x, png.depth);
+        if (index >= png.palette.size()) return false;
+        color = png.palette[index];
         break;
-    case 2:
-        color = rgbPixel(png, pixel);
-        break;
-    case 3:
-        if (pixel[0] >= png.palette.size()) return false;
-        color = png.palette[pixel[0]];
-        break;
-    case 4: color = {pixel[0], pixel[0], pixel[0], pixel[1]}; break;
-    default: color = {pixel[0], pixel[1], pixel[2], pixel[3]}; break;
+    }
+    default: color = alphaPixel(png, row, x); break;
     }
     dest[0] = color.r;
     dest[1] = color.g;
@@ -450,20 +486,21 @@ constexpr Pass fullImage[]{ {0, 0, 1, 1} };
 std::size_t passBytes(const PngData& png, Pass pass) {
     const auto width = pass.columns(png.width);
     if (width == 0) return 0;
-    return std::size_t(pass.rows(png.height)) * (std::size_t(width) * png.channels + 1);
+    return pass.rows(png.height) * (png.rowBytes(width) + 1);
 }
 
 bool expandPass(const PngData& png, Image& image, std::span<Byte> data, Pass pass) {
     const auto width = pass.columns(png.width);
-    const auto rowBytes = std::size_t(width) * png.channels;
+    const auto rowBytes = png.rowBytes(width);
+    const auto filterStride = std::max(1u, png.channels * png.depth / 8);
     Buffer zeroRow(rowBytes);
     Bytes previous = zeroRow;
     for (unsigned y = pass.y; y < png.height; y += pass.dy) {
         auto row = data.subspan(1, rowBytes);
-        if (!unfilter(data.front(), row, previous, png.channels)) return false;
+        if (!unfilter(data.front(), row, previous, filterStride)) return false;
         for (unsigned i = 0; i < width; ++i) {
             auto* dest = image.pixels.data() + (std::size_t(y) * png.width + pass.x + i * pass.dx) * 4;
-            if (!expandPixel(png, row.subspan(std::size_t(i) * png.channels), dest)) return false;
+            if (!expandPixel(png, row, i, dest)) return false;
         }
         previous = row;
         data = data.subspan(rowBytes + 1);
@@ -504,9 +541,10 @@ std::optional<Image> decodePng(Bytes bytes) {
     PngData png;
     if (!parsePng(bytes, png)) return {};
     const auto passes = png.interlaced ? std::span<const Pass>(adam7) : std::span<const Pass>(fullImage);
-    std::size_t expected = 0;
+    std::uint64_t expected = 0;
     for (auto pass : passes) expected += passBytes(png, pass);
-    auto data = inflate(png.compressed, expected);
+    if (expected > maxDecodeBytes) return {};
+    auto data = inflate(png.compressed, std::size_t(expected));
     if (data.empty()) return {};
 
     Image image{png.width, png.height, Buffer(std::size_t(png.width) * png.height * 4)};
@@ -521,7 +559,8 @@ std::optional<Image> decodePng(Bytes bytes) {
 
 std::vector<Byte> encodePng(const Image& image) {
     const auto stride = std::size_t(image.width) * 4;
-    if (!validSize(image.width, image.height) || image.pixels.size() != stride * image.height) return {};
+    if (!image.width || !image.height || image.width > maxEncodePixels / image.height ||
+        image.pixels.size() != stride * image.height) return {};
 
     Buffer scanlines;
     scanlines.reserve((stride + 1) * image.height);

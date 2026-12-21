@@ -1,3 +1,5 @@
+// glslc toolchain 2026.5 1:1.4.370.0 1:1.4.370.0 Target: SPIR-V 1.0
+// SHA-256 of toolchain, shader sources and SPIR-V 007ca901287be7ce7458672b736d3e8abaa29d51f1b10bc9e51d5f1d21b7e026
 #pragma once
 #include <cstdint>
 namespace nuski::gpu::shaders {

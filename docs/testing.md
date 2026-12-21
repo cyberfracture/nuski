@@ -48,6 +48,8 @@ ctest --test-dir build/quality/sanitize -R '^editor_reflow$' --repeat until-fail
 
 The groups are `core`, `graphics`, `window`, `ui`, `accessibility`, `agent`, `tooling`, `performance`, `gallery` and `release`. The `smoke` label spans six groups. See [the suite list](../tests/suites.cmake) for the mapping.
 
+Use `python3 -m unittest discover` for the Python unit tests. The MCP integration tests look for Apex in the quality builds and the standard presets. They skip if no binary is built. Set `NUSKI_APEX_BIN` to test a specific executable. CTest always selects its own build and fails if the binary is missing.
+
 ## What the tests protect
 
 - **Window frames.** A private Wayland display checks xdg and KDE decorations, server refusals, frameless windows, protocol priority and configuration changes. Xvfb runs with and without Openbox to check when managed X11 can supply a missing system frame. The test reads the actual frame extents of normal and frameless windows. Windows exercises system and frameless captions across repeated fullscreen transitions.

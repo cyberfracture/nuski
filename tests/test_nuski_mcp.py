@@ -33,12 +33,10 @@ def find_apex_binary():
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise FileNotFoundError(f"NUSKI_APEX_BIN is not executable: {binary}")
         return binary
-    candidates = [
-        ROOT / "build" / "sanitize" / "nuski_gallery_apex",
-        ROOT / "build" / "release" / "nuski_gallery_apex",
-    ]
-    for candidate in candidates:
-        if candidate and candidate.is_file() and os.access(candidate, os.X_OK):
+    name = "nuski_gallery_apex.exe" if os.name == "nt" else "nuski_gallery_apex"
+    for folder in ("quality/sanitize", "quality/portable", "quality/release", "sanitize", "release"):
+        candidate = ROOT / "build" / folder / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     return None
 
@@ -57,6 +55,19 @@ class CountingPipe(io.RawIOBase):
 
 
 class TestProcessTransport(unittest.TestCase):
+    def test_explicit_binary_cannot_fall_back_to_a_different_build(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            name = "nuski_gallery_apex.exe" if os.name == "nt" else "nuski_gallery_apex"
+            built = root / "build/quality/portable" / name
+            built.parent.mkdir(parents=True)
+            built.touch(mode=0o755)
+            with patch.object(sys.modules[__name__], "ROOT", root), patch.dict(os.environ, NUSKI_APEX_BIN=""):
+                self.assertEqual(built, find_apex_binary())
+                os.environ["NUSKI_APEX_BIN"] = str(root / "missing")
+                with self.assertRaises(FileNotFoundError):
+                    find_apex_binary()
+
     def test_mcp_reads_frame_replies_in_blocks(self):
         frame = b'{"image":"' + b"A" * 65536 + b'"}\n'
         follow_up = b'{"id":2}\n'

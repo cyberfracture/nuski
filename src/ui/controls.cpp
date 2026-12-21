@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/overlays.h>
+#include "chrome.h"
+
+#include <array>
 
 namespace nuski::ui {
 namespace {
@@ -78,47 +81,29 @@ window::CursorShape Button::cursorShape() const {
 }
 
 Color Button::focusRingColor(const UiContext& c) const {
-    return variant == ButtonVariant::Primary ? c.theme.onAccent : c.theme.focusRing;
+    const auto& t = c.theme;
+    if (chrome::filled(*this))
+        return ensureContrastOnAll(t.focusRing, std::array{t.window, t.surface, t.surfaceRaised}, 3.0);
+    const auto style = chrome::button(*this, t);
+    if (!style.fill.a) return Widget::focusRingColor(c);
+    return style.ring(t.focusRing);
 }
-
-namespace {
-Color surfaceBackground(const ThemeTokens& t, ButtonVariant variant, bool pressed, bool hovered) {
-    if (pressed) return t.surfacePressed;
-    if (hovered) return t.surfaceHover;
-    return variant == ButtonVariant::Ghost ? Color{0, 0, 0, 0} : t.surfaceRaised;
-}
-
-Color dangerBackground(const ThemeTokens& t, bool pressed, bool hovered) {
-    if (!pressed && !hovered) return t.danger;
-    auto tint = readableText(t.onDanger);
-    tint.a = pressed ? 46 : 22;
-    return blend(tint, t.danger);
-}
-Color accentBackground(const ThemeTokens& t, bool pressed, bool hovered) {
-    return pressed ? t.accentPressed : hovered ? t.accentHover : t.accent;
-}
-} // namespace
 
 Color Button::background(UiContext& c) const {
-    auto& t = c.theme;
-    if (!states.enabled) return variant == ButtonVariant::Ghost ? Color{0, 0, 0, 0} : t.surfaceSunken;
-    if (variant == ButtonVariant::Danger) return dangerBackground(t, states.pressed, hovered);
-    if (variant == ButtonVariant::Ghost && states.selected) return states.pressed ? t.surfacePressed : t.selection;
-    if (variant == ButtonVariant::Primary || states.selected) return accentBackground(t, states.pressed, hovered);
-    return surfaceBackground(t, variant, states.pressed, hovered);
+    return chrome::button(*this, c.theme).fill;
 }
 
 Color Button::foreground(UiContext& c) const {
     if (!states.enabled) return c.theme.textDisabled;
     if (variant == ButtonVariant::Danger) return c.theme.onDanger;
-    if (variant == ButtonVariant::Ghost && states.selected) return ensureContrast(c.theme.link, background(c));
-    if (variant == ButtonVariant::Primary || states.selected) return c.theme.onAccent;
+    if (chrome::filled(*this)) return c.theme.onAccent;
+    if (chrome::selected(*this)) return ensureContrast(c.theme.link, background(c));
     return c.theme.text;
 }
 
 void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
-    c.fill(p, bounds, background(c), radius);
-    if (variant == ButtonVariant::Ghost && states.selected) {
+    chrome::button(*this, c.theme).paint(p, c, bounds, radius);
+    if (role == SemanticRole::NavItem && states.selected) {
         float h = std::max(0.f, bounds.height - 14.f);
         if (h > 0.f) c.fill(p, {bounds.x + 2, bounds.y + 7, 3, h}, c.theme.accent, 1.5f);
     }
@@ -126,7 +111,6 @@ void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
 
 void Button::paint(Painter& p, UiContext& c) {
     paintBackground(p, c, 6);
-    if (variant == ButtonVariant::Tonal) c.outline(p, bounds, c.theme.border, 6);
     textTruncated = c.text(p, inset(bounds, 9, 0), accessibleName, foreground(c), 14, centered);
 }
 
@@ -166,15 +150,7 @@ void ToolButton::setMaskProvider(std::string baseKey, std::function<gfx::MaskIma
 }
 void ToolButton::paint(Painter& p, UiContext& c) {
     auto color = foreground(c);
-    if (states.checked && states.enabled) {
-        auto& t = c.theme;
-        auto fill = states.pressed ? t.surfacePressed : hovered ? t.surfaceHover : t.selection;
-        c.fill(p, bounds, fill, 6);
-        c.outline(p, bounds, t.accent, 6);
-        color = ensureContrast(t.link, fill);
-    } else {
-        paintBackground(p, c, 6);
-    }
+    paintBackground(p, c, 6);
     if (!mask_.draw(p, c, inset(bounds, 7, 7), color)) c.text(p, bounds, glyph_, color, 17, true);
 }
 
@@ -387,15 +363,23 @@ SizeF ComboBox::measure(float, float) {
 }
 
 void ComboBox::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, surfaceBackground(c.theme, ButtonVariant::Tonal, states.pressed, hovered), 6);
-    c.outline(p, bounds, hovered ? c.theme.borderStrong : c.theme.border, 6);
+    chrome::tonal(*this, c.theme).paint(p, c, bounds, 6);
+    const auto color = states.enabled ? c.theme.text : c.theme.textDisabled;
     auto label = inset(bounds, 10, 0);
     label.width = std::max(0.f, label.width - 20.f);
-    textTruncated = c.text(p, label, value, c.theme.text);
-    drawChevronDown(p, c, {bounds.right() - 26, bounds.y, 20, bounds.height}, c.theme.text);
+    textTruncated = c.text(p, label, value, color);
+    drawChevronDown(p, c, {bounds.right() - 26, bounds.y, 20, bounds.height}, color);
 }
 
 bool ComboBox::open(UiContext& c) {
+    return showPopup(c, true);
+}
+
+void ComboBox::activate(UiContext& c) {
+    open(c);
+}
+
+bool ComboBox::showPopup(UiContext& c, bool keyboard) {
     auto* stack = OverlayStack::ancestor(*this);
     if (!stack || states.expanded || options_.empty()) return false;
     auto popup = std::make_unique<PopupMenu>();
@@ -403,19 +387,21 @@ bool ComboBox::open(UiContext& c) {
     popup->minimumWidth = bounds.width;
     for (size_t i = 0; i < options_.size(); ++i)
         popup->addItem(std::to_string(i), options_[i], true, i == currentIndex());
-    popup->highlight(currentIndex());
+    if (keyboard) popup->highlight(currentIndex());
     popup->keep(popup->triggered.connect(
         WeakRef<ComboBox>(*this), [](ComboBox& box, std::string key) { box.select(std::stoull(key)); }));
     popup->keep(popup->dismissed.connect(WeakRef<ComboBox>(*this),
                                          [](ComboBox& box) { box.states.expanded = false; }));
     states.expanded = true;
-    stack->push(std::move(popup), c, bounds);
+    stack->push(std::move(popup), c, bounds, WeakRef<Widget>(*this));
     return true;
 }
 bool ComboBox::onPointer(const PointerButtonEvent& e, UiContext& c) {
     if (e.button != MouseButton::Left) return false;
-    bool pressed = std::exchange(states.pressed, e.pressed);
-    return e.pressed || (pressed && contains(clippedBounds, e.x, e.y) && open(c));
+    if (!e.pressed) return true;
+    if (!states.expanded) return showPopup(c, false);
+    auto* stack = OverlayStack::ancestor(*this);
+    return stack && stack->close(c);
 }
 bool ComboBox::onKey(const KeyEvent& e, UiContext& c) {
     if (e.key == Key::Return || e.key == Key::Space || e.key == Key::F4) return open(c);

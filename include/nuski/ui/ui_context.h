@@ -204,6 +204,12 @@ struct FrameSemanticId {
     std::string semanticId;
 };
 
+enum class InputModality : std::uint8_t { Pointer, Keyboard };
+enum class FocusReason : std::uint8_t {
+    Pointer, Keyboard, Programmatic, OverlayOpen, Restore, Accessibility
+};
+enum class Elevation : std::uint8_t { Flat, Control, Raised, Menu, Dialog };
+
 class UiContext : public WeakAnchor {
     std::shared_ptr<TextResources> resources_;
 public:
@@ -242,7 +248,12 @@ public:
     bool dispatch(Widget& root, const window::InputEvent&);
     bool dispatch(Widget& root, const window::PlatformEvent&);
     void focus(Widget*);
+    void focus(Widget*, FocusReason);
+    InputModality inputModality() const noexcept { return modality_; }
+    FocusReason lastFocusReason() const noexcept { return focusReason_; }
     bool traverse(Widget& scope, bool backwards = false);
+    bool focusVisible() const noexcept { return modality_ == InputModality::Keyboard; }
+    void setFocusVisible(bool visible) noexcept;
     Widget* focused() const;
     Widget* hovered() const;
     Widget* captured() const;
@@ -266,6 +277,10 @@ public:
 
     RectF physical(RectF) const;
     void fill(Painter&, RectF, Color, float radius = 0) const;
+    void surface(Painter&, RectF, Color fill, float radius, Color border = {0, 0, 0, 0},
+                 float borderWidth = 1.f) const;
+    void gradientFill(Painter&, RectF, Color top, Color bottom, float radius = 0.f) const;
+    void shadow(Painter&, RectF, float radius, Elevation) const;
     void outline(Painter&, RectF, Color, float radius = 0, float width = 1) const;
     float width(std::string_view, float size = 14) const;
     // Wraps sanitized display text; byte offsets in the returned ParagraphLayout
@@ -294,6 +309,10 @@ private:
     void pruneA11yObservers();
     friend class Widget;
     friend class OverlayStack;
+    void focusInitial(Widget& scope);
+    void focusFromPointer(Widget* hit);
+    void changeFocus(Widget* target);
+    bool dispatchKey(Widget& scope, const KeyEvent&);
     friend class Breadcrumb;
     std::uint64_t focusEpoch() const noexcept { return focusEpoch_; }
     bool isBlurring() const noexcept { return blurring_; }
@@ -344,6 +363,8 @@ private:
     std::optional<window::MouseButton> lastClickButton_;
     std::uint64_t focusEpoch_{0};
     bool focusTransitioning_{false};
+    InputModality modality_{InputModality::Pointer};
+    FocusReason focusReason_{FocusReason::Programmatic};
     bool blurring_{false};
     std::vector<WeakRef<Widget>> deferred_;
     std::vector<std::unique_ptr<Widget>> retired_;

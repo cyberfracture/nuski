@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/animation.h>
+#include <nuski/ui/app_chrome.h>
+#include <nuski/ui/desktop_controls.h>
 #include <nuski/ui/kit.h>
 #include <nuski/ui/overlays.h>
 #include <nuski/ui/text_controls.h>
@@ -8,6 +10,7 @@
 #include <nuski/gfx/software_backend.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <source_location>
@@ -144,6 +147,7 @@ void choices(gfx::FontFace face) {
     s.click(combo);
     check(combo.states.expanded && s.root.top());
     s.frame();
+    s.key(Key::Home);
     s.key(Key::Down);
     s.key(Key::Return);
     check(combo.value == "B" && !combo.states.expanded);
@@ -335,6 +339,7 @@ void overlays(gfx::FontFace face) {
     auto& menu = s.root.push(std::move(popup), s.c, RectF{470, 310, 0, 0});
     s.frame();
     check(menu.bounds.right() <= 470 && menu.bounds.bottom() <= 310);
+    s.key(Key::Home);
     s.key(Key::Down);
     s.key(Key::Return);
     check(key == "second" && item.states.checked);
@@ -448,6 +453,38 @@ bool hasColorRect(const gfx::DrawList& list, Color color) {
     for (const auto& p : list.prims())
         if (p.kind == uint8_t(gfx::PrimKind::RoundedRect) && p.fill_rgba == expected) return true;
     return false;
+}
+
+bool matchesBox(const gfx::DrawPrim& p, RectF box) {
+    return p.x0 == box.x && p.y0 == box.y && p.x1 == box.right() && p.y1 == box.bottom();
+}
+
+Color rectFillAt(const Scene& s, RectF box) {
+    box = s.c.physical(box);
+    const auto prims = s.list.prims();
+    for (auto it = prims.rbegin(); it != prims.rend(); ++it) {
+        const auto& p = *it;
+        if (p.kind == uint8_t(gfx::PrimKind::RoundedRect) && p.fill_rgba && matchesBox(p, box))
+            return Color::fromPremultipliedRgba8(p.fill_rgba);
+    }
+    return {0, 0, 0, 0};
+}
+
+void selectedGhostFeedback(gfx::FontFace face) {
+    Scene s(face);
+    auto& button = s.root.emplace<Button>("Item", ButtonVariant::Ghost);
+    button.states.selected = true;
+    s.frame(160, 32);
+    check(rectFillAt(s, button.bounds) == s.c.theme.selection);
+    s.send(PointerMoveEvent{40, 16});
+    for (auto role : {SemanticRole::Button, SemanticRole::MenuItem, SemanticRole::NavItem}) {
+        button.role = role;
+        s.frame(160, 32);
+        check(button.hovered);
+        check(rectFillAt(s, button.bounds) == s.c.theme.selection);
+        const auto stripe = rectFillAt(s, {2, 7, 3, 18});
+        check((stripe == s.c.theme.accent) == (role == SemanticRole::NavItem));
+    }
 }
 
 void buttonFeedback(gfx::FontFace face) {
@@ -2249,6 +2286,7 @@ void retainedPaintAndStateMutations(gfx::FontFace face) {
     }
     {
         RetainedFixture f(face);
+        f.c.setFocusVisible(true);
         assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
                                      [&] { f.button->states.focused = true; });
     }
@@ -2823,6 +2861,714 @@ void retainedEllipsizeWidthBitsAndTextCacheGeneration(gfx::FontFace) {
     check(sameDrawListBytes(afterToggle, forced));
     check(sameDrawListBytes(exact, afterToggle));
 }
+
+bool isStroke(const gfx::DrawPrim& p) {
+    return p.kind == uint8_t(gfx::PrimKind::RoundedRect) && !p.fill_rgba && p.param_8_8;
+}
+
+bool hasFocusRing(const gfx::DrawList& list) {
+    for (const auto& p : list.prims())
+        if (isStroke(p) && p.param_8_8 > 256) return true;
+    return false;
+}
+
+bool hasEditingEdge(const Scene& s) {
+    for (const auto& p : s.list.prims()) {
+        if (p.kind == uint8_t(gfx::PrimKind::RoundedRect) && p.fill_rgba == s.c.theme.surfaceSunken.rgba8()
+            && p.aux_rgba == s.c.theme.accent.rgba8() && p.param_8_8 == 384) return true;
+    }
+    return false;
+}
+
+Color editingAccent(const Scene& s, const LineEdit& field) {
+    const auto b = field.bounds;
+    return rectFillAt(s, {b.x + 5, b.bottom() - 2, b.width - 10, 2});
+}
+
+void pointerVsKeyboardFocusVisible(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 6, 8);
+    auto& btn = col.emplace<Button>("Click Me");
+    auto& editField = col.emplace<LineEdit>("hello");
+    auto& roField = col.emplace<LineEdit>("readonly");
+    check(editField.focusCornerRadius == 5);
+    roField.readOnly = true;
+    auto& panel = col.emplace<Widget>();
+    panel.states.focusable = true;
+    panel.preferred = {120, 32};
+    s.frame(300, 220);
+
+    // Pointer click on button focuses it logically without painting a focus ring.
+    s.click(btn.bounds.x + 8.f, btn.bounds.y + 8.f);
+    check(s.c.focused() == &btn);
+    check(!s.c.focusVisible());
+    s.frame(300, 220);
+    check(!hasFocusRing(s.list));
+
+    // Pointer click on a focusable container/info panel also suppresses the focus ring.
+    s.click(panel.bounds.x + 8.f, panel.bounds.y + 8.f);
+    check(s.c.focused() == &panel);
+    check(!s.c.focusVisible());
+    s.frame(300, 220);
+    check(!hasFocusRing(s.list));
+
+    // Pointer click on read-only LineEdit suppresses the focus ring.
+    s.click(roField.bounds.x + 8.f, roField.bounds.y + 8.f);
+    check(s.c.focused() == &roField);
+    check(!s.c.focusVisible());
+    s.frame(300, 220);
+    check(!hasFocusRing(s.list));
+
+    check(!hasEditingEdge(s));
+    check(!editingAccent(s, roField).a);
+
+    // Editable fields use an integrated border and editing accent.
+    s.click(editField.bounds.x + 8.f, editField.bounds.y + 8.f);
+    check(s.c.focused() == &editField);
+    check(!s.c.focusVisible());
+    s.frame(300, 220);
+    check(!hasFocusRing(s.list));
+    check(hasEditingEdge(s));
+    check(editingAccent(s, editField) == s.c.theme.accent);
+
+    // Read-only fields show the integrated edge on keyboard focus.
+    s.key(Key::Tab);
+    check(s.c.focused() == &roField);
+    check(s.c.focusVisible());
+    s.frame(300, 220);
+    check(!hasFocusRing(s.list));
+    check(hasEditingEdge(s));
+    check(!editingAccent(s, roField).a);
+}
+
+void retainedFocusFields(gfx::FontFace face) {
+    RetainedFixture f(face);
+    assertRetainedInvalidatedBy(f.c, f.root, 360, 180, 1,
+                                [&] { f.button->focusPolicy = FocusPolicy::KeyboardOnly; }, false);
+    f.c.focus(f.button, FocusReason::Keyboard);
+    assertRetainedInvalidatedBy(f.c, f.root, 360, 180, 1, [&] { f.button->focusCornerRadius = 3; });
+    assertRetainedInvalidatedBy(f.c, f.root, 360, 180, 1, [&] { f.button->focusVisual = FocusVisual::Never; });
+}
+
+void retainedFocusVisibility(gfx::FontFace face) {
+    RetainedFixture rf(face);
+    rf.button->hovered = true;
+    rf.c.traverse(rf.root);
+    check(rf.c.focused() == rf.button && rf.c.focusVisible());
+    gfx::DrawList withRing;
+    rf.c.RenderFrame(rf.root, withRing, 360.f, 180.f, 1.f);
+    check(hasFocusRing(withRing));
+    rf.c.RenderFrame(rf.root, withRing, 360.f, 180.f);
+    const auto hitsBefore = rf.c.retainedHits;
+    check(hitsBefore > 0);
+    rf.c.dispatch(rf.root, PointerButtonEvent{rf.button->bounds.x + 6.f, rf.button->bounds.y + 6.f,
+                                              MouseButton::Left, true});
+    rf.c.dispatch(rf.root, PointerButtonEvent{rf.button->bounds.x + 6.f, rf.button->bounds.y + 6.f,
+                                              MouseButton::Left, false});
+    check(rf.c.focused() == rf.button && !rf.c.focusVisible());
+    gfx::DrawList withoutRing;
+    rf.c.RenderFrame(rf.root, withoutRing, 360.f, 180.f, 1.f);
+    check(rf.c.retainedHits == hitsBefore);
+    check(!hasFocusRing(withoutRing));
+}
+
+void buttonFocusAndPolicies(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column);
+    auto& tonal = col.emplace<Button>("Tonal");
+    auto& primary = col.emplace<Button>("Primary", ButtonVariant::Primary);
+    auto& ghost = col.emplace<Button>("Ghost", ButtonVariant::Ghost);
+    s.frame();
+    check(s.c.inputModality() == InputModality::Pointer);
+    for (Button* b : {&tonal, &primary, &ghost}) {
+        s.click(*b);
+        s.frame();
+        check(s.c.focused() == b && !hasFocusRing(s.list));
+        check(s.c.lastFocusReason() == FocusReason::Pointer);
+    }
+    tonal.focusPolicy = FocusPolicy::KeyboardOnly;
+    primary.focusPolicy = FocusPolicy::None;
+    s.click(tonal);
+    s.click(primary);
+    check(s.c.focused() == &ghost);
+    s.key(Key::Tab);
+    check(s.c.focused() == &tonal);
+    s.key(Key::Tab);
+    check(s.c.focused() == &ghost);
+    s.key(Key::Tab, window::ModShift);
+    check(s.c.focused() == &tonal);
+}
+
+void containerFocusPolicy(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column);
+    col.states.focusable = true;
+    auto& edit = col.emplace<LineEdit>();
+    auto& button = col.emplace<Button>("Apply");
+    auto& label = button.emplace<Label>("Apply");
+    s.frame();
+    for (auto policy : {FocusPolicy::KeyboardOnly, FocusPolicy::None}) {
+        col.focusPolicy = policy;
+        button.focusPolicy = FocusPolicy::PointerAndKeyboard;
+        s.click(edit);
+        check(s.c.focused() == &edit);
+        s.click(label);
+        check(s.c.focused() == &button);
+        s.click(edit);
+        button.focusPolicy = policy;
+        s.click(label);
+        check(s.c.focused() == &edit);
+        s.c.focus(nullptr);
+    }
+
+    col.states.focusable = false;
+    col.focusPolicy = FocusPolicy::None;
+    button.focusPolicy = FocusPolicy::PointerAndKeyboard;
+    label.focusPolicy = FocusPolicy::None;
+    s.click(label);
+    check(s.c.focused() == &button);
+
+    const float x = col.bounds.x + 8, y = col.bounds.bottom() - 8;
+    check(s.root.hitTest(x, y) == &col);
+    s.click(x, y);
+    check(!s.c.focused());
+}
+
+void splitterDividerFocus(gfx::FontFace face) {
+    Scene s(face);
+    auto& splitter = s.root.emplace<Splitter>(Direction::Row, 0.4f);
+    splitter.emplace<Widget>();
+    splitter.emplace<Widget>();
+    s.frame(321, 160, 1.25f);
+    const auto div = splitter.dividerBounds();
+    s.click(div.x + div.width / 2, 80);
+    s.frame(321, 160, 1.25f);
+    check(s.c.focused() == &splitter && !hasFocusRing(s.list));
+    s.key(Key::Tab);
+    s.frame(321, 160, 1.25f);
+    const auto box = s.c.physical(div);
+    const auto& t = s.c.theme;
+    int strokes = 0;
+    for (const auto& p : s.list.prims()) {
+        if (!isStroke(p)) continue;
+        ++strokes;
+        check(p.x0 == std::round(box.x) && p.x1 == std::round(box.right()));
+        check(p.y0 == std::round(box.y) && p.y1 == std::round(box.bottom()));
+        check(p.param_8_8 == 512);
+        for (auto surface : {t.window, t.surface, t.surfaceHover})
+            check(contrast(Color::fromRgba8(p.aux_rgba), surface) >= 3.0);
+    }
+    check(strokes == 1);
+}
+
+void navigationModality(gfx::FontFace face) {
+    Scene s(face);
+    auto& tabs = s.root.emplace<TabBar>();
+    auto& a = tabs.addTab("a", "A");
+    auto& b = tabs.addTab("b", "B");
+    s.frame();
+    s.click(a);
+    s.key(Key::Return);
+    check(!s.c.focusVisible());
+    for (auto mod : {window::ModCtrl, window::ModAlt, window::ModSuper}) {
+        s.key(Key::End, mod);
+        check(!s.c.focusVisible());
+    }
+    check(s.c.focused() == &b);
+    s.key(Key::Left);
+    check(s.c.focused() == &a && s.c.focusVisible());
+    check(s.c.lastFocusReason() == FocusReason::Keyboard);
+}
+
+void barAndMenuFocus(gfx::FontFace face) {
+    ActionRegistry registry;
+    Action action;
+    action.id = "open";
+    action.label = "Open";
+    registry.registerAction(std::move(action));
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column);
+    auto& file = col.emplace<MenuBar>(&registry).addMenu("file", "File", {"open"});
+    auto& tool = col.emplace<ToolBar>(&registry).addAction("open");
+    auto& workspace = col.emplace<Button>("Workspace");
+    s.frame();
+    s.c.focus(&workspace, FocusReason::Keyboard);
+    s.click(tool);
+    s.frame();
+    check(s.c.focused() == &workspace && !hasFocusRing(s.list));
+    s.send(PointerButtonEvent{file.bounds.x + 4, file.bounds.y + 4, MouseButton::Left, true});
+    check(file.states.expanded && file.focusPolicy == FocusPolicy::KeyboardOnly);
+    check(s.c.focused() == s.root.top() && s.c.focused() != &file);
+    s.send(PointerButtonEvent{file.bounds.x + 4, file.bounds.y + 4, MouseButton::Left, false});
+    s.frame();
+    check(dynamic_cast<PopupMenu*>(s.root.top()));
+    check(s.c.focused() == s.root.top() && !hasFocusRing(s.list));
+    check(s.c.lastFocusReason() == FocusReason::OverlayOpen);
+    s.key(Key::Escape);
+    s.frame();
+    check(s.c.focused() == &workspace && !s.c.focusVisible());
+    check(s.c.lastFocusReason() == FocusReason::Restore && !hasFocusRing(s.list));
+}
+
+void menuFocusOverrides(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column);
+    auto& button = col.emplace<Button>("Always");
+    button.focusVisual = FocusVisual::Always;
+    auto& item = col.emplace<Widget>(SemanticRole::MenuItem);
+    item.states.focusable = true;
+    item.preferred.height = 32;
+    s.frame();
+    s.click(button);
+    s.frame();
+    check(!s.c.focusVisible() && hasFocusRing(s.list));
+    s.click(item);
+    check(item.focusable() && s.c.focused() == &button);
+}
+
+void menuScrubbing(gfx::FontFace face) {
+    ActionRegistry registry;
+    Action action;
+    action.id = "item";
+    action.label = "Item";
+    registry.registerAction(action);
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column);
+    auto& bar = col.emplace<MenuBar>(&registry);
+    auto& file = bar.addMenu("file", "File", {"item"});
+    auto& edit = bar.addMenu("edit", "Edit", {"item"});
+    auto& tools = bar.addMenu("tools", "Tools", {"item"});
+    auto& help = bar.addMenu("help", "Help", {"item"});
+    auto& editor = col.emplace<LineEdit>("Active workspace");
+    s.frame();
+    s.c.focus(&editor, FocusReason::Keyboard);
+    s.click(file);
+    check(file.states.expanded);
+    for (auto* b : {&edit, &tools, &help}) {
+        check(s.send(PointerMoveEvent{b->bounds.x + 4, b->bounds.y + 4}));
+        s.frame();
+        check(dynamic_cast<PopupMenu*>(s.root.top()));
+        check(s.root.top()->semanticId == b->semanticId + "/popup");
+        check(b->states.expanded);
+        check(!s.root.top()->children()[0]->states.selected);
+        check(!s.c.focusVisible() && !hasFocusRing(s.list));
+    }
+    check(!file.states.expanded);
+    check(!edit.states.expanded);
+    check(!tools.states.expanded);
+    s.key(Key::Right);
+    check(file.states.expanded);
+    check(!help.states.expanded);
+    check(s.root.top()->children()[0]->states.selected);
+    s.key(Key::Left);
+    check(help.states.expanded);
+    check(!file.states.expanded);
+    check(s.root.top()->children()[0]->states.selected);
+    s.send(PointerButtonEvent{help.bounds.x + 4, help.bounds.y + 4, MouseButton::Left, true});
+    check(!s.root.top() && !help.states.expanded);
+    check(s.c.focused() == &editor && !s.c.focusVisible());
+    s.send(PointerButtonEvent{help.bounds.x + 4, help.bounds.y + 4, MouseButton::Left, false});
+    file.activate(s.c);
+    check(s.root.top()->children()[0]->states.selected);
+    s.key(Key::Escape);
+    check(s.c.focused() == &editor && !file.states.expanded);
+}
+
+struct MenuScene : Scene {
+    ActionRegistry registry;
+    FlexBox& col = root.emplace<FlexBox>(Direction::Column);
+    MenuBar& bar = col.emplace<MenuBar>(&registry);
+    Button& file = bar.addMenu("file", "File", {"item"});
+    Button& edit = bar.addMenu("edit", "Edit", {"item"});
+    Button& tools = bar.addMenu("tools", "Tools", {"item"});
+    LineEdit& editor = col.emplace<LineEdit>("Active workspace");
+
+    explicit MenuScene(gfx::FontFace face) : Scene(face) {
+        Action action;
+        action.id = "item";
+        action.label = "Item";
+        registry.registerAction(action);
+        frame();
+        c.focus(&editor);
+        click(file);
+        check(file.states.expanded);
+    }
+
+    void moveTo(const Widget& w) {
+        send(PointerMoveEvent{w.bounds.x + 10, w.bounds.y + 10});
+    }
+
+    void enterSubmenu() {
+        auto* menu = dynamic_cast<PopupMenu*>(root.top());
+        check(menu);
+        auto& more = menu->addSubmenu("more", "More", [](PopupMenu& child) {
+            child.addItem("leaf", "Leaf");
+        });
+        frame();
+        moveTo(more);
+        check(root.top() && root.top() != menu);
+        moveTo(*root.top()->children().front());
+    }
+};
+
+void menuPressSwitch(gfx::FontFace face) {
+    MenuScene s(face);
+    const auto b = s.edit.bounds;
+    s.send(PointerButtonEvent{b.x + 10, b.y + 10, MouseButton::Left, true});
+    check(!s.file.states.expanded && s.edit.states.expanded);
+    check(s.root.top()->semanticId == s.edit.semanticId + "/popup");
+    s.send(PointerButtonEvent{b.x + 10, b.y + 10, MouseButton::Left, false});
+    s.click(s.bar.bounds.right() - 10, b.y + 10);
+    check(!s.root.top() && !s.edit.states.expanded);
+    check(s.c.focused() == &s.editor);
+}
+
+void menuSkipDisabled(gfx::FontFace face) {
+    MenuScene s(face);
+    s.edit.states.enabled = false;
+    s.moveTo(s.edit);
+    check(s.file.states.expanded && !s.edit.states.expanded);
+    s.moveTo(s.tools);
+    check(!s.file.states.expanded && s.tools.states.expanded);
+    s.key(Key::Left);
+    check(s.file.states.expanded && !s.edit.states.expanded);
+    s.key(Key::Right);
+    check(s.tools.states.expanded && !s.edit.states.expanded);
+}
+
+void menuReplaceSubmenu(gfx::FontFace face) {
+    for (bool keyboard : {false, true}) {
+        MenuScene s(face);
+        s.enterSubmenu();
+        if (keyboard) s.key(Key::Right);
+        else s.moveTo(s.edit);
+        check(!s.file.states.expanded && s.edit.states.expanded);
+        check(s.root.top()->semanticId == s.edit.semanticId + "/popup");
+        check(s.root.top()->children().front()->states.selected == keyboard);
+        s.key(Key::Escape);
+        check(!s.root.top() && !s.edit.states.expanded);
+        check(s.c.focused() == &s.editor);
+    }
+}
+
+void menuToggleSubmenu(gfx::FontFace face) {
+    MenuScene s(face);
+    s.enterSubmenu();
+    s.click(s.file);
+    check(!s.root.top() && !s.file.states.expanded);
+    check(s.c.focused() == &s.editor);
+}
+
+void menuOutsideClick(gfx::FontFace face) {
+    MenuScene s(face);
+    auto* fileMenu = s.root.top();
+    s.enterSubmenu();
+    s.key(Key::Escape);
+    check(s.root.top() == fileMenu && s.file.states.expanded);
+    s.moveTo(*fileMenu->children().back());
+    check(s.root.top() != fileMenu);
+    s.click(s.root.bounds.right() - 10, s.root.bounds.bottom() - 10);
+    check(!s.root.top() && !s.file.states.expanded);
+    check(s.c.focused() == &s.editor && !s.c.focusVisible());
+}
+
+void menuLateDismissal(gfx::FontFace face) {
+    MenuScene s(face);
+    auto* previous = dynamic_cast<PopupMenu*>(s.root.top());
+    check(previous);
+    s.moveTo(s.edit);
+    check(!previous->visible && s.edit.states.expanded);
+    previous->dismissed.emit();
+    s.moveTo(s.tools);
+    check(!s.edit.states.expanded && s.tools.states.expanded);
+}
+
+void menuModalBarrier(gfx::FontFace face) {
+    MenuScene s(face);
+    auto* fileMenu = s.root.top();
+    auto& modal = s.root.push(std::make_unique<ModalDialog>("Settings"), s.c);
+    auto popup = std::make_unique<PopupMenu>();
+    popup->addItem("choice", "Choice");
+    auto& nested = s.root.push(std::move(popup), s.c, RectF{100, 150, 0, 0}, WeakRef<Widget>(s.bar));
+    check(s.root.top() == &nested && s.file.states.expanded);
+    s.click(470, 310);
+    check(s.root.top() == &modal);
+    s.moveTo(s.edit);
+    check(s.root.top() == &modal && !s.edit.states.expanded);
+    check(s.root.close(s.c));
+    check(s.root.top() == fileMenu && s.file.states.expanded);
+}
+
+void checkMenuRim(Scene& s, bool keyboard, size_t index = 0) {
+    s.frame();
+    auto accent = s.c.theme.accent;
+    accent.a = 96;
+    const auto rim = blend(accent, s.c.theme.border).rgba8();
+    const auto row = s.root.top()->children()[index]->bounds;
+    for (const auto& p : s.list.prims()) {
+        if (p.kind != std::uint8_t(gfx::PrimKind::RoundedRect)) continue;
+        if (p.x0 != row.x || p.y0 != row.y) continue;
+        check(p.fill_rgba == s.c.theme.selection.rgba8());
+        check(p.param_8_8 == (keyboard ? 256 : 0));
+        check(p.aux_rgba == (keyboard ? rim : 0));
+        return;
+    }
+    check(false);
+}
+
+void menuKeyboardCue(gfx::FontFace face) {
+    MenuScene s(face);
+    s.key(Key::Down);
+    check(!s.c.focusVisible());
+    checkMenuRim(s, true);
+    s.moveTo(*s.root.top()->children().front());
+    checkMenuRim(s, false);
+    s.key(Key::Up);
+    checkMenuRim(s, true);
+    s.key(Key::Escape);
+    check(s.c.focused() == &s.editor && !s.c.focusVisible());
+}
+
+void submenuReturnCue(gfx::FontFace face) {
+    MenuScene s(face);
+    auto* parent = s.root.top();
+    s.enterSubmenu();
+    s.key(Key::Left);
+    check(s.root.top() == parent);
+    // Isolate the menu's cue from the focus change caused by closing its child.
+    s.c.setFocusVisible(false);
+    checkMenuRim(s, true, 1);
+    s.moveTo(*parent->children().front());
+    checkMenuRim(s, false);
+}
+
+void comboPress(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column);
+    auto& combo = col.emplace<ComboBox>(std::vector<std::string>{"First", "Second"}, 1);
+    s.frame();
+    const PointerButtonEvent down{10, 10, MouseButton::Left, true};
+    const PointerButtonEvent up{10, 10, MouseButton::Left, false};
+    check(s.send(down));
+    check(combo.states.expanded && dynamic_cast<PopupMenu*>(s.root.top()));
+    check(!s.root.top()->children()[0]->states.checked);
+    check(s.root.top()->children()[1]->states.checked);
+    for (auto& item : s.root.top()->children()) check(!item->states.selected);
+    s.send(up);
+    check(combo.states.expanded);
+    s.send(down);
+    check(!combo.states.expanded && !s.root.top());
+    s.send(up);
+    check(s.c.focused() == &combo);
+    combo.activate(s.c);
+    check(s.root.top()->children()[1]->states.selected);
+    checkMenuRim(s, true, 1);
+    s.key(Key::Escape);
+    check(!combo.states.expanded && combo.currentIndex() == 1);
+    s.key(Key::F4);
+    check(!s.c.focusVisible());
+    checkMenuRim(s, true, 1);
+    s.key(Key::Escape);
+}
+
+void framedDialog(gfx::FontFace face) {
+    Scene s(face);
+    auto& opener = s.root.emplace<Button>("Open");
+    bool rejected = false;
+    opener.keep(opener.clicked.connect([&] {
+        auto dialog = std::make_unique<ConfirmDialog>("Title", "Message");
+        dialog->semanticId = "confirm";
+        dialog->keep(dialog->finished.connect([&](bool result) { rejected = !result; }));
+        s.root.push(std::move(dialog), s.c);
+    }));
+    s.frame();
+    s.click(opener);
+    s.frame();
+    auto& dialog = dynamic_cast<ModalDialog&>(*s.root.top());
+    check(dialog.heading.fontSize == 16);
+    check(dialog.heading.allowElide);
+    check(dialog.heading.parent()->bounds.height == 44);
+    check(s.c.focused() == dialog.buttonBar.children().back().get());
+    check(!s.c.focusVisible() && !hasFocusRing(s.list));
+    auto* close = dynamic_cast<ToolButton*>(dialog.find("confirm/close"));
+    check(close);
+    check(close->accessibleName == "Close");
+    check(close->bounds.width == 28);
+    check(close->bounds.height == 28);
+    s.click(*close);
+    s.frame();
+    check(rejected && !s.root.top());
+    check(s.c.focused() == &opener && !hasFocusRing(s.list));
+    s.click(opener);
+    s.key(Key::Escape);
+    check(!s.c.focusVisible() && s.c.focused() == &opener);
+}
+
+void dialogArrangeChrome(gfx::FontFace) {
+    ModalDialog dialog("Edit");
+    dialog.measure(400, 240);
+    check(!dialog.buttonBar.visible);
+
+    dialog.semanticId = "edit";
+    auto& save = dialog.buttonBar.emplace<Button>("Save");
+    dialog.arrange({0, 0, 400, 240});
+    auto* close = dialog.find("edit/close");
+    check(close && close->visible);
+    check(dialog.buttonBar.visible && !save.bounds.empty());
+
+    dialog.semanticId.clear();
+    dialog.closable = false;
+    save.visible = false;
+    dialog.arrange(dialog.bounds);
+    check(close->semanticId.empty());
+    check(!close->visible);
+    check(!dialog.buttonBar.visible);
+}
+
+void dialogInitialFocus(gfx::FontFace face) {
+    Scene s(face);
+    s.frame();
+    auto dialog = std::make_unique<ModalDialog>("Edit");
+    auto& first = dialog->body.emplace<LineEdit>();
+    auto& second = dialog->body.emplace<LineEdit>();
+    dialog->initialFocus = WeakRef<Widget>(second);
+    s.root.push(std::move(dialog), s.c);
+    check(s.c.focused() == &second);
+    s.key(Key::Tab, window::ModShift);
+    check(s.c.focused() == &first);
+    auto next = std::make_unique<ModalDialog>("Name");
+    next->body.emplace<LineEdit>().readOnly = true;
+    auto& edit = next->body.emplace<TextEdit>();
+    next->buttonBar.emplace<Button>("OK", ButtonVariant::Primary);
+    next->initialFocus = WeakRef<Widget>(first);
+    s.root.push(std::move(next), s.c);
+    check(s.c.focused() == &edit && s.c.focusVisible());
+    auto empty = std::make_unique<ModalDialog>("Wait");
+    empty->closable = false;
+    auto& modal = static_cast<ModalDialog&>(s.root.push(std::move(empty), s.c));
+    check(!modal.buttonBar.visible && !s.c.focused());
+    s.key(Key::Escape);
+    check(s.c.focused() == &edit && s.c.focusVisible());
+}
+
+void darkDialogBands(gfx::FontFace face) {
+    Scene s(face);
+    s.frame();
+    auto modal = std::make_unique<ModalDialog>("Title");
+    modal->body.emplace<Widget>().preferred.height = 180;
+    auto& action = modal->buttonBar.emplace<Button>("Save", ButtonVariant::Ghost);
+    action.states.enabled = false;
+    auto& dialog = static_cast<ModalDialog&>(s.root.push(std::move(modal), s.c));
+    const auto footerHeight = dialog.buttonBar.bounds.height;
+    for (auto theme : {Theme::Midnight, Theme::Graphite, Theme::Nord, Theme::SolarizedDark}) {
+        s.c.theme = themeTokens(theme);
+        s.frame(440, 144);
+        check(dialog.buttonBar.bounds.height == footerHeight);
+        check(action.clippedBounds.height == action.bounds.height);
+        for (auto box : {dialog.heading.parent()->bounds, dialog.buttonBar.bounds}) {
+            const auto band = rectFillAt(s, box);
+            check(band.a == 255);
+            check(relativeLuminance(band) < relativeLuminance(s.c.theme.surfaceRaised));
+            check(contrast(s.c.theme.textDisabled, band) >= 4.5);
+            check(contrast(s.c.theme.textMuted, band) >= 4.5);
+        }
+    }
+}
+
+void verifyFilledButton(const gfx::DrawList& list, const ThemeTokens& t) {
+    auto prims = list.prims();
+    check(prims.size() >= 6);
+    const auto& base = prims[1];
+    const auto& gradient = prims[2];
+    const auto& ring = prims[prims.size() - 2];
+    const auto& inner = prims.back();
+    check(base.param_8_8 && base.fill_rgba);
+    check(gradient.flags & gfx::VerticalGradient);
+    check(isStroke(ring) && isStroke(inner));
+    check(ring.p0 == 9 && ring.param_8_8 == 512);
+    check(prims[3].kind == uint8_t(gfx::PrimKind::GlyphMask));
+    const auto ink = Color::fromRgba8(prims[3].fill_rgba);
+    const auto outer = Color::fromRgba8(ring.aux_rgba);
+    const auto separator = Color::fromRgba8(inner.aux_rgba);
+    check(inner.param_8_8 == 512 && inner.x0 == ring.x0 + 2);
+    for (auto surface : {t.window, t.surface, t.surfaceRaised})
+        check(contrast(outer, surface) >= 3.0);
+    for (auto color : {base.fill_rgba, gradient.fill_rgba, gradient.aux_rgba}) {
+        check(contrast(ink, Color::fromRgba8(color)) >= 4.5);
+        check(contrast(separator, Color::fromRgba8(color)) >= 3.0);
+    }
+    check(contrast(outer, separator) >= 3.0);
+}
+
+void paletteFocusContrast(gfx::FontFace face) {
+    Scene s(face);
+    auto& b = s.root.emplace<Button>("Action");
+    s.frame();
+    s.key(Key::Tab);
+    for (auto theme : {Theme::Midnight, Theme::Graphite, Theme::Nord, Theme::SolarizedDark,
+                       Theme::Daylight, Theme::Paper, Theme::Sage, Theme::Amber}) {
+        s.c.theme = themeTokens(theme);
+        for (auto variant : {ButtonVariant::Danger, ButtonVariant::Primary}) {
+            b.variant = variant;
+            for (int state = 0; state < 3; ++state) {
+                b.hovered = state > 0;
+                b.states.pressed = state == 2;
+                s.frame(160, 36, 1.5f);
+                verifyFilledButton(s.list, s.c.theme);
+            }
+        }
+    }
+}
+
+void overlayShadowAndScrim(gfx::FontFace face) {
+    Scene s(face);
+    s.c.theme = themeTokens(Theme::Daylight);
+    gfx::SoftwareBackend backend;
+    check(backend.resize(640, 480, gfx::FramebufferFormat::RGBA8));
+    auto render = [&] {
+        s.frame(640, 480);
+        backend.render(s.list, s.c.glyphs.atlas, s.c.sprites.atlas);
+    };
+    auto red = [&](int x, int y) { return backend.pixels()[4 * (640 * y + x)]; };
+    render();
+    const auto background = red(4, 4);
+    auto dialog = std::make_unique<ModalDialog>("Settings");
+    auto& combo = dialog->body.emplace<ComboBox>(std::vector<std::string>{"A", "B"});
+    auto& card = s.root.push(std::move(dialog), s.c);
+    render();
+    const auto dimmed = red(4, 4);
+    check(dimmed < background);
+    check(red(320, int(card.bounds.bottom()) + 4) < dimmed);
+    s.click(combo);
+    render();
+    check(dynamic_cast<PopupMenu*>(s.root.top()));
+    check(red(4, 4) == dimmed);
+    const int y = int(s.root.top()->bounds.bottom()) + 3;
+    const auto shadow = red(320, y);
+    s.key(Key::Escape);
+    render();
+    check(shadow < red(320, y));
+    check(s.c.focused() == &combo && !s.c.focusVisible());
+}
+
+void dialogWrappedBodyHeight(gfx::FontFace face) {
+    Scene s(face);
+    auto dialog = std::make_unique<ModalDialog>("About");
+    dialog->preferred.width = 360;
+    auto& text = dialog->body.emplace<Label>(
+        "Paragraph one describes a long domain investigation workflow across registration, "
+        "DNS, infrastructure, diagnostics, and monitoring.\n\n"
+        "Paragraph two carries required third-party licensing notices that must stay fully visible "
+        "without clipping inside a narrow framed modal dialog.");
+    text.wordWrap = true;
+    dialog->buttonBar.emplace<Button>("OK", ButtonVariant::Primary);
+    auto& card = s.root.push(std::move(dialog), s.c);
+    s.frame(960, 640);
+    check(card.bounds.width == 360.f);
+    check(!text.textTruncated);
+    check(text.bounds.height >= 90.f);
+    check(card.bounds.height > 200.f);
+}
 } // namespace
 
 int main() {
@@ -2848,7 +3594,16 @@ int main() {
                           retainedAtlasExhaustionAndMissingGlyphReplay,
                           retainedFocusBlurAndSameAtlasInvalidation, retainedAuxiliaryFieldMutations,
                           retainedMidFrameAtlasEviction, retainedNoPrematureFocusScopeAndBudget,
-                          retainedEllipsizeWidthBitsAndTextCacheGeneration})
+                          retainedEllipsizeWidthBitsAndTextCacheGeneration,
+                          pointerVsKeyboardFocusVisible, retainedFocusVisibility, buttonFocusAndPolicies,
+                          navigationModality, barAndMenuFocus, menuFocusOverrides, menuScrubbing,
+                          menuPressSwitch, menuSkipDisabled, menuReplaceSubmenu, menuToggleSubmenu,
+                          menuOutsideClick, menuLateDismissal, menuModalBarrier, menuKeyboardCue,
+                          submenuReturnCue, comboPress,
+                          framedDialog, dialogArrangeChrome, dialogInitialFocus,
+                          containerFocusPolicy, splitterDividerFocus, retainedFocusFields,
+                          selectedGhostFeedback, darkDialogBands, paletteFocusContrast, overlayShadowAndScrim,
+                          dialogWrappedBodyHeight})
             test(*face);
     } catch (const std::exception& e) {
         std::cerr << "test_ui failed at " << e.what() << '\n';

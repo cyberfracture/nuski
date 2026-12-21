@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
-#include <nuski/ui/controls.h>
+#include <nuski/ui/overlays.h>
+#include <nuski/ui/text_controls.h>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cstring>
@@ -19,11 +21,70 @@ Widget* observe(WeakRef<Widget> ref) {
     return result;
 }
 
-void tabStops(Widget& w, std::vector<Widget*>& stops) {
+void collectStops(Widget& w, std::vector<Widget*>& stops) {
     if (!w.visible || !w.states.enabled) return;
-    if (w.states.focusable) stops.push_back(&w);
+    if (w.focusable()) stops.push_back(&w);
     for (auto& child : w.children())
-        tabStops(*child, stops);
+        collectStops(*child, stops);
+}
+
+std::vector<Widget*> tabStops(Widget& scope) {
+    std::vector<Widget*> stops;
+    collectStops(scope, stops);
+    if (stops.size() > 1 && stops.front() == &scope) stops.erase(stops.begin());
+    return stops;
+}
+
+Widget* firstStopWithin(const Widget& ancestor, const std::vector<Widget*>& stops) {
+    for (auto* w : stops)
+        if (w->within(ancestor)) return w;
+    return nullptr;
+}
+
+Widget* dialogStop(ModalDialog& dialog, const std::vector<Widget*>& stops) {
+    // The titlebar close button is a fallback only when it is the sole stop.
+    if (stops.size() == 1) return stops.front();
+    for (auto* w : stops) {
+        auto* button = dynamic_cast<Button*>(w);
+        if (button && button->variant == ButtonVariant::Primary && w->within(dialog.buttonBar)) return w;
+    }
+    if (auto* body = firstStopWithin(dialog.body, stops)) return body;
+    return firstStopWithin(dialog.buttonBar, stops);
+}
+
+Widget* preferredStop(ModalDialog* dialog, const std::vector<Widget*>& stops) {
+    if (dialog) {
+        auto* explicitTarget = observe(dialog->initialFocus);
+        if (std::find(stops.begin(), stops.end(), explicitTarget) != stops.end()) return explicitTarget;
+    }
+    for (auto* w : stops) {
+        auto* edit = dynamic_cast<LineEdit*>(w);
+        if (edit && !edit->readOnly) return edit;
+    }
+    return nullptr;
+}
+
+Widget* initialStop(Widget& scope) {
+    const auto stops = tabStops(scope);
+    auto* dialog = dynamic_cast<ModalDialog*>(&scope);
+    if (auto* preferred = preferredStop(dialog, stops)) return preferred;
+    if (dialog) return dialogStop(*dialog, stops);
+    if (scope.role == SemanticRole::Menu && scope.focusable()) return &scope;
+    return stops.empty() ? nullptr : stops.front();
+}
+
+bool isShortcut(const KeyEvent& e) {
+    return (e.mods & (window::ModCtrl | window::ModAlt | window::ModSuper)) != 0;
+}
+
+bool isTraversal(const KeyEvent& e) {
+    return e.key == Key::Tab && !isShortcut(e);
+}
+
+bool isNavigation(const KeyEvent& e) {
+    constexpr std::array keys{Key::Left, Key::Right, Key::Up, Key::Down,
+                              Key::Home, Key::End, Key::PageUp, Key::PageDown};
+    return !isShortcut(e) && std::find(keys.begin(), keys.end(), e.key) != keys.end();
 }
 
 std::uint64_t layoutHash(const Widget& w, std::uint64_t hash) {
@@ -169,6 +230,9 @@ struct RetainedNode {
     RetainedKind kind{RetainedKind::FlexBox};
     SemanticRole role{SemanticRole::Panel};
     SemanticStates states{};
+    FocusPolicy focusPolicy{};
+    FocusVisual focusVisual{};
+    std::uint8_t focusCornerRadius{};
     bool visible{};
     bool hovered{};
     bool allowElide{};
@@ -332,6 +396,9 @@ void captureCommonFields(Widget& w, RetainedKind kind, std::uint64_t version, bo
     node.kind = kind;
     node.role = w.role;
     node.states = w.states;
+    node.focusPolicy = w.focusPolicy;
+    node.focusVisual = w.focusVisual;
+    node.focusCornerRadius = w.focusCornerRadius;
     node.visible = w.visible;
     node.hovered = w.hovered;
     node.allowElide = w.allowElide;
@@ -388,15 +455,20 @@ bool matchesIdentity(const Widget& w, std::uint64_t version, const RetainedNode&
            w.children().size() == snap.childCount && version == snap.structureVersion;
 }
 
+bool matchesFocusFields(const Widget& w, const RetainedNode& snap) noexcept {
+    return w.focusPolicy == snap.focusPolicy && w.focusVisual == snap.focusVisual &&
+           w.focusCornerRadius == snap.focusCornerRadius;
+}
+
 bool matchesCommonFlags(const Widget& w, const RetainedNode& snap) noexcept {
     return w.layoutDirection == snap.layoutDirection && w.isDevToolsOverlay == snap.overlay &&
-           w.sensitiveData == snap.sensitiveData && w.role == snap.role && w.visible == snap.visible &&
-           w.hovered == snap.hovered && w.allowElide == snap.allowElide &&
-           sameStates(w.states, snap.states);
+           w.sensitiveData == snap.sensitiveData && w.role == snap.role && w.allowElide == snap.allowElide &&
+           matchesFocusFields(w, snap);
 }
 
 bool matchesWidgetFields(const Widget& w, const RetainedNode& snap) noexcept {
-    return matchesCommonFlags(w, snap) && matchesGeometryFields(w, snap) &&
+    return matchesCommonFlags(w, snap) && w.visible == snap.visible && w.hovered == snap.hovered &&
+           sameStates(w.states, snap.states) && matchesGeometryFields(w, snap) &&
            matchesTextFields(w, snap) && matchesSpecificFields(w, snap);
 }
 
@@ -429,13 +501,14 @@ bool validPressTarget(const Widget* hit, const Widget* scopeBefore, const Widget
 }
 
 bool canReceiveFocus(const Widget* w) {
-    return w && w->states.focusable && w->interactive();
+    return w && w->focusable() && w->interactive();
 }
 
-Widget* findFocusableAncestor(Widget* w) {
-    while (w && !canReceiveFocus(w))
-        w = w->parent();
-    return w;
+bool preservesPointerFocus(const Widget* hit) {
+    for (auto* w = hit; w; w = w->parent())
+        if (w->role == SemanticRole::MenuBar || w->role == SemanticRole::ToolBar ||
+            w->role == SemanticRole::MenuItem) return true;
+    return false;
 }
 
 struct ScopedFlag {
@@ -735,6 +808,33 @@ void UiContext::fill(Painter& p, RectF b, Color color, float radius) const {
     p.fillRoundedRect(physical(b), gfx::CornerRadii::uniform(radius * scale), rgba(color));
 }
 
+void UiContext::surface(Painter& p, RectF b, Color fill, float radius, Color border,
+                        float borderWidth) const {
+    if (!isFiniteRect(b) || b.empty()) return;
+    p.drawRoundedRect(physical(b), gfx::CornerRadii::uniform(radius * scale), rgba(fill),
+                      border.a ? borderWidth * scale : 0.f, rgba(border));
+}
+
+void UiContext::gradientFill(Painter& p, RectF b, Color top, Color bottom, float radius) const {
+    if (!isFiniteRect(b) || b.empty()) return;
+    p.fillVerticalGradient(physical(b), gfx::CornerRadii::uniform(radius * scale), rgba(top), rgba(bottom));
+}
+
+void UiContext::shadow(Painter& p, RectF b, float radius, Elevation level) const {
+    struct Shadow { float y, sigma, contactY, contactSigma; };
+    constexpr std::array levels{
+        Shadow{}, Shadow{1, 2, 0.5f, 1}, Shadow{3, 6, 1, 2},
+        Shadow{5, 10, 1.5f, 2.5f}, Shadow{12, 22, 3, 5}};
+    const auto index = static_cast<std::size_t>(level);
+    if (!isFiniteRect(b) || b.empty() || !index || index >= levels.size()) return;
+    const auto layer = levels[index];
+    const auto corners = gfx::CornerRadii::uniform(radius * scale);
+    auto ink = theme.shadow;
+    p.drawShadow(physical(b), corners, {0, layer.y * scale}, layer.sigma * scale, rgba(ink));
+    ink.a = static_cast<std::uint8_t>(ink.a * 2 / 3);
+    p.drawShadow(physical(b), corners, {0, layer.contactY * scale}, layer.contactSigma * scale, rgba(ink));
+}
+
 void UiContext::outline(Painter& p, RectF b, Color color, float radius, float width) const {
     if (!isFiniteRect(b) || b.empty()) return;
     p.strokeRoundedRect(physical(b), gfx::CornerRadii::uniform(radius * scale), width * scale, rgba(color));
@@ -838,7 +938,7 @@ void UiContext::releaseFlexScratch() noexcept {
 
 bool UiContext::hasInvalidFocus(Widget& root) const {
     auto* active = focused();
-    return active && (!active->interactive() || !active->within(*root.focusScope()));
+    return active && (!canReceiveFocus(active) || !active->within(*root.focusScope()));
 }
 
 bool UiContext::hasInvalidPointerState(Widget& root) const {
@@ -1162,12 +1262,43 @@ Widget* UiContext::captured() const {
     return observe(capture_);
 }
 
+void UiContext::setFocusVisible(bool visible) noexcept {
+    if (visible == focusVisible()) return;
+    modality_ = visible ? InputModality::Keyboard : InputModality::Pointer;
+    invalidateRetained();
+    if (window) window->requestFrame();
+}
+
+void UiContext::focusInitial(Widget& scope) {
+    focus(initialStop(scope), FocusReason::OverlayOpen);
+}
+
+void UiContext::focusFromPointer(Widget* hit) {
+    if (preservesPointerFocus(hit)) return;
+    // Resolve the nearest control before applying its policy, including None.
+    auto* target = hit;
+    while (target && !target->states.focusable) target = target->parent();
+    if (target && target->focusPolicy != FocusPolicy::PointerAndKeyboard) return;
+    focus(target, FocusReason::Pointer);
+}
+
 void UiContext::focus(Widget* target) {
+    focus(target, FocusReason::Programmatic);
+}
+
+void UiContext::focus(Widget* target, FocusReason reason) {
+    if (target && !canReceiveFocus(target)) return;
+    if (reason == FocusReason::Pointer) setFocusVisible(false);
+    if (reason == FocusReason::Keyboard || reason == FocusReason::Accessibility) setFocusVisible(true);
+    focusReason_ = reason;
+    changeFocus(target);
+}
+
+void UiContext::changeFocus(Widget* target) {
     if (target == focused()) {
         if (focusTransitioning_) ++focusEpoch_;
         return;
     }
-    if (target && !canReceiveFocus(target)) return;
     const auto epoch = ++focusEpoch_;
     auto targetRef = weak(target);
     auto previous = std::exchange(focus_, {});
@@ -1213,8 +1344,8 @@ void UiContext::syncCursor() {
 }
 
 bool UiContext::traverse(Widget& scope, bool backwards) {
-    std::vector<Widget*> stops;
-    tabStops(*scope.focusScope(), stops);
+    setFocusVisible(true);
+    auto stops = tabStops(*scope.focusScope());
     if (stops.empty()) return false;
     auto it = std::find(stops.begin(), stops.end(), focused());
     size_t i = it - stops.begin();
@@ -1222,7 +1353,7 @@ bool UiContext::traverse(Widget& scope, bool backwards) {
         i = i ? i - 1 : stops.size() - 1;
     else
         i = it == stops.end() ? 0 : (i + 1) % stops.size();
-    focus(stops[i]);
+    focus(stops[i], FocusReason::Keyboard);
     return true;
 }
 
@@ -1294,13 +1425,14 @@ PointerButtonEvent UiContext::normalizeClickEvent(const PointerButtonEvent& e, W
 }
 
 bool UiContext::handlePressedButton(Widget& root, const PointerButtonEvent& e) {
+    setFocusVisible(false);
     if (captured() && captureButton_.has_value() && *captureButton_ != e.button) return false;
     auto* scopeBefore = root.focusScope();
     auto* hit = root.hitTest(e.x, e.y);
     auto hitRef = weak(hit);
     hover(hit);
     cancelCapture();
-    focus(findFocusableAncestor(observe(hitRef)));
+    focusFromPointer(observe(hitRef));
     hit = observe(hitRef);
     if (!validPressTarget(hit, scopeBefore, root.focusScope())) {
         if (!hit) lastClickTarget_ = {};
@@ -1368,15 +1500,25 @@ bool UiContext::handle(Widget& root, const KeyEvent& e) {
     cancelTooltip();
     if (!e.pressed) return false;
     auto* scope = root.focusScope();
-    if (e.key == Key::Tab) return traverse(*scope, e.mods & window::ModShift);
-    auto* target = focused();
-    if (!target || !target->within(*scope)) target = scope;
-    if (bubble(target, [&](Widget& w) { return w.onKey(e, *this); })) return true;
+    if (isTraversal(e)) return traverse(*scope, e.mods & window::ModShift);
+    if (dispatchKey(*scope, e)) return true;
     auto it = shortcuts_.find({e.key, e.mods});
     if (scope != &root || it == shortcuts_.end() || !it->second) return false;
     auto action = it->second;
     action();
     return true;
+}
+
+bool UiContext::dispatchKey(Widget& scope, const KeyEvent& e) {
+    auto* target = focused();
+    const NodeId beforeId = target ? target->nodeId() : 0;
+    if (!target || !target->within(scope)) target = &scope;
+    const bool handled = bubble(target, [&](Widget& w) { return w.onKey(e, *this); }) != nullptr;
+    if (auto* after = focused(); isNavigation(e) && after && after->nodeId() != beforeId) {
+        setFocusVisible(true);
+        focusReason_ = FocusReason::Keyboard;
+    }
+    return handled;
 }
 
 bool UiContext::handle(Widget& root, const window::TextInputEvent& e) {

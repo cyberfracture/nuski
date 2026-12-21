@@ -79,6 +79,7 @@ private:
     RectF clearBounds() const;
     RectF textBounds() const;
     void paintChrome(Painter&, UiContext&);
+    void paintIcons(Painter&, UiContext&);
     void selectWithAffinity(size_t anchor, size_t cursor, gfx::CaretAffinity affinity);
     void apply(size_t, size_t, std::string_view, size_t, size_t, UiContext* = nullptr);
     void pushUndo(Edit);

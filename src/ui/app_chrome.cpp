@@ -32,10 +32,19 @@ int charMatchBonus(std::string_view candidate, std::size_t pos, std::size_t prev
     return score;
 }
 
-std::string menuEntryLabel(const Action& action) {
-    if (action.shortcutHint.empty()) return action.label;
-    return action.label + "  (" + action.shortcutHint + ")";
-}
+class MenuBarButton final : public Button {
+public:
+    explicit MenuBarButton(std::string title) : Button(std::move(title), ButtonVariant::Ghost) {
+        focusPolicy = FocusPolicy::KeyboardOnly;
+        minSize = {44.f, 28.f};
+        preferred.height = 28.f;
+        flexShrink = 0;
+    }
+
+    bool onPointer(const PointerButtonEvent& e, UiContext& c) override {
+        return parent() && parent()->onPointer(e, c);
+    }
+};
 
 std::string fallbackGlyph(const Action& action) {
     if (action.label.empty()) return "*";
@@ -200,11 +209,8 @@ const MenuBar::MenuGroup* MenuBar::findGroup(std::string_view key) const noexcep
 }
 
 Button& MenuBar::addMenu(std::string key, std::string title, std::vector<std::string> actionIds) {
-    auto& btn = emplace<Button>(std::move(title), ButtonVariant::Ghost);
+    auto& btn = emplace<MenuBarButton>(std::move(title));
     btn.semanticId = (semanticId.empty() ? std::string("menubar") : semanticId) + "/" + key;
-    btn.minSize = {44.f, 28.f};
-    btn.preferred.height = 28.f;
-    btn.flexShrink = 0;
     std::string groupKey = key;
     btn.keep(btn.clicked.connect(WeakRef<MenuBar>(*this), [groupKey](MenuBar& bar) {
         if (auto* c = bar.contextPtr()) bar.openMenu(groupKey, *c);
@@ -221,34 +227,92 @@ void MenuBar::populateMenu(PopupMenu& menu, const MenuGroup& group, const Action
         }
         const auto* action = registry.find(actionId);
         if (!action) continue;
-        auto& item = menu.addItem(action->id, menuEntryLabel(*action), action->checkable, action->checked);
+        auto& item = menu.addItem(action->id, action->label, action->checkable, action->checked,
+                                  action->shortcutHint);
         item.states.enabled = action->enabled;
     }
 }
 
+const MenuBar::MenuGroup* MenuBar::groupAt(float x, float y) const {
+    for (const auto& group : groups_) {
+        bool hit = false;
+        group.button.invoke([&](Button& b) {
+            hit = b.interactive() && contains(b.clippedBounds, x, y);
+        });
+        if (hit) return &group;
+    }
+    return nullptr;
+}
+
+bool MenuBar::onPointer(const PointerButtonEvent& e, UiContext& c) {
+    if (e.button != MouseButton::Left) return false;
+    if (!e.pressed) return true;
+    auto* group = groupAt(e.x, e.y);
+    bool expanded = false;
+    if (group) group->button.invoke([&](Button& b) { expanded = b.states.expanded; });
+    if (group && !expanded) return showMenu(*group, c, false);
+    const auto active = activeMenu_;
+    active.invoke([&](PopupMenu& menu) { menu.closeSubmenus(c); });
+    return active.invoke([&](PopupMenu& menu) { menu.closeMenuChain(c); });
+}
+
+bool MenuBar::onMove(const PointerMoveEvent& e, UiContext& c) {
+    if (!activeMenu_.alive()) return false;
+    auto* group = groupAt(e.x, e.y);
+    return group && showMenu(*group, c, false);
+}
+
 bool MenuBar::openMenu(std::string_view key, UiContext& context) {
     const auto* group = findGroup(key);
+    return group && showMenu(*group, context, true);
+}
+
+void MenuBar::switchMenu(std::string_view key, int direction, UiContext& c) {
+    auto* group = findGroup(key);
+    if (!group) return;
+    const size_t count = groups_.size();
+    size_t i = static_cast<size_t>(group - groups_.data());
+    for (size_t n = 0; n < count; ++n) {
+        i = (i + (direction > 0 ? 1 : count - 1)) % count;
+        if (showMenu(groups_[i], c, true)) return;
+    }
+}
+
+bool MenuBar::showMenu(const MenuGroup& group, UiContext& c, bool keyboard) {
     auto* stack = OverlayStack::ancestor(*this);
-    if (!group || !stack) return false;
-    std::string popupId;
-    RectF anchorBounds{};
-    bool hasButton = group->button.invoke([&](Button& btn) {
-        popupId = btn.semanticId + "/popup";
-        anchorBounds = btn.bounds;
+    Button* button{};
+    group.button.invoke([&](Button& b) {
+        if (b.interactive()) button = &b;
     });
-    if (!hasButton) return false;
-    std::unique_ptr<PopupMenu> popup;
-    bool hasReg = registry_.invoke([&](ActionRegistry& reg) {
-        popup = std::make_unique<PopupMenu>();
-        popup->semanticId = std::move(popupId);
-        popup->minimumWidth = 180.f;
-        populateMenu(*popup, *group, reg);
-        popup->keep(popup->triggered.connect(
-            registry_, [](ActionRegistry& target, std::string id) { target.trigger(id); }));
-    });
-    if (!hasReg || !popup) return false;
-    stack->push(std::move(popup), context, anchorBounds);
+    if (!stack || !button || !registry_.alive()) return false;
+    if (button->states.expanded) return true;
+
+    auto popup = std::make_unique<PopupMenu>();
+    popup->semanticId = button->semanticId + "/popup";
+    popup->minimumWidth = 180.f;
+    registry_.invoke([&](ActionRegistry& reg) { populateMenu(*popup, group, reg); });
+    if (keyboard) popup->highlightFirst();
+    connectMenu(*popup, group);
+    button->states.expanded = true;
+    const auto active = WeakRef<PopupMenu>(*popup);
+    stack->push(std::move(popup), c, button->bounds, WeakRef<Widget>(*this));
+    activeMenu_ = active;
     return true;
+}
+
+void MenuBar::connectMenu(PopupMenu& popup, const MenuGroup& group) {
+    popup.keep(popup.triggered.connect(
+        registry_, [](ActionRegistry& target, std::string id) { target.trigger(id); }));
+    popup.keep(popup.dismissed.connect(group.button, [](Button& b) { b.states.expanded = false; }));
+    popup.keep(popup.dismissed.connect(WeakRef<MenuBar>(*this), [id = popup.nodeId()](MenuBar& bar) {
+        const auto active = bar.activeMenu_;
+        active.invoke([&](PopupMenu& menu) {
+            if (menu.nodeId() == id) bar.activeMenu_ = {};
+        });
+    }));
+    popup.keep(popup.crossed.connect(WeakRef<MenuBar>(*this), [key = group.key](MenuBar& bar, int dir) {
+        if (auto* ctx = bar.contextPtr()) bar.switchMenu(key, dir, *ctx);
+    }));
 }
 
 void MenuBar::paint(Painter& p, UiContext& c) {

@@ -106,7 +106,7 @@ bool interactiveRole(SemanticRole role) {
 }
 
 bool control(const Widget& w) {
-    return w.states.focusable || interactiveRole(w.role);
+    return w.focusable() || interactiveRole(w.role);
 }
 
 bool excludedTargetRole(SemanticRole role) {
@@ -1303,7 +1303,7 @@ void checkMissingGlyphs(const Widget& root, const UiContext& context, AuditRepor
 
 void collectFocusable(Widget& w, std::vector<WeakRef<Widget>>& out) {
     if (!w.visible || w.isDevToolsOverlay || !w.states.enabled) return;
-    if (w.states.focusable && w.interactive()) out.emplace_back(w);
+    if (w.focusable() && w.interactive()) out.emplace_back(w);
     for (auto& child : w.children()) collectFocusable(*child, out);
 }
 
@@ -1351,12 +1351,22 @@ bool stepFocusTraversal(WeakRef<Widget> scopeRef, UiContext& context,
     return true;
 }
 
+void reportUnvisited(const std::vector<WeakRef<Widget>>& expected, const std::unordered_set<NodeId>& visited,
+                     AuditReport& report) {
+    for (auto& ref : expected) {
+        auto* target = resolveWeak(ref);
+        if (target && !visited.contains(target->nodeId())) reportUnreachableFocus(*target, report);
+    }
+}
+
 void checkFocusTraversal(Widget& root, UiContext& context, AuditReport& report) {
     auto* scope = root.focusScope();
     if (!scope) return;
     std::vector<WeakRef<Widget>> expected;
     collectFocusable(*scope, expected);
     if (expected.empty()) return;
+    if (expected.size() > 1 && resolveWeak(expected.front()) == scope) expected.erase(expected.begin());
+    const bool savedFocusVisible = context.focusVisible();
     WeakRef<Widget> scopeRef(*scope);
     WeakRef<Widget> saved = weakOf(context.focused());
     std::unordered_set<NodeId> visited;
@@ -1364,10 +1374,8 @@ void checkFocusTraversal(Widget& root, UiContext& context, AuditReport& report) 
         if (!stepFocusTraversal(scopeRef, context, visited, report)) break;
     }
     context.focus(resolveWeak(saved));
-    for (auto& ref : expected) {
-        auto* target = resolveWeak(ref);
-        if (target && !visited.contains(target->nodeId())) reportUnreachableFocus(*target, report);
-    }
+    context.setFocusVisible(savedFocusVisible);
+    reportUnvisited(expected, visited, report);
 }
 
 // --- Passive read-only audit helpers ---

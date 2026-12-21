@@ -183,12 +183,14 @@ private:
 // Popups prefer the lower edge of their anchor and flip above when needed.
 class OverlayStack : public Widget {
 public:
-    Widget& push(std::unique_ptr<Widget>, UiContext&, std::optional<RectF> anchor = {});
+    Widget& push(std::unique_ptr<Widget>, UiContext&, std::optional<RectF> anchor = {},
+                 WeakRef<Widget> interactiveHeader = {});
     Widget* top() const;
     bool close(UiContext&);
     Widget* focusScope() override;
     Widget* hitTest(float, float) override;
     void arrange(RectF) override;
+    bool onMove(const PointerMoveEvent&, UiContext&) override;
     bool onPointer(const PointerButtonEvent&, UiContext&) override;
     bool onKey(const KeyEvent&, UiContext&) override;
     static OverlayStack* ancestor(Widget&);
@@ -198,9 +200,13 @@ protected:
 
 private:
     struct Layer {
-        WeakRef<Widget> widget, previous;
+        WeakRef<Widget> widget, previous, interactiveHeader;
         std::optional<RectF> anchor;
     };
+    WeakRef<Widget> returnFocus(UiContext&, WeakRef<Widget> header);
+    void dismissThrough(UiContext&, std::size_t index, bool restoreFocus);
+    Widget* headerAt(float x, float y) const;
+    WeakRef<Widget> hoveredHeader_;
     std::vector<Layer> layers_;
 };
 } // namespace nuski::ui

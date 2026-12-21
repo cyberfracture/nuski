@@ -55,6 +55,8 @@ public:
     void setRegistry(ActionRegistry* registry);
     Button& addMenu(std::string key, std::string title, std::vector<std::string> actionIds);
     bool openMenu(std::string_view key, UiContext& context);
+    bool onMove(const PointerMoveEvent&, UiContext&) override;
+    bool onPointer(const PointerButtonEvent&, UiContext&) override;
 
     void paint(Painter& p, UiContext& c) override;
 
@@ -66,10 +68,15 @@ private:
     };
 
     const MenuGroup* findGroup(std::string_view key) const noexcept;
+    const MenuGroup* groupAt(float x, float y) const;
+    void switchMenu(std::string_view key, int direction, UiContext&);
+    bool showMenu(const MenuGroup&, UiContext&, bool keyboard);
+    void connectMenu(PopupMenu&, const MenuGroup&);
     void populateMenu(PopupMenu& menu, const MenuGroup& group, const ActionRegistry& registry);
 
     WeakRef<ActionRegistry> registry_;
     std::vector<MenuGroup> groups_;
+    WeakRef<PopupMenu> activeMenu_;
 };
 
 class ToolBar : public FlexBox {

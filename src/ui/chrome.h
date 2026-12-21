@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#pragma once
+#include <nuski/ui/controls.h>
+
+namespace nuski::ui::chrome {
+struct ChromePalette {
+    explicit ChromePalette(const ThemeTokens&);
+    bool dark;
+    Color hairline, selectionRim, band;
+};
+
+struct ControlSurface {
+    Color fill, rim, top, bottom;
+    Color ring(Color preferred) const;
+    void paint(Painter&, const UiContext&, RectF, float radius) const;
+};
+
+ControlSurface tonal(const Widget&, const ThemeTokens&);
+ControlSurface button(const Button&, const ThemeTokens&);
+bool filled(const Button&);
+bool selected(const Button&);
+void focusStroke(Painter&, const UiContext&, RectF, float radius, Color, Color separator = {0, 0, 0, 0});
+void focusRing(Painter&, const UiContext&, const Widget&, Color);
+} // namespace nuski::ui::chrome

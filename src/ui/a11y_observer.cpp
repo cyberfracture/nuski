@@ -63,6 +63,7 @@ A11yNode snapshotWidget(const Widget& w, std::string path, bool inheritedSensiti
     n.name = w.accessibleName;
     n.description = w.semanticDescription();
     n.states = w.states;
+    n.states.focusable = w.focusable();
     if (n.role == SemanticRole::Radio) n.states.selected = n.states.checked;
     n.states.enabled = w.interactive();
     n.actions = w.semanticActions();
@@ -91,6 +92,7 @@ A11yNode virtualRow(const Widget& owner, std::size_t index, std::size_t count, R
     n.bounds = bounds;
     n.clippedBounds = bounds.intersected(owner.clippedBounds);
     n.states = owner.states;
+    n.states.focusable = owner.focusable();
     n.states.enabled = owner.interactive();
     n.states.selected = selected;
     n.states.focused &= selected;
@@ -624,8 +626,8 @@ bool sendActionKey(Widget& target, UiContext& ctx, SemanticAction action) {
 bool performAction(Widget& w, UiContext& ctx, const SemanticActionRequest& request) {
     if (!(w.semanticActions() & actionBit(request.action))) return false;
     if (request.action == SemanticAction::Focus) {
-        if (!w.states.focusable) return false;
-        ctx.focus(&w);
+        if (!w.focusable()) return false;
+        ctx.focus(&w, FocusReason::Accessibility);
         return true;
     }
     if (request.action == SemanticAction::SetValue) return setValue(w, request);

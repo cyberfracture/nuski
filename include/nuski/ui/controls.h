@@ -101,8 +101,12 @@ public:
     SizeF measure(float, float) override;
     void paint(Painter&, UiContext&) override;
     bool open(UiContext&);
+    void activate(UiContext&);
     bool onPointer(const PointerButtonEvent&, UiContext&) override;
     bool onKey(const KeyEvent&, UiContext&) override;
+
+private:
+    bool showPopup(UiContext&, bool keyboard);
 };
 
 class Divider : public Widget {

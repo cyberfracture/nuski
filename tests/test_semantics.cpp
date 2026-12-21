@@ -257,8 +257,16 @@ void actions(gfx::FontFace font) {
     check(clicks == 1);
     check(s.perform(s.request(button.nodeId(), SemanticAction::Focus)));
     check(s.ctx.focused() == &button);
+    check(s.ctx.focusVisible());
+    check(s.ctx.lastFocusReason() == FocusReason::Accessibility);
     s.render();
     check(!s.perform(click));
+    button.focusPolicy = FocusPolicy::None;
+    s.render();
+    const auto* node = s.ctx.semanticSnapshot()->find(button.nodeId());
+    check(node && !node->states.focusable && !node->states.focused);
+    check(!(node->actions & actionBit(SemanticAction::Focus)));
+    check(!s.perform(s.request(button.nodeId(), SemanticAction::Focus)));
     auto current = s.request(button.nodeId(), SemanticAction::Click);
     panel.take(button);
     check(!s.perform(current));

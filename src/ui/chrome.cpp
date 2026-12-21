@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include "chrome.h"
+
+#include <array>
+#include <cmath>
+
+namespace nuski::ui::chrome {
+namespace {
+constexpr Color clear{0, 0, 0, 0};
+constexpr Color white{255, 255, 255};
+
+Color tint(Color base, Color ink, std::uint8_t alpha) {
+    ink.a = alpha;
+    return blend(ink, base);
+}
+
+ControlSurface flat(Color fill, Color rim = clear) {
+    return {fill, rim, fill, fill};
+}
+
+ControlSurface ghost(const Button& b, const ThemeTokens& t) {
+    if (!b.states.enabled) return flat(clear);
+    if (b.states.pressed) return flat(t.surfacePressed);
+    if (selected(b)) return flat(t.selection, ChromePalette(t).selectionRim);
+    return flat(b.hovered ? t.surfaceHover : clear);
+}
+
+Color solidFill(const Button& b, const ThemeTokens& t) {
+    const bool danger = b.variant == ButtonVariant::Danger;
+    if (!b.states.pressed && !b.hovered) return danger ? t.danger : t.accent;
+    if (danger) return tint(t.danger, readableText(t.onDanger), b.states.pressed ? 46 : 22);
+    return b.states.pressed ? t.accentPressed : t.accentHover;
+}
+
+ControlSurface solid(const Button& b, const ThemeTokens& t) {
+    const Color ink = b.variant == ButtonVariant::Danger ? t.onDanger : t.onAccent;
+    const Color base = ensureContrast(solidFill(b, t), ink);
+    const Color rim = ensureContrast(tint(base, {}, 16), ink);
+    const Color top = ensureContrast(tint(base, white, b.states.pressed ? 4 : 13), ink);
+    return {base, rim, top, base};
+}
+
+RectF snapped(RectF r) {
+    const float x = std::round(r.x), y = std::round(r.y);
+    return {x, y, std::round(r.right()) - x, std::round(r.bottom()) - y};
+}
+
+bool validStrokeBox(RectF r) {
+    return !r.empty() && std::isfinite(r.x) && std::isfinite(r.y) &&
+           std::isfinite(r.right()) && std::isfinite(r.bottom());
+}
+} // namespace
+
+ChromePalette::ChromePalette(const ThemeTokens& t)
+    : dark(relativeLuminance(t.window) < 0.5),
+      hairline(tint(t.surface, t.text, dark ? 28 : 34)),
+      selectionRim(tint(t.border, t.accent, 96)),
+      band(dark ? tint(t.surfaceRaised, t.surfaceSunken, 56) : tint(t.surfaceRaised, t.text, 6)) {}
+
+ControlSurface tonal(const Widget& w, const ThemeTokens& t) {
+    if (!w.states.enabled) return flat(t.surfaceSunken, t.divider);
+    if (w.states.pressed || w.states.expanded) return flat(t.surfacePressed, t.border);
+    const ChromePalette palette(t);
+    const Color base = w.hovered ? t.surfaceHover : t.surfaceRaised;
+    const Color rim = w.hovered ? t.border : palette.hairline;
+    if (palette.dark) return {base, rim, tint(base, white, 15), base};
+    return {base, rim, base, tint(base, t.text, 8)};
+}
+
+bool selected(const Button& b) {
+    return b.states.selected || b.states.expanded || (b.states.checked && b.role == SemanticRole::Button);
+}
+
+bool filled(const Button& b) {
+    return b.states.enabled && b.variant != ButtonVariant::Ghost &&
+           (b.variant != ButtonVariant::Tonal || b.states.selected);
+}
+
+ControlSurface button(const Button& b, const ThemeTokens& t) {
+    if (b.variant == ButtonVariant::Ghost) return ghost(b, t);
+    return filled(b) ? solid(b, t) : tonal(b, t);
+}
+
+Color ControlSurface::ring(Color preferred) const {
+    return ensureContrastOnAll(preferred, std::array{fill, top, bottom}, 3.0);
+}
+
+void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radius) const {
+    if (!fill.a) return;
+    const auto r = snapped(c.physical(box));
+    box = {r.x / c.scale, r.y / c.scale, r.width / c.scale, r.height / c.scale};
+    c.surface(p, box, fill, radius, rim);
+    if (top != bottom) c.gradientFill(p, inset(box, 1, 1), top, bottom, std::max(0.f, radius - 1));
+}
+
+void focusStroke(Painter& p, const UiContext& c, RectF bounds, float cornerRadius, Color color,
+                 Color separator) {
+    const float width = std::max(1.f, std::round(1.5f * c.scale));
+    const float radius = std::round(cornerRadius * c.scale);
+    const auto box = snapped(c.physical(bounds));
+    if (!validStrokeBox(box)) return;
+    p.strokeRoundedRect(box, gfx::CornerRadii::uniform(radius), width, UiContext::rgba(color));
+    if (!separator.a) return;
+    const auto inner = inset(box, width, width);
+    p.strokeRoundedRect(inner, gfx::CornerRadii::uniform(std::max(0.f, radius - width)),
+                        std::max(1.f, std::round(c.scale)), UiContext::rgba(separator));
+}
+
+void focusRing(Painter& p, const UiContext& c, const Widget& w, Color color) {
+    if (w.role == SemanticRole::ComboBox) color = tonal(w, c.theme).ring(color);
+    Color separator = clear;
+    if (auto* b = dynamic_cast<const Button*>(&w); b && filled(*b)) {
+        const auto style = button(*b, c.theme);
+        separator = ensureContrastOnAll(c.theme.surface,
+                                        std::array{color, style.fill, style.top, style.bottom}, 3.0);
+    }
+    focusStroke(p, c, w.bounds, w.focusCornerRadius, color, separator);
+}
+} // namespace nuski::ui::chrome

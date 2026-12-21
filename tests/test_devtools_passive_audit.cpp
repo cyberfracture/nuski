@@ -4,8 +4,10 @@
 #include <nuski/agent/audits.h>
 #include <nuski/devtools/inspector.h>
 #include <nuski/gfx/software_backend.h>
+#include <nuski/ui/app_chrome.h>
 #include <nuski/ui/controls.h>
 #include <nuski/ui/layout.h>
+#include <nuski/ui/overlays.h>
 #include <nuski/ui/scroll_area.h>
 #include <nuski/ui/virtual_list.h>
 
@@ -83,6 +85,48 @@ void checkSameState(const PassiveState& a, const PassiveState& b) {
     CHECK(a.ctxLayoutRev == b.ctxLayoutRev);
     CHECK(a.bridgeRev == b.bridgeRev);
     CHECK(a.scrollEvents == b.scrollEvents);
+}
+
+void menuBarAudit(gfx::FontFace font) {
+    ActionRegistry registry;
+    registry.registerAction({"open", "Open", "Ctrl+O", {}, Key::O, window::ModCtrl, true, false, false, {}});
+    registry.registerAction({"save", "Save", "Ctrl+S", {}, Key::S, window::ModCtrl, false, false, false, {}});
+    registry.registerAction({"wrap", "Word wrap", "Alt+W", {}, Key::W, window::ModAlt, true, true, true, {}});
+    for (auto theme : {Theme::Midnight, Theme::Daylight}) {
+        UiContext context(font, themeTokens(theme));
+        OverlayStack root;
+        auto& col = root.emplace<FlexBox>(Direction::Column);
+        auto& bar = col.emplace<MenuBar>(&registry);
+        bar.addMenu("file", "File", {"open", "save", "", "wrap"});
+        gfx::DrawList frame;
+        gfx::SoftwareBackend backend;
+        context.RenderFrame(root, frame, 480, 260);
+        CHECK(bar.openMenu("file", context));
+        auto* popup = dynamic_cast<PopupMenu*>(root.top());
+        CHECK(popup && !popup->children()[1]->states.enabled);
+        popup->addSubmenu("recent", "Recent files", [](PopupMenu& sub) { sub.addItem("doc", "Document"); });
+        renderFrameAndPixels(root, context, frame, backend, 480, 260);
+        const auto report = auditPassive(frame, *context.semanticSnapshot(), backend.pixels(),
+                                         480, 260, &context, {.checkDuplicateSemanticIds = true});
+        if (!report.passed) throw std::runtime_error(report.toJson().serialize());
+    }
+}
+
+void stackedDialogAudit(gfx::FontFace font) {
+    for (auto theme : {Theme::Midnight, Theme::Daylight}) {
+        UiContext context(font, themeTokens(theme));
+        OverlayStack root;
+        gfx::DrawList frame;
+        gfx::SoftwareBackend backend;
+        context.RenderFrame(root, frame, 520, 360);
+        root.push(std::make_unique<ModalDialog>("Settings"), context);
+        root.push(std::make_unique<ConfirmDialog>("Apply changes", "Save settings?"), context);
+        renderFrameAndPixels(root, context, frame, backend, 520, 360);
+        CHECK(!root.find("/close"));
+        const auto report = auditPassive(frame, *context.semanticSnapshot(), backend.pixels(),
+                                         520, 360, &context, {.checkDuplicateSemanticIds = true});
+        CHECK(report.passed);
+    }
 }
 
 void passiveAuditAndF12ZeroMutation(gfx::FontFace font) {
@@ -784,7 +828,7 @@ void shortWindowInspectorKeepsTailRowsReachable(gfx::FontFace font) {
 int main() {
     try {
         auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT).value();
-        for (auto test : {passiveAuditAndF12ZeroMutation, hashCollisionIndependentViolations,
+        for (auto test : {menuBarAudit, stackedDialogAudit, passiveAuditAndF12ZeroMutation, hashCollisionIndependentViolations,
                           hashCollisionVirtualList, pathMaskExcludedFromTextContrast,
                           profilerRingWraparoundAndPercentiles,
                           devToolsSubtreeExcludedFromSemanticsAndBridge, passiveGeometryChecks,

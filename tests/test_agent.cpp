@@ -427,6 +427,31 @@ public:
     }
 };
 
+void auditFocusPolicies(gfx::FontFace font) {
+    UiContext context(font);
+    Splitter root;
+    auto& left = root.emplace<FlexBox>(Direction::Column);
+    auto& first = left.emplace<Button>("First");
+    auto& ignored = left.emplace<Widget>();
+    ignored.states.focusable = true;
+    ignored.focusPolicy = FocusPolicy::None;
+    ignored.preferred.height = 4;
+    root.emplace<Button>("Second");
+    gfx::DrawList frame;
+    context.RenderFrame(root, frame, 420, 160);
+    context.focus(&first, FocusReason::Pointer);
+    CHECK(root.focusable() && !ignored.focusable());
+    const auto report = runAudits(root, context, frame);
+    if (!report.passed) throw std::runtime_error(report.toJson().serialize());
+    CHECK(context.focused() == &first && !context.focusVisible());
+    AgentBridge bridge(root, context, 420, 160);
+    clean(bridge);
+    CHECK(context.focused() == &first && !context.focusVisible());
+    context.setFocusVisible(true);
+    clean(bridge);
+    CHECK(context.focusVisible());
+}
+
 void focusTraversalAndPreservation(gfx::FontFace font) {
     UiContext context(font);
     ScrollArea scroll;
@@ -1488,7 +1513,7 @@ int main() {
         auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT).value();
         for (auto test : {semantics, editing, virtualRows, frame, stdio, overlapAndHit,
                           clipping, truncation, contrastAudit, ownership, contrastTranslucentAndClip,
-                          tofuAndTargetSize, focusTraversalAndPreservation, configureAndInput,
+                          tofuAndTargetSize, auditFocusPolicies, focusTraversalAndPreservation, configureAndInput,
                           clockWaitPerfAndOversizedStdio, luminanceLutAccuracy, contrastUniformFastPath,
                           contrastMaterializedAndLayered, contrastCollidingSemanticHashes,
                           a11yPollUpdates, a11yRedactsToastBody,

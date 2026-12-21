@@ -25,6 +25,9 @@ struct A11yRangeValue;
 struct A11yTextInfo;
 enum class LayoutDirection : std::uint8_t { Inherit, Ltr, Rtl };
 
+enum class FocusPolicy : std::uint8_t { None, KeyboardOnly, PointerAndKeyboard };
+enum class FocusVisual : std::uint8_t { Auto, Always, Never, Custom };
+
 enum class SemanticRole {
     Window,
     Panel,
@@ -96,6 +99,7 @@ public:
     Widget* find(std::string_view id);
     bool within(const Widget& ancestor) const;
     bool interactive() const;
+    bool focusable() const noexcept { return states.focusable && focusPolicy != FocusPolicy::None; }
     void keep(ScopedConnection connection) { connections_.push_back(std::move(connection)); }
 
     // Legacy draw-list readers call semanticHash(widget.semanticId). Keep the
@@ -123,6 +127,9 @@ public:
     std::string accessibleName, value, tooltip;
     SemanticRole role;
     SemanticStates states;
+    FocusPolicy focusPolicy{FocusPolicy::PointerAndKeyboard};
+    FocusVisual focusVisual{FocusVisual::Auto};
+    std::uint8_t focusCornerRadius{6};
     bool isDevToolsOverlay{false};
     bool sensitiveData{false};
     LayoutDirection layoutDirection{LayoutDirection::Inherit};
@@ -172,6 +179,7 @@ protected:
 
 private:
     friend class UiContext;
+    bool shouldPaintFocusRing(const UiContext&) const;
     void bind(std::shared_ptr<UiContext*> contextCell);
     std::shared_ptr<UiContext*> contextCell_;
     const NodeId nodeId_;

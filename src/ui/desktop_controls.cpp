@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/desktop_controls.h>
+#include "chrome.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -482,6 +484,7 @@ bool TabBar::onKey(const KeyEvent& e, UiContext& c) {
 Splitter::Splitter(Direction dir, float initialRatio)
     : Widget(SemanticRole::Splitter), direction(dir), ratio_(std::clamp(initialRatio, 0.1f, 0.9f)) {
     states.focusable = true;
+    focusVisual = FocusVisual::Custom;
     syncValueString();
 }
 
@@ -584,11 +587,21 @@ window::CursorShape Splitter::cursorShape() const {
     return direction == Direction::Row ? window::CursorShape::ResizeEW : window::CursorShape::ResizeNS;
 }
 
+namespace {
+void paintDividerFocus(Painter& p, UiContext& c, const Splitter& splitter) {
+    if (!splitter.states.focused || !c.focusVisible() || splitter.focusVisual != FocusVisual::Custom) return;
+    const auto& t = c.theme;
+    const auto ring = ensureContrastOnAll(t.focusRing, std::array{t.window, t.surface, t.surfaceHover}, 3.0);
+    chrome::focusStroke(p, c, splitter.dividerBounds(), 2, ring);
+}
+} // namespace
+
 void Splitter::paint(Painter& p, UiContext& c) {
     const auto& t = c.theme;
     auto div = dividerBounds();
     const bool hot = hovered && overDivider_;
     if (dragging_ || hot) c.fill(p, div, t.surfaceHover, 2);
+    paintDividerFocus(p, c, *this);
     Color grip = dragging_ ? t.accent : (hot ? t.borderStrong : t.divider);
     if (direction == Direction::Row) {
         float h = std::min(36.f, std::max(8.f, div.height * 0.35f));

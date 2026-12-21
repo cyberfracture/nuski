@@ -5,6 +5,8 @@
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/virtual_list.h>
 
+#include "chrome.h"
+#include <array>
 #include <atomic>
 
 namespace nuski::ui {
@@ -71,7 +73,7 @@ LayoutDirection Widget::resolvedDirection() const noexcept {
 }
 
 std::uint32_t Widget::semanticActions() const {
-    auto mask = states.focusable ? actionBit(SemanticAction::Focus) : 0u;
+    auto mask = focusable() ? actionBit(SemanticAction::Focus) : 0u;
     if (dynamic_cast<const Button*>(this)) mask |= actionBit(SemanticAction::Click);
     if (dynamic_cast<const RadioButton*>(this)) mask |= actionBit(SemanticAction::Select);
     else if (dynamic_cast<const ToggleSwitch*>(this)) mask |= actionBit(SemanticAction::Toggle);
@@ -221,7 +223,14 @@ void Widget::paintChildren(Painter& p, UiContext& c) {
 }
 
 Color Widget::focusRingColor(const UiContext& c) const {
-    return c.theme.focusRing;
+    const auto& t = c.theme;
+    return ensureContrastOnAll(t.focusRing, std::array{t.surface, t.window, t.surfaceRaised,
+                                                       t.surfaceHover, t.surfacePressed}, 3.0);
+}
+
+bool Widget::shouldPaintFocusRing(const UiContext& c) const {
+    if (!states.focused) return false;
+    return focusVisual == FocusVisual::Always || (focusVisual == FocusVisual::Auto && c.focusVisible());
 }
 
 std::uint32_t Widget::SemanticId::drawTag() const {
@@ -265,7 +274,8 @@ void Widget::paintTree(Painter& p, UiContext& c) {
     paintChildren(p, c);
     p.setSemanticId(sid);
     paintForeground(p, c);
-    if (states.focused) c.outline(p, inset(bounds, 1, 1), focusRingColor(c), 5, 2);
+    if (shouldPaintFocusRing(c))
+        chrome::focusRing(p, c, *this, focusRingColor(c));
     p.popClip();
 }
 } // namespace nuski::ui

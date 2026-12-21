@@ -1,5 +1,6 @@
 list(APPEND NUSKI_UI_SOURCES
   src/ui/ui_context.cpp
+  src/ui/chrome.cpp
   src/ui/a11y_observer.cpp
   src/ui/animation.cpp
   src/ui/widget.cpp

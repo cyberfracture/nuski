@@ -7,6 +7,7 @@
 #include <numeric>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 namespace nuski::ui {
 namespace {
@@ -693,13 +694,33 @@ Widget* attachedOverlayChild(const Ref& childRef, const Widget* owner) {
     return child;
 }
 
+void paintOverlayBackdrop(Painter& p, UiContext& c, RectF area, const Widget& child, bool anchored) {
+    if (!anchored) c.fill(p, area, c.theme.scrim);
+    const bool menu = anchored || child.role == SemanticRole::Menu;
+    c.shadow(p, child.bounds, menu ? 8.f : 12.f, menu ? Elevation::Menu : Elevation::Dialog);
+}
+
+RectF positionLayer(RectF area, SizeF size, std::optional<RectF> anchor, WeakRef<Widget> header) {
+    auto box = position(area, size, anchor);
+    if (!anchor) return box;
+    header.invoke([&](Widget& w) {
+        if (w.role != SemanticRole::Menu) return;
+        // A submenu flips across its parent, keeping the triggering row reachable.
+        const float x = anchor->x + box.width <= area.right() ? anchor->x : w.bounds.x - box.width;
+        box.x = clampSafe(x, area.x, area.right() - box.width);
+        box.y = clampSafe(anchor->y, area.y, area.bottom() - box.height);
+    });
+    return box;
+}
+
 template <class Layers>
 RectF overlayChildBox(RectF area, Widget* child, const Widget* owner, const Layers& layers) {
     RectF box = area;
     for (const auto& layer : layers) {
         layer.widget.invoke([&](Widget& w) {
             if (&w == child && w.parent() == owner) {
-                box = position(area, w.measureCached(area.width, area.height), layer.anchor);
+                box = positionLayer(area, w.measureCached(area.width, area.height),
+                                    layer.anchor, layer.interactiveHeader);
             }
         });
     }
@@ -715,14 +736,43 @@ void pruneOverlayLayers(Layers& layers, const Widget* owner) {
     });
 }
 
+bool visibleLayer(const auto& layer, const Widget* owner) {
+    const auto* child = attachedOverlayChild(layer.widget, owner);
+    return child && child->visible;
+}
+
 template <class Layers>
 const typename Layers::value_type* topVisibleLayer(const Layers& layers, const Widget* owner) {
-    for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
-        bool ok = false;
-        it->widget.invoke([&](const Widget& w) { ok = (w.parent() == owner && w.visible); });
-        if (ok) return &(*it);
-    }
+    for (auto it = layers.rbegin(); it != layers.rend(); ++it)
+        if (visibleLayer(*it, owner)) return &(*it);
     return nullptr;
+}
+
+template <class Layers>
+std::size_t findHeaderLayer(const Layers& layers, const Widget* owner, auto matches) {
+    for (std::size_t i = layers.size(); i > 0; --i) {
+        const auto& layer = layers[i - 1];
+        if (!visibleLayer(layer, owner)) continue;
+        if (!layer.anchor) break;
+        bool match = false;
+        layer.interactiveHeader.invoke([&](Widget& header) { match = matches(header); });
+        if (match) return i - 1;
+    }
+    return layers.size();
+}
+
+template <class Layers>
+std::size_t outsideDismissIndex(const Layers& layers, const Widget* owner) {
+    std::size_t index = layers.size();
+    for (std::size_t i = layers.size(); i > 0; --i) {
+        const auto& layer = layers[i - 1];
+        const auto* child = attachedOverlayChild(layer.widget, owner);
+        if (!child || !child->visible) continue;
+        if (index == layers.size()) index = i - 1;
+        if (!layer.anchor || child->role != SemanticRole::Menu) break;
+        index = i - 1;
+    }
+    return index;
 }
 
 template <class Layers>
@@ -1209,11 +1259,41 @@ Widget* OverlayStack::focusScope() {
     return active ? active : this;
 }
 
-Widget& OverlayStack::push(std::unique_ptr<Widget> child, UiContext& c, std::optional<RectF> anchor) {
-    pruneOverlayLayers(layers_, this);
-    auto& w = add(std::move(child));
+WeakRef<Widget> OverlayStack::returnFocus(UiContext& c, WeakRef<Widget> header) {
     auto previous = c.focused() ? WeakRef<Widget>(*c.focused()) : WeakRef<Widget>{};
-    layers_.push_back({WeakRef<Widget>(w), previous, anchor});
+    auto index = layers_.size();
+    header.invoke([&](Widget& next) {
+        index = findHeaderLayer(layers_, this, [&](Widget& current) { return &current == &next; });
+    });
+    if (index == layers_.size()) return previous;
+
+    previous = layers_[index].previous;
+    dismissThrough(c, index, false);
+    return previous;
+}
+
+void OverlayStack::dismissThrough(UiContext& c, std::size_t index, bool restoreFocus) {
+    // Snapshot descendants first. Only the last dismissal may restore workspace focus.
+    std::vector<WeakRef<Widget>> retiring;
+    for (auto i = layers_.size(); i > index; --i) {
+        const auto& layer = layers_[i - 1];
+        if (visibleLayer(layer, this)) retiring.push_back(layer.widget);
+    }
+    for (std::size_t i = 0; i < retiring.size(); ++i) {
+        // A dismissal callback may have installed a new layer.
+        auto* child = attachedOverlayChild(retiring[i], this);
+        if (!child || child != top()) break;
+        if (!restoreFocus || i + 1 < retiring.size()) layers_[findTopLayerIndex(layers_)].previous = {};
+        close(c);
+    }
+}
+
+Widget& OverlayStack::push(std::unique_ptr<Widget> child, UiContext& c, std::optional<RectF> anchor,
+                           WeakRef<Widget> interactiveHeader) {
+    pruneOverlayLayers(layers_, this);
+    auto previous = returnFocus(c, interactiveHeader);
+    auto& w = add(std::move(child));
+    layers_.push_back({WeakRef<Widget>(w), previous, interactiveHeader, anchor});
     if (anchor.has_value() || w.role == SemanticRole::Menu) {
         c.registerTransientOverlay(*this, w);
     }
@@ -1221,7 +1301,7 @@ Widget& OverlayStack::push(std::unique_ptr<Widget> child, UiContext& c, std::opt
     c.hover(nullptr);
     c.cancelTooltip();
     arrange(bounds);
-    if (!c.traverse(w)) c.focus(nullptr);
+    c.focusInitial(w);
     return w;
 }
 
@@ -1240,7 +1320,7 @@ bool OverlayStack::close(UiContext& c) {
     if (restore) {
         auto* scope = focusScope();
         layer.previous.invoke([&](Widget& w) {
-            if (w.interactive() && w.within(*scope)) c.focus(&w);
+            if (w.interactive() && w.within(*scope)) c.focus(&w, FocusReason::Restore);
         });
     }
     return true;
@@ -1274,22 +1354,53 @@ void OverlayStack::arrange(RectF b) {
 }
 
 void OverlayStack::paintChildren(Painter& p, UiContext& c) {
-    const auto* activeLayer = topVisibleLayer(layers_, this);
-    Widget* activeTop = nullptr;
-    if (activeLayer) activeLayer->widget.invoke([&](Widget& w) { activeTop = &w; });
-    const bool drawScrim = activeLayer && !activeLayer->anchor;
+    const auto stackId = p.semanticId();
     for (auto& child : children()) {
-        if (drawScrim && child.get() == activeTop) c.fill(p, bounds, c.theme.scrim);
+        if (!child->visible) continue;
+        for (const auto& layer : layers_) {
+            if (attachedOverlayChild(layer.widget, this) != child.get()) continue;
+            p.setSemanticId(stackId);
+            paintOverlayBackdrop(p, c, bounds, *child, layer.anchor.has_value());
+            break;
+        }
         child->paintTree(p, c);
     }
+}
+
+Widget* OverlayStack::headerAt(float x, float y) const {
+    const auto index = findHeaderLayer(layers_, this, [&](Widget& w) {
+        return w.interactive() && w.within(*this) && contains(w.clippedBounds, x, y);
+    });
+    Widget* header{};
+    if (index < layers_.size())
+        layers_[index].interactiveHeader.invoke([&](Widget& w) { header = &w; });
+    return header;
+}
+
+bool OverlayStack::onMove(const PointerMoveEvent& e, UiContext& c) {
+    auto* header = headerAt(e.x, e.y);
+    const auto next = header ? WeakRef<Widget>(*header) : WeakRef<Widget>{};
+    const auto previous = std::exchange(hoveredHeader_, next);
+    previous.invoke([&](Widget& old) {
+        if (&old != header && old.visible && old.within(*this)) old.onCancel();
+    });
+    bool handled = false;
+    next.invoke([&](Widget& w) {
+        if (w.interactive()) handled = w.onMove(e, c);
+    });
+    return handled;
 }
 
 bool OverlayStack::onPointer(const PointerButtonEvent& e, UiContext& c) {
     auto* w = top();
     if (!w) return false;
-    if (e.pressed && !contains(w->bounds, e.x, e.y)) close(c);
+    if (!e.pressed || contains(w->bounds, e.x, e.y)) return true;
+    auto* header = headerAt(e.x, e.y);
+    if (header && header->onPointer(e, c)) return true;
+    dismissThrough(c, outsideDismissIndex(layers_, this), true);
     return true;
 }
+
 bool OverlayStack::onKey(const KeyEvent& e, UiContext& c) {
     return e.key == Key::Escape && close(c);
 }

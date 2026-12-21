@@ -261,6 +261,11 @@ void testActionRegistryMenuToolStatus(gfx::FontFace face) {
     s.click(fileBtn);
     check(s.root.top() != nullptr);
     s.frame(500.f, 240.f);
+    const auto& save = *s.root.top()->children().front();
+    check(save.accessibleName == "Save File");
+    check(save.semanticDescription() == "Ctrl+S");
+    check(!save.states.selected);
+    s.key(Key::Down);
     s.key(Key::Return);
     check(saveCount == 2);
     check(s.root.top() == nullptr);

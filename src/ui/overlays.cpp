@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/overlays.h>
+#include <nuski/ui/icons.h>
+#include "chrome.h"
+
+#include <utility>
 
 namespace nuski::ui {
 namespace {
@@ -18,38 +22,78 @@ void drawMenuCheck(Painter& p, UiContext& c, RectF box, Color color) {
     p.drawCapsule(mid, b, stroke, col);
 }
 
-class MenuEntry final : public Button {
+constexpr float padding = 6.f;
+constexpr float itemInset = 8.f;
+
+struct MenuColumns {
+    float check{}, title{}, shortcut{}, arrow{};
+    float hintWidth() const { return shortcut > 0 ? shortcut + 24.f : 0.f; }
+    float width() const { return 2 * (padding + itemInset) + check + title + hintWidth() + arrow; }
+};
+
+float itemHeight(const Widget& w) {
+    return w.role == SemanticRole::MenuItem ? 28.f : 9.f;
+}
+} // namespace
+
+class PopupMenu::MenuEntry final : public Button {
 public:
     MenuEntry(std::string caption, std::function<void(UiContext&)> fire)
         : Button(std::move(caption), ButtonVariant::Ghost), fire_(std::move(fire)) {
         role = SemanticRole::MenuItem;
         states.focusable = false;
     }
+
+    std::string shortcut;
+    IconMask arrow;
+    MenuColumns columns;
+
+    std::string semanticDescription() const override { return shortcut; }
     void activate(UiContext& c) override { fire_(c); }
+
     void paint(Painter& p, UiContext& c) override {
-        paintBackground(p, c, 4);
-        auto box = inset(bounds, 6, 0);
+        const auto& t = c.theme;
+        const Color bg = states.selected ? t.selection : t.surfaceRaised;
+        const Color fg = states.enabled ? ensureContrast(states.selected ? t.onSelection : t.text, bg)
+                                        : t.textDisabled;
+        if (states.selected) c.surface(p, bounds, bg, 5, selectionRim(c));
+        auto box = inset(bounds, itemInset, 0);
         if (states.checked)
-            drawMenuCheck(p, c, {box.x, box.y + (box.height - 16) * 0.5f, 16, 16}, foreground(c));
-        box.x += 20;
-        box.width = std::max(0.f, box.width - 20.f);
-        textTruncated = c.text(p, box, accessibleName, foreground(c));
+            drawMenuCheck(p, c, {box.x, box.y + (box.height - 16) * 0.5f, 16, 16}, fg);
+        if (arrow) arrow.draw(p, c, {box.right() - columns.arrow, box.y, columns.arrow, box.height}, fg);
+        paintText(p, c, box, fg, bg);
     }
 
 private:
+    Color selectionRim(const UiContext& c) const {
+        const auto* menu = dynamic_cast<const PopupMenu*>(parent());
+        if (c.focusVisible() || (menu && menu->keyboardCue_))
+            return chrome::ChromePalette(c.theme).selectionRim;
+        return {0, 0, 0, 0};
+    }
+
+    void paintText(Painter& p, UiContext& c, RectF box, Color fg, Color bg) {
+        const float right = box.right() - columns.arrow;
+        box.x += columns.check;
+        box.width = std::max(0.f, right - box.x - columns.hintWidth());
+        textTruncated = c.text(p, box, accessibleName, fg, 14);
+        if (shortcut.empty()) return;
+        const float shortcutWidth = std::min(c.width(shortcut, 12), std::max(0.f, right - box.right()));
+        const Color muted = states.enabled ? ensureContrast(c.theme.textMuted, bg) : fg;
+        textTruncated |= c.text(p, {right - shortcutWidth, box.y, shortcutWidth, box.height},
+                                shortcut, muted, 12);
+    }
+
     std::function<void(UiContext&)> fire_;
 };
 
-float itemHeight(const Widget& w) {
-    return w.role == SemanticRole::MenuItem ? 32.f : 9.f;
-}
-} // namespace
-
 PopupMenu::PopupMenu() : Widget(SemanticRole::Menu) {
     states.focusable = true;
+    focusVisual = FocusVisual::Never;
 }
 
-Button& PopupMenu::addItem(std::string key, std::string title, bool checkable, bool checked) {
+Button& PopupMenu::addItem(std::string key, std::string title, bool checkable, bool checked,
+                           std::string shortcutHint) {
     size_t index = keys_.size();
     auto& item =
         emplace<MenuEntry>(std::move(title), [owner = WeakRef<PopupMenu>(*this), index](UiContext& c) {
@@ -57,9 +101,20 @@ Button& PopupMenu::addItem(std::string key, std::string title, bool checkable, b
         });
     item.semanticId = semanticId + "/" + key;
     item.states.checked = checked;
+    item.shortcut = std::move(shortcutHint);
     keys_.push_back(std::move(key));
     checkable_.push_back(checkable);
-    if (children()[current_]->role != SemanticRole::MenuItem) current_ = index;
+    submenus_.emplace_back();
+    return item;
+}
+
+Button& PopupMenu::addSubmenu(std::string key, std::string title,
+                              std::function<void(PopupMenu&)> populate) {
+    auto& item = static_cast<MenuEntry&>(addItem(std::move(key), std::move(title)));
+    item.arrow.setProvider("menu/chevronRight", [](unsigned px) {
+        return icons::render(icons::chevronRight, px);
+    });
+    submenus_.back() = std::move(populate);
     return item;
 }
 
@@ -67,25 +122,33 @@ void PopupMenu::addSeparator() {
     emplace<Divider>();
     keys_.emplace_back();
     checkable_.push_back(false);
+    submenus_.emplace_back();
 }
 
 SizeF PopupMenu::measure(float, float) {
-    float width = minimumWidth;
-    contentHeight_ = 8;
-    for (auto& item : children()) {
-        width = std::max(width, textWidth(item->accessibleName) + 46);
-        contentHeight_ += itemHeight(*item);
+    MenuColumns columns;
+    contentHeight_ = 2 * padding;
+    for (size_t i = 0; i < children().size(); ++i) {
+        contentHeight_ += itemHeight(*children()[i]);
+        auto* item = dynamic_cast<MenuEntry*>(children()[i].get());
+        if (!item) continue;
+        if (checkable_[i] || item->states.checked) columns.check = 22;
+        if (item->arrow) columns.arrow = 18;
+        columns.title = std::max(columns.title, textWidth(item->accessibleName, 14));
+        columns.shortcut = std::max(columns.shortcut, textWidth(item->shortcut, 12));
     }
-    return sized({width, contentHeight_});
+    for (auto& child : children())
+        if (auto* item = dynamic_cast<MenuEntry*>(child.get())) item->columns = columns;
+    return sized({std::max(minimumWidth, columns.width()), contentHeight_});
 }
 
 void PopupMenu::layoutItems() {
-    float y = bounds.y + 4 - offset_;
+    float y = bounds.y + padding - offset_;
     for (size_t i = 0; i < children().size(); ++i) {
         auto& item = *children()[i];
         item.states.selected = i == current_ && item.role == SemanticRole::MenuItem && item.states.enabled;
         float h = itemHeight(item);
-        auto b = inset({bounds.x, y, bounds.width, h}, 4, 0);
+        auto b = inset({bounds.x, y, bounds.width, h}, padding, 0);
         if (item.role != SemanticRole::MenuItem) b = inset(b, 4, 4);
         item.arrange(b);
         y += h;
@@ -97,86 +160,297 @@ void PopupMenu::arrange(RectF b) {
     setBounds(b);
     offset_ = std::clamp(offset_, 0.f, std::max(0.f, contentHeight_ - bounds.height));
     layoutItems();
-    if (resized) highlight(current_);
+    if (resized && current_ != kNoHighlight) setHighlight(current_);
+}
+
+size_t PopupMenu::itemAt(float x, float y) const {
+    for (size_t i = 0; i < children().size(); ++i) {
+        const auto& item = *children()[i];
+        if (item.visible && item.role == SemanticRole::MenuItem && contains(item.clippedBounds, x, y))
+            return i;
+    }
+    return kNoHighlight;
+}
+
+bool PopupMenu::selectable(size_t i) const {
+    return i < children().size() && children()[i]->role == SemanticRole::MenuItem &&
+           children()[i]->states.enabled && children()[i]->visible;
+}
+
+bool PopupMenu::hasSubmenu(size_t i) const {
+    return i < submenus_.size() && submenus_[i] && selectable(i);
 }
 
 void PopupMenu::highlight(size_t i) {
-    if (i >= children().size() || children()[i]->role != SemanticRole::MenuItem ||
-        !children()[i]->states.enabled) {
+    keyboardCue_ = i != kNoHighlight;
+    setHighlight(i);
+}
+
+void PopupMenu::setHighlight(size_t i) {
+    if (i != kNoHighlight && !selectable(i)) return;
+    current_ = i;
+    if (i == kNoHighlight || bounds.empty()) {
+        layoutItems();
         return;
     }
-    current_ = i;
-    if (bounds.empty()) return;
     auto b = children()[i]->bounds;
-    if (b.y < bounds.y + 4)
-        offset_ += b.y - bounds.y - 4;
-    else if (b.bottom() > bounds.bottom() - 4)
-        offset_ += b.bottom() - bounds.bottom() + 4;
+    if (b.y < bounds.y + padding)
+        offset_ += b.y - bounds.y - padding;
+    else if (b.bottom() > bounds.bottom() - padding)
+        offset_ += b.bottom() - bounds.bottom() + padding;
     offset_ = std::clamp(offset_, 0.f, std::max(0.f, contentHeight_ - bounds.height));
     layoutItems();
 }
 
+void PopupMenu::highlightFirst() {
+    current_ = kNoHighlight;
+    step(1);
+}
+
 void PopupMenu::step(int dir) {
-    size_t n = children().size(), i = current_;
+    const size_t n = children().size();
+    if (!n) return;
+    size_t i = current_;
+    if (i == kNoHighlight) i = dir > 0 ? n - 1 : 0;
     for (size_t remaining = n; remaining; --remaining) {
         i = (i + (dir > 0 ? 1 : n - 1)) % n;
-        if (children()[i]->role == SemanticRole::MenuItem && children()[i]->states.enabled) {
-            highlight(i);
-            return;
-        }
+        if (selectable(i)) return highlight(i);
+    }
+    highlight(kNoHighlight);
+}
+
+void PopupMenu::closeSubmenus(UiContext& c) {
+    auto child = openSubmenu_;
+    child.invoke([&](PopupMenu& menu) {
+        if (menu.visible) menu.closeSubmenus(c);
+    });
+    child.invoke([&](PopupMenu& menu) {
+        if (auto* stack = OverlayStack::ancestor(menu); stack && stack->top() == &menu)
+            stack->close(c);
+    });
+}
+
+std::unique_ptr<PopupMenu> PopupMenu::makeSubmenu(size_t index, bool keyboard) {
+    const WeakRef<PopupMenu> self(*this);
+    auto child = std::make_unique<PopupMenu>();
+    child->semanticId = semanticId + "/" + keys_[index] + "/submenu";
+    child->parentMenu_ = self;
+    auto populate = submenus_[index];
+    populate(*child);
+    if (!self.alive() || !hasSubmenu(index)) return {};
+    if (keyboard) child->highlightFirst();
+    child->keep(child->triggered.connect(self, [](PopupMenu& parent, std::string key) {
+        parent.triggered.emit(key);
+    }));
+    child->keep(child->crossed.connect(self, [](PopupMenu& parent, int direction) {
+        if (direction > 0) parent.crossed.emit(direction);
+    }));
+    return child;
+}
+
+void PopupMenu::openSubmenu(size_t index, UiContext& c, bool keyboard) {
+    if (openIndex_ == index && openSubmenu_.alive()) return;
+    WeakRef<PopupMenu> self(*this);
+    // Dismissing the previous child clears its corridor. Keep the new row's origin.
+    const auto origin = lastMove_;
+    closeSubmenus(c);
+    if (!self.alive() || !hasSubmenu(index)) return;
+    lastMove_ = origin;
+    auto child = makeSubmenu(index, keyboard);
+    if (!child) return;
+    auto* stack = OverlayStack::ancestor(*this);
+    if (!stack || stack->top() != this) return;
+    auto anchor = children()[index]->bounds;
+    anchor = {anchor.right(), anchor.y - padding, 0, 0};
+    openSubmenu_ = WeakRef<PopupMenu>(*child);
+    openIndex_ = index;
+    stack->push(std::move(child), c, anchor, WeakRef<Widget>(*this));
+}
+
+void PopupMenu::closeMenuChain(UiContext& c) {
+    WeakRef<PopupMenu> current(*this);
+    while (current.alive()) {
+        WeakRef<PopupMenu> parent;
+        current.invoke([&](PopupMenu& menu) {
+            auto* stack = OverlayStack::ancestor(menu);
+            if (!stack || stack->top() != &menu) return;
+            parent = menu.parentMenu_;
+            stack->close(c);
+        });
+        current = parent;
     }
 }
 
-void PopupMenu::choose(size_t i, UiContext& c) {
-    if (i >= keys_.size() || i >= children().size()) return;
+void PopupMenu::choose(size_t i, UiContext& c, bool keyboard) {
+    if (!selectable(i) || i >= keys_.size()) return;
     auto& item = *children()[i];
-    if (!item.states.enabled || item.role != SemanticRole::MenuItem) return;
+    if (submenus_[i]) {
+        openSubmenu(i, c, keyboard);
+        return;
+    }
     if (checkable_[i]) item.states.checked = !item.states.checked;
     auto key = keys_[i];
     WeakRef<PopupMenu> self(*this);
-    auto stack = OverlayStack::ancestor(*this);
-    if (stack && stack->top() == this) stack->close(c);
+    closeMenuChain(c);
     self.invoke([&](PopupMenu& menu) { menu.triggered.emit(key); });
 }
 
 void PopupMenu::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceRaised, 6);
-    c.outline(p, bounds, c.theme.border, 6);
+    c.surface(p, bounds, c.theme.surfaceRaised, 8, c.theme.border);
 }
 
-bool PopupMenu::onKey(const KeyEvent& e, UiContext& c) {
-    switch (e.key) {
-    case Key::Down:
-        step(1);
-        break;
-    case Key::Up:
-        step(-1);
-        break;
-    case Key::Home:
-        current_ = children().empty() ? 0 : children().size() - 1;
-        step(1);
-        break;
+bool PopupMenu::navigate(Key key) {
+    switch (key) {
+    case Key::Down: step(1); break;
+    case Key::Up: step(-1); break;
+    case Key::Home: highlightFirst(); break;
     case Key::End:
-        current_ = 0;
+        current_ = kNoHighlight;
         step(-1);
         break;
-    case Key::Return:
-    case Key::Space:
-        choose(current_, c);
-        break;
-    default:
-        return false;
+    default: return false;
     }
     return true;
 }
 
-bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext&) {
-    for (size_t i = 0; i < children().size(); ++i)
-        if (contains(children()[i]->bounds, e.x, e.y)) {
-            highlight(i);
-            return true;
-        }
-    return false;
+void PopupMenu::cross(int direction, UiContext& c) {
+    keyboardCue_ = true;
+    if (direction < 0 && parentMenu_.alive()) {
+        parentMenu_.invoke([](PopupMenu& parent) { parent.keyboardCue_ = true; });
+        if (auto* stack = OverlayStack::ancestor(*this)) stack->close(c);
+    } else if (direction > 0 && hasSubmenu(current_)) {
+        openSubmenu(current_, c, true);
+    } else {
+        crossed.emit(direction);
+    }
+}
+
+bool PopupMenu::onKey(const KeyEvent& e, UiContext& c) {
+    lastMove_.reset();
+    cancelAncestorHover(c);
+    cancelHover(c.loop);
+    if (navigate(e.key)) return true;
+    if (e.key == Key::Left || e.key == Key::Right) {
+        cross(e.key == Key::Left ? -1 : 1, c);
+        return true;
+    }
+    if (e.key != Key::Return && e.key != Key::Space) return false;
+    choose(current_, c, true);
+    return true;
+}
+
+void PopupMenu::cancelHover(EventLoop* loop) {
+    ++hoverGeneration_;
+    if (hoverTimer_ && loop) loop->cancelTimer(hoverTimer_);
+    hoverTimer_ = 0;
+    pendingIndex_ = kNoHighlight;
+}
+
+void PopupMenu::cancelAncestorHover(UiContext& c) {
+    parentMenu_.invoke([&](PopupMenu& parent) {
+        parent.lastMove_.reset();
+        parent.cancelHover(c.loop);
+        parent.cancelAncestorHover(c);
+    });
+}
+
+void PopupMenu::onCancel() {
+    Widget::onCancel();
+    lastMove_.reset();
+    auto* c = contextPtr();
+    cancelHover(c ? c->loop : nullptr);
+}
+
+void PopupMenu::onDismiss(UiContext& c) {
+    lastMove_.reset();
+    cancelHover(c.loop);
+    cancelAncestorHover(c);
+    parentMenu_.invoke([](PopupMenu& parent) { parent.openSubmenu_ = {}; });
+    dismissed.emit();
+}
+
+bool PopupMenu::towardChild(const PointerMoveEvent& e) const {
+    if (!lastMove_) return false;
+    RectF child{};
+    openSubmenu_.invoke([&](PopupMenu& menu) { child = menu.bounds; });
+    if (child.empty()) return false;
+    // Intersect the segment from the last sample to each near corner at e.x.
+    const auto from = *lastMove_;
+    const float edge = child.x > from.x ? child.x : child.right();
+    if (edge == from.x) return false;
+    const float t = (e.x - from.x) / (edge - from.x);
+    if (t <= 0 || t > 1) return false;
+    const float top = from.y + t * (child.y - from.y);
+    return e.y >= top && e.y <= top + t * child.height;
+}
+
+bool PopupMenu::ownsSubmenu(const Widget* target) const {
+    bool found = false;
+    openSubmenu_.invoke([&](const PopupMenu& child) {
+        found = child.visible && (&child == target || child.ownsSubmenu(target));
+    });
+    return found;
+}
+
+void PopupMenu::deferHover(size_t i, UiContext& c) {
+    if (hoverTimer_ && pendingIndex_ == i) return;
+    cancelHover(c.loop);
+    pendingIndex_ = i;
+    hoverTimer_ = c.loop->addTimer(200, false, [self = WeakRef<PopupMenu>(*this),
+                                               ctx = WeakRef<UiContext>(c), generation = hoverGeneration_] {
+        self.invoke([&](PopupMenu& menu) {
+            if (generation != menu.hoverGeneration_) return;
+            menu.hoverTimer_ = 0;
+            const auto index = std::exchange(menu.pendingIndex_, kNoHighlight);
+            // A modal or an unrelated popup may now cover the submenu chain.
+            auto* stack = OverlayStack::ancestor(menu);
+            if (!menu.interactive() || !stack || !menu.ownsSubmenu(stack->top())) return;
+            ctx.invoke([&](UiContext& live) {
+                menu.hoverItem(index, live);
+                if (live.window) live.window->requestFrame();
+            });
+        });
+    });
+}
+
+void PopupMenu::hoverItem(size_t i, UiContext& c) {
+    cancelHover(c.loop);
+    setHighlight(selectable(i) ? i : kNoHighlight);
+    if (hasSubmenu(i))
+        openSubmenu(i, c);
+    else
+        closeSubmenus(c);
+}
+
+bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext& c) {
+    keyboardCue_ = false;
+    cancelAncestorHover(c);
+    const auto i = itemAt(e.x, e.y);
+    if (i == kNoHighlight) {
+        lastMove_.reset();
+        cancelHover(c.loop);
+        return false;
+    }
+    const bool delay = c.loop && i != openIndex_ && towardChild(e);
+    lastMove_ = e;
+    if (delay) deferHover(i, c);
+    else hoverItem(i, c);
+    return true;
+}
+
+bool PopupMenu::onPointer(const PointerButtonEvent& e, UiContext& c) {
+    if (!e.pressed || e.button != MouseButton::Left || !openSubmenu_.alive()) return false;
+    const auto i = itemAt(e.x, e.y);
+    cancelHover(c.loop);
+    const WeakRef<PopupMenu> self(*this);
+    closeSubmenus(c);
+    self.invoke([&](PopupMenu& menu) {
+        if (!menu.visible || !menu.selectable(i)) return;
+        menu.keyboardCue_ = false;
+        menu.setHighlight(i);
+        menu.choose(i, c);
+    });
+    return true;
 }
 
 bool PopupMenu::onScroll(const ScrollEvent& e, UiContext&) {
@@ -187,18 +461,80 @@ bool PopupMenu::onScroll(const ScrollEvent& e, UiContext&) {
 }
 
 ModalDialog::ModalDialog(std::string title)
-    : FlexBox(Direction::Column, 12, 18), heading(emplace<Label>(title, 19)),
-      body(emplace<FlexBox>(Direction::Column, 8)), buttonBar(emplace<FlexBox>(Direction::Row, 8)) {
+    : FlexBox(Direction::Column), header_(emplace<FlexBox>(Direction::Row, 8)),
+      heading(header_.emplace<Label>(title, 16)), body(addBody()), buttonBar(addFooter()) {
     role = SemanticRole::Dialog;
     accessibleName = std::move(title);
-    states.focusable = true;
+    states.focusable = false;
+    focusVisual = FocusVisual::Never;
     preferred.width = 400;
+
+    header_.insets = {16, 8, 10, 8};
+    header_.align = Align::Center;
+    header_.minSize.height = 44;
+    header_.flexShrink = 0;
+    heading.flexGrow = 1;
+    heading.allowElide = true;
+    closeButton_ = &header_.emplace<ToolButton>("", "Close");
+    closeButton_->setMaskProvider("dialog/close", [](unsigned px) { return icons::render(icons::close, px); });
+    closeButton_->preferred = {28, 28};
+    closeButton_->minSize = {24, 24};
+    closeButton_->flexShrink = 0;
+    closeButton_->focusPolicy = FocusPolicy::KeyboardOnly;
+    closeButton_->keep(closeButton_->clicked.connect(WeakRef<ModalDialog>(*this), &ModalDialog::reject));
+
+    body.insets = {18, 16, 18, 16};
     body.flexGrow = 1;
+    buttonBar.insets = {18, 12, 18, 14};
+    buttonBar.flexShrink = 0;
     buttonBar.justify = Justify::End;
+}
+
+FlexBox& ModalDialog::addBody() {
+    emplace<Divider>();
+    return emplace<FlexBox>(Direction::Column, 8);
+}
+
+FlexBox& ModalDialog::addFooter() {
+    footerDivider_ = &emplace<Divider>();
+    return emplace<FlexBox>(Direction::Row, 8);
+}
+
+void ModalDialog::syncChrome() {
+    closeButton_->visible = closable;
+    closeButton_->semanticId = semanticId.empty() ? std::string{} : semanticId + "/close";
+    const auto& actions = buttonBar.children();
+    buttonBar.visible = std::any_of(actions.begin(), actions.end(),
+                                    [](const auto& action) { return action->visible; });
+    footerDivider_->visible = buttonBar.visible;
+}
+
+SizeF ModalDialog::measure(float w, float h) {
+    syncChrome();
+    const float boxW = sized({w, 0}).width;
+    const float targetW = std::isfinite(w) ? std::min(w, boxW) : boxW;
+    return FlexBox::measure(targetW, h);
+}
+
+void ModalDialog::arrange(RectF box) {
+    syncChrome();
+    FlexBox::arrange(box);
 }
 
 void ModalDialog::paint(Painter& p, UiContext& c) {
     c.fill(p, bounds, c.theme.surfaceRaised, 12);
+}
+
+void ModalDialog::paintChildren(Painter& p, UiContext& c) {
+    p.pushClip(c.physical(bounds), gfx::CornerRadii::uniform(12.f * c.scale));
+    const auto band = chrome::ChromePalette(c.theme).band;
+    c.fill(p, header_.bounds, band);
+    if (buttonBar.visible) c.fill(p, buttonBar.bounds, band);
+    FlexBox::paintChildren(p, c);
+    p.popClip();
+}
+
+void ModalDialog::paintForeground(Painter& p, UiContext& c) {
     c.outline(p, bounds, c.theme.border, 12);
 }
 

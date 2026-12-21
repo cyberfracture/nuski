@@ -303,6 +303,8 @@ LineEdit::LineEdit(std::string text, bool multi)
     : Widget(multi ? SemanticRole::TextArea : SemanticRole::TextInput), multiline_(multi) {
     preferred = {200, multi ? 122.f : 34.f};
     states.focusable = true;
+    focusVisual = FocusVisual::Custom;
+    focusCornerRadius = 5;
     setText(std::move(text));
 }
 
@@ -969,9 +971,19 @@ void LineEdit::paintPlaceholder(Painter& p, UiContext& c, RectF box) {
 }
 
 void LineEdit::paintChrome(Painter& p, UiContext& c) {
+    const auto& t = c.theme;
+    if (!states.focused || focusVisual != FocusVisual::Custom || (readOnly && !c.focusVisible())) {
+        c.surface(p, bounds, t.surfaceSunken, 5, hovered ? t.borderStrong : t.border);
+        return;
+    }
+    const Color edge = ensureContrast(t.accent, t.surfaceSunken, 3.0);
+    c.surface(p, bounds, t.surfaceSunken, 5, edge, 1.5f);
+    if (!readOnly)
+        c.fill(p, {bounds.x + 5, bounds.bottom() - 2, std::max(0.f, bounds.width - 10.f), 2}, edge, 1);
+}
+
+void LineEdit::paintIcons(Painter& p, UiContext& c) {
     auto& t = c.theme;
-    c.fill(p, bounds, t.surfaceSunken, 5);
-    c.outline(p, bounds, hovered ? t.borderStrong : t.border, 5);
     if (multiline_) return;
     if (leading_)
         leading_.draw(p, c, {bounds.x + 8, bounds.y + (bounds.height - 18) / 2, 18, 18}, t.textSecondary);
@@ -987,6 +999,7 @@ void LineEdit::paintChrome(Painter& p, UiContext& c) {
 
 void LineEdit::paint(Painter& p, UiContext& c) {
     paintChrome(p, c);
+    paintIcons(p, c);
     const auto b = textBounds();
     if (reveal_ && states.focused) revealCursor(c, b);
     p.pushClip(c.physical(b));

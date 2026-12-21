@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/gfx/software_backend.h>
 #include <nuski/ui/dsl.h>
 #include <nuski/ui/overlays.h>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <source_location>
 #include <stdexcept>
@@ -161,6 +163,35 @@ void matrix(const gfx::FontFace& face) {
             }
         }
     }
+}
+
+void fractionalOutline(const gfx::FontFace& face, float scale, bool focus) {
+    Scene s(face);
+    auto& row = s.root.emplace<FlexBox>();
+    row.justify = Justify::Center;
+    row.align = Align::Center;
+    auto& b = row.emplace<Button>("", ButtonVariant::Outline);
+    b.preferred = {80, 32};
+    const unsigned width = unsigned(80 * scale) + 21;
+    const unsigned height = unsigned(32 * scale) + 21;
+    s.frame(width / scale, height / scale, scale);
+    if (focus) s.key(Key::Tab);
+    s.frame(width / scale, height / scale, scale);
+    gfx::SoftwareBackend renderer;
+    check(renderer.resize(width, height, gfx::FramebufferFormat::RGBA8));
+    renderer.render(s.list, s.ctx.glyphs.atlas, s.ctx.sprites.atlas);
+    const auto pixel = [&](unsigned x, unsigned y) {
+        const auto rgba = renderer.pixels().subspan(4 * (y * width + x));
+        return Color{rgba[0], rgba[1], rgba[2], rgba[3]};
+    };
+    const auto bounds = s.ctx.physical(b.bounds);
+    const auto edge = [](float f) { return unsigned(std::ceil(f - 0.5f)); };
+    const auto ink = focus ? s.ctx.theme.focusRing : s.ctx.theme.borderStrong;
+    check(pixel(width / 2, height / 2) == s.ctx.theme.window);
+    check(pixel(edge(bounds.x), height / 2) == ink);
+    check(pixel(edge(bounds.right()) - 1, height / 2) == ink);
+    check(pixel(width / 2, edge(bounds.y)) == ink);
+    check(pixel(width / 2, edge(bounds.bottom()) - 1) == ink);
 }
 
 void sizing(const gfx::FontFace& face) {
@@ -501,6 +532,8 @@ int main() {
         auto face = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
         check(face.has_value());
         matrix(*face);
+        for (float scale : {1.f, 1.25f, 1.5f, 2.f})
+            for (bool focused : {false, true}) fractionalOutline(*face, scale, focused);
         sizing(*face);
         retained(*face);
         loading(*face);

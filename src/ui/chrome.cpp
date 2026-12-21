@@ -51,8 +51,11 @@ ControlSurface solid(const Button& b, const ThemeTokens& t) {
 }
 
 RectF snapped(RectF r) {
-    const float x = std::round(r.x), y = std::round(r.y);
-    return {x, y, std::round(r.right()) - x, std::round(r.bottom()) - y};
+    // Match half-open clip rectangles evaluated at pixel centers. Rounding a
+    // half-pixel edge up can put the last row of a stroke outside its clip.
+    const auto edge = [](float x) { return std::ceil(x - 0.5f); };
+    const float x = edge(r.x), y = edge(r.y);
+    return {x, y, edge(r.right()) - x, edge(r.bottom()) - y};
 }
 
 bool validStrokeBox(RectF r) {

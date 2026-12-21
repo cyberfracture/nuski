@@ -1537,6 +1537,39 @@ gfx::FontFace makeMappedSynthFace(std::span<const MappedGlyph> entries, uint16_t
     return std::move(*loaded);
 }
 
+void richTextFragmentWidths(gfx::FontFace face) {
+    Scene s(face);
+    TextSpan span;
+    span.text = "one two";
+    span.code = true;
+    auto& rich = s.root.emplace<RichText>(std::vector<TextSpan>{span});
+    const float padded = s.c.width(span.text, rich.fontSize) + 8.f;
+    s.frame(std::ceil(padded), 120);
+    check(rich.lineCount() == 1 && rich.spanBounds(0).width == padded);
+    s.frame(std::floor(padded) - 1.f, 120);
+    check(rich.lineCount() == 2);
+
+    span.text = "a b";
+    span.code = false;
+    span.onClick = [] {};
+    rich.setSpans({span});
+    s.frame(24, 120);
+    check(rich.lineCount() == 1 && rich.spanBounds(0).width == 24.f);
+
+    span.text = "one\n\n";
+    TextSpan tail;
+    tail.text = "two";
+    rich.setSpans({span, tail});
+    s.frame(180, 120);
+    check(rich.lineCount() == 3);
+    const float y = rich.spanBounds(1).y;
+    rich.lineSpacing += 6;
+    rich.arrange(rich.bounds);
+    check(rich.spanBounds(1).y == y + 12.f);
+    rich.setSpans({});
+    check(rich.lineCount() == 0 && rich.spanBounds(0).empty());
+}
+
 void richTextCodeFont(gfx::FontFace primary) {
     Scene s(primary);
     TextSpan plain;
@@ -3610,7 +3643,8 @@ int main() {
                           steadyStateCaches, layoutConstraintsAndInsets, gridAndOverlayCaching,
                           animatorStepInvariance, animatorSpringAndLifecycle, scrollHorizontalAndKeys,
                           virtualListRangeAndOverlay, editRedoKerningAndIme, editWordsClicksAndPages,
-                          editCoalesceReadOnlyPassword, fontCollectionAndMetadata, richTextCodeFont, hitTestBinarySearch,
+                          editCoalesceReadOnlyPassword, fontCollectionAndMetadata, richTextCodeFont,
+                          richTextFragmentWidths, hitTestBinarySearch,
                           paragraphWrapAndHitTest, labelWordWrapRender, asciiHighGlyphAndCrossFaceKerning,
                           clusterFallbackCacheAndGlyphPrims, wrapRegressions,
                           labelWrapSanitizeAndTrailing, wrapSoftHyphenLinear, labelWrapMaxWidthClamp,

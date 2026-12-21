@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nuski::ui {
@@ -48,18 +49,23 @@ public:
 
 private:
     struct LayoutState;
+    struct LayoutKey {
+        float width, fontSize, lineSpacing, scale;
+        std::uint64_t fonts, monoFonts;
+        bool rtl;
+        bool operator==(const LayoutKey&) const = default;
+    };
     struct Fragment {
         std::size_t spanIndex{0};
-        std::string text;
+        std::string_view text;
         RectF rect{};
+        float textWidth{};
     };
 
     float measurePiece(std::string_view text, const TextSpan& span) const;
-    bool canMergeOnLine(std::size_t idx, float cy) const noexcept;
+    LayoutKey layoutKey(float maxWidth) const;
     SizeF layoutSpans(float maxWidth);
-    void layoutSingleSpan(std::size_t idx, LayoutState& state);
-    void appendOrMergeFragment(std::size_t idx, std::string piece, float width, float pad,
-                               LayoutState& state);
+    void layoutParagraph(std::size_t idx, std::string_view text, LayoutState& state);
     std::size_t linkAt(float x, float y) const noexcept;
     void paintFragment(Painter& p, UiContext& c, const Fragment& frag) const;
 
@@ -68,8 +74,8 @@ private:
     std::size_t lineCount_{0};
     std::size_t hoveredSpan_{kNone};
     std::size_t pressedSpan_{kNone};
-    float layoutWidth_{-1.f};
-    float layoutFontSize_{-1.f};
+    std::optional<LayoutKey> layoutKey_;
+    SizeF layoutSize_{};
 };
 
 class SpinBox : public Widget {

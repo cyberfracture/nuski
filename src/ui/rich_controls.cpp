@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
+#include <span>
 #include <unordered_map>
 #include <utility>
 
@@ -16,27 +18,42 @@ constexpr float kCodePadX = 4.f;
 constexpr float kMinLinkTarget = 24.f;
 constexpr float kSpinBtnWidth = 28.f;
 
-std::vector<std::string> tokenizeSpan(std::string_view text) {
-    std::vector<std::string> out;
-    std::size_t i = 0;
-    while (i < text.size()) {
-        if (text[i] == '\n') {
-            out.emplace_back("\n");
-            ++i;
-            continue;
-        }
-        std::size_t start = i;
-        while (i < text.size() && text[i] != '\n' && text[i] != ' ') ++i;
-        while (i < text.size() && text[i] == ' ') ++i;
-        out.emplace_back(text.substr(start, i - start));
+// Keep trailing spaces with the word, just as the displayed span does.
+std::vector<std::size_t> wordEnds(std::string_view paragraph) {
+    std::vector<std::size_t> ends;
+    for (std::size_t at = 0; at < paragraph.size();) {
+        const auto space = paragraph.find(' ', at);
+        at = std::min(paragraph.size(), paragraph.find_first_not_of(' ', space));
+        ends.push_back(at);
     }
-    return out;
+    return ends;
 }
 
-std::string trimLeadingSpaces(std::string s) {
-    std::size_t pos = 0;
-    while (pos < s.size() && s[pos] == ' ') ++pos;
-    return pos > 0 ? s.substr(pos) : s;
+struct LineFit {
+    std::size_t words;
+    float width, textWidth;
+};
+
+// Probe progressively longer groups of whole words, then narrow the last
+// interval. Measuring the group preserves kerning and charges padding once.
+template<class Measure>
+LineFit fitWords(std::size_t count, float available, Measure measure) {
+    LineFit best = measure(1);
+    if (best.width > available) return best;
+    while (best.words < count) {
+        auto trial = measure(std::min(count, best.words * 2));
+        if (trial.width > available) {
+            auto high = trial.words;
+            while (best.words + 1 < high) {
+                trial = measure(best.words + (high - best.words) / 2);
+                if (trial.width > available) high = trial.words;
+                else best = trial;
+            }
+            break;
+        }
+        best = trial;
+    }
+    return best;
 }
 
 std::string formatSpinValue(double value, int precision) {
@@ -198,8 +215,8 @@ struct RichText::LayoutState {
         ++lines;
     }
 
-    bool needsWrap(float pieceWidth) const noexcept {
-        return cx > 0.f && maxWidth > 0.f && cx + pieceWidth > maxWidth;
+    float available() const noexcept {
+        return maxWidth > 0.f ? maxWidth - cx : std::numeric_limits<float>::infinity();
     }
 };
 
@@ -208,12 +225,14 @@ RichText::RichText(std::vector<TextSpan> spans) : Widget(SemanticRole::RichText)
 }
 
 void RichText::setSpans(std::vector<TextSpan> spans) {
+    fragments_.clear(); // Fragment text views refer to the current spans.
+    layoutKey_.reset();
+    lineCount_ = 0;
     spans_ = std::move(spans);
     accessibleName.clear();
     for (const auto& s : spans_) accessibleName.append(s.text);
     hoveredSpan_ = kNone;
     pressedSpan_ = kNone;
-    layoutWidth_ = -1.f;
     if (!bounds.empty()) layoutSpans(bounds.width);
 }
 
@@ -225,62 +244,68 @@ float RichText::measurePiece(std::string_view text, const TextSpan& span) const 
     return textWidth(text, fontSize);
 }
 
+RichText::LayoutKey RichText::layoutKey(float maxWidth) const {
+    const auto* c = contextPtr();
+    return {maxWidth, fontSize, lineSpacing, c ? c->scale : 0.f,
+            c ? c->fontCollection(false).revision() : 0,
+            c ? c->fontCollection(true).revision() : 0,
+            c && c->baseDirection == LayoutDirection::Rtl};
+}
+
 SizeF RichText::layoutSpans(float maxWidth) {
+    const auto key = layoutKey(maxWidth);
+    if (layoutKey_ == key) return layoutSize_;
+    layoutKey_.reset();
     fragments_.clear();
-    layoutWidth_ = maxWidth;
-    layoutFontSize_ = fontSize;
-    LayoutState st{maxWidth, std::max(kMinLinkTarget, fontSize + 8.f), lineSpacing, 0.f, 0.f, 0.f,
-                   spans_.empty() ? std::size_t{0} : std::size_t{1}};
+    LayoutState st{maxWidth, std::max(kMinLinkTarget, fontSize + 8.f), lineSpacing};
+    st.lines = spans_.empty() ? 0 : 1;
     for (std::size_t idx = 0; idx < spans_.size(); ++idx) {
-        layoutSingleSpan(idx, st);
+        std::string_view rest = spans_[idx].text;
+        while (!rest.empty()) {
+            const auto end = rest.find('\n');
+            layoutParagraph(idx, rest.substr(0, end), st);
+            if (end == std::string_view::npos) break;
+            rest.remove_prefix(end + 1);
+            st.newline();
+        }
     }
     lineCount_ = st.lines;
-    float totalH = lineCount_ > 0 ? st.cy + st.lineH : st.lineH;
-    return {st.maxLineW, totalH};
+    layoutSize_ = {st.maxLineW, st.cy + st.lineH};
+    layoutKey_ = key;
+    return layoutSize_;
 }
 
-bool RichText::canMergeOnLine(std::size_t idx, float cy) const noexcept {
-    return !fragments_.empty() && fragments_.back().spanIndex == idx &&
-           fragments_.back().rect.y == cy;
-}
-
-void RichText::layoutSingleSpan(std::size_t idx, LayoutState& st) {
+void RichText::layoutParagraph(std::size_t idx, std::string_view text, LayoutState& st) {
     const auto& span = spans_[idx];
     const float pad = span.code ? 2.f * kCodePadX : 0.f;
-    for (auto piece : tokenizeSpan(span.text)) {
-        if (piece == "\n") {
+    const float minimum = span.onClick ? kMinLinkTarget : 0.f;
+    const auto offsets = wordEnds(text);
+    std::span<const std::size_t> ends = offsets;
+    std::size_t start = 0;
+    while (!ends.empty()) {
+        auto measure = [&](std::size_t count) {
+            const float w = measurePiece(text.substr(start, ends[count - 1] - start), span);
+            return LineFit{count, std::max(minimum, w + pad), w};
+        };
+        const auto fit = st.maxWidth > 0 ? fitWords(ends.size(), st.available(), measure)
+                                         : measure(ends.size());
+        if (st.cx > 0 && fit.width > st.available()) {
             st.newline();
+            if (!span.code && text[start] == ' ') {
+                start = ends.front();
+                ends = ends.subspan(1);
+            }
             continue;
         }
-        float w = measurePiece(piece, span) + pad;
-        float checkW = span.onClick && !canMergeOnLine(idx, st.cy)
-                           ? std::max(w, kMinLinkTarget) : w;
-        if (st.needsWrap(checkW)) {
-            st.newline();
-            if (!span.code) {
-                piece = trimLeadingSpaces(std::move(piece));
-                w = measurePiece(piece, span) + pad;
-            }
-        }
-        if (piece.empty()) continue;
-        appendOrMergeFragment(idx, std::move(piece), w, pad, st);
+        const auto end = ends[fit.words - 1];
+        fragments_.push_back({idx, text.substr(start, end - start), {st.cx, st.cy, fit.width, st.lineH},
+                              fit.textWidth});
+        st.cx += fit.width;
+        st.maxLineW = std::max(st.maxLineW, st.cx);
+        start = end;
+        ends = ends.subspan(fit.words);
+        if (!ends.empty()) st.newline();
     }
-}
-
-void RichText::appendOrMergeFragment(std::size_t idx, std::string piece, float width, float pad,
-                                     LayoutState& st) {
-    if (canMergeOnLine(idx, st.cy)) {
-        auto& prev = fragments_.back();
-        prev.text.append(piece);
-        prev.rect.width = measurePiece(prev.text, spans_[idx]) + pad;
-    } else {
-        fragments_.push_back(Fragment{idx, std::move(piece), {st.cx, st.cy, width, st.lineH}});
-    }
-    if (spans_[idx].onClick) {
-        fragments_.back().rect.width = std::max(fragments_.back().rect.width, kMinLinkTarget);
-    }
-    st.cx = fragments_.back().rect.right();
-    st.maxLineW = std::max(st.maxLineW, st.cx);
 }
 
 RectF RichText::spanBounds(std::size_t spanIndex) const noexcept {
@@ -300,7 +325,7 @@ SizeF RichText::measure(float availW, float) {
 
 void RichText::arrange(RectF box) {
     setBounds(box);
-    if (layoutWidth_ != box.width || layoutFontSize_ != fontSize) layoutSpans(box.width);
+    layoutSpans(box.width);
 }
 
 std::size_t RichText::linkAt(float x, float y) const noexcept {
@@ -331,13 +356,13 @@ void RichText::paintFragment(Painter& p, UiContext& c, const Fragment& frag) con
     RectF textBox = span.code ? inset(r, kCodePadX, 0.f) : r;
     drawStyledText(p, c, textBox, frag.text, fg, fontSize, span);
     if (span.underline || span.onClick) {
-        float ulW = std::min(textBox.width, measurePiece(frag.text, span));
+        float ulW = std::min(textBox.width, frag.textWidth);
         c.fill(p, {textBox.x, r.bottom() - 2.f, std::max(0.f, ulW), 1.f}, fg);
     }
 }
 
 void RichText::paint(Painter& p, UiContext& c) {
-    if (layoutWidth_ != bounds.width || layoutFontSize_ != fontSize) layoutSpans(bounds.width);
+    layoutSpans(bounds.width);
     for (const auto& frag : fragments_) paintFragment(p, c, frag);
 }
 

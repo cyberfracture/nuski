@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/font.h>
+#include "../core/float_chars.h"
 
 #include <algorithm>
 #include <charconv>
@@ -78,7 +79,7 @@ double dictReal(Cursor& cursor) {
     }
     double result{};
     auto end = value.data() + value.size();
-    auto parsed = std::from_chars(value.data(), end, result);
+    auto parsed = core::detail::fromCharsFloat(value.data(), end, result);
     if (parsed.ec != std::errc{} || parsed.ptr != end) throw InvalidFont{};
     return verifyNumber(result);
 }

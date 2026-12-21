@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/core/json.h"
+#include "float_chars.h"
 
 #include <array>
 #include <charconv>
@@ -224,7 +225,7 @@ private:
             if (std::from_chars(token.data(), end, integer).ec == std::errc{}) return integer;
         }
         double value = 0;
-        if (std::from_chars(token.data(), end, value).ec != std::errc{})
+        if (detail::fromCharsFloat(token.data(), end, value).ec != std::errc{})
             fail("JSON number is out of range");
         return value;
     }
@@ -290,7 +291,8 @@ private:
     void real(double value) {
         if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite JSON number");
         std::array<char, 64> buffer{};
-        const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+        const auto result =
+            detail::toCharsFloat(buffer.data(), buffer.data() + buffer.size(), value);
         const std::string_view token(buffer.data(), result.ptr);
         out_ += token;
         if (token.find_first_of(".eE") == std::string_view::npos) out_ += ".0";

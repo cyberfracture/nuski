@@ -8,6 +8,7 @@
 #include <dwmapi.h>
 #elif !defined(__APPLE__)
 #include "platform_logic.h"
+#include "../core/float_chars.h"
 #include <nuski/core/process.h>
 
 #include <charconv>
@@ -45,7 +46,12 @@ template<class T>
 bool parseNumber(std::string_view s, T& value) {
     if (s.empty()) return false;
     auto end = s.data() + s.size();
-    auto result = std::from_chars(s.data(), end, value);
+    std::from_chars_result result{};
+    if constexpr (std::is_floating_point_v<T>) {
+        result = core::detail::fromCharsFloat(s.data(), end, value);
+    } else {
+        result = std::from_chars(s.data(), end, value);
+    }
     return result.ec == std::errc{} && result.ptr == end;
 }
 

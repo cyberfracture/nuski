@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/i18n/i18n.h>
+#include "../core/float_chars.h"
 
 #include <algorithm>
 #include <array>
@@ -58,8 +59,8 @@ std::string formatDoubleCompact(double val) {
     if (!std::isfinite(val)) return "0";
     if (val == 0.0) return "0";
     std::array<char, 384> buf{};
-    auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), val,
-                                   std::chars_format::fixed);
+    auto [ptr, ec] = core::detail::toCharsFloat(buf.data(), buf.data() + buf.size(), val,
+                                                std::chars_format::fixed);
     if (ec != std::errc{}) return "0";
     return std::string(buf.data(), ptr);
 }
@@ -155,11 +156,11 @@ DecimalOperand DecimalOperand::fromDouble(double value, int fractionalDigits) {
     std::to_chars_result res{};
     if (fractionalDigits >= 0) {
         const int prec = std::clamp(fractionalDigits, 0, 12);
-        res = std::to_chars(buf.data(), buf.data() + buf.size(), mag,
-                            std::chars_format::fixed, prec);
+        res = core::detail::toCharsFloat(buf.data(), buf.data() + buf.size(), mag,
+                                         std::chars_format::fixed, prec);
     } else {
-        res = std::to_chars(buf.data(), buf.data() + buf.size(), mag,
-                            std::chars_format::fixed);
+        res = core::detail::toCharsFloat(buf.data(), buf.data() + buf.size(), mag,
+                                         std::chars_format::fixed);
     }
     if (res.ec != std::errc{}) return {};
     return DecimalOperand::parse(

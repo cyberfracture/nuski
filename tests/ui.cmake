@@ -4,6 +4,12 @@ target_compile_definitions(test_ui PRIVATE
   NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_ui COMMAND test_ui)
 
+add_executable(test_editor_reflow tests/test_editor_reflow.cpp)
+target_link_libraries(test_editor_reflow PRIVATE Nuski::ui nuski_warnings)
+target_compile_definitions(test_editor_reflow PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME editor_reflow COMMAND test_editor_reflow)
+
 add_executable(test_desktop_controls tests/test_desktop_controls.cpp)
 target_link_libraries(test_desktop_controls PRIVATE Nuski::agent Nuski::ui Nuski::gfx Nuski::core nuski_warnings)
 target_compile_definitions(test_desktop_controls PRIVATE

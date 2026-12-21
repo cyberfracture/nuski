@@ -294,7 +294,7 @@ void canvasWidget() {
         check(c.stroke(white, zero), "zero width stroke noop");
         check(sink.commands.size() == 2 && f.list.prims().empty(), "zero stroke not recorded");
     }
-    auto face = gfx::FontFace::loadFile("tests/fixtures/test_sans.ttf");
+    auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
     check(face.has_value(), "test font");
     ui::UiContext ctx(*face);
     ctx.scale = 2.0f;
@@ -340,7 +340,7 @@ void aggregation() {
     check(std::ranges::find(reduced, (*data)[50011]) != reduced.end(), "LTTB peak");
 }
 void chart() {
-    auto face = gfx::FontFace::loadFile("tests/fixtures/test_sans.ttf");
+    auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
     check(face.has_value(), "test font");
     ui::UiContext ctx(*face);
     ChartView chart;
@@ -377,7 +377,7 @@ void checkHover(const ChartView& chart, std::size_t series, double y, const char
 }
 
 void chartPickBeforePaint() {
-    auto face = gfx::FontFace::loadFile("tests/fixtures/test_sans.ttf");
+    auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
     check(face.has_value(), "test font");
     ui::UiContext ctx(*face);
     ChartView chart;

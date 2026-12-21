@@ -70,17 +70,6 @@ struct TempDir {
     }
 };
 
-std::string readFileBytes(const fs::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    check(bool(in));
-    return {std::istreambuf_iterator<char>(in), {}};
-}
-
-void writeFileBytes(const fs::path& path, View data) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    check(bool(out.write(data.data(), static_cast<std::streamsize>(data.size()))));
-}
-
 void appendFileBytes(const fs::path& path, View data) {
     std::ofstream out(path, std::ios::binary | std::ios::app);
     check(bool(out.write(data.data(), static_cast<std::streamsize>(data.size()))));
@@ -178,6 +167,17 @@ private:
 };
 
 // --- C2: AtomicFile preserves existing POSIX file mode ---
+
+std::string readFileBytes(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    check(bool(in));
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+void writeFileBytes(const fs::path& path, View data) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    check(bool(out.write(data.data(), static_cast<std::streamsize>(data.size()))));
+}
 
 void verifyAtomicFilePreservesMode(const fs::path& file, mode_t expectedMode, View updated) {
     writeFileBytes(file, "initial");

@@ -111,7 +111,7 @@ Bytes packSfnt(std::span<const Table> tables) {
 Bytes makeRectGlyph() {
     Bytes glyf;
     for (int w : {1, 0, 0, 400, 600, 3, 0}) putU16(glyf, uint16_t(w));
-    for (uint8_t b : {0x31, 0x21, 0x11, 0x21}) glyf.push_back(b);
+    glyf.insert(glyf.end(), {0x31, 0x21, 0x11, 0x21});
     for (int w : {400, -400, 600}) putU16(glyf, uint16_t(w));
     while (glyf.size() % 4) glyf.push_back(0);
     return glyf;

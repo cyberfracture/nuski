@@ -51,7 +51,7 @@ struct Scene {
 
 void flex(gfx::FontFace face) {
     Scene s(face);
-    auto& box = s.root.emplace<FlexBox>(Direction::Row, 10, 5);
+    auto& box = s.root.emplace<FlexBox>(Direction::Row, 10.f, 5.f);
     auto& a = box.emplace<Widget>();
     auto& b = box.emplace<Widget>();
     a.preferred = b.preferred = {60, 20};
@@ -129,7 +129,7 @@ void focusAndLifetime(gfx::FontFace face) {
 
 void choices(gfx::FontFace face) {
     Scene s(face);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4.f);
     auto& toggle = col.emplace<ToggleSwitch>("Enabled");
     auto& checkBox = col.emplace<CheckBox>("Backup");
     auto& a = col.emplace<RadioButton>("Open", "group", true);
@@ -369,7 +369,7 @@ void kit(gfx::FontFace face) {
     rail.semanticId = "nav";
     auto& first = rail.addItem("home", "Home", "H", "1");
     rail.addItem("settings", "Settings", "S");
-    auto& col = row.emplace<FlexBox>(Direction::Column, 10, 8);
+    auto& col = row.emplace<FlexBox>(Direction::Column, 10.f, 8.f);
     col.flexGrow = 1;
     auto& header = col.emplace<PageHeader>("Preferences", "Configure shortcuts");
     header.actions.emplace<ToolButton>("+", "Add");
@@ -396,7 +396,7 @@ void kit(gfx::FontFace face) {
         ++transitions;
         rail.setCompact(mode == ResponsiveController::Mode::Compact);
     });
-    for (float width : {1200, 900, 600, 590})
+    for (float width : {1200.f, 900.f, 600.f, 590.f})
         controller.update(width);
     rail.setBadge("home", "3");
     s.frame(590, 480);
@@ -427,7 +427,7 @@ uint64_t digest(Scene& s, Theme theme) {
 
 void render(gfx::FontFace face) {
     Scene s(face);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4, 6);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4.f, 6.f);
     auto& title = col.emplace<Label>("Test glyphs");
     title.semanticId = "title";
     auto& label = col.emplace<Label>(std::string(100, 'A'));
@@ -699,11 +699,11 @@ void tooltipRegressions(gfx::FontFace face) {
 
 void overlayAndSaveBar(gfx::FontFace face) {
     Scene s(face);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 0, 0);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 0.f, 0.f);
     auto& sc = col.emplace<ScrollArea>();
     sc.flexGrow = 1;
     sc.overlayScrollbar = true;
-    auto& box = sc.emplace<FlexBox>(Direction::Column, 4, 4);
+    auto& box = sc.emplace<FlexBox>(Direction::Column, 4.f, 4.f);
     for (int i = 0; i < 12; ++i) box.emplace<Button>("Row " + std::to_string(i));
     auto& bar = col.emplace<SaveBar>("Ready");
     bar.alwaysVisible = true;
@@ -729,7 +729,7 @@ size_t countKind(const gfx::DrawList& list, gfx::PrimKind kind) {
 
 void noMissingGlyphTofu(gfx::FontFace face) {
     Scene s(face);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 6, 6);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 6.f, 6.f);
     col.emplace<PageHeader>("Title", "Sub", true);
     auto& bar = col.emplace<SaveBar>("Unsaved changes");
     bar.setDirty(true);
@@ -753,7 +753,7 @@ void noMissingGlyphTofu(gfx::FontFace face) {
 
 void reversedDestruction(gfx::FontFace face) {
     OverlayStack root;
-    auto& col = root.emplace<FlexBox>(Direction::Column, 4, 4);
+    auto& col = root.emplace<FlexBox>(Direction::Column, 4.f, 4.f);
     auto& label = col.emplace<Label>("Hello world");
     auto& btn = col.emplace<Button>("Click");
     gfx::DrawList list;
@@ -806,7 +806,7 @@ void saveBarAccessors(gfx::FontFace face) {
 
 void steadyStateCaches(gfx::FontFace face) {
     Scene s(face);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4, 6);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4.f, 6.f);
     col.emplace<Label>("Hello   world   with   spaces");
     auto& elided = col.emplace<Label>("A very long label with spaces that must be ellipsized inside a narrow box");
     elided.allowElide = true;
@@ -850,7 +850,7 @@ void layoutConstraintsAndInsets(gfx::FontFace face) {
     check(m2.height == 60);
 
     Scene insetScene(face);
-    auto& fb = insetScene.root.emplace<FlexBox>(Direction::Row, 0, 99);
+    auto& fb = insetScene.root.emplace<FlexBox>(Direction::Row, 0.f, 99.f);
     fb.insets = {10, 4, 20, 8};
     auto& inner = fb.emplace<Widget>();
     inner.preferred = {40, 20};
@@ -865,7 +865,7 @@ void layoutConstraintsAndInsets(gfx::FontFace face) {
     check(inner.bounds.height == 88);
 
     Scene flexScene(face);
-    auto& row = flexScene.root.emplace<FlexBox>(Direction::Row, 0, 0);
+    auto& row = flexScene.root.emplace<FlexBox>(Direction::Row, 0.f, 0.f);
     auto& a = row.emplace<Widget>();
     auto& b = row.emplace<Widget>();
     a.preferred = {50, 20};
@@ -1460,7 +1460,7 @@ FontBytes makeKernPair(KernPairSpec spec) {
 FontBytes makeSimpleGlyf() {
     FontBytes glyf;
     for (int w : {1, 0, 0, 500, 500, 3, 0}) putU16(glyf, uint16_t(w));
-    for (uint8_t b : {0x31, 0x21, 0x11, 0x21}) glyf.push_back(b);
+    glyf.insert(glyf.end(), {0x31, 0x21, 0x11, 0x21});
     for (int w : {500, -500, 500}) putU16(glyf, uint16_t(w));
     return glyf;
 }
@@ -1601,7 +1601,8 @@ void fontCollectionAndMetadata(gfx::FontFace primary) {
     check(primary.glyphId(0x4E00) == 0);
     auto metaFace = makeSynthFace({
         {0x4E00, 0x4E01, 0x4E02}, 400, false, true, 920, -240, 80, 1000,
-        {{1, "Legacy Family"}, {2, "Regular"}, {16, "Typo Family"}, {17, "Light"}},
+        {{uint16_t{1}, "Legacy Family"}, {uint16_t{2}, "Regular"},
+         {uint16_t{16}, "Typo Family"}, {uint16_t{17}, "Light"}},
     });
     check(metaFace.names().family == "Typo Family");
     check(metaFace.names().subfamily == "Light");
@@ -1723,7 +1724,7 @@ void labelWordWrapRender(gfx::FontFace face) {
     Scene s(face);
     auto cjkFace = makeSynthFace({{0x4E00, 0x4E01}, 400, false, false, 900, -250, 50, 1000, {}});
     s.c.addFallbackFont(cjkFace);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 6, 8);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 6.f, 8.f);
     auto& single = col.emplace<Label>("One two three four five six seven eight");
     auto& wrapped = col.emplace<Label>("One two three four five six seven eight \xe4\xb8\x80\xe4\xb8\x81");
     wrapped.wordWrap = true;
@@ -1842,7 +1843,7 @@ void wrapRegressions(gfx::FontFace face) {
 void labelWrapSanitizeAndTrailing(gfx::FontFace face) {
     check(face.glyphId(0x2713) == 0);
     Scene s(face);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4, 4);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 4.f, 4.f);
     auto& plain = col.emplace<Label>("Done \xe2\x9c\x93");
     auto& wrapped = col.emplace<Label>("Done \xe2\x9c\x93 wrapped check");
     wrapped.wordWrap = true;
@@ -1886,7 +1887,7 @@ void wrapSoftHyphenLinear(gfx::FontFace face) {
 
 void labelWrapMaxWidthClamp(gfx::FontFace face) {
     Scene s(face);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 0, 0);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 0.f, 0.f);
     auto& label = col.emplace<Label>("AAAAAAAAAAAA");
     label.wordWrap = true;
     label.preferred.width = 200.f;
@@ -1995,7 +1996,7 @@ void fontCollectionMutationsAndReplacement(gfx::FontFace primary) {
 
 void labelWrapAvailWidthClamp(gfx::FontFace face) {
     Scene s(face);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 0, 0);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 0.f, 0.f);
     auto& label = col.emplace<Label>("AAAAAAAAAAAA");
     label.wordWrap = true;
     label.preferred.width = 200.f;
@@ -2940,7 +2941,7 @@ Color editingAccent(const Scene& s, const LineEdit& field) {
 
 void pointerVsKeyboardFocusVisible(gfx::FontFace face) {
     Scene s(face);
-    auto& col = s.root.emplace<FlexBox>(Direction::Column, 6, 8);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column, 6.f, 8.f);
     auto& btn = col.emplace<Button>("Click Me");
     auto& editField = col.emplace<LineEdit>("hello");
     auto& roField = col.emplace<LineEdit>("readonly");

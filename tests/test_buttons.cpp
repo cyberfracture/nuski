@@ -381,7 +381,7 @@ void formats(PopupMenu& menu) {
 }
 
 FlexBox& toolbar(Scene& s) {
-    auto& row = s.root.emplace<FlexBox>(Direction::Row, 8, 10);
+    auto& row = s.root.emplace<FlexBox>(Direction::Row, 8.f, 10.f);
     row.align = Align::Start;
     row.justify = Justify::Center;
     return row;

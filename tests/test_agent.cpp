@@ -409,7 +409,7 @@ void tofuAndTargetSize(gfx::FontFace font) {
 
     ScrollArea scroll;
     scroll.semanticId = "scroller";
-    auto& col = scroll.emplace<FlexBox>(Direction::Column, 4);
+    auto& col = scroll.emplace<FlexBox>(Direction::Column, 4.f);
     col.emplace<Button>("First").semanticId = "first";
     col.emplace<Button>("Second").semanticId = "second";
     AgentBridge partial(scroll, context, 180, 50);
@@ -456,7 +456,7 @@ void focusTraversalAndPreservation(gfx::FontFace font) {
     UiContext context(font);
     ScrollArea scroll;
     scroll.semanticId = "scroll";
-    auto& col = scroll.emplace<FlexBox>(Direction::Column, 6);
+    auto& col = scroll.emplace<FlexBox>(Direction::Column, 6.f);
     auto& first = col.emplace<Button>("First");
     first.semanticId = "first";
     auto& trap = col.emplace<TrapButton>("Trap");
@@ -701,9 +701,9 @@ void contrastCollidingSemanticHashes(gfx::FontFace font) {
     context.theme.window = {255, 255, 255};
     FlexBox firstOrder(Direction::Column, 4);
     firstOrder.semanticId = "hash-root";
-    auto& smallA = firstOrder.emplace<ColoredLabel>("Small", 14, Color{0, 0, 0});
+    auto& smallA = firstOrder.emplace<ColoredLabel>("Small", 14.f, Color{0, 0, 0});
     smallA.semanticId = "shared-id";
-    auto& largeA = firstOrder.emplace<ColoredLabel>("Large", 24, Color{135, 135, 135});
+    auto& largeA = firstOrder.emplace<ColoredLabel>("Large", 24.f, Color{135, 135, 135});
     largeA.semanticId = "shared-id";
     AgentBridge bridgeA(firstOrder, context, 240, 90);
     clean(bridgeA);
@@ -712,9 +712,9 @@ void contrastCollidingSemanticHashes(gfx::FontFace font) {
 
     FlexBox reverseOrder(Direction::Column, 4);
     reverseOrder.semanticId = "hash-root-rev";
-    auto& largeB = reverseOrder.emplace<ColoredLabel>("Large", 24, Color{135, 135, 135});
+    auto& largeB = reverseOrder.emplace<ColoredLabel>("Large", 24.f, Color{135, 135, 135});
     largeB.semanticId = "shared-id";
-    auto& smallB = reverseOrder.emplace<ColoredLabel>("Small", 14, Color{0, 0, 0});
+    auto& smallB = reverseOrder.emplace<ColoredLabel>("Small", 14.f, Color{0, 0, 0});
     smallB.semanticId = "shared-id";
     AgentBridge bridgeB(reverseOrder, context, 240, 90);
     clean(bridgeB);

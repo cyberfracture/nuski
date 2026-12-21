@@ -436,7 +436,7 @@ void testDamageTrackerCoalescingAndCommit() {
     {
         Painter p(sixDisjoint);
         constexpr std::array<std::pair<float, float>, 6> coords{{
-            {8, 8}, {136, 8}, {264, 8}, {8, 200}, {200, 264}, {392, 392},
+            {8.f, 8.f}, {136.f, 8.f}, {264.f, 8.f}, {8.f, 200.f}, {200.f, 264.f}, {392.f, 392.f},
         }};
         for (const auto& [x, y] : coords) {
             p.fillRoundedRect({x, y, 24, 24}, {}, {200, 100, 50, 255});

@@ -89,7 +89,7 @@ FontBytes makeCmap12(std::span<const char32_t> codepoints) {
 FontBytes makeSimpleGlyf() {
     FontBytes glyf;
     for (int w : {1, 0, 0, 500, 500, 3, 0}) putU16(glyf, uint16_t(w));
-    for (uint8_t b : {0x31, 0x21, 0x11, 0x21}) glyf.push_back(b);
+    glyf.insert(glyf.end(), {0x31, 0x21, 0x11, 0x21});
     for (int w : {500, -500, 500}) putU16(glyf, uint16_t(w));
     return glyf;
 }
@@ -415,7 +415,7 @@ void testToastHost(gfx::FontFace face) {
 }
 
 void buildCompositeScene(OverlayStack& root) {
-    auto& col = root.emplace<FlexBox>(Direction::Column, 10, 12);
+    auto& col = root.emplace<FlexBox>(Direction::Column, 10.f, 12.f);
     col.semanticId = "page";
 
     auto& tabs = col.emplace<TabBar>();

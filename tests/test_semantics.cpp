@@ -302,7 +302,7 @@ void controlActions(gfx::FontFace font) {
     auto& toggle = s.root.emplace<CheckBox>("Option");
     auto& radio = s.root.emplace<RadioButton>("Choice");
     auto& edit = s.root.emplace<LineEdit>("abc");
-    auto& slider = s.root.emplace<Slider>(0, 10, 3, 1);
+    auto& slider = s.root.emplace<Slider>(0.f, 10.f, 3.f, 1.f);
     s.render();
     check(s.perform(s.request(toggle.nodeId(), SemanticAction::Toggle)));
     check(toggle.states.checked);

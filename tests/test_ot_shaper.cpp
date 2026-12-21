@@ -20,12 +20,14 @@ void check(bool ok, std::source_location loc = std::source_location::current()) 
     std::exit(1);
 }
 
-void set(Bin& b, size_t at, int value) {
+void set(Bin& b, size_t at, size_t value) {
+    check(value <= UINT16_MAX);
     b.at(at) = uint8_t(uint16_t(value) >> 8);
     b.at(at + 1) = uint8_t(value);
 }
 
-void wide(Bin& b, size_t at, uint32_t value) {
+void wide(Bin& b, size_t at, size_t value) {
+    check(value <= UINT32_MAX);
     set(b, at, value >> 16);
     set(b, at + 2, value & 65535);
 }
@@ -42,7 +44,7 @@ Bin words(std::initializer_list<int> values) {
 }
 
 void link(Bin& b, size_t field, const Bin& data) {
-    set(b, field, int(b.size()));
+    set(b, field, b.size());
     append(b, data);
 }
 

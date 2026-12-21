@@ -770,7 +770,7 @@ DrawList damageScene(unsigned step) {
     DrawList list;
     Painter painter(list);
     painter.fillVerticalGradient({0, 0, width, height}, {}, {10, 20, 30, 200}, {90, 140, 220, 220});
-    painter.pushClip({8, 8, 240, 176}, CornerRadii::uniform(step >= 4 ? 30 : 12));
+    painter.pushClip({8, 8, 240, 176}, CornerRadii::uniform(step >= 4 ? 30.f : 12.f));
     painter.fillRoundedRect({26, 28, 176, 96}, {}, {200, 50, 90, 112});
     if (step < 3) {
         float x = step == 0 ? 16.f : 166.25f;

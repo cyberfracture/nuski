@@ -440,13 +440,13 @@ void testPngAlphaSamples() {
 }
 
 void testPngRejections() {
-    for (PngByte depth : {1, 2, 4}) {
-        for (PngByte type : {2, 4, 6})
+    for (PngByte depth : std::array<PngByte, 3>{1, 2, 4}) {
+        for (PngByte type : std::array<PngByte, 3>{2, 4, 6})
             require(!decodePng(makePng(1, 1, depth, type, false, {0, 0})), "illegal sub-byte color type");
     }
-    for (PngByte depth : {0, 3, 7, 12, 32})
+    for (PngByte depth : std::array<PngByte, 5>{0, 3, 7, 12, 32})
         require(!decodePng(makePng(1, 1, depth, 0, false, {0, 0})), "invalid grayscale depth");
-    for (PngByte type : {1, 5, 7, 255})
+    for (PngByte type : std::array<PngByte, 4>{1, 5, 7, 255})
         require(!decodePng(makePng(1, 1, 8, type, false, {0, 0})), "unknown PNG color type");
     const PngBytes palette{1, 2, 3, 4, 5, 6};
     require(!decodePng(makePng(1, 1, 16, 3, false, {0, 0, 0}, {}, palette)), "16-bit palette");
@@ -1652,7 +1652,7 @@ int main() {
     testDynamicPng();
     testPngColorTypes();
     testPngQrPattern();
-    for (PngByte depth : {1, 2, 4, 8}) {
+    for (PngByte depth : std::array<PngByte, 4>{1, 2, 4, 8}) {
         checkPngSamples(depth, false);
         checkPngSamples(depth, true);
     }

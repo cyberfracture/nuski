@@ -199,6 +199,8 @@ protected:
     void paintChildren(Painter&, UiContext&) override;
 
 private:
+    friend class ModalDialog;
+    bool hostsWindowContent(const Widget&) const;
     struct Layer {
         WeakRef<Widget> widget, previous, interactiveHeader;
         std::optional<RectF> anchor;

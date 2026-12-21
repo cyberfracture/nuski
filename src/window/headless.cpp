@@ -103,7 +103,8 @@ inline gfx::RectF placePopup(const PopupConfig& config, gfx::RectF area) {
 class HeadlessWindow : public Window, public WeakAnchor {
 public:
     explicit HeadlessWindow(const WindowConfig& config, EventLoop* loop = nullptr)
-        : config_(config), loop_(loop) {
+        : config_(config), loop_(loop),
+          decorationMode_(config.decorated ? WindowDecorationMode::Client : WindowDecorationMode::None) {
         resize({config.width, config.height, 0, 0, config.scale});
     }
     ~HeadlessWindow() override {
@@ -141,6 +142,7 @@ public:
     unsigned physicalWidth() const noexcept override { return handle_.widthPx; }
     unsigned physicalHeight() const noexcept override { return handle_.heightPx; }
     float scale() const noexcept override { return handle_.scale; }
+    WindowDecorationMode decorationMode() const noexcept override { return decorationMode_; }
 
     void setTitle(std::string_view title) override { config_.title = title; }
     void setIcon(std::span<const gfx::Image> icons) override {
@@ -360,6 +362,7 @@ protected:
 
     WindowConfig config_;
     EventLoop* loop_;
+    WindowDecorationMode decorationMode_;
     NativeSurfaceHandle handle_;
     CursorShape cursor_{};
     gfx::RectF ime_{};

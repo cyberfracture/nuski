@@ -4,6 +4,7 @@
 #include <nuski/gfx/font.h>
 #include <nuski/gfx/painter.h>
 #include <nuski/ui/desktop_controls.h>
+#include <nuski/ui/overlays.h>
 #include <nuski/ui/ui_context.h>
 #include <nuski/window/software_presenter.h>
 #include <nuski/window/window.h>
@@ -165,6 +166,8 @@ void testSolvePopupPlacementInvalidBounds() {
 
 class CommitSpyWindow final : public Window, public WeakAnchor {
 public:
+    WindowDecorationMode mode{WindowDecorationMode::System};
+    WindowDecorationMode decorationMode() const noexcept override { return mode; }
     CommitSpyWindow(std::uint32_t w, std::uint32_t h) {
         handle_.kind = SurfaceKind::Xcb;
         handle_.display = this;
@@ -217,6 +220,34 @@ private:
     NativeSurfaceHandle handle_;
     bool closed_{false};
 };
+
+void testDialogDecorations() {
+    const auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    expect(face.has_value(), "dialog test font");
+    if (!face) return;
+    CommitSpyWindow window(400, 250);
+    ui::UiContext ctx(*face);
+    ctx.window = &window;
+    gfx::DrawList draw;
+    ui::ModalDialog direct("Document");
+    ctx.RenderFrame(direct, draw, 400, 250);
+    expect(!direct.heading.parent()->visible && direct.body.bounds.y == 0, "system frame owns root title and close");
+    window.mode = WindowDecorationMode::Client;
+    ctx.RenderFrame(direct, draw, 400, 250);
+    expect(direct.heading.parent()->visible && direct.body.bounds.y > 0, "client frame restored on reconfigure");
+    window.mode = WindowDecorationMode::None;
+    ctx.RenderFrame(direct, draw, 400, 250);
+    expect(!direct.heading.parent()->visible, "explicit frameless host");
+
+    window.mode = WindowDecorationMode::System;
+    ui::OverlayStack root;
+    auto& base = root.emplace<ui::ModalDialog>("Document");
+    ctx.RenderFrame(root, draw, 400, 250);
+    auto& overlay = static_cast<ui::ModalDialog&>(root.push(std::make_unique<ui::ModalDialog>("Confirm"), ctx));
+    ctx.RenderFrame(root, draw, 400, 250);
+    expect(!base.heading.parent()->visible, "base content uses its window frame with an overlay open");
+    expect(overlay.heading.parent()->visible, "embedded dialog keeps its own heading");
+}
 
 gfx::DrawList makeRectDrawList(bool includeSecondRect) {
     gfx::DrawList list;
@@ -585,6 +616,7 @@ void testDragCaptureAcrossPointerLeaveAndMinimize() {
 } // namespace
 
 int main() {
+    testDialogDecorations();
     testExtremeScaleClampingAndPhysicalFloor();
     testSolvePopupPlacementInvalidBounds();
     testSoftwarePresenterZeroDamageNoFullCommit();

@@ -67,6 +67,12 @@ python3 scripts/nuski_scaffold.py new-widget StatusCard --out ./notes_app/widget
   ./notes_app --headless-audit
   ```
 
+### Window titles and dialogs
+
+Set `WindowConfig::title` before creating a native window and use `Window::setTitle()` for later changes. Decorated windows use the desktop's title bar on Windows, macOS, and managed X11. Wayland requests server-side decorations. When both displays are available, Nuski gives the compositor 250 ms to grant the request before trying a window manager on X11. A Wayland-only session follows the compositor's decision. Set `WindowConfig::decorated = false` for a frameless window.
+
+Set `UiContext::window` to the host window. A `ModalDialog` used as the root or as the sole base content of a root `OverlayStack` uses the host's title bar and native close handling. A client-decorated host gets the fallback header. A dialog pushed onto the stack keeps its own content heading and dismiss action. Applications providing custom frames can check `Window::decorationMode()` at paint time.
+
 ### Enabling GPU Presentation (`HybridPresenter`)
 
 The minimal starter defaults to `SoftwarePresenter` so it runs reliably everywhere (including cloud sandboxes without GPU drivers). To enable single-draw-call Vulkan/Metal/D3D12 presentation with automatic software fallback:

@@ -70,6 +70,7 @@ private:
 class ModalDialog : public FlexBox {
     FlexBox& header_;
     ToolButton* closeButton_{};
+    Divider* headerDivider_{};
     Divider* footerDivider_{};
     FlexBox& addBody();
     FlexBox& addFooter();
@@ -95,6 +96,7 @@ protected:
     void paintForeground(Painter&, UiContext&) override;
 
 private:
+    std::optional<window::WindowDecorationMode> hostFrameMode() const;
     void syncChrome();
     void finish(bool result);
     bool accepted_{}, done_{};

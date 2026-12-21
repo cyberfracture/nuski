@@ -147,6 +147,12 @@ constexpr Message decoOps[] = {destroy, {"get_toplevel_decoration","no",emptyTyp
 constexpr Interface decoManager{"zxdg_decoration_manager_v1",1,2,decoOps,0,nullptr};
 constexpr Message modeOps[] = {destroy, {"set_mode","u",emptyTypes}, {"unset_mode","",emptyTypes}};
 constexpr Interface decoration{"zxdg_toplevel_decoration_v1",1,3,modeOps,1,&configure};
+constexpr Message kdeCreate{"create","no",emptyTypes};
+constexpr Message kdeDefaultMode{"default_mode","u",emptyTypes};
+constexpr Interface kdeDecorManager{"org_kde_kwin_server_decoration_manager",1,1,&kdeCreate,1,&kdeDefaultMode};
+constexpr Message kdeDecorOps[] = {{"release","",emptyTypes}, {"request_mode","u",emptyTypes}};
+constexpr Message kdeMode{"mode","u",emptyTypes};
+constexpr Interface kdeDecoration{"org_kde_kwin_server_decoration",1,2,kdeDecorOps,1,&kdeMode};
 
 constexpr Message inputOps[] = {destroy, {"get_text_input","no",emptyTypes}};
 constexpr Interface inputManager{"zwp_text_input_manager_v3",1,2,inputOps,0,nullptr};
@@ -317,13 +323,13 @@ ssize_t pipeWrite(int fd, std::string_view bytes) {
 
 enum class ClipReadStep { More, Done, Abort };
 
-int pollSelectionFd(int fd, std::chrono::steady_clock::time_point end) {
+int pollUntil(int fd, std::chrono::steady_clock::time_point end, short events = POLLIN) {
     const auto now = std::chrono::steady_clock::now();
     if (now >= end) return 0;
     const auto remainMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(end - now).count();
     const int waitMs = int(std::min<long long>(250, std::max<long long>(1, remainMs)));
-    pollfd p{fd, POLLIN, 0};
+    pollfd p{fd, events, 0};
     return ::poll(&p, 1, waitMs);
 }
 
@@ -345,7 +351,7 @@ std::string readSelection(int fd) {
     std::string result;
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (std::chrono::steady_clock::now() < end) {
-        const int ready = pollSelectionFd(fd, end);
+        const int ready = pollUntil(fd, end);
         if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
         if (ready < 0) return {};
         const auto step = readSelectionChunk(fd, result);
@@ -380,7 +386,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     const Interface textType{"zwp_text_input_v3",1,8,textOps,6,textEvents};
     detail::XkbHelper keys;
     Proxy *display{}, *registry{}, *compositor{}, *shm{}, *wm{};
-    Proxy *fractionMgr{}, *views{}, *activationMgr{}, *decorMgr{};
+    Proxy *fractionMgr{}, *views{}, *activationMgr{}, *decorMgr{}, *kdeDecorMgr{};
     Proxy *seat{}, *pointer{}, *keyboard{}, *inputMgr{}, *input{}, *cursorMgr{}, *cursor{};
     Proxy *dataMgr{}, *device{}, *source{}, *selection{}, *dragOffer_{};
     struct OfferInfo {
@@ -441,7 +447,8 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         const Binding bindings[] = {
             {api.compositor,&compositor,4}, {api.shm,&shm}, {&shell,&wm,6},
             {&fractionalManager,&fractionMgr}, {&viewporter,&views}, {&activation,&activationMgr},
-            {&decoManager,&decorMgr}, {api.seat,&seat,5}, {&inputManager,&inputMgr},
+            {&decoManager,&decorMgr}, {&kdeDecorManager,&kdeDecorMgr},
+            {api.seat,&seat,5}, {&inputManager,&inputMgr},
             {api.dataManager,&dataMgr,3}, {&cursorManager,&cursorMgr}};
         for (auto [type, slot, maxVersion] : bindings) {
             if (*slot || std::strcmp(type->name, args[1].s) != 0) continue;
@@ -1060,7 +1067,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         removeDisplayWatches();
         if (!display) return;
         cleanupInput();
-        for (auto p : {cursorMgr, inputMgr, decorMgr, activationMgr, fractionMgr,
+        for (auto p : {cursorMgr, inputMgr, decorMgr, kdeDecorMgr, activationMgr, fractionMgr,
                        views, wm, dataMgr, shm, compositor, registry})
             if (p) api.drop(p);
         api.disconnect(display);
@@ -1074,6 +1081,8 @@ class WaylandWindow final : public WaylandTarget {
     U nextWidth{}, nextHeight{}, scale120_{};
     bool mapped{}, grabbed{};
     bool suspended_{};
+    bool usingKdeDecoration_{};
+    WindowDecorationMode nextDecorationMode_;
     gfx::RectF bounds_{};
     bool flush() { return session->flush(); }
     std::map<Proxy*, std::function<void(std::string)>> tokens;
@@ -1094,6 +1103,16 @@ class WaylandWindow final : public WaylandTarget {
 
     void configureBounds(Proxy*, Arg* args) {
         bounds_ = {0, 0, float(args[0].i), float(args[1].i)};
+    }
+    void decorationConfigure(Proxy*, Arg* args) {
+        // Both protocols use 2 for server, 1 for client. KDE also permits 0 for none.
+        if (args[0].u == 2u) nextDecorationMode_ = WindowDecorationMode::System;
+        else if (args[0].u == 1u && config_.decorated) nextDecorationMode_ = WindowDecorationMode::Client;
+        else nextDecorationMode_ = WindowDecorationMode::None;
+        if (usingKdeDecoration_) applyDecoration();
+    }
+    void applyDecoration() {
+        if (std::exchange(decorationMode_, nextDecorationMode_) != nextDecorationMode_) requestFrame();
     }
     void sizeHint(Proxy*, Arg* args) {
         nextWidth = args[0].i > 0 ? U(args[0].i) : logicalWidth();
@@ -1139,6 +1158,7 @@ class WaylandWindow final : public WaylandTarget {
     void acknowledge(Proxy*, Arg* args) {
         if (isClosed()) return;
         api.send(xdg, 4, args[0].u);
+        applyDecoration(); // xdg-decoration.configure is latched by xdg_surface.configure.
         const bool first = !ready_;
         ready_ = true;
         if (first && onConfigured) onConfigured();
@@ -1236,6 +1256,7 @@ class WaylandWindow final : public WaylandTarget {
     }
 
     void setupRemap() {
+        if (decor) api.send(decor, 1, config_.decorated ? 2u : (usingKdeDecoration_ ? 0u : 1u));
         api.send(top, 2, config_.title.c_str());
         api.send(top, 3, config_.appId.c_str());
         if (config_.resizable) api.send(top, 8, int(config_.minWidth), int(config_.minHeight));
@@ -1284,14 +1305,25 @@ class WaylandWindow final : public WaylandTarget {
         return true;
     }
 
+    void setupDecoration() {
+        if (session->decorMgr) {
+            decor = api.make(session->decorMgr, 1, &decoration, top);
+        } else if (session->kdeDecorMgr) {
+            usingKdeDecoration_ = true;
+            decor = api.make(session->kdeDecorMgr, 0, &kdeDecoration, surface);
+        }
+        if (!decor) return;
+        decorationMode_ = nextDecorationMode_ = WindowDecorationMode::None;
+        listen<&WaylandWindow::decorationConfigure>(decor);
+    }
+
     bool setupTop() {
         top = api.make(xdg, 1, &toplevel);
         if (!top) return false;
         listen<&WaylandWindow::sizeHint, &WaylandWindow::closing,
                &WaylandWindow::configureBounds, nullptr>(top);
+        setupDecoration();
         setupRemap();
-        decor = api.make(session->decorMgr, 1, &decoration, top);
-        api.send(decor, 1, config_.decorated ? 2u : 1u);
         return true;
     }
 
@@ -1319,7 +1351,8 @@ class WaylandWindow final : public WaylandTarget {
 
 public:
     WaylandWindow(const WindowConfig& c, EventLoop& loop, std::shared_ptr<WaylandDisplay> display)
-        : WaylandTarget(c, &loop), session(std::move(display)), api(session->api) {
+        : WaylandTarget(c, &loop), session(std::move(display)), api(session->api),
+          nextDecorationMode_(decorationMode_) {
         ready_ = false;
     }
     ~WaylandWindow() override {
@@ -1353,6 +1386,19 @@ public:
         attach(SurfaceKind::Wayland, session->display, surface);
         api.send(surface, 6);
         return flush();
+    }
+
+    // With both displays available, choose the backend before the caller receives a
+    // surface or creates a swapchain. A slow compositor must not stall window creation.
+    bool negotiateSystemDecoration() {
+        if (!decor) return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        while (session->pumpEvents() && !ready_ && !isClosed()) {
+            const short events = session->writable ? POLLIN | POLLOUT : POLLIN;
+            const int rc = pollUntil(api.fd(session->display), deadline, events);
+            if (rc == 0 || (rc < 0 && errno != EINTR)) break;
+        }
+        return decorationMode_ == WindowDecorationMode::System;
     }
 
     bool isExposed() const noexcept override {
@@ -1486,18 +1532,27 @@ public:
 };
 } // namespace
 
-std::unique_ptr<Window> createXcb(const WindowConfig&, EventLoop&);
+std::unique_ptr<Window> createXcb(const WindowConfig&, EventLoop&, bool requireWindowManager);
+
+static std::unique_ptr<Window> createWayland(const WindowConfig& config, EventLoop& loop, bool hasX11) {
+    auto session = detail::sessionFor<WaylandDisplay>(loop);
+    if (!session) return {};
+    auto window = std::make_unique<WaylandWindow>(config, loop, std::move(session));
+    if (!window->init()) return {};
+    if (config.decorated && hasX11 && !window->negotiateSystemDecoration()) {
+        if (auto managed = createXcb(config, loop, true)) return managed;
+    }
+    return window;
+}
 
 std::unique_ptr<Window> Window::createNative(const WindowConfig& config, EventLoop& loop) {
     auto* wayland = std::getenv("WAYLAND_DISPLAY");
     auto* x11 = std::getenv("DISPLAY");
+    const bool hasX11 = x11 && *x11;
     if (wayland && *wayland) {
-        if (auto session = detail::sessionFor<WaylandDisplay>(loop)) {
-            auto window = std::make_unique<WaylandWindow>(config, loop, std::move(session));
-            if (window->init()) return window;
-        }
+        if (auto window = createWayland(config, loop, hasX11)) return window;
     }
-    if (x11 && *x11) return createXcb(config, loop);
+    if (hasX11) return createXcb(config, loop, false);
     return {};
 }
 } // namespace nuski::window

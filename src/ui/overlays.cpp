@@ -491,7 +491,7 @@ ModalDialog::ModalDialog(std::string title)
 }
 
 FlexBox& ModalDialog::addBody() {
-    emplace<Divider>();
+    headerDivider_ = &emplace<Divider>();
     return emplace<FlexBox>(Direction::Column, 8);
 }
 
@@ -500,8 +500,20 @@ FlexBox& ModalDialog::addFooter() {
     return emplace<FlexBox>(Direction::Row, 8);
 }
 
+std::optional<window::WindowDecorationMode> ModalDialog::hostFrameMode() const {
+    if (parent()) {
+        auto* stack = dynamic_cast<OverlayStack*>(parent());
+        if (!stack || !stack->hostsWindowContent(*this)) return std::nullopt;
+    }
+    auto* ctx = contextPtr();
+    return ctx && ctx->window ? ctx->window->decorationMode() : window::WindowDecorationMode::Client;
+}
+
 void ModalDialog::syncChrome() {
-    closeButton_->visible = closable;
+    const auto mode = hostFrameMode();
+    header_.visible = !mode || mode == window::WindowDecorationMode::Client;
+    headerDivider_->visible = mode == window::WindowDecorationMode::Client;
+    closeButton_->visible = header_.visible && closable;
     closeButton_->semanticId = semanticId.empty() ? std::string{} : semanticId + "/close";
     const auto& actions = buttonBar.children();
     buttonBar.visible = std::any_of(actions.begin(), actions.end(),
@@ -522,20 +534,20 @@ void ModalDialog::arrange(RectF box) {
 }
 
 void ModalDialog::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceRaised, 12);
+    c.fill(p, bounds, c.theme.surfaceRaised, header_.visible ? 12 : 0);
 }
 
 void ModalDialog::paintChildren(Painter& p, UiContext& c) {
-    p.pushClip(c.physical(bounds), gfx::CornerRadii::uniform(12.f * c.scale));
+    p.pushClip(c.physical(bounds), gfx::CornerRadii::uniform(header_.visible ? 12.f * c.scale : 0.f));
     const auto band = chrome::ChromePalette(c.theme).band;
-    c.fill(p, header_.bounds, band);
+    if (headerDivider_->visible) c.fill(p, header_.bounds, band);
     if (buttonBar.visible) c.fill(p, buttonBar.bounds, band);
     FlexBox::paintChildren(p, c);
     p.popClip();
 }
 
 void ModalDialog::paintForeground(Painter& p, UiContext& c) {
-    c.outline(p, bounds, c.theme.border, 12);
+    if (header_.visible) c.outline(p, bounds, c.theme.border, 12);
 }
 
 void ModalDialog::finish(bool result) {

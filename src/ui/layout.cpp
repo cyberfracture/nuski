@@ -1254,6 +1254,19 @@ Widget* OverlayStack::top() const {
     return result;
 }
 
+bool OverlayStack::hostsWindowContent(const Widget& content) const {
+    if (parent()) return false;
+    const auto isLayer = [&](const Widget* widget) {
+        return std::any_of(layers_.begin(), layers_.end(), [&](const Layer& layer) {
+            return attachedOverlayChild(layer.widget, this) == widget;
+        });
+    };
+    if (isLayer(&content)) return false;
+    return std::none_of(children().begin(), children().end(), [&](const auto& other) {
+        return other.get() != &content && other->visible && !other->isDevToolsOverlay && !isLayer(other.get());
+    });
+}
+
 Widget* OverlayStack::focusScope() {
     auto* active = top();
     return active ? active : this;

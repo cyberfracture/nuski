@@ -412,6 +412,7 @@ public:
         if (parent) positionPanel(parent, *popup);
         else [window center];
         [view updateSize];
+        if (window.styleMask & NSWindowStyleMaskTitled) decorationMode_ = WindowDecorationMode::System;
         attach(SurfaceKind::Cocoa, nullptr, (__bridge void*)view.metal);
         if (config_.visible) show();
         return true;

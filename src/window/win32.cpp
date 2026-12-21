@@ -945,6 +945,7 @@ public:
         DragAcceptFiles(hwnd, TRUE);
         applyDarkTitlebar(hwnd, querySystemTheme().dark);
         dimensions();
+        if (config_.decorated) decorationMode_ = WindowDecorationMode::System;
         attach(SurfaceKind::Win32, instance, hwnd);
         setCursor(CursorShape::Default);
         if (config_.visible) show();

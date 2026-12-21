@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -65,6 +66,7 @@ void lifecycle() {
     config.height = 42;
     config.scale = 1.5f;
     auto window = Window::createHeadless(config);
+    require(window->decorationMode() == WindowDecorationMode::Client, "headless client decoration fallback");
     auto handle = window->surfaceHandle();
     require(handle.kind == SurfaceKind::Headless && !handle.display && !handle.surface, "native handles");
     require(handle.widthPx == 152 && handle.heightPx == 63 && handle.scale == 1.5f, "initial size");
@@ -2208,6 +2210,12 @@ void linuxNonBlockingReadPipeLargeTransfer() {
 }
 #endif
 
+void waitForWaylandConfigure(Window& window, EventLoop& loop) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!window.isExposed() && std::chrono::steady_clock::now() < deadline) loop.runOnce(20);
+    require(window.isExposed(), "Wayland initial configure");
+}
+
 int virtualWayland() {
     const char* name = std::getenv("WAYLAND_DISPLAY");
     if (!name || !std::string_view(name).starts_with("nuski-virt-") || std::getenv("WAYLAND_SOCKET")) {
@@ -2221,8 +2229,16 @@ int virtualWayland() {
     Scene scene;
     for (int i = 0; i < 4; ++i) require(scene.present(*presenter).ok, "submit queued frames");
     verifyPixels(*presenter, window->physicalWidth(), window->physicalHeight());
+    waitForWaylandConfigure(*window, loop);
     for (int i = 0; i < 12; ++i) loop.runOnce(20);
     require(!window->isClosed(), "Wayland disconnect");
+    require(window->decorationMode() != WindowDecorationMode::None, "decorated Wayland top-level");
+    WindowConfig frameless;
+    frameless.decorated = false;
+    auto bare = Window::createNative(frameless, loop);
+    require(bare && bare->surfaceHandle().kind == SurfaceKind::Wayland, "frameless Wayland top-level");
+    waitForWaylandConfigure(*bare, loop);
+    require(bare->decorationMode() == WindowDecorationMode::None, "explicit frameless decoration");
     require(presenter->resize(window->physicalWidth(),window->physicalHeight(),window->scale()),
             "Wayland resize");
     require(scene.present(*presenter).ok, "present after release");

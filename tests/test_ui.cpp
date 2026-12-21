@@ -3494,13 +3494,12 @@ void darkDialogBands(gfx::FontFace face) {
         s.frame(440, 144);
         check(dialog.buttonBar.bounds.height == footerHeight);
         check(action.clippedBounds.height == action.bounds.height);
-        for (auto box : {dialog.heading.parent()->bounds, dialog.buttonBar.bounds}) {
-            const auto band = rectFillAt(s, box);
-            check(band.a == 255);
-            check(relativeLuminance(band) < relativeLuminance(s.c.theme.surfaceRaised));
-            check(contrast(s.c.theme.textDisabled, band) >= 4.5);
-            check(contrast(s.c.theme.textMuted, band) >= 4.5);
-        }
+        check(rectFillAt(s, dialog.heading.parent()->bounds).a == 0);
+        const auto footer = rectFillAt(s, dialog.buttonBar.bounds);
+        check(footer.a == 255);
+        check(relativeLuminance(footer) < relativeLuminance(s.c.theme.surfaceRaised));
+        check(contrast(s.c.theme.textDisabled, footer) >= 4.5);
+        check(contrast(s.c.theme.textMuted, footer) >= 4.5);
     }
 }
 

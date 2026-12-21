@@ -24,6 +24,9 @@
 
 namespace nuski::window {
 
+// Who owns the top-level frame. A window manager may hide its frame, e.g. in tiling mode.
+enum class WindowDecorationMode : std::uint8_t { None, System, Client };
+
 struct WindowConfig {
     std::string title = "Nuski";
     std::string appId = "nuski";
@@ -33,7 +36,7 @@ struct WindowConfig {
     std::uint32_t minHeight = 160;
     float scale = 1.0f;
     bool resizable = true;
-    bool decorated = true;
+    bool decorated = true;  // Prefer a system title bar. Set false for a frameless window.
     bool visible = true;
     RendererPolicy renderer = RendererPolicy::HybridAuto;
 };
@@ -94,6 +97,8 @@ public:
     virtual std::uint32_t physicalHeight() const noexcept = 0;
     virtual float scale() const noexcept = 0;
 
+    // Wayland updates this at configure time and requests a frame when ownership changes.
+    virtual WindowDecorationMode decorationMode() const noexcept { return WindowDecorationMode::Client; }
     virtual void setTitle(std::string_view title) = 0;
     // Straight-alpha RGBA8. Empty or entirely invalid input restores the default icon.
     virtual void setIcon(std::span<const gfx::Image> icons) { (void)icons; }

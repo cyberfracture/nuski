@@ -43,6 +43,7 @@ struct Screen {
 struct Iterator { Screen* screen; int remaining, index; };
 struct Cookie { unsigned sequence; };
 struct AtomReply { Byte response, pad; Word sequence; Id length, atom; };
+struct WindowAttributesReply { Byte prefix[32]; Id allEventMasks; };
 struct GetPropertyReply {
     Byte response, format;
     Word sequence;
@@ -143,6 +144,8 @@ struct Api {
     int (*getPropertyLength)(const GetPropertyReply*){};
     Cookie (*deleteProperty)(Connection*, Id, Id){};
     Cookie (*changeAttributes)(Connection*, Id, Id, const void*){};
+    Cookie (*getAttributes)(Connection*, Id){};
+    WindowAttributesReply* (*attributesReply)(Connection*, Cookie, void**){};
     Cookie (*sendEvent)(Connection*, Byte, Id, Id, const char*){};
     Cookie (*setSelectionOwner)(Connection*, Id, Id, Id){};
     Cookie (*getSelectionOwner)(Connection*, Id){};
@@ -179,6 +182,8 @@ struct Api {
                 {"xcb_get_property_value_length", &getPropertyLength},
                 {"xcb_delete_property", &deleteProperty},
                 {"xcb_change_window_attributes", &changeAttributes},
+                {"xcb_get_window_attributes", &getAttributes},
+                {"xcb_get_window_attributes_reply", &attributesReply},
                 {"xcb_send_event", &sendEvent},
                 {"xcb_set_selection_owner", &setSelectionOwner},
                 {"xcb_get_selection_owner", &getSelectionOwner},
@@ -205,7 +210,7 @@ struct Atoms {
     Id protocols{}, deletion{}, titleAtom{}, icon{}, utf8{};
     Id xkbRulesNames{}, resourceManager{};
     Id clipboard{}, targets{}, incr{}, timestampProp{}, png{};
-    Id workArea{}, currentDesktop{};
+    Id workArea{}, currentDesktop{}, supportingWm{}, motifHints{};
     Id wmState{}, wmChangeState{}, netWmState{};
     Id netWmMaxVert{}, netWmMaxHorz{}, netWmFullscreen{}, netWmHidden{};
     Id xdndAware{}, xdndEnter{}, xdndPosition{}, xdndStatus{};
@@ -265,6 +270,14 @@ struct XcbDisplay : WeakAnchor, std::enable_shared_from_this<XcbDisplay> {
         serverRoot = roots.screen->root;
         while (roots.remaining && screenIndex-- > 0) api.next(&roots);
         return roots.remaining ? roots.screen : nullptr;
+    }
+    bool hasWindowManager() const {
+        // A window manager takes SubstructureRedirect on the screen's root, including pre-EWMH WMs.
+        constexpr Id substructureRedirect = 1u << 20;
+        auto* reply = api.attributesReply(conn, api.getAttributes(conn, selected->root), nullptr);
+        const bool managed = reply && (reply->allEventMasks & substructureRedirect);
+        std::free(reply);
+        return managed;
     }
     bool init() {
         int screen = 0;
@@ -413,6 +426,8 @@ class XcbWindow final : public detail::HeadlessWindow {
             {"CLIPBOARD", &Atoms::clipboard},
             {"image/png", &Atoms::png},
             {"_NET_WORKAREA", &Atoms::workArea},
+            {"_NET_SUPPORTING_WM_CHECK", &Atoms::supportingWm},
+            {"_MOTIF_WM_HINTS", &Atoms::motifHints},
             {"_NET_CURRENT_DESKTOP", &Atoms::currentDesktop},
             {"TARGETS", &Atoms::targets},
             {"INCR", &Atoms::incr},
@@ -816,6 +831,7 @@ class XcbWindow final : public detail::HeadlessWindow {
         if (propAtom == atoms_.resourceManager) refreshDpiScale();
         else if (propAtom == atoms_.xkbRulesNames) loadXkbKeymap();
         else if (propAtom == atoms_.workArea || propAtom == atoms_.currentDesktop) refreshWorkArea();
+        else if (propAtom == atoms_.supportingWm) updateDecorationMode();
     }
     void handleXdndPropertyNotify(Id propAtom) {
         if (xdnd_.matchesDropProperty(propAtom)) {
@@ -1109,7 +1125,8 @@ class XcbWindow final : public detail::HeadlessWindow {
     void processMisc(void* data, int type) {
         if (type == 17) {
             if (static_cast<const DestroyNotify*>(data)->window == id) finishClose();
-        } else if (type == 28) propertyNotify(*static_cast<PropertyNotify*>(data));
+        } else if (type == 21) updateDecorationMode(); // ReparentNotify, including older window managers.
+        else if (type == 28) propertyNotify(*static_cast<PropertyNotify*>(data));
         else if (type == 29) selectionClear(*static_cast<SelectionClear*>(data));
         else if (type == 30) selectionRequest(*static_cast<SelectionRequest*>(data));
         else if (type == 31) selectionNotify(*static_cast<SelectionNotify*>(data));
@@ -1426,9 +1443,18 @@ public:
     bool validInitialSize() const noexcept {
         return validDimension(physicalWidth(), physicalHeight());
     }
+    void updateDecorationMode() {
+        if (!config_.decorated) return;
+        const auto mode = session->hasWindowManager() ? WindowDecorationMode::System : WindowDecorationMode::Client;
+        if (std::exchange(decorationMode_, mode) != mode && id) requestFrame();
+    }
     void setupWindowProperties() {
         // Predefined ICCCM atoms WM_TRANSIENT_FOR (68) and WINDOW (33).
         if (owner) api.property(conn, 0, id, 68, 33, 32, 1, &owner);
+        if (!owner && !config_.decorated && atoms_.motifHints) {
+            const Id hints[]{1u << 1, 0, 0, 0, 0}; // MWM_HINTS_DECORATIONS, decorations = 0
+            api.property(conn, 0, id, atoms_.motifHints, atoms_.motifHints, 32, 5, hints);
+        }
         api.property(conn, 0, id, atoms_.protocols, 4, 32, 1, &atoms_.deletion);
         if (atoms_.xdndAware) {
             const Id version = 5u;
@@ -1441,8 +1467,10 @@ public:
         refreshDpiScale();
         setTitle(config_.title);
     }
-    bool init(const PopupConfig* popup = nullptr) {
+    bool init(const PopupConfig* popup = nullptr, bool requireWindowManager = false) {
         if (!validInitialSize()) return false;
+        updateDecorationMode();
+        if (requireWindowManager && decorationMode_ != WindowDecorationMode::System) return false;
         initAtoms();
         if (!atoms_.protocols || !atoms_.deletion) return false;
         if (!create(*session->selected, popup)) return false;
@@ -1734,11 +1762,11 @@ void XcbDisplay::drain() {
 }
 } // namespace
 
-std::unique_ptr<Window> createXcb(const WindowConfig& config, EventLoop& loop) {
+std::unique_ptr<Window> createXcb(const WindowConfig& config, EventLoop& loop, bool requireWindowManager) {
     auto display = detail::sessionFor<XcbDisplay>(loop);
     if (!display) return {};
     auto window = std::make_unique<XcbWindow>(config, loop, std::move(display));
-    if (window->init()) return window;
+    if (window->init(nullptr, requireWindowManager)) return window;
     return {};
 }
 } // namespace nuski::window

@@ -19,6 +19,7 @@
 #include <nuski/ui/data_views.h>
 #include <nuski/ui/layout.h>
 #include <nuski/ui/semantics.h>
+#include <nuski/ui/text_controls.h>
 #include <nuski/ui/ui_context.h>
 #include <nuski/ui/virtual_list.h>
 #include <nuski/window/software_presenter.h>
@@ -145,6 +146,39 @@ ui::Label* buildWidgetTree1k(ui::FlexBox& root) {
         button.semanticId = "tree/btn/" + std::to_string(i);
     }
     return firstLabel;
+}
+
+Json::Object benchWrappedEditor(const gfx::FontFace& font, const BenchConfig& cfg) {
+    ui::UiContext context(font);
+    ui::OverlayStack root;
+    gfx::DrawList list;
+    std::string text;
+    for (int i = 0; i < 100; ++i)
+        text += "The quick brown fox jumps over the lazy dog. A second sentence fits on the next line.\n";
+    auto& edit = root.emplace<ui::TextEdit>(text);
+    edit.wordWrap = true;
+    auto frame = [&] { context.RenderFrame(root, list, 360, 210); };
+    frame();
+    context.focus(&edit);
+    edit.select(0, 0);
+    auto result = makeTimingObject(runTimed(cfg.warmup, cfg.iterations, frame));
+    int step = 0;
+    result["moveCaret"] = makeTimingObject(runTimed(cfg.warmup, cfg.iterations, [&] {
+        const auto at = (++step * 85u) % text.size();
+        edit.select(at, at);
+        frame();
+    }));
+    edit.select(text.size(), text.size());
+    result["append"] = makeTimingObject(runTimed(cfg.warmup, cfg.iterations, [&] {
+        edit.insert("x");
+        frame();
+    }));
+    result["resize"] = makeTimingObject(runTimed(cfg.warmup, cfg.iterations, [&] {
+        context.RenderFrame(root, list, 360.f + (++step % 3) * 10.f, 210);
+    }));
+    result["bytes"] = jsonInt(text.size());
+    result["prims"] = jsonInt(list.prims().size());
+    return result;
 }
 
 Json::Object benchWidgetTree1k(const gfx::FontFace& font, const BenchConfig& cfg) {
@@ -1207,6 +1241,15 @@ void validateTiming(const Json::Object& obj, std::string_view name) {
     ensure(iters > 0, "iterations must be positive");
 }
 
+void validateWrappedEditor(const Json::Object& obj) {
+    constexpr std::string_view name = "wrapped_editor_100_lines";
+    validateTiming(obj, name);
+    for (const auto key : {"moveCaret", "append", "resize"})
+        validateTiming(requireObject(requireKey(obj, key, name), key), key);
+    ensure(requireInt(obj, "bytes", name) > 0, "wrapped editor has no document");
+    ensure(requireInt(obj, "prims", name) > 0, "wrapped editor has no output");
+}
+
 void validateWidgetTree(const Json::Object& obj) {
     constexpr std::string_view name = "widget_tree_1k_build";
     validateTiming(obj, name);
@@ -1344,6 +1387,8 @@ void validateSmokeJson(std::string_view jsonText) {
     ensure(parsed.has_value(), "JSON parse failed: " + err.message);
     const auto& root = requireObject(*parsed, "root");
     const auto& benches = requireObject(requireKey(root, "benchmarks", "root"), "benchmarks");
+    validateWrappedEditor(requireObject(requireKey(benches, "wrapped_editor_100_lines", "benchmarks"),
+                                        "wrapped_editor_100_lines"));
     validateWidgetTree(requireObject(requireKey(benches, "widget_tree_1k_build", "benchmarks"),
                                      "widget_tree_1k_build"));
     validateSwDamage(requireObject(requireKey(benches, "sw_1080p_full_vs_5pct_damage", "benchmarks"),
@@ -1374,6 +1419,7 @@ void validateSmokeJson(std::string_view jsonText) {
 
 Json buildReport(const gfx::FontFace& font, const BenchConfig& cfg) {
     Json::Object benchmarks;
+    benchmarks["wrapped_editor_100_lines"] = benchWrappedEditor(font, cfg);
     benchmarks["widget_tree_1k_build"] = benchWidgetTree1k(font, cfg);
     benchmarks["sw_1080p_full_vs_5pct_damage"] = benchSw1080pDamage(font, cfg);
     benchmarks["glyph_raster_cold_vs_warm"] = benchGlyphRaster(font, cfg);

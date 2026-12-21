@@ -183,6 +183,70 @@ void testWrappedCaret(gfx::FontFace face) {
     check(edit.cursor() == layout.lines[1].beginByte);
 }
 
+void testEditorReflow(gfx::FontFace face) {
+    Scene s(face);
+    auto& edit = s.root.emplace<TextEdit>(wrappedParagraph());
+    edit.wordWrap = true;
+    s.frame(85, 75);
+    s.c.focus(&edit);
+    edit.select(edit.text().size(), edit.text().size());
+    s.frame(85, 75);
+    const float top = edit.bounds.y + 8.f;
+    check(caretTop(s) > top);
+
+    // Widening must not leave the entire document above the viewport.
+    s.frame(1200, 75);
+    check(caretTop(s) == top);
+    s.frame(85, 75);
+    check(caretTop(s) > top);
+    edit.wordWrap = false;
+    s.frame(85, 75);
+    check(caretTop(s) == top);
+    edit.wordWrap = true;
+    s.frame(85, 75);
+    check(caretTop(s) > top);
+    check(edit.onScroll({0, 0, 0, -1000}, s.c));
+    s.frame(90, 75);
+    check(!edit.canConsumeScroll(0, -1));
+}
+
+void testWrappedEdits(gfx::FontFace face) {
+    Scene s(face);
+    auto& edit = s.root.emplace<TextEdit>("first\n\nlast\n");
+    edit.wordWrap = true;
+    s.frame(80, 500);
+    s.c.focus(&edit);
+    edit.select(6, 6);
+    edit.insert(wrappedParagraph());
+    s.frame(80, 500);
+    const float wrappedTop = caretTop(s);
+    const float secondTop = edit.bounds.y + 8.f + 21.f;
+    check(wrappedTop > secondTop);
+    edit.undo();
+    s.frame(80, 500);
+    check(caretTop(s) == secondTop);
+    edit.redo();
+    s.frame(80, 500);
+    check(caretTop(s) == wrappedTop);
+    edit.select(6, edit.text().size() - 6);
+    edit.insert("two\nthree");
+    s.frame(80, 500);
+    check(caretTop(s) == secondTop + 21.f);
+    edit.select(edit.text().size(), edit.text().size());
+    s.frame(80, 500);
+    check(caretTop(s) == secondTop + 63.f);
+    s.key(Key::Up);
+    check(edit.cursor() == edit.text().find("last"));
+
+    // Direct Widget::value changes of equal byte length bypass the gap buffer.
+    edit.setText("a\nb");
+    s.frame(80, 500);
+    check(caretTop(s) == secondTop);
+    edit.value = "abc";
+    s.frame(80, 500);
+    check(caretTop(s) == edit.bounds.y + 8.f);
+}
+
 void testClosableTabs(gfx::FontFace face) {
     Scene s(face);
     auto& tabs = s.root.emplace<TabBar>();
@@ -630,6 +694,8 @@ int main() {
         testLucideSvg();
         testWrappedTextEdit(*face);
         testWrappedCaret(*face);
+        testEditorReflow(*face);
+        testWrappedEdits(*face);
         testClosableTabs(*face);
         testSplitterBounds(*face);
         testMenuColumns(*face);

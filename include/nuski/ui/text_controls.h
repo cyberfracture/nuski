@@ -3,6 +3,8 @@
 #pragma once
 #include <nuski/ui/ui_context.h>
 
+#include <memory>
+#include <span>
 #include <utility>
 
 namespace nuski::ui {
@@ -15,6 +17,8 @@ public:
     void erase(size_t at, size_t count) { replace(at, count, {}); }
 
 private:
+    friend class LineEdit;
+    bool matches(std::string_view text) const;
     void moveGap(size_t at);
     std::vector<char> bytes_;
     size_t start_{}, end_{};
@@ -23,6 +27,7 @@ private:
 class LineEdit : public Widget {
 public:
     explicit LineEdit(std::string text = {});
+    ~LineEdit() override;
     const std::string& text() const { return value; }
     void setText(std::string);
     void insert(std::string_view);
@@ -74,6 +79,8 @@ private:
         bool coalesceable{};
     };
     GapBuffer buffer_;
+    struct VisualLayout;
+    mutable std::unique_ptr<VisualLayout> layout_;
     std::vector<Edit> undo_, redo_;
     size_t anchor_{}, cursor_{}, preeditCursor_{};
     gfx::CaretAffinity affinity_{gfx::CaretAffinity::Downstream};
@@ -114,9 +121,8 @@ private:
     std::pair<size_t, gfx::CaretAffinity> moveVisualVertical(int lineDelta, UiContext&) const;
     bool useWrap() const noexcept;
     const gfx::FontCollection& textFonts(UiContext&) const;
-    std::vector<VisualLine> visualLines(UiContext&) const;
-    size_t visualLineIndex(const std::vector<VisualLine>&, size_t pos) const;
-    std::pair<size_t, float> caretVisual(UiContext&) const;
+    std::span<const VisualLine> visualLines(UiContext&) const;
+    size_t visualLineIndex(std::span<const VisualLine>, size_t pos) const;
     gfx::ShapedRun shapeLine(std::string_view line, bool withPreedit, size_t relCursor,
                              UiContext&, size_t& glyphBytes) const;
     float lineAlignOffset(const gfx::ShapedRun&, float availWidth, float scale) const noexcept;
@@ -124,14 +130,14 @@ private:
                                                         UiContext&) const;
     std::pair<size_t, gfx::CaretAffinity> hitLineStop(size_t start, float x, UiContext&) const;
     std::pair<size_t, gfx::CaretAffinity> hitStop(float x, float y, UiContext&) const;
-    float rangeCaretX(size_t start, size_t end, size_t pos, bool withPreedit, UiContext&,
-                      gfx::CaretAffinity affinity) const;
-    float lineCaretX(size_t start, size_t pos, bool withPreedit, UiContext&,
-                     gfx::CaretAffinity affinity) const;
+    struct CaretMetrics { float x, runWidth; };
+    CaretMetrics caretMetrics(size_t start, size_t end, bool withPreedit, UiContext&) const;
     size_t toDisplayOffset(std::string_view line, size_t relByte, size_t glyphBytes) const;
     size_t fromDisplayOffset(std::string_view line, size_t dispByte, size_t glyphBytes) const;
-    void revealCursor(UiContext&, RectF);
+    size_t updateViewport(UiContext&, RectF, std::span<const VisualLine>, bool syncIme);
+    void positionCaret(UiContext&, RectF, size_t rowIndex, const VisualLine& row);
     void syncIme(UiContext*);
+    float maxScroll(size_t rowCount) const;
     float maxScroll() const;
     void paintSelection(Painter&, UiContext&, RectF, float lineOriginX, const gfx::ShapedRun&,
                         size_t start, std::string_view line, size_t glyphBytes);

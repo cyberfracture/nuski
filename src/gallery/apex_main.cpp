@@ -566,7 +566,7 @@ private:
         auto panel =
             dsl::col(
                 dsl::row(
-                    dsl::label("2D Grid + ContainerQuery + Spring", 14.f)
+                    dsl::label("Grid, queries & springs", 14.f)
                         .id("layout/heading")
                         .grow(1.f),
                     std::move(regime),

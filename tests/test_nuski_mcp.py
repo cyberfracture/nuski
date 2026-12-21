@@ -247,6 +247,8 @@ class TestApexMcp(unittest.TestCase):
         sweep = tool_payload(self, self.client.call_tool("nuski_audit", self.sweep_args(), timeout=60))
         self.assertTrue(passive["passed"], json.dumps(passive)[:2000])
         self.assertTrue(sweep["passed"], json.dumps(sweep)[:2000])
+        self.assertEqual(sweep["configsEvaluated"], 8)
+        self.assertFalse(sweep["truncated"])
 
     @staticmethod
     def snapshot_args() -> dict:
@@ -295,12 +297,12 @@ class TestApexMcp(unittest.TestCase):
     def sweep_args() -> dict:
         return {
             "mode": "sweep",
-            "widths": [1280],
-            "scales": [1.0],
+            "widths": [960, 1280],
+            "scales": [1.0, 1.25],
             "themes": ["Daylight"],
-            "directions": ["ltr"],
-            "height": 800,
-            "maxConfigs": 1,
+            "directions": ["ltr", "rtl"],
+            "height": 640,
+            "maxConfigs": 8,
         }
 
     def test_03_frame_capture_checkpoints_and_diffs(self) -> None:

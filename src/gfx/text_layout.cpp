@@ -409,27 +409,28 @@ int64_t advanceSpanUnits(std::span<const OpenTypeGlyph> glyphs, size_t from, siz
     return sum;
 }
 
+struct LegacyPosState {
+    static constexpr size_t none = std::numeric_limits<size_t>::max();
+    size_t prev_non_mark{none};
+    size_t cluster_base{none};
+    size_t cluster_mark{none};
+    size_t last_cluster{none};
+};
+
 bool tryLegacyMarkAttach(const FontFace& face, std::vector<OpenTypeGlyph>& glyphs,
-                         std::optional<size_t> targetIdx, size_t markIdx, bool markToMark,
+                         size_t targetIdx, size_t markIdx, bool markToMark,
                          bool rtl) noexcept {
-    if (!targetIdx) return false;
-    const auto& target = glyphs[*targetIdx];
+    if (targetIdx == LegacyPosState::none) return false;
+    const auto& target = glyphs[targetIdx];
     auto& mark = glyphs[markIdx];
     const auto adj = face.markAdjustment(target.glyph_id, mark.glyph_id, markToMark);
     if (!adj.matched) return false;
-    const int64_t delta = rtl ? advanceSpanUnits(glyphs, *targetIdx + 1, markIdx + 1)
-                              : -advanceSpanUnits(glyphs, *targetIdx, markIdx);
+    const int64_t delta = rtl ? advanceSpanUnits(glyphs, targetIdx + 1, markIdx + 1)
+                              : -advanceSpanUnits(glyphs, targetIdx, markIdx);
     mark.offset_x = target.offset_x + delta + adj.dx;
     mark.offset_y = target.offset_y + adj.dy;
     return true;
 }
-
-struct LegacyPosState {
-    std::optional<size_t> prev_non_mark;
-    std::optional<size_t> cluster_base;
-    std::optional<size_t> cluster_mark;
-    size_t last_cluster{std::numeric_limits<size_t>::max()};
-};
 
 void stepLegacyGlyphPos(const FontFace& face, std::vector<OpenTypeGlyph>& glyphs, size_t k,
                         const PreparedInput& in, bool applyMarks, bool applyKern, bool rtl,
@@ -438,8 +439,7 @@ void stepLegacyGlyphPos(const FontFace& face, std::vector<OpenTypeGlyph>& glyphs
                           ? in.cluster_indices[glyphs[k].cluster]
                           : 0;
     if (cl != st.last_cluster) {
-        st.cluster_base.reset();
-        st.cluster_mark.reset();
+        st.cluster_base = st.cluster_mark = LegacyPosState::none;
         st.last_cluster = cl;
     }
     if (isMarkGlyph(face, glyphs[k], in)) {
@@ -452,18 +452,19 @@ void stepLegacyGlyphPos(const FontFace& face, std::vector<OpenTypeGlyph>& glyphs
         st.cluster_mark = k;
         return;
     }
-    if (applyKern && st.prev_non_mark) {
-        const auto pair = face.pairAdjustment(glyphs[*st.prev_non_mark].glyph_id, glyphs[k].glyph_id);
-        glyphs[*st.prev_non_mark].advance += pair.first_advance;
-        glyphs[*st.prev_non_mark].offset_x += pair.first_x;
-        glyphs[*st.prev_non_mark].offset_y += pair.first_y;
+    if (applyKern && st.prev_non_mark != LegacyPosState::none) {
+        auto& previous = glyphs[st.prev_non_mark];
+        const auto pair = face.pairAdjustment(previous.glyph_id, glyphs[k].glyph_id);
+        previous.advance += pair.first_advance;
+        previous.offset_x += pair.first_x;
+        previous.offset_y += pair.first_y;
         glyphs[k].advance += pair.second_advance;
         glyphs[k].offset_x += pair.second_x;
         glyphs[k].offset_y += pair.second_y;
     }
     st.prev_non_mark = k;
     st.cluster_base = k;
-    st.cluster_mark.reset();
+    st.cluster_mark = LegacyPosState::none;
 }
 
 void finalizeOpenTypeGlyphs(const FontFace& face, std::vector<OpenTypeGlyph>& glyphs,

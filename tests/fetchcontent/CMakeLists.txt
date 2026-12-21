@@ -19,6 +19,7 @@ if(core_ipo)
 endif()
 
 add_executable(source_consumer ../minimal_size_probe.cpp)
+set_target_properties(source_consumer PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(source_consumer PRIVATE Nuski::ui Nuski::gpu)
 target_compile_definitions(source_consumer PRIVATE
   NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/test_sans.ttf")

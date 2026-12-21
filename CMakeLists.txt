@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 cmake_minimum_required(VERSION 3.24)
-project(Nuski VERSION 0.2.1 LANGUAGES C CXX)
+project(Nuski VERSION 0.2.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -50,6 +50,18 @@ else()
   if(CMAKE_COMPILE_WARNING_AS_ERROR AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     # GCC can emit additional diagnostics while optimizing the final link.
     target_link_options(nuski_warnings INTERFACE -Werror)
+  endif()
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"
+    AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+  # Without LTO, PIC access to thread_local can add the dynamic loader to
+  # DT_NEEDED. Prefer TLS descriptors. Older Clang needs the executable model.
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-mtls-dialect=gnu2" NUSKI_HAS_TLSDESC)
+  if(NUSKI_HAS_TLSDESC)
+    target_compile_options(nuski_warnings INTERFACE -mtls-dialect=gnu2)
+  else()
+    target_compile_options(nuski_warnings INTERFACE -ftls-model=initial-exec)
   endif()
 endif()
 if(NUSKI_NATIVE AND NOT MSVC AND NOT CMAKE_CROSSCOMPILING)

@@ -3,7 +3,7 @@
 
 add_test(NAME fetchcontent_sdk COMMAND "${CMAKE_CTEST_COMMAND}"
   --build-and-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fetchcontent" "${CMAKE_CURRENT_BINARY_DIR}/fetchcontent"
-  --build-generator "${CMAKE_GENERATOR}" --build-target source_consumer --build-noclean
+  --build-generator "${CMAKE_GENERATOR}" --build-config Release --build-target source_consumer --build-noclean
   --build-options "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}" "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
     -DCMAKE_JOB_POOLS=compile=2 -DCMAKE_JOB_POOL_COMPILE=compile
@@ -18,12 +18,14 @@ if(NUSKI_INSTALL)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  set(apps "$<TARGET_FILE:nuski_minimal>")
+  set(apps "$<TARGET_FILE:nuski_minimal>" "${CMAKE_CURRENT_BINARY_DIR}/fetchcontent/source_consumer")
   if(NUSKI_BUILD_GALLERY)
     list(APPEND apps "$<TARGET_FILE:nuski_gallery>" "$<TARGET_FILE:nuski_gallery_apex>")
   endif()
   add_test(NAME linux_runtime_contract COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_SOURCE_DIR}/scripts/check_contracts.py" --binaries ${apps})
+  set_tests_properties(fetchcontent_sdk PROPERTIES FIXTURES_SETUP source_sdk)
+  set_tests_properties(linux_runtime_contract PROPERTIES FIXTURES_REQUIRED source_sdk)
   add_test(NAME release_benchmarks COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_SOURCE_DIR}/tests/test_benchmarks.py" "$<TARGET_FILE:bench_nuski>"
     "${CMAKE_BINARY_DIR}/benchmarks.json")

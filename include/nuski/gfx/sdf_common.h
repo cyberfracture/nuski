@@ -43,9 +43,7 @@ namespace nuski::gfx::sdf {
 #endif
 
 NUSKI_SDF_INLINE float sdfClamp(float x, float low, float high) {
-    if (!(x >= low)) return low;
-    if (x > high) return high;
-    return x;
+    return x >= low ? (x > high ? high : x) : low;
 }
 
 NUSKI_SDF_INLINE float sdRoundedBox(float x, float y, float halfWidth, float halfHeight,
@@ -100,25 +98,28 @@ NUSKI_SDF_INLINE float sdfCornerInset(float y, float halfHeight, float radius) {
 
 NUSKI_SDF_INLINE float roundedBoxShadow(float x, float y, float halfWidth, float halfHeight,
                                         float tl, float tr, float br, float bl, float sigma) {
-    if (sigma <= 0.0f) return sdfCoverage(sdRoundedBox(x, y, halfWidth, halfHeight, tl, tr, br, bl));
-
-    // Evan Wallace's separable approximation: integrate the Gaussian over each
-    // horizontal slice with erf, and evaluate the changing corner inset at four midpoints.
-    float low = NUSKI_SDF_MAX(-halfHeight, y - 3.0f * sigma);
-    float high = NUSKI_SDF_MIN(halfHeight, y + 3.0f * sigma);
-    if (high <= low) return 0.0f;
-    float step = (high - low) * 0.25f;
-    float weight = sdfGaussianCdf(low - y, sigma);
     float result = 0.0f;
-    for (int i = 0; i < 4; ++i) {
-        float middle = low + 0.5f * step;
-        float left = -halfWidth + sdfCornerInset(middle, halfHeight, middle < 0.0f ? tl : bl);
-        float right = halfWidth - sdfCornerInset(middle, halfHeight, middle < 0.0f ? tr : br);
-        float horizontal = sdfGaussianCdf(right - x, sigma) - sdfGaussianCdf(left - x, sigma);
-        low += step;
-        float nextWeight = sdfGaussianCdf(low - y, sigma);
-        result += horizontal * (nextWeight - weight);
-        weight = nextWeight;
+    if (sigma <= 0.0f) {
+        result = sdfCoverage(sdRoundedBox(x, y, halfWidth, halfHeight, tl, tr, br, bl));
+    } else {
+        // Evan Wallace's separable approximation: integrate the Gaussian over each
+        // horizontal slice with erf, and evaluate the changing corner inset at four midpoints.
+        float low = NUSKI_SDF_MAX(-halfHeight, y - 3.0f * sigma);
+        float high = NUSKI_SDF_MIN(halfHeight, y + 3.0f * sigma);
+        if (high > low) {
+            float step = (high - low) * 0.25f;
+            float weight = sdfGaussianCdf(low - y, sigma);
+            for (int i = 0; i < 4; ++i) {
+                float middle = low + 0.5f * step;
+                float left = -halfWidth + sdfCornerInset(middle, halfHeight, middle < 0.0f ? tl : bl);
+                float right = halfWidth - sdfCornerInset(middle, halfHeight, middle < 0.0f ? tr : br);
+                float horizontal = sdfGaussianCdf(right - x, sigma) - sdfGaussianCdf(left - x, sigma);
+                low += step;
+                float nextWeight = sdfGaussianCdf(low - y, sigma);
+                result += horizontal * (nextWeight - weight);
+                weight = nextWeight;
+            }
+        }
     }
     return result;
 }

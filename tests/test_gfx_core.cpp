@@ -526,6 +526,12 @@ void testSdf() {
     require(sdf::sdRoundedBox(4.5f, -4.5f, 5, 5, 4, 0, 0, 0) == -0.5f, "TR radius is independent");
     require(sdf::insetBorderCoverage(-0.5f, 1) == 1, "inset border occupies the full edge pixel");
     require(sdf::sdCapsule(1, 1, 1, 1, 1, 1, 2) == -2, "zero-length capsule is a disk");
+    require(sdf::roundedBoxShadow(5, 0, 5, 5, 0, 0, 0, 0, 0) == 0.5f,
+            "a sharp shadow covers half a pixel at its edge");
+    require(sdf::roundedBoxShadow(0, 8, 5, 5, 0, 0, 0, 0, 1) == 0.f,
+            "a blurred shadow vanishes beyond its sampling interval");
+    const float edge = sdf::roundedBoxShadow(5, 0, 5, 5, 0, 0, 0, 0, 1);
+    require(edge > 0.49f && edge < 0.5f, "a blurred edge integrates a truncated Gaussian");
 }
 
 void testRoundedStroke() {

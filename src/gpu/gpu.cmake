@@ -34,10 +34,14 @@ elseif(WIN32)
     "$ENV{WindowsSdkDir}/bin/${CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION}/x64" REQUIRED)
   list(APPEND NUSKI_GPU_SOURCES src/gpu/d3d12_presenter.cpp)
   set(nuski_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/ui_sdf.hlsl")
+  set(nuski_fxc_flags /nologo)
+  if(CMAKE_COMPILE_WARNING_AS_ERROR)
+    list(APPEND nuski_fxc_flags /WX)
+  endif()
   foreach(stage IN ITEMS vs ps)
     set(header "${CMAKE_CURRENT_BINARY_DIR}/ui_sdf_${stage}.dxbc.h")
     add_custom_command(OUTPUT "${header}"
-      COMMAND "${NUSKI_FXC}" /nologo /T ${stage}_5_1 /E ${stage}Main /Vn nuski_${stage}
+      COMMAND "${NUSKI_FXC}" ${nuski_fxc_flags} /T ${stage}_5_1 /E ${stage}Main /Vn nuski_${stage}
         /Fh "${header}" "${nuski_hlsl}"
       DEPENDS "${nuski_hlsl}" "${nuski_sdf_common}" VERBATIM)
     list(APPEND NUSKI_GPU_SOURCES "${header}")

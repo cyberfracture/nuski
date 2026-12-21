@@ -127,12 +127,15 @@ float4 rectangle(DrawPrim p, float2 pos, float param, uint flags) {
     float d = boxDistance(pos, p.bounds, p.params);
     float4 fill = unpackColor(p.fill), aux = unpackColor(p.aux);
     float outer = coverage(sdfCoverage(d));
+    float4 result;
     if (param > 0) {
         float border = coverage(insetBorderCoverage(d, param));
-        return quantize(fill * max(0.0f, outer - border)) + quantize(aux * border);
+        result = quantize(fill * max(0.0f, outer - border)) + quantize(aux * border);
+    } else {
+        if (flags & 1) fill = byteLerp(fill, aux, (pos.y - p.bounds.y) / (p.bounds.w - p.bounds.y));
+        result = fill * outer;
     }
-    if (flags & 1) fill = byteLerp(fill, aux, (pos.y - p.bounds.y) / (p.bounds.w - p.bounds.y));
-    return fill * outer;
+    return result;
 }
 
 float4 atlasTexel(Texture2D<float4> tex, int2 coord) {
@@ -146,17 +149,20 @@ float4 sampleAtlas(Texture2D<float4> tex, float2 uv, float scale, uint page, uin
     float2 localTex = uv * scale * float(side);
     int2 base = int2(0, int(page) * side);
     int2 last = int2(side - 1, side - 1);
-    if ((flags & 2u) == 0u)
-        return atlasTexel(tex, base + clamp(int2(floor(localTex)), int2(0, 0), last));
-
-    // Software rounds the two horizontal samples before vertical interpolation.
-    float2 xy = clamp(localTex - 0.5f, float2(0.0f, 0.0f), float2(last));
-    int2 lo = int2(xy);
-    int2 hi = min(lo + int2(1, 1), last);
-    float2 f = xy - float2(lo);
-    float4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + int2(hi.x, lo.y)), f.x);
-    float4 b = byteLerp(atlasTexel(tex, base + int2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
-    return byteLerp(a, b, f.y);
+    float4 result;
+    if ((flags & 2u) == 0u) {
+        result = atlasTexel(tex, base + clamp(int2(floor(localTex)), int2(0, 0), last));
+    } else {
+        // Software rounds the two horizontal samples before vertical interpolation.
+        float2 xy = clamp(localTex - 0.5f, float2(0.0f, 0.0f), float2(last));
+        int2 lo = int2(xy);
+        int2 hi = min(lo + int2(1, 1), last);
+        float2 f = xy - float2(lo);
+        float4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + int2(hi.x, lo.y)), f.x);
+        float4 b = byteLerp(atlasTexel(tex, base + int2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+        result = byteLerp(a, b, f.y);
+    }
+    return result;
 }
 
 float4 psMain(Varying input) : SV_Target {

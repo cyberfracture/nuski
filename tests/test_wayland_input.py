@@ -144,12 +144,12 @@ def exercise(display):
     display.send("xdg_toplevel", 1)  # close
 
 
-def run_client(binary, option, scenario, services=()):
+def run_client(binary, option, scenario, services=(), *, x11=""):
     server, client = socket.socketpair()
     with server, client, server.makefile("rb") as stream:
         server.settimeout(5)
         env = dict(os.environ, WAYLAND_SOCKET=str(client.fileno()), WAYLAND_DISPLAY="nuski-virt-input",
-                   DISPLAY="", DBUS_SESSION_BUS_ADDRESS="")
+                   DISPLAY=x11, DBUS_SESSION_BUS_ADDRESS="")
         with subprocess.Popen([binary, option], env=env, pass_fds=(client.fileno(),)) as proc:
             client.close()
             try:
@@ -176,13 +176,15 @@ def check_frame(display, requested, granted, expected):
     if display.services and display.until(protocol, 1) != words(requested):
         raise AssertionError(f"Wrong decoration request for {display.services}")
     display.until("wl_surface", 6)
-    display.announce("wl_seat", 5)
-    display.sync()
-    display.sync()
     if display.services:
         display.send(protocol, 0, words(granted))
     display.send("xdg_toplevel", 0, words(0, 0, 0))
     display.send("xdg_surface", 0, words(1))
+    if display.until("xdg_toplevel", 2) != string("ready"):
+        raise AssertionError("Frame client did not install its focus handler")
+    display.announce("wl_seat", 5)
+    display.sync()
+    display.sync()
     expect_mode(display, True, expected)
     if XDG in display.services and expected == "system":
         display.send(protocol, 0, words(1))

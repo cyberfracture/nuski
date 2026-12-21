@@ -51,7 +51,7 @@ def required_tests(profile, platform, strict):
         return SMOKE
     names = REQUIRED.copy()
     if platform == "linux":
-        names.update(("wayland_input", "wayland_decorations", "portal_dialog"))
+        names.update(("wayland_input", "wayland_decorations", "x11_decorations", "portal_dialog"))
         if strict:
             names.add("shader_spv_check")
         if profile == "release":
@@ -66,7 +66,7 @@ def required_tests(profile, platform, strict):
 def check_skips(skipped, strict):
     if skipped:
         print("Skipped tests:", ", ".join(sorted(skipped)), flush=True)
-    optional = {"test_gpu_parity", "wayland_input", "wayland_decorations"}
+    optional = {"test_gpu_parity", "wayland_input", "wayland_decorations", "x11_decorations"}
     if strict and sys.platform == "linux":
         optional.clear()
     if skipped - optional:
@@ -131,7 +131,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=("quick", "smoke", "sanitize", "portable", "release", "all"))
     parser.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1))
-    parser.add_argument("--strict", action="store_true", help="Require Linux GPU, Wayland and shader checks")
+    parser.add_argument("--strict", action="store_true", help="Require Linux GPU, Wayland, X11 and shader checks")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")

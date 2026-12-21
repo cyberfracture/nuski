@@ -2289,6 +2289,9 @@ int waylandFrame(bool decorated) {
         if (std::holds_alternative<FocusEvent>(event))
             window->setTitle(frameName(window->decorationMode()));
     });
+    // On a mixed desktop, creation can pump the initial configure before
+    // returning. Tell the server when the callback can receive focus.
+    window->setTitle("ready");
     pumpUntilClose(*window, loop);
     return 0;
 }
@@ -2345,11 +2348,35 @@ int virtualWayland() {
     return 0;
 }
 
-int waylandScenario(std::string_view option) {
+int x11Frames(bool managed) {
+    if (!std::getenv("NUSKI_PRIVATE_X11")) return 2;
+    const bool fallback = privateDisplay();
+    EventLoop loop;
+    auto window = Window::createNative({}, loop);
+    require(window && window->surfaceHandle().kind == SurfaceKind::Xcb, "expected an X11 window");
+    const auto mode = managed ? WindowDecorationMode::System : WindowDecorationMode::Client;
+    require(window->decorationMode() == mode, "X11 decoration follows the window manager");
+    if (fallback) return 0;
+
+    WindowConfig config;
+    config.decorated = false;
+    auto bare = Window::createNative(config, loop);
+    require(bare && bare->decorationMode() == WindowDecorationMode::None, "frameless X11 window");
+    if (managed) {
+        // Keep both windows alive until the harness checks the real WM frames.
+        std::cout << window->surfaceHandle().windowId << ' ' << bare->surfaceHandle().windowId << std::endl;
+        require(std::cin.get() == '\n', "missing window manager measurements");
+    }
+    return 0;
+}
+
+int displayScenario(std::string_view option) {
     if (option == "--wayland") return virtualWayland();
     if (option == "--wayland-input") return waylandInput();
     if (option == "--wayland-frame") return waylandFrame(true);
     if (option == "--wayland-bare") return waylandFrame(false);
+    if (option == "--x11-system") return x11Frames(true);
+    if (option == "--x11-client") return x11Frames(false);
     return 2;
 }
 #endif
@@ -2357,7 +2384,7 @@ int waylandScenario(std::string_view option) {
 
 int main(int argc, [[maybe_unused]] char** argv) {
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-    if (argc == 2) return waylandScenario(argv[1]);
+    if (argc == 2) return displayScenario(argv[1]);
 #endif
     if (argc != 1) return 2;
     lifecycle();

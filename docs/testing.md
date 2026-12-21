@@ -19,7 +19,7 @@ For a clean Ubuntu 24.04 host, install the following packages before setup. The 
 sudo apt-get update
 sudo apt-get install --no-install-recommends git python3-venv cmake ninja-build make \
   g++ clang binutils glslc spirv-tools libvulkan1 mesa-vulkan-drivers \
-  libwayland-client0 libxkbcommon0 libxcb1 fonts-dejavu-core
+  libwayland-client0 libxkbcommon0 libxcb1 fonts-dejavu-core xvfb xauth openbox x11-utils
 ```
 
 ## Pick a suite
@@ -35,7 +35,7 @@ sudo apt-get install --no-install-recommends git python3-venv cmake ninja-build 
 
 Build profiles treat warnings as errors. They use independent directories below `build/quality/`. Smoke shares its native build directory. Select a compiler before the first configure, for example `CXX=clang++ python3 scripts/quality.py portable`. Use a fresh build directory when switching compilers.
 
-Linux CI uses `--strict` to require Wayland, Vulkan parity and shader validation in full profiles. The Wayland server runs over private sockets and needs no desktop. Local runs report unavailable GPU or Wayland tests as skips. Shader validation is registered when `glslc` and `spirv-val` are installed. Missing required tests, disabled tests and other skips fail the runner.
+Linux CI uses `--strict` to require Wayland, X11, Vulkan parity and shader validation in full profiles. The display tests use private Wayland sockets and a virtual X server. Local runs report unavailable GPU and display tests as skips. Shader validation is registered when `glslc` and `spirv-val` are installed. Missing required tests, disabled tests and other skips fail the runner.
 
 After a full build, use [CTest labels](https://cmake.org/cmake/help/v3.24/manual/ctest.1.html) to repeat a group. CTest runs the last compiled binaries. Rebuild first after code changes.
 
@@ -50,7 +50,7 @@ The groups are `core`, `graphics`, `window`, `ui`, `accessibility`, `agent`, `to
 
 ## What the tests protect
 
-- **Window frames.** A private Wayland display checks xdg and KDE decorations, server refusals, frameless windows, protocol priority and configuration changes. Windows exercises system and frameless captions across repeated fullscreen transitions.
+- **Window frames.** A private Wayland display checks xdg and KDE decorations, server refusals, frameless windows, protocol priority and configuration changes. Xvfb runs with and without Openbox to check when managed X11 can supply a missing system frame. The test reads the actual frame extents of normal and frameless windows. Windows exercises system and frameless captions across repeated fullscreen transitions.
 - **Editor rendering.** A fixed seed drives 500 edit steps with undo, redo, mixed writing directions and width and scale changes. Every frame must match the pixels of a freshly constructed editor. A failure reports the seed and step.
 - **Showcases.** Gallery must complete at least 288 cases. Apex runs every published theme across four widths, two heights, three scales and both text directions. Truncated sweeps fail. Apex also checks a fresh vector PDF, active and passive audits, dock restoration, WAL persistence and plural rules.
 - **Installed SDK.** Release installs into a temporary prefix with spaces, compiles every public header independently and builds and runs a scaffolded app against that installation.
@@ -75,4 +75,9 @@ The [Quality workflow](../.github/workflows/quality.yml) also runs for pull requ
 
 Check the first failing command. The runner saves `build/quality/complexity.json`, JUnit XML and `Testing/Temporary/LastTest.log` under each build, and Linux Release writes `benchmarks.json`. The workflow retains reports for 14 days. If compilation fails before CTest starts, use the build log.
 
-To add coverage, reproduce the failure on the original code, then verify the fix with the same input. Register new `test_*.cpp` and `test_*.py` files in a [CTest fragment](../tests). Add a new fragment to [suites.cmake](../tests/suites.cmake) if needed. Include required test names in [the runner](../scripts/quality.py) so their accidental removal fails the check. Run the affected label and the full native suite before merging.
+## Add a regression test
+
+1. Reproduce the failure on the original code, then verify the fix with the same input.
+2. Register the test in a [CTest fragment](../tests). For C++, name the `test_*.cpp` source in `add_executable` and the target in `add_test(NAME ... COMMAND target)`. For Python, pass the `test_*.py` path directly in `add_test`. The quick check follows this convention to detect tests that never run.
+3. Include any new fragment in [suites.cmake](../tests/suites.cmake). Add required test names to [the runner](../scripts/quality.py) so an accidental removal fails the check.
+4. Run the affected label and the full native suite before merging.

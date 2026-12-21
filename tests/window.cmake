@@ -27,7 +27,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_window>")
     add_test(NAME wayland_decorations COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_window>" --frames)
-    set_tests_properties(wayland_input wayland_decorations PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    add_test(NAME x11_decorations COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_SOURCE_DIR}/tests/test_x11_frames.py" "$<TARGET_FILE:test_window>")
+    set_tests_properties(wayland_input wayland_decorations x11_decorations PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   endif()
   # The legacy fallback tests use fake zenity and kdialog executables.
   set_tests_properties(test_os_edge_cases_window PROPERTIES ENVIRONMENT "DBUS_SESSION_BUS_ADDRESS=")

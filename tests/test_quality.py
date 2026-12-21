@@ -157,9 +157,10 @@ class QualityTests(unittest.TestCase):
         skipped = ET.fromstring('<testcase name="test_gpu_parity" status="notrun"><skipped/></testcase>')
         self.assertTrue(quality.skipped_case(skipped))
         with patch.object(sys, "platform", "linux"):
-            quality.check_skips({"test_gpu_parity"}, False)
-            with self.assertRaises(ValueError):
-                quality.check_skips({"test_gpu_parity"}, True)
+            for name in ("test_gpu_parity", "wayland_input", "wayland_decorations", "x11_decorations"):
+                quality.check_skips({name}, False)
+                with self.assertRaises(ValueError):
+                    quality.check_skips({name}, True)
 
     def test_missing_and_skipped_tests(self):
         root = ET.Element("testsuite")

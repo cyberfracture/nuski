@@ -19,8 +19,8 @@
   <img src="https://img.shields.io/badge/1080p%20CPU-2%2C097%20FPS-8B5CF6?style=flat-square&labelColor=0F172A" alt="1080p CPU 2097 FPS" />
   <img src="https://img.shields.io/badge/5%25%20Damage-10%2C872%20FPS-0EA5E9?style=flat-square&labelColor=0F172A" alt="5% Damage 10872 FPS" />
   <img src="https://img.shields.io/badge/100K%20List-41%2C380%20FPS-10B981?style=flat-square&labelColor=0F172A" alt="100K List 41380 FPS" />
-  <img src="https://img.shields.io/badge/CTest%20Sanitize-43%2F43%20Passing-22C55E?style=flat-square&labelColor=0F172A" alt="43/43 CTest Passing" />
-  <img src="https://img.shields.io/badge/Complexity-Max%20CCN%2010%20(0%20Violations)-3B82F6?style=flat-square&labelColor=0F172A" alt="Max CCN 10" />
+  <a href="https://github.com/cyberfracture/nuski/actions/workflows/quality.yml"><img src="https://github.com/cyberfracture/nuski/actions/workflows/quality.yml/badge.svg" alt="Nuski quality checks" /></a>
+  <img src="https://img.shields.io/badge/Complexity-Max%20CCN%2010-3B82F6?style=flat-square&labelColor=0F172A" alt="Max CCN 10" />
   <img src="https://img.shields.io/badge/Platforms-Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-334155?style=flat-square&labelColor=0F172A" alt="Linux Windows macOS" />
   <img src="https://img.shields.io/badge/License-GPLv3%20%7C%20Commercial-22C55E?style=flat-square&labelColor=0F172A" alt="GPLv3 or Commercial License" />
 </p>
@@ -44,7 +44,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 - **Tiny, self-contained binaries (Linux x86_64 Release LTO)**: **777 KiB** stripped for a minimal native GPU+UI app (`nuski_minimal`), **2.1 MiB** stripped for the 14-module flagship workbench (`nuski_gallery_apex`).
 - **Tested rendering parity across CPU & GPU paths**: shared 256-entry stem-darkening LUT and SDF coverage math tested across scalar, SSE2, AVX2, NEON, Vulkan 1.1, Metal, and Direct3D 12 configurations.
 - **Built for both humans and autonomous agents**: native F12 live inspector HUD, read-only passive audits, and deterministic NDJSON-RPC 2.0 automation with headless virtual clocks.
-- **Engineering discipline**: builds with **0 warnings** (`-Wall -Wextra -Wpedantic`, `/W4`), **43/43 ASan + UBSan + LSan suites passing** on the recorded test matrix (including hardware Vulkan parity and 288-combo theme/DPI/viewport audit matrix), and **7,748 functions verified at cyclomatic complexity ≤ 10 (0 violations)**.
+- **[Quality checks](docs/testing.md)** treat compiler warnings as errors, run ASan, UBSan and LSan, compare GPU and CPU rendering, and exercise 288 Gallery and 432 Apex configurations. The complexity limit is 10 per function.
 
 ---
 
@@ -119,7 +119,7 @@ For AI coding assistants (Cursor, Claude Code, Codex, Antigravity, Copilot), poi
 | **2D Vector, Charts & PDF** | Opt-in `Nuski::canvas` (`Canvas2D`, TinySVG `<clipPath>`, 100k-pt M4/LTTB `ChartView` at **478 FPS**, QOI & Baseline JPEG) + `Nuski::pdf` (**Vector PDF 1.4**) | Separate add-on modules (`QtCharts`/`QtGraphs`, `QtSvg`, `QtPdf`) |
 | **Embedded Store & Networking** | Opt-in `Nuski::store` (durable **CRC32C WAL + COW MVCC + reactive live queries**) + `Nuski::net` (non-blocking HTTP/1.1, full-duplex WebSocket, pluggable TLS stream transport) | `QtSql` (requires SQLite/DB drivers) + `QtNetwork` (OpenSSL plugin) |
 | **Live DevTools & Automated QA** | Built-in **F12 `DevToolsInspector` HUD** (Tree/Contrast/Perf), **strictly read-only `auditPassive()`**, WCAG rendered-pixel contrast auditor, headless virtual-clock **NDJSON-RPC 2.0** | External GammaRay / Squish / manual screenshot tests |
-| **Code Quality & Maintainability** | **7,748 functions, max cyclomatic complexity 10 (0 violations)**, ASan + UBSan + LSan clean on test matrix | Broad, mature C++ framework with meta-object tooling & extensive ecosystem |
+| **Code Quality & Maintainability** | [Automated suites](docs/testing.md) enforce a maximum cyclomatic complexity of 10, sanitizers and Release budgets | Broad, mature C++ framework with meta-object tooling & extensive ecosystem |
 
 <sub>*Qt is a registered trademark of The Qt Company Ltd. Nuski figures reflect stripped Linux x86_64 Release LTO builds (`bench_nuski`, `nuski_minimal`, `nuski_gallery_apex`) and are provided for informational comparison only, not as guaranteed specifications or warranties.*</sub>
 
@@ -274,13 +274,16 @@ auto root = dsl::col(
 
 Presets are defined in [CMakePresets.json](CMakePresets.json) (`debug`, `release`, `native`, `sanitize`).
 
-### Sanitize Build, Complexity Lint & Full 30-Suite CTest
+### Run the quality checks
+
+The [testing guide](docs/testing.md) covers prerequisites, focused CTest runs, the local pre-push hook and the GitHub check.
 
 ```sh
-cmake --preset sanitize
-cmake --build --preset sanitize --parallel 6
-cmake --build --preset sanitize --target complexity-lint
-ctest --preset sanitize --output-on-failure
+python3 -m venv build/lint-venv
+build/lint-venv/bin/python -m pip install -r requirements-lint.txt
+python3 scripts/quality.py quick
+python3 scripts/quality.py smoke
+python3 scripts/quality.py all
 ```
 
 ### Release LTO Build, Showcase & Benchmarks

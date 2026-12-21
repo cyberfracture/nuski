@@ -46,15 +46,15 @@ Every pull request must pass all repository invariants before merge (see [AGENTS
 
 ### Local Verification Commands
 
+Follow the [testing guide](docs/testing.md) to set up the lint environment and enable the pre-push hook. Add a regression test for each fix. Include the smallest input that reproduces the problem and describe the behavior that protects users.
+
 ```sh
-cmake --preset sanitize
-cmake --build --preset sanitize --parallel
-cmake --build --preset sanitize --target complexity-lint
-ctest --preset sanitize --output-on-failure
-python3 scripts/check_api_spec.py
-python3 scripts/check_licenses.py
-python3 -m unittest tests/test_api_spec_tools.py tests/test_scaffold.py tests/test_nuski_mcp.py
+python3 scripts/quality.py quick
+python3 scripts/quality.py smoke
+python3 scripts/quality.py all
 ```
+
+Report skipped platform tests and the reason for each skip. Wait for **Nuski quality** and the applicable CLA checks before merging.
 
 ---
 

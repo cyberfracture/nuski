@@ -1,0 +1,78 @@
+# Testing Nuski
+
+Run `python3 scripts/quality.py quick` while editing, then `python3 scripts/quality.py smoke` to exercise the main runtime paths. Run `python3 scripts/quality.py all` before a release. Use `-j 2` to limit build and test concurrency on a smaller machine.
+
+## One-time setup
+
+Use Git, Python 3.10 or later, CMake 3.24 or later, Ninja and a C++20 toolchain. Install the pinned complexity linter into a local virtual environment. Nuski's Python tools otherwise use the standard library.
+
+```sh
+python3 -m venv build/lint-venv
+build/lint-venv/bin/python -m pip install -r requirements-lint.txt
+```
+
+On Windows use a Visual Studio x64 developer prompt with the Windows SDK, including `fxc`. Use `python` and `build\lint-venv\Scripts\python.exe` for the two commands. On macOS use Xcode's command-line tools. The runner finds the virtual environment without activation. Set `NUSKI_LINT_PYTHON` to the absolute path of a different Python interpreter with the pinned linter if needed.
+
+For a clean Ubuntu 24.04 host, install the following packages before setup. The Mesa software Vulkan driver lets parity tests run without a physical GPU.
+
+```sh
+sudo apt-get update
+sudo apt-get install --no-install-recommends git python3-venv cmake ninja-build make \
+  g++ clang binutils glslc spirv-tools libvulkan1 mesa-vulkan-drivers \
+  libwayland-client0 libxkbcommon0 libxcb1 fonts-dejavu-core
+```
+
+## Pick a suite
+
+| Profile | Checks |
+| --- | --- |
+| `quick` | API spec parity, licensing, source boundaries, test registration, tooling and hook tests, complexity ≤ 10 per function |
+| `smoke` | Builds six focused tests for runtime, graphics, windows, UI, semantics and visual diffs |
+| `sanitize` | Linux full suite with ASan, UBSan and leak detection. Sanitizer findings stop the affected test |
+| `portable` | Full native RelWithDebInfo suite, including Windows, macOS and Linux Clang |
+| `release` | Full Release LTO suite, a clean installed SDK consumer and public header checks. Linux also checks ELF dependencies, size and performance |
+| `all` | Quick checks, then the native suite (`sanitize` on Linux, `portable` elsewhere), then Release |
+
+Build profiles treat warnings as errors. They use independent directories below `build/quality/`. Smoke shares its native build directory. Select a compiler before the first configure, for example `CXX=clang++ python3 scripts/quality.py portable`. Use a fresh build directory when switching compilers.
+
+Linux CI uses `--strict` to require Wayland, Vulkan parity and shader validation in full profiles. The Wayland server runs over private sockets and needs no desktop. Local runs report unavailable GPU or Wayland tests as skips. Shader validation is registered when `glslc` and `spirv-val` are installed. Missing required tests, disabled tests and other skips fail the runner.
+
+After a full build, use [CTest labels](https://cmake.org/cmake/help/v3.24/manual/ctest.1.html) to repeat a group. CTest runs the last compiled binaries. Rebuild first after code changes.
+
+```sh
+cmake --build build/quality/sanitize --parallel 2
+ctest --test-dir build/quality/sanitize --print-labels
+ctest --test-dir build/quality/sanitize -L '^window$' --no-tests=error --output-on-failure
+ctest --test-dir build/quality/sanitize -R '^editor_reflow$' --repeat until-fail:5 --output-on-failure
+```
+
+The groups are `core`, `graphics`, `window`, `ui`, `accessibility`, `agent`, `tooling`, `performance`, `gallery` and `release`. The `smoke` label spans six groups. See [the suite list](../tests/suites.cmake) for the mapping.
+
+## What the tests protect
+
+- **Window frames.** A private Wayland display checks xdg and KDE decorations, server refusals, frameless windows, protocol priority and configuration changes. Windows exercises system and frameless captions across repeated fullscreen transitions.
+- **Editor rendering.** A fixed seed drives 500 edit steps with undo, redo, mixed writing directions and width and scale changes. Every frame must match the pixels of a freshly constructed editor. A failure reports the seed and step.
+- **Showcases.** Gallery must complete at least 288 cases. Apex runs every published theme across four widths, two heights, three scales and both text directions. Truncated sweeps fail. Apex also checks a fresh vector PDF, active and passive audits, dock restoration, WAL persistence and plural rules.
+- **Installed SDK.** Release installs into a temporary prefix with spaces, compiles every public header independently and builds and runs a scaffolded app against that installation.
+- **Module boundaries.** The source checks reject circular includes between modules, direct inclusion of implementation files and test files missing from the CMake fragments.
+- **Linux runtime.** The source checks inspect explicit `dlopen` calls. Release inspects the sample executables with `readelf` and strips a temporary copy of `nuski_minimal`. The size limit is 1.5 MiB. The [contract checks](../scripts/check_contracts.py) list the allowed libraries.
+- **Performance.** The serial Linux Release test compares medians from at least 25 samples in the same run. Steady editor frames, caret moves and appends must cost at most half a width reflow. Small damage must cost at most half a full repaint. Four times the narrow wrapping input must take at most eight times as long and stay below two seconds. Review the samples and the workload if a budget fails.
+- **Shaders.** `python3 scripts/compile_shaders.py --check` requires exact output. CTest adds `--portable` so different compiler versions can validate both SPIR-V modules and verify the stored source, include and binary fingerprint. Regenerate deliberately with `python3 scripts/compile_shaders.py` after shader changes.
+
+## Prevent regressions before a push
+
+Enable the [pre-push hook](https://git-scm.com/docs/githooks#_pre_push) in each clone that should enforce the checks. If the repository already uses a hook manager, have it run `.githooks/pre-push` with Git's original input. Otherwise run the following command from the repository root.
+
+```sh
+git config --local core.hooksPath .githooks
+```
+
+Every outgoing branch or tag tip gets the quick checks and native suite. A push to `main` or a `v*` tag also runs Release. Equal trees run once with the stronger settings. A clean matching checkout can reuse its build. Other trees run in temporary directories with a separate index so local edits cannot hide a broken commit. Deletions and the CLA ledger branch are ignored. To undo the setting above, use `git config --local --unset core.hooksPath` if it still points to `.githooks`.
+
+The [Quality workflow](../.github/workflows/quality.yml) also runs for pull requests, merge queues, branch pushes except the CLA ledger, version tags and manual runs. After the first successful run, require the **Nuski quality** status check in the GitHub ruleset for `main`. This gives reviewers a server-side check even when the local hook is absent or bypassed.
+
+## Investigate a failure
+
+Check the first failing command. The runner saves `build/quality/complexity.json`, JUnit XML and `Testing/Temporary/LastTest.log` under each build, and Linux Release writes `benchmarks.json`. The workflow retains reports for 14 days. If compilation fails before CTest starts, use the build log.
+
+To add coverage, reproduce the failure on the original code, then verify the fix with the same input. Register new `test_*.cpp` and `test_*.py` files in a [CTest fragment](../tests). Add a new fragment to [suites.cmake](../tests/suites.cmake) if needed. Include required test names in [the runner](../scripts/quality.py) so their accidental removal fails the check. Run the affected label and the full native suite before merging.

@@ -217,6 +217,16 @@ python3 -m unittest tests/test_api_spec_tools.py tests/test_scaffold.py tests/te
 
 ### Build, Sanitize, Lint & Test
 
+See [Testing Nuski](docs/testing.md) for setup, suite labels, CI and the optional per-clone pre-push hook. Add a focused regression test for a fix, register it in the appropriate `tests/*.cmake` fragment and include mandatory CTest names in `scripts/quality.py`.
+
+```sh
+python3 scripts/quality.py quick
+python3 scripts/quality.py smoke
+python3 scripts/quality.py all
+```
+
+The quality runner keeps separate warning-as-error builds in `build/quality/`. Linux CI adds `--strict` to require GPU, shader and Wayland checks. The original presets remain available for individual development builds.
+
 ```sh
 # Sanitized build (ASan + UBSan + LSan), complexity lint, and full CTest suite
 cmake --preset sanitize

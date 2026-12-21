@@ -17,7 +17,7 @@
 ## Engineering Quality Gates
 
 - [ ] Zero third-party C/C++ libraries added; Linux `DT_NEEDED` and `dlopen` allowlists preserved.
-- [ ] `cmake --build --preset sanitize --target complexity-lint` passes (max CCN ≤ 10, 0 violations).
-- [ ] `ctest --preset sanitize --output-on-failure` passes with 0 compiler warnings and 0 sanitizer issues.
-- [ ] `python3 scripts/check_api_spec.py` passes (regenerated `docs/nuski_api_spec.json` if public headers changed).
-- [ ] `python3 scripts/check_licenses.py` passes (exact SPDX headers present on all new/modified files).
+- [ ] I added or updated a regression test, or explained why the change needs none.
+- [ ] `python3 scripts/quality.py quick` passes, including complexity, API, source and license checks.
+- [ ] I ran the relevant suites in `docs/testing.md` and listed the commands, results and any platform skips below.
+- [ ] The **Nuski quality** check passed on the revision being merged.

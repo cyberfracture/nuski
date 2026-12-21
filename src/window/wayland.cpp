@@ -362,6 +362,20 @@ std::string readSelection(int fd) {
     return {};
 }
 
+template<class Owner>
+using WaylandHandler = void (Owner::*)(Proxy*, Arg*);
+
+template<class Owner, WaylandHandler<Owner>... handlers>
+int dispatchWaylandEvent(const void* data, void* target, U op, const Message*, Arg* args) {
+    static constexpr WaylandHandler<Owner> table[] = {handlers...};
+    if (op >= std::size(table)) return 0;
+    const auto handler = table[op];
+    if (!handler) return 0;
+    auto& self = *static_cast<Owner*>(const_cast<void*>(data));
+    (self.*handler)(static_cast<Proxy*>(target), args);
+    return 0;
+}
+
 struct WaylandTarget : detail::WindowBase {
     using WindowBase::WindowBase;
     MultiClickTracker clicks;
@@ -433,17 +447,9 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     detail::LinuxThemeWatcher themeWatcher_;
 #endif
 
-    using Handler = void (WaylandDisplay::*)(Proxy*, Arg*);
-    template<Handler... handlers>
+    template<WaylandHandler<WaylandDisplay>... handlers>
     void listen(Proxy* object) {
-        if (!object) return;
-        api.listen(object, [](const void* data, void* target, U op, const Message*, Arg* args) {
-            static constexpr Handler table[] = {handlers...};
-            auto& self = *static_cast<WaylandDisplay*>(const_cast<void*>(data));
-            if (op < std::size(table) && table[op])
-                (self.*table[op])(static_cast<Proxy*>(target), args);
-            return 0;
-        }, this, nullptr);
+        if (object) api.listen(object, dispatchWaylandEvent<WaylandDisplay, handlers...>, this, nullptr);
     }
 
     void global(Proxy*, Arg* args) {
@@ -1113,17 +1119,9 @@ class WaylandWindow final : public WaylandTarget {
     std::map<Proxy*, std::function<void(std::string)>> tokens;
     Buffer buffers[2];
     std::vector<std::uint8_t> pending;
-    using Handler = void (WaylandWindow::*)(Proxy*, Arg*);
-    template<Handler... handlers>
+    template<WaylandHandler<WaylandWindow>... handlers>
     void listen(Proxy* object) {
-        if (!object) return;
-        api.listen(object, [](const void* data, void* target, U op, const Message*, Arg* args) {
-            static constexpr Handler table[] = {handlers...};
-            auto& self = *static_cast<WaylandWindow*>(const_cast<void*>(data));
-            if (op < std::size(table) && table[op])
-                (self.*table[op])(static_cast<Proxy*>(target), args);
-            return 0;
-        }, this, nullptr);
+        if (object) api.listen(object, dispatchWaylandEvent<WaylandWindow, handlers...>, this, nullptr);
     }
 
     void configureBounds(Proxy*, Arg* args) {

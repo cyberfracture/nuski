@@ -10,6 +10,9 @@ import struct
 import subprocess
 import sys
 
+XDG = "zxdg_decoration_manager_v1"
+KDE = "org_kde_kwin_server_decoration_manager"
+
 # Each of these requests creates a new object in its first argument.
 CREATES = {
     ("wl_display", 1): "wl_registry",
@@ -21,6 +24,8 @@ CREATES = {
     ("wp_cursor_shape_manager_v1", 1): "cursor",
     ("zwp_text_input_manager_v3", 1): "text",
     ("wl_data_device_manager", 1): "clipboard",
+    (XDG, 1): "xdg_frame",
+    (KDE, 0): "kde_frame",
 }
 MANAGERS = {"wp_cursor_shape_manager_v1": 1, "zwp_text_input_manager_v3": 1,
             "wl_data_device_manager": 3}
@@ -36,9 +41,10 @@ def string(value):
 
 
 class Display:
-    def __init__(self, sock, stream):
+    def __init__(self, sock, stream, services=()):
         self.sock = sock
         self.stream = stream
+        self.services = services
         self.types = {1: "wl_display"}
         self.ids = {"wl_display": 1}
         self.globals = {}
@@ -61,6 +67,8 @@ class Display:
             self.announce("wl_compositor", 4)
             self.announce("wl_shm", 1)
             self.announce("xdg_wm_base", 1)
+            for service in self.services:
+                self.announce(service, 1)
         elif interface == "wl_seat":
             self.send("wl_seat", 0, words(3))  # pointer and keyboard
 
@@ -78,11 +86,13 @@ class Display:
         elif key == ("wl_registry", 0):
             name = struct.unpack_from("=I", data)[0]
             self.register(self.globals[name], struct.unpack_from("=I", data, -4)[0])
-        return key
+        return key, data
 
     def until(self, interface, opcode):
-        while self.request() != (interface, opcode):
-            pass
+        while True:
+            key, data = self.request()
+            if key == (interface, opcode):
+                return data
 
     def sync(self):
         # All requests caused by earlier events must precede the pong.
@@ -134,25 +144,84 @@ def exercise(display):
     display.send("xdg_toplevel", 1)  # close
 
 
-def main(binary):
-    try:
-        ctypes.CDLL("libwayland-client.so.0")
-    except OSError:
-        return 77
+def run_client(binary, option, scenario, services=()):
     server, client = socket.socketpair()
     with server, client, server.makefile("rb") as stream:
         server.settimeout(5)
         env = dict(os.environ, WAYLAND_SOCKET=str(client.fileno()), WAYLAND_DISPLAY="nuski-virt-input",
                    DISPLAY="", DBUS_SESSION_BUS_ADDRESS="")
-        with subprocess.Popen([binary, "--wayland-input"], env=env, pass_fds=(client.fileno(),)) as proc:
+        with subprocess.Popen([binary, option], env=env, pass_fds=(client.fileno(),)) as proc:
             client.close()
             try:
-                exercise(Display(server, stream))
+                scenario(Display(server, stream, services))
                 return proc.wait(timeout=5)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
 
 
+def expect_mode(display, focused, expected):
+    surface = display.ids["wl_surface"]
+    if focused:
+        display.send("wl_keyboard", 1, words(10, surface, 0))
+    else:
+        display.send("wl_keyboard", 2, words(11, surface))
+    title = display.until("xdg_toplevel", 2)
+    if title != string(expected):
+        raise AssertionError(f"{display.services} expected {expected}, got {title!r}")
+
+
+def check_frame(display, requested, granted, expected):
+    protocol = "xdg_frame" if XDG in display.services else "kde_frame"
+    if display.services and display.until(protocol, 1) != words(requested):
+        raise AssertionError(f"Wrong decoration request for {display.services}")
+    display.until("wl_surface", 6)
+    display.announce("wl_seat", 5)
+    display.sync()
+    display.sync()
+    if display.services:
+        display.send(protocol, 0, words(granted))
+    display.send("xdg_toplevel", 0, words(0, 0, 0))
+    display.send("xdg_surface", 0, words(1))
+    expect_mode(display, True, expected)
+    if XDG in display.services and expected == "system":
+        display.send(protocol, 0, words(1))
+        expect_mode(display, False, "system")  # Pending until the next configure.
+        display.send("xdg_surface", 0, words(2))
+        expect_mode(display, True, "client")
+    display.send("xdg_toplevel", 1)
+
+
+def frames(binary):
+    # Protocol modes are none (0, KDE only), client (1) and server (2).
+    cases = [
+        ((), True, 0, 0, "client"),
+        ((), False, 0, 0, "none"),
+        ((XDG,), True, 2, 2, "system"),
+        ((XDG,), True, 2, 1, "client"),
+        ((XDG,), False, 1, 1, "none"),
+        ((KDE,), True, 2, 2, "system"),
+        ((KDE,), False, 0, 0, "none"),
+        ((KDE, XDG), True, 2, 2, "system"),
+    ]
+    for services, decorated, request, grant, expected in cases:
+        option = "--wayland-frame" if decorated else "--wayland-bare"
+        print(option, services, "grant", grant, "expect", expected, flush=True)
+        rc = run_client(binary, option, lambda d: check_frame(d, request, grant, expected), services)
+        if rc:
+            return rc
+    return 0
+
+
+def main(binary, mode="--input"):
+    try:
+        ctypes.CDLL("libwayland-client.so.0")
+    except OSError:
+        return 77
+    if mode == "--frames":
+        return frames(binary)
+    return run_client(binary, "--wayland-input", exercise)
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]))
+    sys.exit(main(*sys.argv[1:]))

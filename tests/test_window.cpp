@@ -2249,16 +2249,52 @@ void linuxNonBlockingReadPipeLargeTransfer() {
 }
 #endif
 
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 void waitForWaylandConfigure(Window& window, EventLoop& loop) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (!window.isExposed() && std::chrono::steady_clock::now() < deadline) loop.runOnce(20);
     require(window.isExposed(), "Wayland initial configure");
 }
 
-int waylandInput() {
+bool privateDisplay() {
     const auto* display = std::getenv("WAYLAND_DISPLAY");
-    if (!display || std::string_view(display) != "nuski-virt-input" || !std::getenv("WAYLAND_SOCKET"))
-        return 2;
+    return display && std::string_view(display) == "nuski-virt-input" && std::getenv("WAYLAND_SOCKET");
+}
+
+void pumpUntilClose(Window& window, EventLoop& loop) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!window.isClosed() && std::chrono::steady_clock::now() < deadline) loop.runOnce(20);
+    require(window.isClosed(), "private Wayland server timed out");
+}
+
+std::string_view frameName(WindowDecorationMode mode) {
+    switch (mode) {
+    case WindowDecorationMode::System: return "system";
+    case WindowDecorationMode::Client: return "client";
+    case WindowDecorationMode::None: return "none";
+    }
+    return "invalid";
+}
+
+int waylandFrame(bool decorated) {
+    if (!privateDisplay()) return 2;
+    EventLoop loop;
+    WindowConfig config;
+    config.decorated = decorated;
+    auto window = Window::createNative(config, loop);
+    require(window && window->surfaceHandle().kind == SurfaceKind::Wayland, "Wayland frame test");
+    // Each focus change asks the client for its current negotiated mode.
+    // The title request goes back over the same ordered protocol stream.
+    window->setEventCallback([&](const InputEvent& event) {
+        if (std::holds_alternative<FocusEvent>(event))
+            window->setTitle(frameName(window->decorationMode()));
+    });
+    pumpUntilClose(*window, loop);
+    return 0;
+}
+
+int waylandInput() {
+    if (!privateDisplay()) return 2;
     EventLoop loop;
     WindowConfig config;
     config.decorated = false;
@@ -2272,9 +2308,7 @@ int waylandInput() {
     window->setPlatformEventCallback([&](const PlatformEvent& e) {
         if (std::holds_alternative<PointerLeaveEvent>(e)) ++leaves;
     });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!window->isClosed() && std::chrono::steady_clock::now() < deadline) loop.runOnce(20);
-    require(window->isClosed(), "Wayland input test timed out");
+    pumpUntilClose(*window, loop);
     require(focus == std::vector<bool>{true, false, true}, "keyboard focus follows seat replacement");
     require(leaves == 1, "removing the active seat clears pointer focus");
     return 0;
@@ -2310,11 +2344,21 @@ int virtualWayland() {
     require(!scene.present(*presenter).ok, "expired surface");
     return 0;
 }
+
+int waylandScenario(std::string_view option) {
+    if (option == "--wayland") return virtualWayland();
+    if (option == "--wayland-input") return waylandInput();
+    if (option == "--wayland-frame") return waylandFrame(true);
+    if (option == "--wayland-bare") return waylandFrame(false);
+    return 2;
+}
+#endif
 } // namespace
 
-int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--wayland") return virtualWayland();
-    if (argc == 2 && std::string_view(argv[1]) == "--wayland-input") return waylandInput();
+int main(int argc, [[maybe_unused]] char** argv) {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+    if (argc == 2) return waylandScenario(argv[1]);
+#endif
     if (argc != 1) return 2;
     lifecycle();
     injection();

@@ -38,7 +38,8 @@
 
 - **`Label` & `Button` text is `accessibleName`:** No `setText()` method exists. Construct `Label(text, size, secondary)` / `dsl::label(text)` and mutate `label.accessibleName = ...`.
 - **Lifetime-safe reactive subscriptions:** `Signal::connect(...)`, `Observable::subscribe(...)`, and `bindObservable(...)` return `[[nodiscard]] ScopedConnection`. Always store them on the widget with `widget.keep(conn)` and pass `WeakRef<W>(widget)`.
-- **Wrap overlays/menus in `OverlayStack`:** `ModalDialog`, `ConfirmDialog`, `PopupMenu`, `ComboBox`, and `CommandPalette` require an ancestor `OverlayStack` root.
+- See [Desktop buttons](docs/buttons.md) for `ButtonVariant`, `ButtonSize`, `setLoading()`, `ToggleButton` binding and safe destructive confirmations.
+- Wrap dialogs and popups in `OverlayStack`. This includes menus opened by `MenuButton`, `SplitButton` and `ComboBox`.
 - **Frame rendering is PascalCase:** `ctx.RenderFrame(root, drawList, logicalW, logicalH, scale)`.
 - **`GridTrack::minMax(minPx, maxFrOrPx, maxIsFr)`:** Third `bool` selects `fr` (`true`) vs `px` (`false`).
 - **Logical vs physical coordinates:** Widgets & pointer events use logical px; `Canvas2D`, `SoftwareBackend`, and `Presenter` use physical px (`logical * scale`).

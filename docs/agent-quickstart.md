@@ -73,6 +73,8 @@ Set `WindowConfig::title` before creating a native window and use `Window::setTi
 
 Set `UiContext::window` to the host window. A `ModalDialog` used as the root or as the sole base content of a root `OverlayStack` uses the host's title bar and native close handling. A client-decorated host gets the fallback header. A dialog pushed onto the stack keeps its own content heading and dismiss action. Applications providing custom frames can check `Window::decorationMode()` at paint time.
 
+For destructive actions, pass `ConfirmationKind::Destructive` as the fourth argument to `ConfirmDialog`. This gives Cancel initial focus and styles the confirmation as dangerous. See [Desktop buttons](buttons.md) for working examples of confirmation handlers, loading states and menu commands.
+
 ### Enabling GPU Presentation (`HybridPresenter`)
 
 The minimal starter defaults to `SoftwarePresenter` so it runs reliably everywhere (including cloud sandboxes without GPU drivers). To enable single-draw-call Vulkan/Metal/D3D12 presentation with automatic software fallback:

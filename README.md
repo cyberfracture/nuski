@@ -44,7 +44,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 - **Tiny, self-contained binaries (Linux x86_64 Release LTO)**: **777 KiB** stripped for a minimal native GPU+UI app (`nuski_minimal`), **2.1 MiB** stripped for the 14-module flagship workbench (`nuski_gallery_apex`).
 - **Tested rendering parity across CPU & GPU paths**: shared 256-entry stem-darkening LUT and SDF coverage math tested across scalar, SSE2, AVX2, NEON, Vulkan 1.1, Metal, and Direct3D 12 configurations.
 - **Built for both humans and autonomous agents**: native F12 live inspector HUD, read-only passive audits, and deterministic NDJSON-RPC 2.0 automation with headless virtual clocks.
-- **[Quality checks](docs/testing.md)** treat compiler warnings as errors, run ASan, UBSan and LSan, compare GPU and CPU rendering, and exercise 288 Gallery and 432 Apex configurations. The complexity limit is 10 per function.
+- **[Quality checks](docs/testing.md)** treat compiler warnings as errors, run ASan, UBSan and LSan, compare GPU and CPU rendering, and exercise 432 Gallery and 432 Apex configurations. The complexity limit is 10 per function.
 
 ---
 
@@ -270,6 +270,10 @@ auto root = dsl::col(
 
 ---
 
+## Desktop buttons
+
+Use `dsl::button("Save", ButtonVariant::Primary)` for the main action and `dsl::button("Cancel")` for the default tonal style. Chain `.buttonSize(ButtonSize::Compact)` for a 30 px toolbar or settings row. The [button guide](docs/buttons.md) covers all six styles, tool buttons, toggles, menus, split actions, loading and destructive confirmations.
+
 ## Build, Showcase & Verification
 
 Presets are defined in [CMakePresets.json](CMakePresets.json) (`debug`, `release`, `native`, `sanitize`).
@@ -298,7 +302,8 @@ cmake --build --preset release --parallel 6
 # Headless audit + Vector PDF 1.4 export verification
 ./build/release/nuski_gallery_apex --headless-audit --export-pdf /tmp/nuski_apex.pdf
 
-# Launch the core Gallery or run the 288-combo theme/DPI/viewport audit matrix
+# Open the Buttons tab in the core Gallery or run its 432-case audit matrix
+./build/release/nuski_gallery
 ./build/release/nuski_gallery --audit-matrix
 
 # Run the full Release LTO benchmark suite (JSON output)

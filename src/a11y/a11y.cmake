@@ -1,5 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 list(APPEND NUSKI_A11Y_SOURCES
-  src/a11y/dbus_wire.cpp
   src/a11y/uia_bridge.cpp
   src/a11y/platform_a11y.cpp)
 

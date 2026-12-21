@@ -5,7 +5,7 @@
 #include <bit>
 #include <charconv>
 #include <chrono>
-#include <nuski/a11y/dbus_wire.h>
+#include <nuski/core/dbus_wire.h>
 #include <utility>
 #ifdef __linux__
 #include <cerrno>
@@ -13,7 +13,7 @@
 #include <sys/socket.h>
 #endif
 
-namespace nuski::a11y::dbus {
+namespace nuski::core::dbus {
 using V = Value;
 using Values = std::vector<V>;
 namespace {
@@ -636,4 +636,4 @@ std::optional<std::uint32_t> queryPortalColorScheme(int) {
     return {};
 }
 #endif
-} // namespace nuski::a11y::dbus
+} // namespace nuski::core::dbus

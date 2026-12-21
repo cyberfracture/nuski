@@ -863,10 +863,10 @@ void DockWorkspace::reconcileHosts() {
     removeUnusedHosts(activeLeaves);
 }
 
-void DockWorkspace::syncActivePanelId(std::string_view preferred) {
+void DockWorkspace::syncActivePanelId(std::string_view preferredPanel) {
     std::string next;
-    if (!preferred.empty() && isPanelDocked(preferred)) {
-        next = std::string(preferred);
+    if (!preferredPanel.empty() && isPanelDocked(preferredPanel)) {
+        next = std::string(preferredPanel);
     } else if (const auto* leaf = findTabsContaining(root_.get(), activePanelId_)) {
         next = leaf->activePanelId;
     } else if (const auto* first = findFirstTabs(root_.get())) {

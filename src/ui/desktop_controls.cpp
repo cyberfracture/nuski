@@ -372,8 +372,8 @@ void ProgressBar::stopAnimation(UiContext* c) {
     }
 }
 
-void ProgressBar::setProgress(float value) {
-    progress_ = std::isfinite(value) ? std::clamp(value, 0.f, 1.f) : 0.f;
+void ProgressBar::setProgress(float fraction) {
+    progress_ = std::isfinite(fraction) ? std::clamp(fraction, 0.f, 1.f) : 0.f;
     syncValueString();
 }
 
@@ -639,11 +639,11 @@ void Splitter::syncValueString() {
     Widget::value = std::to_string(std::lround(ratio_ * 100.f)) + "%";
 }
 
-void Splitter::setSecondVisible(bool visible) {
-    if (secondVisible == visible) return;
-    secondVisible = visible;
-    if (auto* pane = second()) pane->visible = visible;
-    if (!visible) {
+void Splitter::setSecondVisible(bool show) {
+    if (secondVisible == show) return;
+    secondVisible = show;
+    if (auto* pane = second()) pane->visible = show;
+    if (!show) {
         if (auto* c = contextPtr(); c && c->captured() == this)
             c->cancelCapture();
         else
@@ -843,10 +843,10 @@ void ToastHost::syncValueString() {
     }
 }
 
-void ToastHost::updateCardProgress(std::uint64_t id, float value) {
+void ToastHost::updateCardProgress(std::uint64_t id, float fraction) {
     for (auto& entry : entries_) {
         if (entry.id != id) continue;
-        entry.progress = std::clamp(value, 0.f, 1.f);
+        entry.progress = std::clamp(fraction, 0.f, 1.f);
         entry.card.invoke([prog = entry.progress](Widget& w) {
             if (auto* card = dynamic_cast<ToastCard*>(&w)) card->setProgress(prog);
         });

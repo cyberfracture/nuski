@@ -5,10 +5,10 @@
 namespace nuski::ui {
 namespace {
 FlexBox& heading(Widget& parent, std::string title, std::string description, float size) {
-    auto& labels = parent.emplace<FlexBox>(Direction::Column, 2);
+    auto& labels = parent.emplace<FlexBox>(Direction::Column, 2.f);
     labels.flexGrow = 1;
     labels.emplace<Label>(std::move(title), size);
-    if (!description.empty()) labels.emplace<Label>(std::move(description), 13, true);
+    if (!description.empty()) labels.emplace<Label>(std::move(description), 13.f, true);
     return labels;
 }
 
@@ -25,7 +25,7 @@ public:
     bool compact{}, dirty{};
     void setCompactMode(bool isCompact) {
         compact = isCompact;
-        preferred.height = compact ? 44 : caption.empty() ? 42 : 54;
+        preferred.height = compact ? 44.f : caption.empty() ? 42.f : 54.f;
         tooltip = isCompact ? accessibleName : "";
     }
     void paint(Painter& p, UiContext& c) override {
@@ -46,7 +46,7 @@ public:
 
 private:
     void paintLabels(Painter& p, UiContext& c, Color color) {
-        float reserve = (badge.empty() ? 0 : 32) + (dirty ? 14 : 0);
+        const float reserve = (badge.empty() ? 0.f : 32.f) + (dirty ? 14.f : 0.f);
         RectF label{bounds.x + 44, bounds.y, std::max(0.f, bounds.width - 50.f - reserve), bounds.height};
         if (!caption.empty()) {
             label.y += (label.height - 38) / 2;
@@ -107,8 +107,8 @@ RailItem* railItem(NavRail& rail, std::string_view key) {
 } // namespace
 
 SectionCard::SectionCard(std::string title, std::string subtitle, std::unique_ptr<Widget> action)
-    : FlexBox(Direction::Column, 8, 10), header(emplace<FlexBox>(Direction::Row, 8)),
-      body(emplace<FlexBox>(Direction::Column, 6)) {
+    : FlexBox(Direction::Column, 8, 10), header(emplace<FlexBox>(Direction::Row, 8.f)),
+      body(emplace<FlexBox>(Direction::Column, 6.f)) {
     accessibleName = title;
     header.align = Align::Center;
     if (title.empty() && subtitle.empty() && !action) {
@@ -155,7 +155,7 @@ PageHeader::PageHeader(std::string title, std::string subtitle, bool showBack)
 FlexBox& PageHeader::addActions(std::string title, std::string subtitle) {
     accessibleName = title;
     heading(*this, std::move(title), std::move(subtitle), 20);
-    auto& bar = emplace<FlexBox>(Direction::Row, 6);
+    auto& bar = emplace<FlexBox>(Direction::Row, 6.f);
     bar.flexShrink = 0;
     return bar;
 }
@@ -175,7 +175,7 @@ Button& NavRail::addItem(std::string key, std::string title, std::string icon, s
 
 void NavRail::setCompact(bool compact) {
     compact_ = compact;
-    preferred.width = compact ? 64 : 210;
+    preferred.width = compact ? 64.f : 210.f;
     for (auto& child : children())
         if (auto item = dynamic_cast<RailItem*>(child.get())) item->setCompactMode(compact);
 }
@@ -206,7 +206,7 @@ void NavRail::paint(Painter& p, UiContext& c) {
 SaveBar::SaveBar(std::string message)
     : FlexBox(Direction::Row, 8, 7),
       message_(&emplace<SaveStatusLabel>(std::move(message))),
-      actions(emplace<FlexBox>(Direction::Row, 6)),
+      actions(emplace<FlexBox>(Direction::Row, 6.f)),
       discard_(&emplace<Button>("Discard", ButtonVariant::Ghost)),
       save_(&emplace<Button>("Save", ButtonVariant::Primary)) {
     align = Align::Center;

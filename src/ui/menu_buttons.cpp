@@ -111,9 +111,9 @@ SplitButton::SplitButton(std::string caption, std::function<void(PopupMenu&)> po
     menu.showLabel = false;
 }
 
-void SplitButton::setLoading(bool value) {
-    primary.setLoading(value);
-    menu.setLoading(value);
+void SplitButton::setLoading(bool busy) {
+    primary.setLoading(busy);
+    menu.setLoading(busy);
 }
 
 void SplitButton::syncParts() {

@@ -742,6 +742,11 @@ struct Row {
     size_t index{};
 };
 
+Row indexedRow(const Widget& owner, size_t slot, size_t index) {
+    if (slot > UINT32_MAX) return {};
+    return {makeVirtualNodeId(owner.virtualOwnerSlot(), static_cast<std::uint32_t>(slot)), index};
+}
+
 // Tree IDs count collapsed descendants, but scrolling uses the visible flat index.
 bool treeSlot(const std::vector<TreeView::Node>& nodes, View key, size_t& slot) {
     for (const auto& n : nodes) {
@@ -757,7 +762,7 @@ Row findTreeRow(TreeView& tree, View key) {
     auto it = std::ranges::find(rows, key, &TreeView::FlatRow::id);
     size_t slot{};
     if (it == rows.end() || !treeSlot(tree.roots(), key, slot)) return {};
-    return {makeVirtualNodeId(tree.virtualOwnerSlot(), slot), size_t(it - rows.begin())};
+    return indexedRow(tree, slot, size_t(it - rows.begin()));
 }
 
 Row modelRow(Widget& w, View key) {
@@ -767,11 +772,11 @@ Row modelRow(Widget& w, View key) {
         auto it = std::ranges::find(items, key, &VirtualList::Item::key);
         if (it == items.end()) return {};
         size_t i = it - items.begin();
-        return {makeVirtualNodeId(w.virtualOwnerSlot(), i), i};
+        return indexedRow(w, i, i);
     }
     if (auto table = dynamic_cast<TableView*>(&w)) {
         for (size_t i = 0; i < table->rowCount(); ++i)
-            if (table->rowKey(i) == key) return {makeVirtualNodeId(w.virtualOwnerSlot(), i), i};
+            if (table->rowKey(i) == key) return indexedRow(w, i, i);
     }
     return {};
 }

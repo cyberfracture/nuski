@@ -394,8 +394,8 @@ void DevToolsInspector::paintNodeOverlay(ui::Painter& painter, ui::UiContext& co
 
 void DevToolsInspector::paintBoxModel(ui::Painter& painter, ui::UiContext& context) const {
     if (!snapshot_) return;
-    if (const auto* hovered = snapshot_->find(hoveredNodeId_); hovered && hoveredNodeId_ != selectedNodeId_) {
-        paintNodeOverlay(painter, context, *hovered, kHoveredStroke, kHoveredFill);
+    if (const auto* node = snapshot_->find(hoveredNodeId_); node && hoveredNodeId_ != selectedNodeId_) {
+        paintNodeOverlay(painter, context, *node, kHoveredStroke, kHoveredFill);
     }
     if (const auto* selected = snapshot_->find(selectedNodeId_)) {
         paintNodeOverlay(painter, context, *selected, kHudAccent, kSelectedFill);

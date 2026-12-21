@@ -32,9 +32,9 @@ struct Decoder {
         return true;
     }
     void delta(int dr, int dg, int db) {
-        color.r += dr;
-        color.g += dg;
-        color.b += db;
+        color.r = static_cast<Byte>(color.r + dr);
+        color.g = static_cast<Byte>(color.g + dg);
+        color.b = static_cast<Byte>(color.b + db);
     }
     bool next() {
         if (run) {

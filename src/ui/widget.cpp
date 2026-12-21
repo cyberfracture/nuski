@@ -255,7 +255,7 @@ std::uint32_t Widget::semanticHash(std::string_view id) const {
         return ui::semanticHash(id);
     ++c->nextVirtualRow_;
     if (row > UINT32_MAX) throw std::overflow_error("Virtual row ID exhausted");
-    return c->registerFrameId(makeVirtualNodeId(virtualOwnerSlot(), row), id);
+    return c->registerFrameId(makeVirtualNodeId(virtualOwnerSlot(), static_cast<std::uint32_t>(row)), id);
 }
 
 void Widget::paintTree(Painter& p, UiContext& c) {

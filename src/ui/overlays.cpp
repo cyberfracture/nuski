@@ -461,8 +461,8 @@ bool PopupMenu::onScroll(const ScrollEvent& e, UiContext&) {
 }
 
 ModalDialog::ModalDialog(std::string title)
-    : FlexBox(Direction::Column), header_(emplace<FlexBox>(Direction::Row, 8)),
-      heading(header_.emplace<Label>(title, 16)), body(addBody()), buttonBar(addFooter()) {
+    : FlexBox(Direction::Column), header_(emplace<FlexBox>(Direction::Row, 8.f)),
+      heading(header_.emplace<Label>(title, 16.f)), body(addBody()), buttonBar(addFooter()) {
     role = SemanticRole::Dialog;
     accessibleName = std::move(title);
     states.focusable = false;
@@ -492,12 +492,12 @@ ModalDialog::ModalDialog(std::string title)
 
 FlexBox& ModalDialog::addBody() {
     headerDivider_ = &emplace<Divider>();
-    return emplace<FlexBox>(Direction::Column, 8);
+    return emplace<FlexBox>(Direction::Column, 8.f);
 }
 
 FlexBox& ModalDialog::addFooter() {
     footerDivider_ = &emplace<Divider>();
-    return emplace<FlexBox>(Direction::Row, 8);
+    return emplace<FlexBox>(Direction::Row, 8.f);
 }
 
 std::optional<window::WindowDecorationMode> ModalDialog::hostFrameMode() const {
@@ -534,7 +534,7 @@ void ModalDialog::arrange(RectF box) {
 }
 
 void ModalDialog::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceRaised, header_.visible ? 12 : 0);
+    c.fill(p, bounds, c.theme.surfaceRaised, header_.visible ? 12.f : 0.f);
 }
 
 void ModalDialog::paintChildren(Painter& p, UiContext& c) {

@@ -232,7 +232,7 @@ public:
             return {};
         }
         return signal_->connect(
-            [fn = std::forward<Fn>(callback), token = retain()](const T& value) mutable {
+            [fn = std::forward<Fn>(callback), token = retain()]([[maybe_unused]] const T& value) mutable {
                 if constexpr (std::invocable<Fn&, const T&>) {
                     std::invoke(fn, value);
                 } else {

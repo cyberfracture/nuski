@@ -267,13 +267,13 @@ bool MenuBar::openMenu(std::string_view key, UiContext& context) {
     return group && showMenu(*group, context, true);
 }
 
-void MenuBar::switchMenu(std::string_view key, int direction, UiContext& c) {
+void MenuBar::switchMenu(std::string_view key, int step, UiContext& c) {
     auto* group = findGroup(key);
     if (!group) return;
     const size_t count = groups_.size();
     size_t i = static_cast<size_t>(group - groups_.data());
     for (size_t n = 0; n < count; ++n) {
-        i = (i + (direction > 0 ? 1 : count - 1)) % count;
+        i = (i + (step > 0 ? 1 : count - 1)) % count;
         if (showMenu(groups_[i], c, true)) return;
     }
 }

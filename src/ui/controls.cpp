@@ -102,9 +102,9 @@ std::string Button::semanticDescription() const {
     return loading() ? "Loading" : Widget::semanticDescription();
 }
 
-void Button::setLoading(bool value) {
-    if (loading_ == value) return;
-    loading_ = value;
+void Button::setLoading(bool busy) {
+    if (loading_ == busy) return;
+    loading_ = busy;
     if (loading_) states.pressed = false;
     if (auto* c = contextPtr()) {
         if (c->captured() == this) c->cancelCapture();
@@ -300,7 +300,7 @@ void drawToggleIndicator(Painter& p, UiContext& c, RectF box, SemanticRole role,
 }
 void drawToggleTrack(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked, bool hot) {
     auto& t = c.theme;
-    float radius = role == SemanticRole::CheckBox ? 4 : 10;
+    const float radius = role == SemanticRole::CheckBox ? 4.f : 10.f;
     c.fill(p, box, checked ? t.accent : t.surfaceSunken, radius);
     c.outline(p, box, hot && !checked ? t.accent : t.borderStrong, radius);
     drawToggleIndicator(p, c, box, role, checked);

@@ -208,7 +208,7 @@ struct ScrollProbeMeta {
 void probeScroll(Widget& root, UiContext& context, Widget& w, ScrollArea& owner,
                  ScrollEvent event, AuditReport& report) {
     const float before = owner.offset();
-    event.deltaY = before < owner.maximum() ? 16 : -16;
+    event.deltaY = before < owner.maximum() ? 16.f : -16.f;
     if (ownsWheel(w, event.deltaY)) return;
     auto* hovered = context.hovered();
     WeakRef<Widget> savedHover = hovered ? WeakRef<Widget>(*hovered) : WeakRef<Widget>{};

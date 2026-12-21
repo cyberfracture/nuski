@@ -125,7 +125,7 @@ struct Gallery {
         auto& body = card(parent, "Project updates", "projects").body;
         auto& choices = example(body.emplace<ScrollArea>(), "ScrollArea", "updates");
         choices.preferred.height = 128;
-        auto& column = choices.emplace<FlexBox>(Direction::Column, 6);
+        auto& column = choices.emplace<FlexBox>(Direction::Column, 6.f);
         example(column.emplace<CheckBox>("Email summary", true), "CheckBox", "updates/email");
         example(column.emplace<RadioButton>("Every morning", "rate", true), "RadioButton", "updates/daily");
         column.emplace<RadioButton>("Every Monday", "rate").semanticId = "updates/weekly";
@@ -147,7 +147,7 @@ struct Gallery {
     }
 
     void workspacePage(Widget& parent) {
-        auto& box = parent.emplace<FlexBox>(Direction::Column, 14);
+        auto& box = parent.emplace<FlexBox>(Direction::Column, 14.f);
         auto& split = example(box.emplace<Splitter>(Direction::Row, 0.5f), "Splitter", "workspace/split");
         split.accessibleName = "Workspace panes";
         split.minPaneSize = 240.f;
@@ -161,8 +161,8 @@ struct Gallery {
     }
 
     void controlsPage(Widget& parent) {
-        auto& box = parent.emplace<FlexBox>(Direction::Column, 14);
-        auto& row = box.emplace<FlexBox>(Direction::Row, 16);
+        auto& box = parent.emplace<FlexBox>(Direction::Column, 14.f);
+        auto& row = box.emplace<FlexBox>(Direction::Row, 16.f);
         row.preferred.height = 280;
         row.flexShrink = 0;
 
@@ -366,13 +366,13 @@ struct Gallery {
         auto& shell = root.emplace<FlexBox>();
         auto& nav = example(shell.emplace<NavRail>(), "NavRail", "theme");
         nav.flexShrink = 0;
-        nav.emplace<Label>("Nuski", 22);
-        nav.emplace<Label>("Color theme", 13, true);
+        nav.emplace<Label>("Nuski", 22.f);
+        nav.emplace<Label>("Color theme", 13.f, true);
         nav.addItem("light", "Daylight", "D");
         nav.addItem("dark", "Midnight", "M");
         nav.addItem("paper", "Paper", "P");
         nav.select("light");
-        auto& page = shell.emplace<FlexBox>(Direction::Column, 14, 20);
+        auto& page = shell.emplace<FlexBox>(Direction::Column, 14.f, 20.f);
         page.flexGrow = 1;
         auto& head = example(page.emplace<PageHeader>("Workspace", "Profile and notifications", false),
                              "PageHeader", "header");

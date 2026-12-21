@@ -49,7 +49,7 @@ public:
         addStyles();
         addToolbar();
         addStates();
-        feedback_ = &item(emplace<Label>("Select a button to see its action.", 13, true), "Label", "result");
+        feedback_ = &item(emplace<Label>("Select a button to see its action.", 13.f, true), "Label", "result");
     }
 
 private:
@@ -102,12 +102,12 @@ private:
     }
 
     void addStyle(FlexBox& row, const Example& style) {
-        auto& cell = row.emplace<FlexBox>(Direction::Column, 8);
+        auto& cell = row.emplace<FlexBox>(Direction::Column, 8.f);
         cell.preferred.width = 1;
         cell.flexGrow = 1;
         cell.align = Align::Center;
         auto& button = item(cell.emplace<Button>(style.caption, style.variant), "Button", style.id);
-        cell.emplace<Label>(style.style, 13, true);
+        cell.emplace<Label>(style.style, 13.f, true);
         button.keep(size_->changed.connect(WeakRef<Button>(button), [](Button& b, size_t index) {
             b.buttonSize = index == 0 ? ButtonSize::Regular : ButtonSize::Compact;
         }));
@@ -123,7 +123,7 @@ private:
             std::vector<std::string>{"Regular  34 px", "Compact  30 px"}), "SegmentedControl", "size");
         size_->accessibleName = "Button size";
         size_->flexShrink = 0;
-        auto& row = card.body.emplace<FlexBox>(Direction::Row, 6);
+        auto& row = card.body.emplace<FlexBox>(Direction::Row, 6.f);
         row.align = Align::Center;
         row.preferred.height = 64;
         for (const auto& style : styles) addStyle(row, style);
@@ -140,7 +140,7 @@ private:
     }
 
     void addToolbar() {
-        auto& row = section("Compact toolbar").body.emplace<FlexBox>(Direction::Row, 8);
+        auto& row = section("Compact toolbar").body.emplace<FlexBox>(Direction::Row, 8.f);
         row.align = Align::Center;
         addTool(row, "open", "Open", icons::folder, true);
         addTool(row, "search", "Search", icons::search);
@@ -173,7 +173,7 @@ private:
     }
 
     ToggleSwitch& stateRow(Widget& body, std::string name, bool checked, std::string id, std::string caption) {
-        auto& row = body.emplace<FlexBox>(Direction::Row, 12);
+        auto& row = body.emplace<FlexBox>(Direction::Row, 12.f);
         row.align = Align::Center;
         auto& toggle = item(row.emplace<ToggleSwitch>(name, checked), "ToggleSwitch", id);
         row.emplace<Widget>().flexGrow = 1;
@@ -188,7 +188,7 @@ private:
         } else {
             button.states.enabled = checked;
             button.keep(toggle.toggled.connect(WeakRef<Button>(button),
-                                                [](Button& b, bool value) { b.states.enabled = value; }));
+                                                [](Button& b, bool enabled) { b.states.enabled = enabled; }));
         }
         return toggle;
     }

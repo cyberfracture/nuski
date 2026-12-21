@@ -83,11 +83,15 @@ A11yNode snapshotWidget(const Widget& w, std::string path, bool inheritedSensiti
     return n;
 }
 
+std::uint32_t oneBasedPosition(std::size_t index) {
+    return static_cast<std::uint32_t>(std::min<std::size_t>(index, UINT32_MAX - 1)) + 1;
+}
+
 A11yNode virtualRow(const Widget& owner, std::size_t index, std::size_t count, RectF bounds,
                     SemanticRole role, bool selected, bool inheritedSensitive) {
     if (index > UINT32_MAX) throw std::overflow_error("Virtual row ID exhausted");
     A11yNode n;
-    n.id = makeVirtualNodeId(owner.virtualOwnerSlot(), index);
+    n.id = makeVirtualNodeId(owner.virtualOwnerSlot(), static_cast<std::uint32_t>(index));
     n.role = role;
     n.bounds = bounds;
     n.clippedBounds = bounds.intersected(owner.clippedBounds);
@@ -97,7 +101,7 @@ A11yNode virtualRow(const Widget& owner, std::size_t index, std::size_t count, R
     n.states.selected = selected;
     n.states.focused &= selected;
     n.actions = actionBit(SemanticAction::Select);
-    n.posInSet = static_cast<std::uint32_t>(std::min<std::size_t>(index, UINT32_MAX - 1)) + 1;
+    n.posInSet = oneBasedPosition(index);
     n.setSize = static_cast<std::uint32_t>(std::min<std::size_t>(count, UINT32_MAX));
     n.sensitive = inheritedSensitive;
     return n;
@@ -211,7 +215,7 @@ void collectTree(const TreeView& tree, Nodes& nodes, std::size_t parent, const T
         n.description = row.detail;
         n.value = row.id;
         n.rowKey = row.id;
-        n.level = row.depth + 1;
+        n.level = oneBasedPosition(row.depth);
         n.states.expanded = row.expanded;
         if (row.hasChildren)
             n.actions |= actionBit(row.expanded ? SemanticAction::Collapse : SemanticAction::Expand);
@@ -601,8 +605,8 @@ bool setValue(Widget& w, const SemanticActionRequest& request) {
     auto range = w.semanticRange();
     const auto v = request.numberArg;
     if (!range || !std::isfinite(v) || v < range->min || v > range->max) return false;
-    if (auto* s = dynamic_cast<Slider*>(&w)) s->setValue(static_cast<float>(v));
-    else if (auto* s = dynamic_cast<SpinBox*>(&w)) s->setValue(v);
+    if (auto* slider = dynamic_cast<Slider*>(&w)) slider->setValue(static_cast<float>(v));
+    else if (auto* spin = dynamic_cast<SpinBox*>(&w)) spin->setValue(v);
     else return false;
     return true;
 }

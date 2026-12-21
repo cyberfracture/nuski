@@ -49,6 +49,9 @@ U64 number(View bytes, std::size_t offset, unsigned size = 4) {
     return value;
 }
 
+// The length check occupies exactly four bytes, even when read into a U64.
+constexpr U32 lengthCheck(U32 length) { return ~length; }
+
 // The first 28 bytes cover length, type, version, generation, txId and sequence.
 // The final word checks those bytes and the entire payload.
 U32 checksum(View header, View payload) {
@@ -73,7 +76,7 @@ struct Encoder {
         append(header, sequence);
         // A length bit flip must never disguise interior damage as a short tail.
         std::string body;
-        append(body, ~length);
+        append(body, lengthCheck(length));
         body += payload;
         append(header, checksum(header, body));
         bytes += header;
@@ -148,7 +151,7 @@ struct Recovery {
         constexpr std::size_t commitFrameSize = headerSize + 12;
         if (wal.size() - off < commitFrameSize) return false;
         const auto frame = wal.substr(off, commitFrameSize);
-        if (number(frame, headerSize) != ~U32(12)) return false;
+        if (number(frame, headerSize) != lengthCheck(12)) return false;
         const auto frameGen = number(frame, 8, 8);
         if (!frameGen || (committed > 0 && frameGen != generation)) return false;
         if (number(frame, 16, 8) < id) return false;
@@ -168,7 +171,7 @@ struct Recovery {
 
     static bool extractFrame(View tail, View& frame) {
         const auto size = static_cast<U32>(number(tail, 0));
-        if (size < 8 || number(tail, headerSize) != ~size) return false;
+        if (size < 8 || number(tail, headerSize) != lengthCheck(size)) return false;
         if (size > tail.size() - headerSize) return false;
         frame = tail.substr(0, headerSize + size);
         return true;

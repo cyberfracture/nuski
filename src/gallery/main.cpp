@@ -13,6 +13,7 @@
 #include <nuski/ui/rich_controls.h>
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/virtual_list.h>
+#include "buttons.h"
 
 #include <iostream>
 #include <optional>
@@ -57,6 +58,8 @@ struct Gallery {
     Json::Array catalog;
     TabBar* tabs_{};
     StackBox* pages_{};
+    PageHeader* workspaceHeader_{};
+    PageHeader* buttonsHeader_{};
     ToastHost* toasts_{};
     UiContext* context_{};
     bool paletteRegistered_{};
@@ -347,7 +350,13 @@ struct Gallery {
 
     void showView(std::string_view key) {
         tabs_->selectKey(key);
-        pages_->active = key == "controls" ? 1u : key == "data" ? 2u : 0u;
+    }
+
+    void syncView() {
+        pages_->active = tabs_->currentIndex();
+        const bool buttons = tabs_->currentKey() == "buttons";
+        workspaceHeader_->visible = !buttons;
+        buttonsHeader_->visible = buttons;
     }
 
     Gallery() {
@@ -369,16 +378,23 @@ struct Gallery {
                              "PageHeader", "header");
         example(head.actions.emplace<ToolButton>("?", "About Nuski"), "ToolButton", "header/info");
         example(head.actions.emplace<Button>("Edit profile"), "Button", "header/edit");
+        workspaceHeader_ = &head;
+        buttonsHeader_ = &example(page.emplace<PageHeader>("Buttons",
+            "Use Tab to move between actions and Space to try them.", false), "PageHeader", "buttons/header");
         tabs_ = &example(page.emplace<TabBar>(), "TabBar", "view/tabs");
         tabs_->accessibleName = "Gallery views";
         tabs_->addTab("workspace", "Workspace");
         tabs_->addTab("controls", "Controls");
         tabs_->addTab("data", "Data & Chrome");
+        tabs_->addTab("buttons", "Buttons");
         pages_ = &page.emplace<StackBox>();
         pages_->flexGrow = 1;
         workspacePage(*pages_);
         controlsPage(*pages_);
         dataPage(*pages_);
+        gallery::addButtonPage(*pages_, *buttonsHeader_, catalog);
+        tabs_->keep(tabs_->changed.connect([this](std::string) { syncView(); }));
+        syncView();
         {
             auto palette = std::make_unique<CommandPalette>(actions_);
             example(*palette, "CommandPalette", palette->semanticId);
@@ -399,9 +415,6 @@ struct Gallery {
         nav.keep(nav.selected.connect(weak, [](UiContext& ctx, std::string key) {
             auto theme = key == "dark" ? Theme::Midnight : key == "paper" ? Theme::Paper : Theme::Daylight;
             ctx.theme = themeTokens(theme);
-        }));
-        tabs_->keep(tabs_->changed.connect([this](std::string key) {
-            pages_->active = key == "controls" ? 1u : key == "data" ? 2u : 0u;
         }));
         edit.keep(edit.clicked.connect(weak, [this](UiContext& ctx) {
             showView("workspace");
@@ -433,23 +446,15 @@ struct MatrixStats {
     Json::Array failures;
 };
 
-void applyAuditState(Gallery& gallery, int state) {
+void applyAuditState(Gallery& gallery, std::string_view view) {
     gallery.toasts_->clear();
-    if (state == 1) {
-        gallery.showView("controls");
+    gallery.showView(view);
+    if (view == "controls")
         gallery.toasts_->show("Settings synced", "All controls responded cleanly", 0, ToastSeverity::Success);
-        return;
-    }
-    gallery.showView(state == 2 ? "data" : "workspace");
-}
-
-std::string_view auditStateName(int state) {
-    if (state == 1) return "controls";
-    return state == 2 ? "data" : "workspace";
 }
 
 void runAuditCase(Gallery& gallery, UiContext& c, gfx::DrawList& frame, float scale, ViewportCase vp,
-                  ThemeCase tc, int state, MatrixStats& stats) {
+                  ThemeCase tc, std::string_view state, MatrixStats& stats) {
     c.theme = themeTokens(tc.theme);
     applyAuditState(gallery, state);
     const auto missingBefore = c.glyphs.missingGlyphs;
@@ -470,7 +475,7 @@ void runAuditCase(Gallery& gallery, UiContext& c, gfx::DrawList& frame, float sc
         {"scale", double(scale)},
         {"width", std::int64_t(vp.width)},
         {"height", std::int64_t(vp.height)},
-        {"state", std::string(auditStateName(state))},
+        {"state", std::string(state)},
         {"violations", reportJson.getIf<Json::Object>()->at("violations")},
     });
 }
@@ -478,6 +483,7 @@ void runAuditCase(Gallery& gallery, UiContext& c, gfx::DrawList& frame, float sc
 void runViewportSlice(Gallery& gallery, UiContext& c, gfx::DrawList& frame, float scale, ViewportCase vp,
                       MatrixStats& stats) {
     static constexpr ThemeCase themes[]{
+        {Theme::System, "System"},
         {Theme::Midnight, "Midnight"},
         {Theme::Graphite, "Graphite"},
         {Theme::Nord, "Nord"},
@@ -488,7 +494,7 @@ void runViewportSlice(Gallery& gallery, UiContext& c, gfx::DrawList& frame, floa
         {Theme::Amber, "Amber"},
     };
     for (auto tc : themes) {
-        for (int state = 0; state < 3; ++state)
+        for (auto state : {"workspace", "controls", "data", "buttons"})
             runAuditCase(gallery, c, frame, scale, vp, tc, state, stats);
     }
 }

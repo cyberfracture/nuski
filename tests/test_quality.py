@@ -111,9 +111,9 @@ class QualityTests(unittest.TestCase):
                     self.assertFalse(shaders.process_shader(src, header, "code", "generator", args, work))
 
     def test_gallery_matrix_and_export(self):
-        gallery.check_matrix(dict(passed=288, total=288, failed=0, failures=[]))
+        gallery.check_matrix(dict(passed=432, total=432, failed=0, failures=[]))
         with self.assertRaises(ValueError):
-            gallery.check_matrix(dict(passed=1, total=1, failed=0, failures=[]))
+            gallery.check_matrix(dict(passed=431, total=431, failed=0, failures=[]))
         pdf = b"%PDF-1.4\n%%EOF\n"
         output = dict(requested=True, passed=True, bytes=len(pdf), vectorCommands=5, error="")
         gallery.check_pdf(output, pdf)

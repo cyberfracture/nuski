@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/window/window_manager.h>
 
-#define NUSKI_WINDOW_BASE_ONLY
-#include "headless.cpp"
+#include "window_base.h"
 
 namespace nuski::window {
 
@@ -27,7 +26,7 @@ struct WindowManager::Impl : WeakAnchor {
         for (auto& slot : slots) {
             if (!slot.window) continue;
             if (auto* parent = lookup(slot.parent)) ++parent->remainingChildren;
-            else static_cast<detail::HeadlessWindow&>(*slot.window).finishClose();
+            else static_cast<detail::WindowBase&>(*slot.window).finishClose();
         }
         // Slot reuse breaks creation order. Release each popup after its last child.
         for (auto& slot : slots) {
@@ -91,11 +90,11 @@ struct WindowManager::Impl : WeakAnchor {
         slot.state = WindowState::Configuring;
         slot.window = std::move(window);
         if (!parent) ++roots;
-        observe(handle, static_cast<detail::HeadlessWindow&>(*slot.window));
+        observe(handle, static_cast<detail::WindowBase&>(*slot.window));
         return handle;
     }
 
-    void observe(WindowHandle handle, detail::HeadlessWindow& window) {
+    void observe(WindowHandle handle, detail::WindowBase& window) {
         const WeakRef<Impl> ref(*this);
         window.onClosed = [ref, handle] {
             ref.invoke([handle](Impl& self) { self.closing(handle); });
@@ -104,7 +103,7 @@ struct WindowManager::Impl : WeakAnchor {
             ref.invoke([handle](Impl& self) {
                 auto* slot = self.lookup(handle);
                 if (!slot || slot->state != WindowState::Configuring) return;
-                const auto& win = static_cast<const detail::HeadlessWindow&>(*slot->window);
+                const auto& win = static_cast<const detail::WindowBase&>(*slot->window);
                 if (win.configuredForDisplay() && win.isVisible()) {
                     slot->state = WindowState::Visible;
                 }

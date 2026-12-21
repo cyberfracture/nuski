@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifdef __APPLE__
-#define NUSKI_WINDOW_BASE_ONLY
-#include "headless.cpp"
+#include "window_base.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -336,7 +335,7 @@ void readCocoaThemeForAppearance(SystemThemeInfo& info, NSAppearance* appearance
 @end
 
 namespace nuski::window::detail {
-class CocoaWindow final : public HeadlessWindow {
+class CocoaWindow final : public WindowBase {
     NSWindow* window{};
     NuskiView* view{};
     std::shared_ptr<CocoaSession> session_;
@@ -350,7 +349,7 @@ class CocoaWindow final : public HeadlessWindow {
     }
 
 public:
-    CocoaWindow(const WindowConfig& config, EventLoop& loop) : HeadlessWindow(config, &loop) {}
+    CocoaWindow(const WindowConfig& config, EventLoop& loop) : WindowBase(config, &loop) {}
     ~CocoaWindow() override {
         dismissChildren();
         detachLifetime();
@@ -359,7 +358,7 @@ public:
         [window.parentWindow removeChildWindow:window];
         [window close];
     }
-    std::unique_ptr<HeadlessWindow> makePopup(const WindowConfig& c, const PopupConfig& config,
+    std::unique_ptr<WindowBase> makePopup(const WindowConfig& c, const PopupConfig& config,
                                               EventLoop& loop) const override {
         @autoreleasepool {
             auto child = std::make_unique<CocoaWindow>(c, loop);
@@ -428,7 +427,7 @@ public:
         emitWindowState({minimized_, maximized, fullscreen_});
     }
     bool isVisible() const noexcept override {
-        return HeadlessWindow::isVisible() && (window.isVisible || window.isMiniaturized);
+        return WindowBase::isVisible() && (window.isVisible || window.isMiniaturized);
     }
     bool isExposed() const noexcept override {
         return isVisible() && !window.isMiniaturized &&
@@ -447,10 +446,10 @@ public:
         if (isClosed()) return;
         if (popupRect_) [window orderFront:nil];
         else [window makeKeyAndOrderFront:nil];
-        HeadlessWindow::show();
+        WindowBase::show();
     }
     void hide() override {
-        HeadlessWindow::hide();
+        WindowBase::hide();
         if (isClosed()) [window.parentWindow removeChildWindow:window];
         [window orderOut:nil];
     }
@@ -462,7 +461,7 @@ public:
         if (isClosed() || !window) return;
         const bool zoomed = window.isZoomed != NO;
         if (maximized != zoomed) [window zoom:nil];
-        HeadlessWindow::setMaximized(maximized);
+        WindowBase::setMaximized(maximized);
     }
     void setFullscreen(bool fullscreen) override {
         if (isClosed() || !window) return;

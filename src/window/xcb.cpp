@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-#define NUSKI_WINDOW_BASE_ONLY
-#include "headless.cpp"
+#include "window_base.h"
 #include "platform_logic.h"
 #include "xkb_helper.h"
 
@@ -368,7 +367,7 @@ public:
     }
 };
 
-class XcbWindow final : public detail::HeadlessWindow {
+class XcbWindow final : public detail::WindowBase {
     friend struct XcbDisplay;
     std::shared_ptr<XcbDisplay> session;
     Api& api;
@@ -1421,9 +1420,9 @@ class XcbWindow final : public detail::HeadlessWindow {
     }
 public:
     XcbWindow(const WindowConfig& c, EventLoop& loop, std::shared_ptr<XcbDisplay> display)
-        : HeadlessWindow(c, &loop), session(std::move(display)), api(session->api),
+        : WindowBase(c, &loop), session(std::move(display)), api(session->api),
           conn(session->conn), serverKey_(session->serverKey_) {}
-    std::unique_ptr<HeadlessWindow> makePopup(const WindowConfig& c, const PopupConfig& config,
+    std::unique_ptr<WindowBase> makePopup(const WindowConfig& c, const PopupConfig& config,
                                               EventLoop& loop) const override {
         auto child = std::make_unique<XcbWindow>(c, loop, session);
         child->owner = id;
@@ -1482,7 +1481,7 @@ public:
         return !isClosed();
     }
     void setTitle(std::string_view title) override {
-        HeadlessWindow::setTitle(title);
+        WindowBase::setTitle(title);
         api.property(conn, 0, id, 39, 31, 8, Id(config_.title.size()), config_.title.data());
         api.property(conn, 0, id, atoms_.titleAtom, atoms_.utf8, 8,
                      Id(config_.title.size()), config_.title.data());
@@ -1515,7 +1514,7 @@ public:
         api.flush(conn);
     }
     void setCursor(CursorShape shape) override {
-        HeadlessWindow::setCursor(shape);
+        WindowBase::setCursor(shape);
         constexpr Word glyphs[7]{68, 60, 152, 58, 52, 108, 116};
         const auto index = std::size_t(shape);
         if (!conn || !cursorFont_ || index >= cursors_.size()) return;
@@ -1529,7 +1528,7 @@ public:
         api.flush(conn);
     }
     bool isExposed() const noexcept override {
-        return HeadlessWindow::isExposed() && mapped_ && !obscured_;
+        return WindowBase::isExposed() && mapped_ && !obscured_;
     }
     gfx::RectF availableWorkArea() const noexcept override {
         return {workAreaPx_.x / scale(), workAreaPx_.y / scale(),
@@ -1568,7 +1567,7 @@ public:
         clipboardRegistry_->set(serverKey_, id, clipboard_, png);
     }
     bool ownsClipboard(std::uint64_t expectedToken) const override {
-        return HeadlessWindow::ownsClipboard(expectedToken) && selectionOwner(atoms_.clipboard) == id;
+        return WindowBase::ownsClipboard(expectedToken) && selectionOwner(atoms_.clipboard) == id;
     }
     bool clearClipboard(std::uint64_t expectedToken) override {
         if (!ownsClipboard(expectedToken)) return false;
@@ -1623,10 +1622,10 @@ public:
         if (isClosed()) return;
         api.map(conn, id);
         api.flush(conn);
-        HeadlessWindow::show();
+        WindowBase::show();
     }
     void hide() override {
-        HeadlessWindow::hide();
+        WindowBase::hide();
         api.unmap(conn, id);
         api.flush(conn);
     }

@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifdef _WIN32
 #define NOMINMAX
-#define NUSKI_WINDOW_BASE_ONLY
-#include "headless.cpp"
+#include "window_base.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -576,7 +575,7 @@ bool blitDamaged(HDC dc, const std::uint8_t* data, const BITMAPINFO& info,
     return ok;
 }
 
-class WinWindow final : public detail::HeadlessWindow {
+class WinWindow final : public detail::WindowBase {
     HWND hwnd{}, owner{};
     HICON smallIcon_{}, largeIcon_{};
     std::uint64_t ownedClipboardToken_{};
@@ -776,11 +775,11 @@ class WinWindow final : public detail::HeadlessWindow {
         PAINTSTRUCT paint{};
         BeginPaint(hwnd, &paint);
         EndPaint(hwnd, &paint);
-        HeadlessWindow::requestFrame();
+        WindowBase::requestFrame();
     }
     LRESULT handleTimer(WPARAM w, LPARAM l) {
         if (w != kModalTimerId) return DefWindowProcW(hwnd, WM_TIMER, w, l);
-        HeadlessWindow::requestFrame();
+        WindowBase::requestFrame();
         return 0;
     }
     void character(wchar_t ch) {
@@ -884,7 +883,7 @@ class WinWindow final : public detail::HeadlessWindow {
     }
 
 public:
-    WinWindow(const WindowConfig& c, EventLoop& loop) : HeadlessWindow(c, &loop) {}
+    WinWindow(const WindowConfig& c, EventLoop& loop) : WindowBase(c, &loop) {}
     ~WinWindow() override {
         dismissChildren();
         detachLifetime();
@@ -906,7 +905,7 @@ public:
         wc.lpszClassName = className;
         return RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     }
-    std::unique_ptr<HeadlessWindow> makePopup(const WindowConfig& c, const PopupConfig& config,
+    std::unique_ptr<WindowBase> makePopup(const WindowConfig& c, const PopupConfig& config,
                                               EventLoop& loop) const override {
         auto child = std::make_unique<WinWindow>(c, loop);
         child->owner = hwnd;
@@ -1024,7 +1023,7 @@ public:
         requestFrame();
     }
     void hide() override {
-        HeadlessWindow::hide();
+        WindowBase::hide();
         if (hwnd) ShowWindow(hwnd, SW_HIDE);
     }
     void requestFrame() override {
@@ -1035,12 +1034,12 @@ public:
     void minimize() override {
         if (isClosed() || !hwnd) return;
         ShowWindow(hwnd, SW_MINIMIZE);
-        HeadlessWindow::minimize();
+        WindowBase::minimize();
     }
     void setMaximized(bool maximized) override {
         if (isClosed() || !hwnd) return;
         ShowWindow(hwnd, maximized ? SW_MAXIMIZE : SW_RESTORE);
-        HeadlessWindow::setMaximized(maximized);
+        WindowBase::setMaximized(maximized);
     }
     void setFullscreen(bool fullscreen) override {
         if (isClosed() || !hwnd || fullscreen == fullscreen_) return;
@@ -1061,7 +1060,7 @@ public:
             SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         }
-        HeadlessWindow::setFullscreen(fullscreen);
+        WindowBase::setFullscreen(fullscreen);
     }
 
     void setClipboardImage(const gfx::Image& image) override {

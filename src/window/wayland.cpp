@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
-#define NUSKI_WINDOW_BASE_ONLY
-#include "headless.cpp"
+#include "window_base.h"
 #include "platform_logic.h"
 #include "xkb_helper.h"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -361,8 +362,8 @@ std::string readSelection(int fd) {
     return {};
 }
 
-struct WaylandTarget : detail::HeadlessWindow {
-    using HeadlessWindow::HeadlessWindow;
+struct WaylandTarget : detail::WindowBase {
+    using WindowBase::WindowBase;
     MultiClickTracker clicks;
     void restoreCursor() { setCursor(cursor_); }
     void restoreIme() { setImeCursorRect(ime_); }
@@ -1341,7 +1342,7 @@ class WaylandWindow final : public WaylandTarget {
         }
     }
 
-    std::unique_ptr<HeadlessWindow> makePopup(const WindowConfig& c, const PopupConfig& config,
+    std::unique_ptr<WindowBase> makePopup(const WindowConfig& c, const PopupConfig& config,
                                               EventLoop& loop) const override {
         if (!logicalWidth() || !logicalHeight()) return {};
         auto child = std::make_unique<WaylandWindow>(c, loop, session);
@@ -1403,7 +1404,7 @@ public:
 
     bool isExposed() const noexcept override {
         // GPU presenters can attach buffers independently of the SHM path.
-        return HeadlessWindow::isExposed() && !suspended_;
+        return WindowBase::isExposed() && !suspended_;
     }
     gfx::RectF availableWorkArea() const noexcept override {
         // Wayland reports recommended bounds but no global screen origin.
@@ -1415,11 +1416,11 @@ public:
             api.send(surface, 6);
             flush();
         }
-        HeadlessWindow::show();
+        WindowBase::show();
         submitPending();
     }
     void hide() override {
-        HeadlessWindow::hide();
+        WindowBase::hide();
         pending.clear();
         for (auto& b : buffers) {
             b.fullDamage = true;
@@ -1442,23 +1443,23 @@ public:
         if (isClosed() || !top) return;
         api.send(top, 13);
         flush();
-        HeadlessWindow::minimize();
+        WindowBase::minimize();
     }
     void setMaximized(bool maximized) override {
         if (isClosed() || !top) return;
         api.send(top, maximized ? 9u : 10u);
         flush();
-        HeadlessWindow::setMaximized(maximized);
+        WindowBase::setMaximized(maximized);
     }
     void setFullscreen(bool fullscreen) override {
         if (isClosed() || !top) return;
         if (fullscreen) api.send(top, 11, static_cast<Proxy*>(nullptr));
         else api.send(top, 12);
         flush();
-        HeadlessWindow::setFullscreen(fullscreen);
+        WindowBase::setFullscreen(fullscreen);
     }
     void setTitle(std::string_view title) override {
-        HeadlessWindow::setTitle(title);
+        WindowBase::setTitle(title);
         api.send(top, 2, config_.title.c_str());
         flush();
     }

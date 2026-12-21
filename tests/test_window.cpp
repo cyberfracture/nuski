@@ -19,6 +19,7 @@
 #include <future>
 #include <iostream>
 #include <type_traits>
+#include <utility>
 #if defined(__linux__)
 #include <cerrno>
 #include <fcntl.h>
@@ -163,6 +164,44 @@ void fifoOrdering() {
     const std::vector<std::string> expected{
         "in:7", "plat:0", "in:0", "plat:2", "in:3", "plat:3"};
     require(log == expected, "strict FIFO order across InputEvent and PlatformEvent");
+}
+
+void callbackState(bool queued) {
+    HeadlessEventLoop loop;
+    auto window = queued ? Window::createHeadless({}, loop) : Window::createHeadless({});
+    int input = 0;
+    int platform = 0;
+    window->setEventCallback([&input, count = 0](const InputEvent&) mutable { input = ++count; });
+    window->setPlatformEventCallback([&platform, count = 0](const PlatformEvent&) mutable {
+        platform = ++count;
+    });
+    for (int i = 0; i < 2; ++i) {
+        window->injectEvent(FocusEvent{true});
+        window->injectPlatformEvent(ThemeChangedEvent{true});
+    }
+    loop.run();
+    require(input == 2 && platform == 2, "window callbacks retain mutable state between deliveries");
+}
+
+void synchronousFrameWake() {
+    HeadlessEventLoop loop;
+    auto window = Window::createHeadless({}, loop);
+    int paints = 0;
+    window->setEventCallback([&](const InputEvent& e) {
+        if (std::holds_alternative<PaintEvent>(e)) ++paints;
+    });
+    bool firstWake = true;
+    loop.setWaitHook({}, [&] {
+        if (std::exchange(firstWake, false)) loop.runOnce();
+    });
+    window->requestFrame();
+    loop.run();
+    require(paints == 1, "wake hook can dispatch the first frame immediately");
+    window->requestFrame();
+    window->requestFrame();
+    loop.run();
+    require(paints == 2, "subsequent frames still coalesce after a synchronous wake");
+    loop.setWaitHook({});
 }
 
 void windowStateControls() {
@@ -2256,6 +2295,9 @@ int main(int argc, char** argv) {
     framebuffer();
     exhaustiveInputVisit();
     fifoOrdering();
+    callbackState(false);
+    callbackState(true);
+    synchronousFrameWake();
     windowStateControls();
     multiClick();
     incrementalDamage();

@@ -4,11 +4,10 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
-#include <random>
+#include <stdexcept>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -18,6 +17,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <bcrypt.h>
 #else
 #include <fcntl.h>
 #include <pwd.h>
@@ -441,75 +441,6 @@ std::optional<Path> absoluteExecutable(const Path& candidate) {
     return absolute;
 }
 
-using Word = std::uint32_t;
-using Digest = std::array<Word, 8>;
-constexpr Digest initial{0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-constexpr std::array<Word, 64> constants{
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-};
-
-Word bigEndian(const char* bytes) {
-    Word result = 0;
-    for (std::size_t i = 0; i < 4; ++i) result = (result << 8) | static_cast<unsigned char>(bytes[i]);
-    return result;
-}
-
-std::array<Word, 64> schedule(const char* block) {
-    std::array<Word, 64> words{};
-    for (std::size_t i = 0; i < 16; ++i) words[i] = bigEndian(block + 4 * i);
-    for (std::size_t i = 16; i < words.size(); ++i) {
-        const auto x = words[i - 15];
-        const auto y = words[i - 2];
-        const auto s0 = std::rotr(x, 7) ^ std::rotr(x, 18) ^ (x >> 3);
-        const auto s1 = std::rotr(y, 17) ^ std::rotr(y, 19) ^ (y >> 10);
-        words[i] = words[i - 16] + s0 + words[i - 7] + s1;
-    }
-    return words;
-}
-
-void compress(Digest& digest, const char* block) {
-    const auto words = schedule(block);
-    auto [a, b, c, d, e, f, g, h] = digest;
-    for (std::size_t i = 0; i < words.size(); ++i) {
-        const auto upper = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
-        const auto choose = (e & f) ^ (~e & g);
-        const auto t1 = h + upper + choose + constants[i] + words[i];
-        const auto lower = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
-        const auto majority = (a & b) ^ (a & c) ^ (b & c);
-        h = g;
-        g = f;
-        f = e;
-        e = d + t1;
-        d = c;
-        c = b;
-        b = a;
-        a = t1 + lower + majority;
-    }
-    const Digest result{a, b, c, d, e, f, g, h};
-    for (std::size_t i = 0; i < result.size(); ++i) digest[i] += result[i];
-}
-
-void finishDigest(Digest& digest, std::string_view tail, std::uint64_t bitLength) {
-    std::array<char, 128> padded{};
-    std::ranges::copy(tail, padded.begin());
-    padded[tail.size()] = static_cast<char>(0x80);
-    const auto end = tail.size() < 56 ? 64 : 128;
-    for (int i = 1; i <= 8; ++i) {
-        padded[end - i] = static_cast<char>(bitLength & 0xFF);
-        bitLength >>= 8;
-    }
-    compress(digest, padded.data());
-    if (end == 128) compress(digest, padded.data() + 64);
-}
-
 } // namespace
 
 bool syncFileDurable(NativeFileHandle handle, std::string* error) {
@@ -647,27 +578,18 @@ std::optional<Path> StandardPaths::findExecutable(const Path& name) {
     }
 }
 
-std::string sha256(std::string_view bytes) {
-    auto digest = initial;
-    const auto bitLength = static_cast<std::uint64_t>(bytes.size()) * 8;
-    while (bytes.size() >= 64) {
-        compress(digest, bytes.data());
-        bytes.remove_prefix(64);
-    }
-    finishDigest(digest, bytes, bitLength);
-    std::string text;
-    text.reserve(64);
-    for (auto word : digest) {
-        for (int shift = 28; shift >= 0; shift -= 4) text += hex[(word >> shift) & 15];
-    }
-    return text;
-}
-
 std::string uuidV4() {
-    std::random_device random;
-    std::uniform_int_distribution<unsigned> distribution(0, 255);
-    std::array<unsigned, 16> bytes{};
-    for (auto& byte : bytes) byte = distribution(random);
+    std::array<unsigned char, 16> bytes{};
+#ifdef _WIN32
+    if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        throw std::runtime_error("Could not generate UUID bytes");
+#elif defined(__linux__)
+    if (::getentropy(bytes.data(), bytes.size()) != 0)
+        throw std::system_error(lastError(), "Could not generate UUID bytes");
+#else
+    ::arc4random_buf(bytes.data(), bytes.size());
+#endif
     bytes[6] = (bytes[6] & 0x0F) | 0x40;
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
     std::string text;

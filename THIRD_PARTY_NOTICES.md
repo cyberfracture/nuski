@@ -13,7 +13,7 @@ Nuski is written in standard C++20 and links or vendors **zero third-party C/C++
 ### Platform Runtime & OS System Dependencies
 - **Linux `DT_NEEDED` allowlist (`readelf -d`):** `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`
 - **Linux runtime `dlopen` allowlist:** `libwayland-client.so.0`, `libxcb.so.1`, `libxkbcommon.so.0`, `libvulkan.so.1`
-- **Windows OS SDK libraries:** `ws2_32`, `advapi32`, `shell32`, `user32`, `gdi32`, `imm32`, `comdlg32`, `dwmapi`, `ole32`, `oleaut32`, `uiautomationcore`, `d3d12`, `dxgi`
+- **Windows OS SDK libraries:** `ws2_32`, `advapi32`, `bcrypt`, `shell32`, `user32`, `gdi32`, `imm32`, `comdlg32`, `dwmapi`, `ole32`, `oleaut32`, `uiautomationcore`, `d3d12`, `dxgi`
 - **macOS OS frameworks:** `CoreFoundation`, `Foundation`, `AppKit`, `QuartzCore`, `CoreGraphics`, `Metal`
 - **ABI declarations:** `src/gpu/vk_abi.h` and `src/window/xkb_helper.h` declare minimal OS C ABI subsets directly without vendoring Khronos Vulkan SDK or libxkbcommon headers.
 
@@ -22,6 +22,7 @@ Nuski is written in standard C++20 and links or vendors **zero third-party C/C++
 ## 2. Derived Unicode & CLDR Data (`Unicode-3.0`)
 
 - **Files:** `src/gfx/unicode_props.cpp` (Unicode character property, BiDi, line-break, and grapheme tables), `include/nuski/i18n/i18n.h` (CLDR cardinal and ordinal plural rules for 82 locales).
+- `src/core/unicode_norm.cpp` contains normalization and case-mapping tables derived from the Unicode 16.0.0 Character Database. © 2024 Unicode, Inc. [Unicode 16.0.0 data notice](https://www.unicode.org/Public/16.0.0/ucd/ReadMe.txt).
 - **License:** **Unicode License v3 (`Unicode-3.0`)** — full text installed with the SDK at [LICENSES/Unicode-3.0.txt](LICENSES/Unicode-3.0.txt).
 - **Distribution Notice (Required for Commercial & GPLv3 Distributions):** Applications incorporating Nuski must preserve the Unicode copyright and permission notice below in source distributions and in associated documentation or an "About" / legal-notices display:
   > Copyright © 2004-2023 Unicode, Inc. All rights reserved.  

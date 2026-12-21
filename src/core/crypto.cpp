@@ -145,7 +145,7 @@ Sha256Digest Sha256::finalBytes() noexcept {
     const std::uint8_t terminator = 0x80;
     update({&terminator, 1});
     std::array<std::uint8_t, 64> zeros{};
-    const std::size_t zeroCount = bufferSize_ < 56 ? 56 - bufferSize_ : 120 - bufferSize_;
+    const std::size_t zeroCount = bufferSize_ <= 56 ? 56 - bufferSize_ : 120 - bufferSize_;
     update(std::span<const std::uint8_t>(zeros.data(), zeroCount));
     std::array<std::uint8_t, 8> length{};
     for (std::size_t i = 0; i < length.size(); ++i) {
@@ -180,6 +180,10 @@ std::string sha256Hex(std::span<const std::uint8_t> bytes) {
 
 std::string sha256Hex(std::string_view bytes) {
     return sha256Hex(byteSpan(bytes));
+}
+
+std::string sha256(std::string_view bytes) {
+    return sha256Hex(bytes);
 }
 
 std::string base64Encode(std::span<const std::uint8_t> bytes) {

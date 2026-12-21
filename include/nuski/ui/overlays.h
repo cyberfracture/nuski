@@ -102,8 +102,16 @@ private:
     bool accepted_{}, done_{};
 };
 
+enum class ConfirmationKind { Standard, Destructive };
+
 class ConfirmDialog : public ModalDialog {
 public:
     ConfirmDialog(std::string title, std::string message, std::string confirm = "Confirm");
+    // Destructive confirmations focus Cancel and require explicit activation of the danger button.
+    ConfirmDialog(std::string title, std::string message, std::string confirm, ConfirmationKind kind);
+    bool onKey(const KeyEvent&, UiContext&) override;
+
+private:
+    ConfirmationKind kind_;
 };
 } // namespace nuski::ui

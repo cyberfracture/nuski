@@ -581,11 +581,24 @@ bool ModalDialog::onKey(const KeyEvent& e, UiContext&) {
 }
 
 ConfirmDialog::ConfirmDialog(std::string title, std::string message, std::string confirm)
-    : ModalDialog(std::move(title)) {
+    : ConfirmDialog(std::move(title), std::move(message), std::move(confirm), ConfirmationKind::Standard) {}
+
+ConfirmDialog::ConfirmDialog(std::string title, std::string message, std::string confirm,
+                             ConfirmationKind kind)
+    : ModalDialog(std::move(title)), kind_(kind) {
     body.emplace<Label>(std::move(message));
     auto& cancel = buttonBar.emplace<Button>("Cancel", ButtonVariant::Ghost);
-    auto& ok = buttonBar.emplace<Button>(std::move(confirm), ButtonVariant::Primary);
+    const bool destructive = kind == ConfirmationKind::Destructive;
+    auto& ok = buttonBar.emplace<Button>(std::move(confirm),
+                                         destructive ? ButtonVariant::Danger : ButtonVariant::Primary);
+    if (destructive) initialFocus = WeakRef<Widget>(cancel);
     keep(cancel.clicked.connect(WeakRef<ConfirmDialog>(*this), &ConfirmDialog::reject));
     keep(ok.clicked.connect(WeakRef<ConfirmDialog>(*this), &ConfirmDialog::accept));
+}
+
+bool ConfirmDialog::onKey(const KeyEvent& e, UiContext& c) {
+    // Focused buttons get the first chance to handle Return. Never accept a stray Return.
+    if (kind_ == ConfirmationKind::Destructive && e.key == Key::Return) return true;
+    return ModalDialog::onKey(e, c);
 }
 } // namespace nuski::ui

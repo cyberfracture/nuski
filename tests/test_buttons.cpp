@@ -323,6 +323,40 @@ void toggleInteraction(const gfx::FontFace& face) {
     s.click(pin);
     check(!pin.states.checked && clicks == 3);
 }
+
+enum class Decision { Accept, Cancel, Escape, Explicit };
+
+void confirmation(const gfx::FontFace& face, Decision decision) {
+    Scene s(face);
+    auto& opener = s.root.emplace<Button>("Open");
+    s.frame();
+    s.key(Key::Tab);
+    const bool destructive = decision != Decision::Accept;
+    auto dialog = destructive
+        ? std::make_unique<ConfirmDialog>("Remove file?", "This cannot be undone.", "Remove",
+                                          ConfirmationKind::Destructive)
+        : std::make_unique<ConfirmDialog>("Save changes?", "Update the file.", "Save");
+    auto& buttons = dialog->buttonBar.children();
+    auto& cancel = *buttons.front();
+    auto& confirm = dynamic_cast<Button&>(*buttons.back());
+    check(confirm.variant == (destructive ? ButtonVariant::Danger : ButtonVariant::Primary));
+    std::vector<bool> results;
+    dialog->keep(dialog->finished.connect([&](bool accepted) { results.push_back(accepted); }));
+    s.root.push(std::move(dialog), s.ctx);
+    s.frame();
+    check(s.ctx.focused() == (destructive ? &cancel : &confirm));
+    if (decision == Decision::Explicit) {
+        s.ctx.focus(nullptr);
+        s.key(Key::Return);
+        check(s.root.top() && results.empty());
+        s.ctx.focus(&cancel);
+        s.key(Key::Tab);
+        check(s.ctx.focused() == &confirm);
+    }
+    s.key(decision == Decision::Escape ? Key::Escape : Key::Return);
+    check(!s.root.top() && s.ctx.focused() == &opener);
+    check(results == std::vector<bool>{decision == Decision::Accept || decision == Decision::Explicit});
+}
 } // namespace
 
 int main() {
@@ -335,6 +369,8 @@ int main() {
         loading(*face);
         loadingClock(*face);
         toggleInteraction(*face);
+        for (auto decision : {Decision::Accept, Decision::Cancel, Decision::Escape, Decision::Explicit})
+            confirmation(*face, decision);
         std::cout << "Button tests passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

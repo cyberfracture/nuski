@@ -2255,6 +2255,31 @@ void waitForWaylandConfigure(Window& window, EventLoop& loop) {
     require(window.isExposed(), "Wayland initial configure");
 }
 
+int waylandInput() {
+    const auto* display = std::getenv("WAYLAND_DISPLAY");
+    if (!display || std::string_view(display) != "nuski-virt-input" || !std::getenv("WAYLAND_SOCKET"))
+        return 2;
+    EventLoop loop;
+    WindowConfig config;
+    config.decorated = false;
+    auto window = Window::createNative(config, loop);
+    require(window && window->surfaceHandle().kind == SurfaceKind::Wayland, "Wayland input test");
+    std::vector<bool> focus;
+    int leaves = 0;
+    window->setEventCallback([&](const InputEvent& e) {
+        if (const auto* f = std::get_if<FocusEvent>(&e)) focus.push_back(f->focused);
+    });
+    window->setPlatformEventCallback([&](const PlatformEvent& e) {
+        if (std::holds_alternative<PointerLeaveEvent>(e)) ++leaves;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!window->isClosed() && std::chrono::steady_clock::now() < deadline) loop.runOnce(20);
+    require(window->isClosed(), "Wayland input test timed out");
+    require(focus == std::vector<bool>{true, false, true}, "keyboard focus follows seat replacement");
+    require(leaves == 1, "removing the active seat clears pointer focus");
+    return 0;
+}
+
 int virtualWayland() {
     const char* name = std::getenv("WAYLAND_DISPLAY");
     if (!name || !std::string_view(name).starts_with("nuski-virt-") || std::getenv("WAYLAND_SOCKET")) {
@@ -2289,6 +2314,7 @@ int virtualWayland() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--wayland") return virtualWayland();
+    if (argc == 2 && std::string_view(argv[1]) == "--wayland-input") return waylandInput();
     if (argc != 1) return 2;
     lifecycle();
     injection();

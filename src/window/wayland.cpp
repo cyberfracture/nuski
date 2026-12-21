@@ -410,11 +410,14 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         float y{};
         std::string bytes;
     };
-    struct BoundGlobal {
-        U name{};
-        Proxy** slot{};
+    struct Global {
+        U name;
+        Proxy** slot;
+        const Interface* type;
+        U version;
+        bool bound{};
     };
-    std::vector<BoundGlobal> boundGlobals_;
+    std::vector<Global> globals_;
     std::map<int, Transfer> transfers;
     std::map<int, DropRead> dropReads_;
     EventLoop::FdWatchId watch{}, writable{};
@@ -452,53 +455,85 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
             {api.seat,&seat,5}, {&inputManager,&inputMgr},
             {api.dataManager,&dataMgr,3}, {&cursorManager,&cursorMgr}};
         for (auto [type, slot, maxVersion] : bindings) {
-            if (*slot || std::strcmp(type->name, args[1].s) != 0) continue;
-            U version = std::min(args[2].u, maxVersion);
-            *slot = api.marshal(registry, 0, type, version, 0, args[0].u, type->name, version, nullptr);
-            if (*slot) boundGlobals_.push_back({args[0].u, slot});
+            if (std::strcmp(type->name, args[1].s) != 0) continue;
+            globals_.push_back({args[0].u, slot, type, std::min(args[2].u, maxVersion)});
+            bindGlobal(globals_.back());
             break;
         }
     }
-    void teardownSeatProxies() {
-        stopKeyRepeat();
-        textLeave(nullptr, nullptr);
-        pointerFocus = keyboardFocus = dragFocus = nullptr;
-        pressedButtons_ = 0;
-        enterSerial = grabSerial = 0;
-        api.release(cursor);
-        releaseInput(pointer, 1);
-        releaseInput(keyboard, 0);
-        api.release(input);
+
+    void bindGlobal(Global& entry) {
+        Proxy** slot = entry.slot;
+        if (*slot) return;
+        *slot = api.marshal(registry, 0, entry.type, entry.version, 0, entry.name,
+                            entry.type->name, entry.version, nullptr);
+        if (!*slot) return;
+        entry.bound = true;
+        if (slot == &wm) listen<&WaylandDisplay::pong>(wm);
+        if (slot == &seat) listen<&WaylandDisplay::capabilities, nullptr>(seat);
+        setupInput();
+    }
+
+    void releaseDataDevice() {
+        while (!dropReads_.empty()) finishDropRead(dropReads_.begin()->first, false);
+        dndLeave(nullptr, nullptr);
         releaseClipboard();
         discard(std::exchange(selection, nullptr));
-        discard(std::exchange(dragOffer_, nullptr));
-        api.forget(device);
+        while (!offers.empty()) discard(offers.begin()->first);
+        releaseInput(device, 2, 2);
     }
+
+    void releaseTextInput() {
+        textLeave(nullptr, nullptr);
+        api.release(input);
+    }
+
+    void releasePointer() {
+        pressedButtons_ = 0;
+        leave(nullptr, nullptr);
+        api.release(cursor);
+        releaseInput(pointer, 1, 3);
+    }
+
+    void releaseKeyboard() {
+        unfocus(nullptr, nullptr);
+        repeatRate_ = repeatDelay_ = 0;
+        releaseInput(keyboard, 0, 3);
+    }
+
+    void releaseSeat() {
+        releasePointer();
+        releaseKeyboard();
+        releaseTextInput();
+        releaseDataDevice();
+        serial = 0;
+        releaseInput(seat, 3, 5);
+    }
+
     void handleGlobalRemoved(Proxy** slot) {
-        if (slot == &seat) {
-            teardownSeatProxies();
-        } else if (slot == &cursorMgr) {
+        if (slot == &seat) return releaseSeat();
+        if (slot == &cursorMgr) {
             api.release(cursor);
-        } else if (slot == &inputMgr) {
-            textLeave(nullptr, nullptr);
-            api.release(input);
-        } else if (slot == &dataMgr) {
-            releaseClipboard();
-            discard(std::exchange(selection, nullptr));
-            discard(std::exchange(dragOffer_, nullptr));
-            api.forget(device);
+            return api.release(cursorMgr);
         }
+        if (slot == &inputMgr) {
+            releaseTextInput();
+            return api.release(inputMgr);
+        }
+        if (slot == &dataMgr) releaseDataDevice();
         api.forget(*slot);
     }
+
     void globalRemove(Proxy*, Arg* args) {
-        const U name = args[0].u;
-        for (auto it = boundGlobals_.begin(); it != boundGlobals_.end(); ++it) {
-            if (it->name != name) continue;
-            Proxy** slot = it->slot;
-            boundGlobals_.erase(it);
-            handleGlobalRemoved(slot);
-            return;
-        }
+        const auto it = std::ranges::find(globals_, args[0].u, &Global::name);
+        if (it == globals_.end()) return;
+        const auto removed = *it;
+        globals_.erase(it);
+        if (!removed.bound) return;
+        handleGlobalRemoved(removed.slot);
+        // A different seat may have been advertised while this one was in use.
+        const auto next = std::ranges::find(globals_, removed.slot, &Global::slot);
+        if (next != globals_.end()) bindGlobal(*next);
     }
 
     void pong(Proxy* object, Arg* args) { api.send(object, 3, args[0].u); }
@@ -526,33 +561,25 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     }
 
     void capabilities(Proxy*, Arg* args) {
-        if (!(args[0].u & 1)) {
-            pointerFocus = nullptr;
-            pressedButtons_ = 0;
-            enterSerial = 0;
-            grabSerial = 0;
-            api.release(cursor);
-            releaseInput(pointer, 1);
-        } else if (!pointer) {
+        const bool hasPointer = args[0].u & 1;
+        const bool hasKeyboard = args[0].u & 2;
+        if (pointer && !hasPointer) releasePointer();
+        if (keyboard && !hasKeyboard) releaseKeyboard();
+        if (hasPointer && !pointer) {
             pointer = api.make(seat, 0, api.pointer);
             listen<&WaylandDisplay::enter, &WaylandDisplay::leave, &WaylandDisplay::motion,
                    &WaylandDisplay::button, &WaylandDisplay::axis, &WaylandDisplay::pointerFrame,
                    &WaylandDisplay::axisSource, nullptr, nullptr>(pointer);
-            if (pointer) cursor = api.make(cursorMgr, 1, &cursorType, pointer);
+            setupCursor();
         }
-        if (!(args[0].u & 2)) {
-            stopKeyRepeat();
-            keyboardFocus = nullptr;
-            grabSerial = 0;
-            releaseInput(keyboard, 0);
-        } else if (!keyboard) {
+        if (hasKeyboard && !keyboard) {
             keyboard = api.make(seat, 1, api.keyboard);
             listen<&WaylandDisplay::keymap, &WaylandDisplay::focus, &WaylandDisplay::unfocus,
                    &WaylandDisplay::key, &WaylandDisplay::modifiers, &WaylandDisplay::repeatInfo>(keyboard);
         }
     }
-    void releaseInput(Proxy*& p, U op) {
-        if (p && api.version(p) >= 3) api.release(p, op);
+    void releaseInput(Proxy*& p, U op, U since) {
+        if (p && api.version(p) >= since) api.release(p, op);
         else api.forget(p);
     }
     void position(Arg* coords) {
@@ -949,15 +976,27 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
             target.invoke([](WaylandTarget& w) { w.finishClose(); });
         }
     }
+    void setupCursor() {
+        if (!pointer || !cursorMgr || cursor) return;
+        cursor = api.make(cursorMgr, 1, &cursorType, pointer);
+        if (cursor && pointerFocus) pointerFocus->restoreCursor();
+    }
+
+    // A seat and its independent managers can arrive in either order, and
+    // any one can disappear and be replaced after the initial round trip.
     void setupInput() {
         if (!seat) return;
-        listen<&WaylandDisplay::capabilities, nullptr>(seat);
-        input = api.make(inputMgr, 1, &textType, seat);
-        listen<&WaylandDisplay::textEnter, &WaylandDisplay::textLeave, &WaylandDisplay::textPreedit,
-               &WaylandDisplay::textCommit, nullptr, &WaylandDisplay::textDone>(input);
-        device = api.make(dataMgr, 1, api.device, seat);
-        listen<&WaylandDisplay::offer, &WaylandDisplay::dndEnter, &WaylandDisplay::dndLeave,
-               &WaylandDisplay::dndMotion, &WaylandDisplay::dndDrop, &WaylandDisplay::selected>(device);
+        if (inputMgr && !input) {
+            input = api.make(inputMgr, 1, &textType, seat);
+            listen<&WaylandDisplay::textEnter, &WaylandDisplay::textLeave, &WaylandDisplay::textPreedit,
+                   &WaylandDisplay::textCommit, nullptr, &WaylandDisplay::textDone>(input);
+        }
+        if (dataMgr && !device) {
+            device = api.make(dataMgr, 1, api.device, seat);
+            listen<&WaylandDisplay::offer, &WaylandDisplay::dndEnter, &WaylandDisplay::dndLeave,
+                   &WaylandDisplay::dndMotion, &WaylandDisplay::dndDrop, &WaylandDisplay::selected>(device);
+        }
+        setupCursor();
     }
     bool connect() {
         if (!api.init()) return false;
@@ -966,18 +1005,6 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         registry = api.marshal(display, 1, api.registry, 1, 0, nullptr);
         listen<&WaylandDisplay::global, &WaylandDisplay::globalRemove>(registry);
         return registry && api.roundtrip(display) >= 0 && compositor && shm && wm;
-    }
-    void cleanupInput() {
-        while (!dropReads_.empty()) finishDropRead(dropReads_.begin()->first, false);
-        discard(std::exchange(dragOffer_, nullptr));
-        releaseClipboard();
-        while (!offers.empty()) discard(offers.begin()->first);
-        api.forget(device);
-        api.release(input);
-        api.release(cursor);
-        api.forget(pointer);
-        api.forget(keyboard);
-        api.forget(seat);
     }
 
     bool flushSelectionRequest() const {
@@ -1043,8 +1070,6 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     explicit WaylandDisplay(EventLoop& loop) : loop_(&loop) {}
     bool init() {
         if (!connect()) return false;
-        listen<&WaylandDisplay::pong>(wm);
-        setupInput();
         watch = loop_->addFdWatch(api.fd(display), true, [this] { dispatch(); });
 #if defined(__linux__)
         themeWatcher_.start(*loop_, [this](const SystemThemeInfo& info) {
@@ -1064,10 +1089,9 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
 #if defined(__linux__)
         themeWatcher_.stop();
 #endif
-        stopKeyRepeat();
         removeDisplayWatches();
         if (!display) return;
-        cleanupInput();
+        releaseSeat();
         for (auto p : {cursorMgr, inputMgr, decorMgr, kdeDecorMgr, activationMgr, fractionMgr,
                        views, wm, dataMgr, shm, compositor, registry})
             if (p) api.drop(p);

@@ -16,6 +16,11 @@ target_compile_definitions(test_os_edge_cases_window PRIVATE
 add_test(NAME test_os_edge_cases_window COMMAND test_os_edge_cases_window)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  if(Python3_FOUND)
+    add_test(NAME wayland_input COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_window>")
+    set_tests_properties(wayland_input PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77)
+  endif()
   # The legacy fallback tests use fake zenity and kdialog executables.
   set_tests_properties(test_os_edge_cases_window PROPERTIES ENVIRONMENT "DBUS_SESSION_BUS_ADDRESS=")
   add_executable(test_portal_dialog tests/test_portal_dialog.cpp)

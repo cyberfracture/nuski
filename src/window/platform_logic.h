@@ -6,6 +6,7 @@
 #include <nuski/core/theme.h>
 #include <nuski/core/url.h>
 #include <nuski/window/window.h>
+#include "../core/float_chars.h"
 
 #include <algorithm>
 #include <array>
@@ -110,7 +111,7 @@ inline std::optional<float> parsePositiveFloat(std::string_view text) noexcept {
     if (text.empty()) return std::nullopt;
     float value = 0.0f;
     const auto* end = text.data() + text.size();
-    const auto res = std::from_chars(text.data(), end, value);
+    const auto res = nuski::core::detail::fromCharsFloat(text.data(), end, value);
     if (res.ec != std::errc{} || res.ptr != end) return std::nullopt;
     if (!std::isfinite(value) || value <= 0.0f) return std::nullopt;
     return value;

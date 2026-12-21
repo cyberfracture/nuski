@@ -8,10 +8,12 @@
 #include "nuski/core/process.h"
 #include "nuski/core/regex.h"
 #include "nuski/core/url.h"
+#include "../src/core/float_chars.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -126,6 +128,131 @@ void testJsonWriterErrors() {
         nested = std::move(parent);
     }
     CHECK(rejects(nested));
+}
+
+void checkParseDouble(std::string_view text, double expected, std::size_t consumed) {
+    double out = 0.0;
+    const auto res = detail::fromCharsFloat(text.data(), text.data() + text.size(), out);
+    CHECK(res.ec == std::errc{});
+    CHECK(res.ptr == text.data() + consumed);
+    CHECK(out == expected);
+}
+
+void checkParseFloat(std::string_view text, float expected, std::size_t consumed) {
+    float out = 0.0f;
+    const auto res = detail::fromCharsFloat(text.data(), text.data() + text.size(), out);
+    CHECK(res.ec == std::errc{});
+    CHECK(res.ptr == text.data() + consumed);
+    CHECK(out == expected);
+}
+
+void checkParseDoubleError(std::string_view text, std::errc expected) {
+    double out = 42.0;
+    const auto res = detail::fromCharsFloat(text.data(), text.data() + text.size(), out);
+    CHECK(res.ec == expected);
+    CHECK(out == 42.0);
+}
+
+void testFloatCharsParse() {
+    checkParseDouble("0.1", 0.1, 3);
+    checkParseDouble("1.25e+3", 1250.0, 7);
+    checkParseDouble("1e+foo", 1.0, 1);
+    const std::string longNum = std::string(280, '0') + "1.5";
+    checkParseDouble(longNum, 1.5, longNum.size());
+
+    double negZero = 1.0;
+    const std::string_view negZeroStr = "-0.0";
+    const auto nz = detail::fromCharsFloat(negZeroStr.data(), negZeroStr.data() + 4, negZero);
+    CHECK(nz.ec == std::errc{});
+    CHECK(negZero == 0.0);
+    CHECK(std::signbit(negZero));
+
+    double subnormal = 0.0;
+    const std::string_view subStr = "1e-310";
+    const auto sr = detail::fromCharsFloat(subStr.data(), subStr.data() + subStr.size(), subnormal);
+    CHECK(sr.ec == std::errc{});
+    CHECK(subnormal > 0.0);
+
+    checkParseDoubleError("1e400", std::errc::result_out_of_range);
+    checkParseDoubleError("1e-400", std::errc::result_out_of_range);
+    checkParseDoubleError(" 1.0", std::errc::invalid_argument);
+    checkParseDoubleError("+1.0", std::errc::invalid_argument);
+    checkParseDoubleError(".", std::errc::invalid_argument);
+
+    checkParseFloat(".5", 0.5f, 2);
+    checkParseFloat("1.", 1.0f, 2);
+    checkParseFloat("0x10", 0.0f, 1);
+    checkParseFloat("10.5px", 10.5f, 4);
+}
+
+void testFloatCharsFormat() {
+    auto fmt = [](double v) {
+        std::array<char, 64> buf{};
+        const auto res = detail::toCharsFloat(buf.data(), buf.data() + buf.size(), v);
+        CHECK(res.ec == std::errc{});
+        return std::string(buf.data(), res.ptr);
+    };
+    auto fmtFixed = [](double v) {
+        std::array<char, 128> buf{};
+        const auto res =
+            detail::toCharsFloat(buf.data(), buf.data() + buf.size(), v, std::chars_format::fixed);
+        CHECK(res.ec == std::errc{});
+        return std::string(buf.data(), res.ptr);
+    };
+    auto fmtPrec = [](double v, std::chars_format f, int prec) {
+        std::array<char, 64> buf{};
+        const auto res = detail::toCharsFloat(buf.data(), buf.data() + buf.size(), v, f, prec);
+        CHECK(res.ec == std::errc{});
+        return std::string(buf.data(), res.ptr);
+    };
+    CHECK(fmt(0.1) == "0.1");
+    CHECK(fmt(-0.0) == "-0");
+    CHECK(fmt(1.0) == "1");
+    for (double target : {1.0 + std::numeric_limits<double>::epsilon(), 1.0 / 3.0, 0.3}) {
+        const std::string text = fmt(target);
+        double parsed = 0.0;
+        const auto res = detail::fromCharsFloat(text.data(), text.data() + text.size(), parsed);
+        CHECK(res.ec == std::errc{} && parsed == target);
+    }
+    CHECK(fmtFixed(1000000.0) == "1000000");
+    CHECK(fmtFixed(0.5) == "0.5");
+    CHECK(fmtFixed(1e-5) == "0.00001");
+    CHECK(fmtFixed(-1.25e-2) == "-0.0125");
+    CHECK(fmtFixed(1.25e+6) == "1250000");
+    std::array<char, 3> tiny{};
+    CHECK(detail::toCharsFloat(tiny.data(), tiny.data() + tiny.size(), 1000000.0,
+                               std::chars_format::fixed)
+              .ec == std::errc::value_too_large);
+    CHECK(fmtPrec(1.5, std::chars_format::fixed, 2) == "1.50");
+    CHECK(fmtPrec(1.0, std::chars_format::fixed, 0) == "1");
+    CHECK(fmtPrec(1234.0, std::chars_format::general, 4) == "1234");
+    CHECK(fmtPrec(0.5, std::chars_format::general, 4) == "0.5");
+}
+
+void testJsonObjectArrayCopyAndMove() {
+    std::string payload = "[";
+    for (int i = 0; i < 100; ++i) {
+        if (i > 0) payload += ',';
+        payload += R"({"name":"item-)" + std::to_string(i) + R"(","files":["f.json"],"count":1,"fail":false})";
+    }
+    payload += ']';
+    const auto parsed = json(payload);
+    const auto* arr = parsed.getIf<JsonValue::Array>();
+    CHECK(arr && arr->size() == 100);
+    std::vector<JsonValue::Object> copied;
+    for (const auto& entry : *arr) {
+        const auto* obj = entry.getIf<JsonValue::Object>();
+        CHECK(obj && obj->size() == 4);
+        copied.push_back(*obj);
+    }
+    CHECK(copied.size() == 100);
+    CHECK(*copied[99].at("name").getIf<std::string>() == "item-99");
+    JsonValue original(JsonValue::Object{{"k", "v"}});
+    JsonValue moved(std::move(original));
+    CHECK(moved.serialize() == R"({"k":"v"})");
+    CHECK(original.serialize() == "{}");
+    const JsonValue movedCopy(original);
+    CHECK(movedCopy == JsonValue(JsonValue::Object{}));
 }
 
 Url url(std::string_view text) {
@@ -707,6 +834,9 @@ int main(int argc, char** argv) {
     testJsonValues();
     testJsonErrors();
     testJsonWriterErrors();
+    testFloatCharsParse();
+    testFloatCharsFormat();
+    testJsonObjectArrayCopyAndMove();
     testUrlComponents();
     testUrlResolution();
     testQueryAndFileUrl(temp.path);

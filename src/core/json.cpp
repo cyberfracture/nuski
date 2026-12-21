@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/core/json.h"
+#include "float_chars.h"
 
 #include <array>
 #include <charconv>
@@ -224,7 +225,7 @@ private:
             if (std::from_chars(token.data(), end, integer).ec == std::errc{}) return integer;
         }
         double value = 0;
-        if (std::from_chars(token.data(), end, value).ec != std::errc{})
+        if (detail::fromCharsFloat(token.data(), end, value).ec != std::errc{})
             fail("JSON number is out of range");
         return value;
     }
@@ -290,7 +291,8 @@ private:
     void real(double value) {
         if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite JSON number");
         std::array<char, 64> buffer{};
-        const auto result = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+        const auto result =
+            detail::toCharsFloat(buffer.data(), buffer.data() + buffer.size(), value);
         const std::string_view token(buffer.data(), result.ptr);
         out_ += token;
         if (token.find_first_of(".eE") == std::string_view::npos) out_ += ".0";
@@ -312,6 +314,12 @@ private:
         out_ += brackets.back();
     }
 
+    static const JsonValue::Object& objectOrEmpty(const JsonValue& value) {
+        static const JsonValue::Object empty;
+        const auto* obj = value.getIf<JsonValue::Object>();
+        return obj ? *obj : empty;
+    }
+
     void append(const JsonValue& value, unsigned depth) {
         switch (value.type()) {
         case JsonValue::Type::Null: out_ += "null"; break;
@@ -324,7 +332,7 @@ private:
                       [&](const JsonValue& entry) { append(entry, depth + 1); });
             break;
         case JsonValue::Type::Object:
-            container(*value.getIf<JsonValue::Object>(), depth, "{}",
+            container(objectOrEmpty(value), depth, "{}",
                       [&](const auto& entry) {
                           quote(entry.first);
                           out_ += indent_ == 0 ? ":" : ": ";
@@ -339,6 +347,34 @@ private:
 };
 
 } // namespace
+
+namespace detail {
+
+JsonObjectBox::JsonObjectBox(Object value) : ptr(std::make_unique<Object>(std::move(value))) {}
+
+JsonObjectBox::JsonObjectBox(const JsonObjectBox& other)
+    : ptr(std::make_unique<Object>(other.ptr ? *other.ptr : Object{})) {}
+
+JsonObjectBox::JsonObjectBox(JsonObjectBox&& other) noexcept = default;
+
+JsonObjectBox& JsonObjectBox::operator=(const JsonObjectBox& other) {
+    if (this != &other) ptr = std::make_unique<Object>(other.ptr ? *other.ptr : Object{});
+    return *this;
+}
+
+JsonObjectBox& JsonObjectBox::operator=(JsonObjectBox&& other) noexcept = default;
+
+JsonObjectBox::~JsonObjectBox() = default;
+
+bool JsonObjectBox::operator==(const JsonObjectBox& other) const {
+    if (!ptr && !other.ptr) return true;
+    if (!ptr || !other.ptr) return ptr ? ptr->empty() : other.ptr->empty();
+    return *ptr == *other.ptr;
+}
+
+} // namespace detail
+
+JsonValue::JsonValue(Object value) : value_(detail::JsonObjectBox(std::move(value))) {}
 
 std::optional<JsonValue> JsonValue::parse(std::string_view text, ParseError* error) {
     JsonParseOptions legacy;

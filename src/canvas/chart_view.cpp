@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/canvas/chart_view.h>
 #include <nuski/ui/ui_context.h>
+#include "../core/float_chars.h"
 #include <charconv>
 
 namespace nuski::canvas {
@@ -96,7 +97,8 @@ bool validSeries(const Series& series) {
 
 std::string format(double v) {
     char buffer[32];
-    auto end = std::to_chars(buffer, buffer + sizeof(buffer), v, std::chars_format::general, 4);
+    auto end = core::detail::toCharsFloat(buffer, buffer + sizeof(buffer), v,
+                                          std::chars_format::general, 4);
     return {buffer, end.ptr};
 }
 

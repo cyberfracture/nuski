@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/painter.h"
+#include "../core/float_chars.h"
 
 #include <array>
 #include <charconv>
@@ -519,7 +520,7 @@ bool Reader::number(float& result) {
     take('+');
     if (text.empty()) return false;
     const auto end = text.data() + text.size();
-    const auto parsed = std::from_chars(text.data(), end, result);
+    const auto parsed = core::detail::fromCharsFloat(text.data(), end, result);
     if (parsed.ec != std::errc{} || !(std::abs(result) <= maxCoordinate)) return false;
     text.remove_prefix(std::size_t(parsed.ptr - text.data()));
     return true;

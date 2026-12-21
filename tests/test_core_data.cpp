@@ -17,6 +17,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <set>
 #include <source_location>
 #include <thread>
@@ -254,6 +255,33 @@ std::string contents(const Path& path) {
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
 }
 
+[[maybe_unused]] bool observedFileChange(FileWatcher& watcher) {
+    // A write may complete before an asynchronous directory notification arrives.
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    do {
+        if (watcher.poll()) return true;
+        std::this_thread::sleep_for(1ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+void testBatchedFileWatch(const Path& root) {
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+    const auto target = root / "watched";
+    CHECK(AtomicFile::write(target, "before"));
+    FileWatcher watcher;
+    CHECK(watcher.watch(target));
+    // Odd and equal-length neighboring names exercise byte offsets and filtering.
+    for (const auto* name : {"odd", "another", "different"})
+        CHECK(AtomicFile::write(root / name, "unrelated"));
+    CHECK(AtomicFile::write(target, "after"));
+    CHECK(AtomicFile::write(root / "end", "unrelated"));
+    CHECK(observedFileChange(watcher));
+#else
+    (void)root;
+#endif
+}
+
 void testAtomicFile(const Path& root) {
     const auto file = root / "settings";
     std::string error;
@@ -285,7 +313,7 @@ void testAtomicFile(const Path& root) {
         CHECK(AtomicFile::write(file, payload, &error));
         CHECK(contents(file) == payload);
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
-        CHECK(watcher.poll());
+        CHECK(observedFileChange(watcher));
         CHECK(!watcher.poll());
 #endif
     }
@@ -297,9 +325,9 @@ void testAtomicFile(const Path& root) {
         CHECK(!entry.path().filename().string().starts_with(".nuski-"));
     std::filesystem::remove(file);
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
-    CHECK(watcher.poll());
+    CHECK(observedFileChange(watcher));
     CHECK(AtomicFile::write(file, ""));
-    CHECK(watcher.poll());
+    CHECK(observedFileChange(watcher));
 #endif
     watcher.close();
     CHECK(watcher.fd() == -1);
@@ -362,7 +390,9 @@ void testIpcJson(const Path& path) {
     CHECK(!server.accept(0, &error));
     CHECK(!error.empty());
     LocalServer duplicate;
-    CHECK(!duplicate.listen(path));
+    error.clear();
+    CHECK(!duplicate.listen(path, Framing::Newline, &error));
+    CHECK(!error.empty() && !duplicate.isListening() && server.isListening());
     LocalSocket peer;
     CHECK(peer.connect(path, Framing::Newline, 5000));
     auto client = server.accept(5000);
@@ -502,14 +532,26 @@ constexpr const char* removedVariable = "NUSKI_CORE_DATA_REMOVED";
 const Process::Arguments literalArguments{"", "two words", "\"quoted\"", "a\\\"b",
                                            "trailing \\", "$(ignored); & | * > <"};
 
+std::optional<std::string> processVariable(const char* name) {
+#ifdef _WIN32
+    // The process test sets only short, fixed values. A missing key returns size zero.
+    char value[64]{};
+    std::size_t size = 0;
+    CHECK(getenv_s(&size, value, sizeof(value), name) == 0);
+    if (size != 0) return value;
+#else
+    if (const auto* value = std::getenv(name)) return value;
+#endif
+    return std::nullopt;
+}
+
 int childProcess(int argc, char** argv) {
     if (argc != static_cast<int>(literalArguments.size()) + 2) return 1;
     for (std::size_t i = 0; i < literalArguments.size(); ++i) {
         if (argv[i + 2] != literalArguments[i]) return 2;
     }
-    const auto* value = std::getenv(addedVariable);
-    if (!value || std::string_view(value) != "literal value; $HOME") return 3;
-    if (std::getenv(removedVariable)) return 4;
+    if (processVariable(addedVariable) != "literal value; $HOME") return 3;
+    if (processVariable(removedVariable)) return 4;
     return 37;
 }
 
@@ -535,8 +577,7 @@ int execChildProcess(int argc, char** argv) {
         return 0;
     }
     if (mode == "--exec-env") {
-        const auto* value = std::getenv("NUSKI_EXEC_TEST");
-        return value && std::string_view(value) == "present" ? 17 : 2;
+        return processVariable("NUSKI_EXEC_TEST") == "present" ? 17 : 2;
     }
     return 2;
 }
@@ -553,7 +594,7 @@ void testProcess(const Path& self, const Path& root) {
     std::string error;
     CHECK(Process::run(self, args, env, &error) == 37);
     CHECK(error.empty());
-    CHECK(std::string_view(std::getenv(removedVariable)) == "present");
+    CHECK(processVariable(removedVariable) == "present");
     env["PATH"] = self.parent_path().string();
     CHECK(Process::run(self.filename(), args, env, &error) == 37);
     CHECK(!Process::run(root / "missing-program", {}, {}, &error));
@@ -671,6 +712,7 @@ int main(int argc, char** argv) {
     testQueryAndFileUrl(temp.path);
     testRegexAndGlob();
     testRegexComplexity();
+    testBatchedFileWatch(temp.path);
     testAtomicFile(temp.path);
     testPathsAndHashes(self);
     testFileLock(temp.path);

@@ -24,8 +24,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <array>
 #include <memory>
-#include <vector>
 #include <windows.h>
 #endif
 
@@ -195,7 +195,7 @@ struct WindowsWatch {
     HANDLE directory = nullptr;
     HANDLE event = nullptr;
     OVERLAPPED overlapped{};
-    std::vector<unsigned char> bytes = std::vector<unsigned char>(8192);
+    alignas(DWORD) std::array<unsigned char, 8192> bytes{};
     Path parent;
     std::wstring name;
     bool pending = false;
@@ -254,25 +254,29 @@ bool issueWindowsWatch(WindowsWatch& watch, std::string* error) {
     return false;
 }
 
-bool sameWindowsName(const FILE_NOTIFY_INFORMATION& info, const std::wstring& name) {
-    const auto length = static_cast<int>(info.FileNameLength / sizeof(wchar_t));
-    return CompareStringOrdinal(info.FileName, length, name.c_str(), -1, TRUE) == CSTR_EQUAL;
+bool sameWindowsName(const unsigned char* bytes, DWORD size, const std::wstring& name) {
+    if (size != name.size() * sizeof(wchar_t)) return false;
+    std::wstring candidate(name.size(), L'\0');
+    std::memcpy(candidate.data(), bytes, size);
+    const auto length = static_cast<int>(name.size());
+    return CompareStringOrdinal(candidate.data(), length, name.data(), length, TRUE) == CSTR_EQUAL;
 }
 
 bool windowsNotificationChanged(const unsigned char* bytes, DWORD count, const std::wstring& name) {
     constexpr DWORD headerBytes = static_cast<DWORD>(offsetof(FILE_NOTIFY_INFORMATION, FileName));
-    bool found = false;
     DWORD offset = 0;
     while (count - offset >= headerBytes) {
-        const auto* info = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(bytes + offset);
-        const auto available = count - offset - headerBytes;
-        if (info->FileNameLength > available) break;
-        found |= sameWindowsName(*info, name);
-        if (info->NextEntryOffset == 0) break;
-        if (info->NextEntryOffset > count - offset) break;
-        offset += info->NextEntryOffset;
+        // Packed records can start immediately after an odd-length UTF-16 name.
+        // Only the start of the ReadDirectoryChangesW buffer is DWORD-aligned.
+        FILE_NOTIFY_INFORMATION info{};
+        std::memcpy(&info, bytes + offset, headerBytes);
+        if (info.FileNameLength > count - offset - headerBytes) break;
+        if (sameWindowsName(bytes + offset + headerBytes, info.FileNameLength, name)) return true;
+        if (info.NextEntryOffset < headerBytes + info.FileNameLength || info.NextEntryOffset > count - offset)
+            break;
+        offset += info.NextEntryOffset;
     }
-    return found;
+    return false;
 }
 
 bool completeWindowsWatch(WindowsWatch& watch, bool& found) {

@@ -12,6 +12,7 @@
 #include <stdexcept>
 #ifdef _WIN32
 #include <io.h>
+#include <share.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -231,7 +232,7 @@ std::string readWal(const Path& path) {
 
 #ifdef _WIN32
 void updateWal(const Path& path, View bytes = {}) {
-    auto file = _wfopen(path.c_str(), L"r+b");
+    auto file = _wfsopen(path.c_str(), L"r+b", _SH_DENYNO);
     check(file, "Cannot open WAL");
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> close(file, std::fclose);
     if (!bytes.empty()) {

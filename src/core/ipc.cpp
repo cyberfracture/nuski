@@ -567,6 +567,12 @@ struct LocalServer::Listener {
         name = pipeName(path);
         socket = pipeInstance(name, true, security.attributes());
         if (!socket) return fail(error, systemError());
+        // Some implementations accept a second FILE_FLAG_FIRST_PIPE_INSTANCE.
+        // Only check the initial bind. Accepting clients creates more instances.
+        DWORD instances = 0;
+        if (GetNamedPipeHandleStateW(socket.get(), nullptr, &instances, nullptr, nullptr, nullptr, 0)
+            && instances > 1)
+            return fail(error, "Local endpoint is already in use");
         return true;
     }
 

@@ -11,6 +11,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(NUSKI_NATIVE "Optimize for the build machine CPU" OFF)
 option(NUSKI_SANITIZERS "Enable ASan + UBSan + LSan" OFF)
+option(NUSKI_REQUIRE_LTO "Require a Release build with interprocedural optimization" OFF)
 option(NUSKI_BUILD_TESTS "Build Nuski test suites" ON)
 option(NUSKI_BUILD_GALLERY "Build Nuski widget gallery" ON)
 option(NUSKI_BUILD_SPIKES "Build Phase 0 platform spikes" OFF)
@@ -30,6 +31,8 @@ include(CheckIPOSupported)
 check_ipo_supported(RESULT nuski_ipo_supported OUTPUT nuski_ipo_error)
 if(nuski_ipo_supported AND NOT NUSKI_SANITIZERS AND CMAKE_BUILD_TYPE STREQUAL "Release")
   set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+elseif(NUSKI_REQUIRE_LTO)
+  message(FATAL_ERROR "Release LTO required for this build. ${nuski_ipo_error}")
 endif()
 
 add_library(nuski_warnings INTERFACE)
@@ -37,6 +40,10 @@ if(MSVC)
   target_compile_options(nuski_warnings INTERFACE /W4 /utf-8 /permissive-)
 else()
   target_compile_options(nuski_warnings INTERFACE -Wall -Wextra -Wpedantic)
+  if(CMAKE_COMPILE_WARNING_AS_ERROR AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC can emit additional diagnostics while optimizing the final link.
+    target_link_options(nuski_warnings INTERFACE -Werror)
+  endif()
 endif()
 if(NUSKI_NATIVE AND NOT MSVC AND NOT CMAKE_CROSSCOMPILING)
   target_compile_options(nuski_warnings INTERFACE -march=native -mtune=native)
@@ -272,44 +279,18 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/Nuski/LICENSES")
 endif()
 
+if(NUSKI_BUILD_GALLERY AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gallery/gallery.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/src/gallery/gallery.cmake")
+endif()
+
 if(NUSKI_BUILD_TESTS)
-  foreach(tfrag
-    tests/core_runtime.cmake
-    tests/core_data.cmake
-    tests/gfx_core.cmake
-    tests/gfx_font.cmake
-    tests/unicode.cmake
-    tests/ot_shaper.cmake
-    tests/window.cmake
-    tests/window_manager.cmake
-    tests/gpu.cmake
-    tests/ui.cmake
-    tests/semantics.cmake
-    tests/i18n.cmake
-    tests/a11y.cmake
-    tests/desktop.cmake
-    tests/dock.cmake
-    tests/layout_spring_dsl.cmake
-    tests/canvas.cmake
-    tests/pdf.cmake
-    tests/devtools.cmake
-    tests/store_net.cmake
-    tests/agent.cmake
-    tests/bench.cmake)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${tfrag}")
-      include("${CMAKE_CURRENT_SOURCE_DIR}/${tfrag}")
-    endif()
-  endforeach()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/minimal_size_probe.cpp" AND TARGET nuski_ui AND TARGET nuski_gpu)
     add_executable(nuski_minimal tests/minimal_size_probe.cpp)
     target_link_libraries(nuski_minimal PRIVATE Nuski::ui Nuski::gpu nuski_warnings)
     target_compile_definitions(nuski_minimal PRIVATE
       NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
   endif()
-endif()
-
-if(NUSKI_BUILD_GALLERY AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gallery/gallery.cmake")
-  include("${CMAKE_CURRENT_SOURCE_DIR}/src/gallery/gallery.cmake")
+  include(tests/suites.cmake)
 endif()
 
 if(NUSKI_BUILD_SPIKES AND UNIX AND NOT APPLE)

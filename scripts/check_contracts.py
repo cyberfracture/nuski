@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+"""Check source boundaries, Linux dependencies and the stripped Release size."""
+
+import argparse
+from graphlib import CycleError, TopologicalSorter
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SIZE_LIMIT = 3 * 1024 * 1024 // 2
+LINKED = {"libstdc++.so.6", "libm.so.6", "libgcc_s.so.1", "libc.so.6"}
+LOADED = {"libwayland-client.so.0", "libxcb.so.1", "libxkbcommon.so.0", "libvulkan.so.1"}
+# Skip comments and quoted C++ literals while looking for direct calls and includes.
+TOKENS = re.compile(
+    r'//[^\n]*|/\*.*?\*/|R"(?P<delimiter>[^()\\\s]{0,16})\(.*?\)(?P=delimiter)"'
+    r"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'"""
+    r'|^[ \t]*#\s*include\s*["<](?P<header>[^">\n]+)[">]'
+    r'|(?P<load>\bdlopen\s*\(\s*)(?:"(?P<library>[^"\\\n]+)"\s*,)?',
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def source_errors(text):
+    for match in TOKENS.finditer(text):
+        if match["header"] and match["header"].endswith((".c", ".cc", ".cpp", ".cxx", ".m", ".mm")):
+            yield match.start(), "Include a header and compile the implementation separately"
+        if match["load"] and match["library"] not in LOADED:
+            name = match["library"] or "non-literal argument"
+            yield match.start(), f"Unapproved dlopen library ({name})"
+
+
+def unregistered_tests(directory):
+    fragments = (file.read_text(encoding="utf-8") for file in sorted(directory.glob("*.cmake")))
+    declarations = re.sub(r"#[^\n]*", "", "\n".join(fragments))
+    registered = set(re.findall(r"\btest_[\w-]+\.(?:cc|cpp|cxx|mm|py)\b", declarations))
+    for file in sorted(directory.glob("test_*.*")):
+        if file.suffix in {".cpp", ".cc", ".cxx", ".mm", ".py"} and file.name not in registered:
+            yield f"tests/{file.name}: register this test in a tests/*.cmake fragment"
+
+
+def module_includes(text):
+    for token in TOKENS.finditer(text):
+        header = token["header"]
+        if header and header.startswith(("nuski/", "../")):
+            yield header.split("/", 2)[1]
+
+
+def check_module_cycles(graph):
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError as exc:
+        # graphlib lists prerequisites first. Report the chain in include order.
+        chain = " -> ".join(reversed(exc.args[1]))
+        raise ValueError("Circular module includes: " + chain) from exc
+
+
+def check_sources():
+    errors = list(unregistered_tests(ROOT / "tests"))
+    public = ROOT / "include/nuski"
+    graph = {path.name: set() for path in public.iterdir() if path.is_dir()}
+    for directory in (public, ROOT / "src", ROOT / "tests"):
+        for path in sorted(directory.rglob("*")):
+            if path.suffix not in {".h", ".hpp", ".cpp", ".cc", ".cxx", ".mm"}:
+                continue
+            text = path.read_text(encoding="utf-8")
+            module = path.relative_to(directory).parts[0]
+            if module in graph:
+                graph[module].update(set(module_includes(text)).intersection(graph) - {module})
+            for offset, reason in source_errors(text):
+                line = text.count("\n", 0, offset) + 1
+                errors.append(f"{path.relative_to(ROOT)}:{line}: {reason}")
+    check_module_cycles(graph)
+    if errors:
+        raise ValueError("\n".join(errors))
+    print("Test registration, module dependencies, source boundaries and explicit dlopen calls passed")
+
+
+def check_needed(dynamic):
+    needed = set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic))
+    if not needed:
+        raise ValueError("No DT_NEEDED entries found. Verify readelf output and dynamic linking.")
+    if needed - LINKED:
+        raise ValueError("Unapproved DT_NEEDED entries: " + ", ".join(sorted(needed - LINKED)))
+    return sorted(needed)
+
+
+def check_size(size):
+    if not 0 < size <= SIZE_LIMIT:
+        raise ValueError(f"Stripped nuski_minimal is {size} bytes, budget is {SIZE_LIMIT}")
+    print(f"Stripped nuski_minimal uses {size} of {SIZE_LIMIT} bytes")
+
+
+def check_binaries(files):
+    for path in files:
+        dynamic = subprocess.check_output(["readelf", "-d", path], text=True,
+                                          env=dict(os.environ, LC_ALL="C"))
+        print(f"{path.name} links {', '.join(check_needed(dynamic))}")
+    with tempfile.TemporaryDirectory() as tmp:
+        stripped = Path(tmp) / "minimal"
+        subprocess.run(["strip", "-o", stripped, files[0]], check=True)
+        check_size(stripped.stat().st_size)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binaries", nargs="+", type=Path, help="Check ELF files, minimal app first")
+    args = parser.parse_args()
+    try:
+        if args.binaries:
+            check_binaries(args.binaries)
+        else:
+            check_sources()
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

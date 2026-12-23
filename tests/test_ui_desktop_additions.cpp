@@ -3,6 +3,7 @@
 #include <nuski/canvas/codecs.h>
 #include <nuski/gfx/image.h>
 #include <nuski/ui/app_chrome.h>
+#include <nuski/ui/data_views.h>
 #include <nuski/ui/desktop_controls.h>
 #include <nuski/ui/overlays.h>
 #include <nuski/ui/text_controls.h>
@@ -272,6 +273,34 @@ void testClosableTabs(gfx::FontFace face) {
     tabs.clearTabs();
     check(tabs.tabCount() == 0 && tabs.currentKey().empty());
     s.frame(420, 60);
+}
+
+void testCompactDesktop(gfx::FontFace face) {
+    Scene s(face);
+    auto& split = s.root.emplace<Splitter>();
+    auto& edit = split.emplace<LineEdit>("hello");
+    edit.compact = true;
+    auto& table = split.emplace<TableView>();
+    table.setHeaderHeight(22);
+    table.setColumns({{"id", "ID"}});
+    table.setRows({{"A"}, {"B"}});
+    s.frame(508, 90);
+    check(table.headerCellBounds(0).height == 22 && table.rowBounds(0).y == 22);
+    check(table.maxScrollY() == 0);
+    s.click(table.bounds.x + 24, 25);
+    check(table.selectedRow() == 0);
+    split.firstCollapsible = true;
+    split.minFirst = 150;
+    s.send(PointerButtonEvent{254.f, 12.f, MouseButton::Left, true});
+    s.send(PointerMoveEvent{12.f, 12.f});
+    s.send(PointerButtonEvent{12.f, 12.f, MouseButton::Left, false});
+    s.frame(508, 90);
+    check(!edit.visible && split.dividerBounds().x == 0 && table.bounds.width == 500);
+    s.send(PointerButtonEvent{4.f, 12.f, MouseButton::Left, true});
+    s.send(PointerMoveEvent{204.f, 12.f});
+    s.send(PointerButtonEvent{204.f, 12.f, MouseButton::Left, false});
+    check(edit.visible && edit.bounds.width == 200 && table.bounds.width == 300);
+    check(edit.text() == "hello" && table.selectedRow() == 0);
 }
 
 void testSplitterBounds(gfx::FontFace face) {
@@ -698,6 +727,7 @@ int main() {
         testWrappedEdits(*face);
         testClosableTabs(*face);
         testSplitterBounds(*face);
+        testCompactDesktop(*face);
         testMenuColumns(*face);
         testMenuChevron(*face);
         testPopupKeys(*face);

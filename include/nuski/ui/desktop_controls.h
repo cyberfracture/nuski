@@ -120,6 +120,8 @@ public:
     float minPaneSize{80.f};
     std::optional<float> minFirst, minSecond; // Unset panes inherit minPaneSize.
     bool secondVisible{true};
+    // Drag below half the first pane minimum to collapse. The divider remains reachable.
+    bool firstCollapsible{false};
 
     float ratio() const noexcept { return ratio_; }
     void setRatio(float ratio);

@@ -96,6 +96,8 @@ public:
 
     std::vector<ColumnState> saveColumnState() const;
     void restoreColumnState(const std::vector<ColumnState>& state);
+    void setHeaderHeight(float height);
+    float headerHeight() const noexcept { return headerHeight_; }
     void setRowHeight(float height);
     float rowHeight() const noexcept { return rowHeight_; }
     void setCellDelegate(CellDelegate delegate);
@@ -160,6 +162,7 @@ public:
 
 protected:
     void paintForeground(Painter& p, UiContext& c) override;
+    void paintBody(Painter& p, UiContext& c);
 
 private:
     void startRowDrag(UiContext& ctx);
@@ -176,7 +179,6 @@ private:
     void paintHeader(Painter& p, UiContext& c);
     void paintHeaderCell(Painter& p, UiContext& c, std::size_t col);
     bool fetchCellText(std::size_t row, std::size_t col, std::string& out);
-    void paintBody(Painter& p, UiContext& c);
     bool paintRow(Painter& p, UiContext& c, std::size_t row, std::size_t colLo, std::size_t colHi);
     void paintScrollbars(Painter& p, UiContext& c) const;
     void selectBodyRow(std::size_t row, const PointerButtonEvent& e);
@@ -218,6 +220,7 @@ private:
     std::size_t selectionHint_{kNone};
     std::size_t focusRow_{kNone};
     std::size_t anchorRow_{kNone};
+    float headerHeight_{kHeaderHeight};
     float rowHeight_{kRowHeight};
     CellDelegate delegate_;
     CellHitProvider hitProvider_;

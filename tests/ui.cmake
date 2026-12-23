@@ -44,3 +44,9 @@ target_link_libraries(test_ui_desktop_additions PRIVATE nuski_canvas nuski_ui nu
 target_compile_definitions(test_ui_desktop_additions PRIVATE
   NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_ui_desktop_additions COMMAND test_ui_desktop_additions)
+
+add_executable(test_dataviews_rich tests/test_dataviews_rich.cpp)
+target_link_libraries(test_dataviews_rich PRIVATE Nuski::ui nuski_warnings)
+target_compile_definitions(test_dataviews_rich PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_dataviews_rich COMMAND test_dataviews_rich)

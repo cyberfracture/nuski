@@ -39,6 +39,8 @@ public:
     const std::string& preedit() const { return preedit_; }
     std::string placeholder;
     gfx::BidiDirection baseDirection{gfx::BidiDirection::Auto};
+    // Square field chrome and 13 px type for dense desktop forms (25 px minimum height).
+    bool compact{};
     bool clearable{};
     bool readOnly{false};
     bool passwordMode{false};

@@ -276,6 +276,14 @@ void TableView::restoreColumnState(const std::vector<ColumnState>& state) {
     rebuildOffsets();
 }
 
+void TableView::setHeaderHeight(float height) {
+    if (!std::isfinite(height)) return;
+    headerHeight_ = std::max(20.f, height);
+    ++modelRevision_;
+    TableView::onCancel();
+    clampScroll();
+}
+
 void TableView::setRowHeight(float height) {
     if (!std::isfinite(height)) return;
     rowHeight_ = std::max(20.f, height);
@@ -557,7 +565,7 @@ float TableView::maxScrollX() const noexcept {
 }
 
 float TableView::maxScrollY() const noexcept {
-    float bodyH = std::max(0.f, bounds.height - kHeaderHeight);
+    float bodyH = std::max(0.f, bounds.height - headerHeight_);
     return std::max(0.f, totalHeight() - bodyH);
 }
 
@@ -577,12 +585,12 @@ void TableView::scrollTo(float x, float y) {
 }
 
 std::pair<std::size_t, std::size_t> TableView::visibleRowRange() const noexcept {
-    float bodyH = std::max(0.f, bounds.height - kHeaderHeight);
+    float bodyH = std::max(0.f, bounds.height - headerHeight_);
     if (rowCount_ == 0 || bodyH <= 0.f) return {0, 0};
-    RectF body{bounds.x, bounds.y + kHeaderHeight, bounds.width, bodyH};
+    RectF body{bounds.x, bounds.y + headerHeight_, bounds.width, bodyH};
     RectF vis = clippedBounds.empty() ? body : body.intersected(clippedBounds);
     if (vis.empty()) return {0, 0};
-    float bodyTop = bounds.y + kHeaderHeight;
+    float bodyTop = bounds.y + headerHeight_;
     float top = std::max(0.f, (vis.y - bodyTop) + scrollY_);
     float bottom = std::max(0.f, (vis.bottom() - bodyTop) + scrollY_);
     auto first = static_cast<std::size_t>(std::floor(top / rowHeight_));
@@ -609,12 +617,12 @@ std::pair<std::size_t, std::size_t> TableView::visibleColumnRange() const noexce
 
 RectF TableView::headerCellBounds(std::size_t col) const noexcept {
     if (col >= columns_.size() || !columns_[col].visible) return {};
-    return {bounds.x + colOffsets_[col] - scrollX_, bounds.y, columns_[col].width, kHeaderHeight};
+    return {bounds.x + colOffsets_[col] - scrollX_, bounds.y, columns_[col].width, headerHeight_};
 }
 
 RectF TableView::resizeHandleBounds(std::size_t col) const noexcept {
     if (col >= columns_.size() || !columns_[col].visible || !columns_[col].resizable) return {};
-    float hdrH = std::min(kHeaderHeight, bounds.height);
+    float hdrH = std::min(headerHeight_, bounds.height);
     if (hdrH <= 0.f) return {};
     float colRight = bounds.x + colOffsets_[col + 1] - scrollX_;
     RectF handle{colRight - kResizeHandleWidth, bounds.y, kResizeHandleWidth, hdrH};
@@ -624,12 +632,12 @@ RectF TableView::resizeHandleBounds(std::size_t col) const noexcept {
 
 RectF TableView::rowBounds(std::size_t row) const noexcept {
     if (row >= rowCount_) return {};
-    return {bounds.x, bounds.y + kHeaderHeight + float(row) * rowHeight_ - scrollY_, bounds.width,
+    return {bounds.x, bounds.y + headerHeight_ + float(row) * rowHeight_ - scrollY_, bounds.width,
             rowHeight_};
 }
 
 void TableView::revealRow(std::size_t row) {
-    float bodyH = std::max(0.f, bounds.height - kHeaderHeight);
+    float bodyH = std::max(0.f, bounds.height - headerHeight_);
     if (row >= rowCount_ || bodyH <= 0.f) return;
     float rowTop = float(row) * rowHeight_;
     float rowBot = rowTop + rowHeight_;
@@ -640,12 +648,12 @@ void TableView::revealRow(std::size_t row) {
 }
 
 std::size_t TableView::pageRowCount() const noexcept {
-    float bodyH = std::max(rowHeight_, bounds.height - kHeaderHeight);
+    float bodyH = std::max(rowHeight_, bounds.height - headerHeight_);
     return std::max<std::size_t>(1, static_cast<std::size_t>(std::floor(bodyH / rowHeight_)));
 }
 
 std::size_t TableView::resizeHandleAt(float x, float y) const noexcept {
-    if (!contains(clippedBounds, x, y) || y < bounds.y || y >= bounds.y + kHeaderHeight) return kNone;
+    if (!contains(clippedBounds, x, y) || y < bounds.y || y >= bounds.y + headerHeight_) return kNone;
     auto [lo, hi] = visibleColumnRange();
     for (std::size_t col = lo; col < hi; ++col) {
         if (contains(resizeHandleBounds(col), x, y)) return col;
@@ -654,7 +662,7 @@ std::size_t TableView::resizeHandleAt(float x, float y) const noexcept {
 }
 
 std::size_t TableView::headerColumnAt(float x, float y) const noexcept {
-    if (!contains(clippedBounds, x, y) || y < bounds.y || y >= bounds.y + kHeaderHeight) return kNone;
+    if (!contains(clippedBounds, x, y) || y < bounds.y || y >= bounds.y + headerHeight_) return kNone;
     auto [lo, hi] = visibleColumnRange();
     for (std::size_t col = lo; col < hi; ++col) {
         if (contains(headerCellBounds(col), x, y)) return col;
@@ -664,8 +672,8 @@ std::size_t TableView::headerColumnAt(float x, float y) const noexcept {
 
 std::size_t TableView::rowAt(float x, float y) const noexcept {
     if (!contains(clippedBounds, x, y)) return kNone;
-    float relY = y - (bounds.y + kHeaderHeight) + scrollY_;
-    if (relY < 0.f || y < bounds.y + kHeaderHeight) return kNone;
+    float relY = y - (bounds.y + headerHeight_) + scrollY_;
+    if (relY < 0.f || y < bounds.y + headerHeight_) return kNone;
     auto row = static_cast<std::size_t>(std::floor(relY / rowHeight_));
     return row < rowCount_ ? row : kNone;
 }
@@ -678,9 +686,9 @@ void TableView::toggleHeaderSort(std::size_t col) {
 
 SizeF TableView::measure(float availW, float availH) {
     float w = totalWidth() > 0.f ? std::min(availW > 0.f ? availW : totalWidth(), totalWidth()) : 320.f;
-    float natH = kHeaderHeight + std::min(totalHeight(), rowHeight_ * 6.f);
+    float natH = headerHeight_ + std::min(totalHeight(), rowHeight_ * 6.f);
     float h = availH > 0.f && std::isfinite(availH) ? std::min(availH, natH) : natH;
-    return sized({std::max(120.f, w), std::max(kHeaderHeight + rowHeight_, h)});
+    return sized({std::max(120.f, w), std::max(headerHeight_ + rowHeight_, h)});
 }
 
 void TableView::arrange(RectF box) {
@@ -719,7 +727,7 @@ void TableView::paintHeaderCell(Painter& p, UiContext& c, std::size_t col) {
 }
 
 void TableView::paintHeader(Painter& p, UiContext& c) {
-    float hdrH = std::min(kHeaderHeight, bounds.height);
+    float hdrH = std::min(headerHeight_, bounds.height);
     if (hdrH <= 0.f) return;
     RectF hdr{bounds.x, bounds.y, bounds.width, hdrH};
     c.fill(p, hdr, c.theme.surfaceRaised);
@@ -826,9 +834,9 @@ bool TableView::paintRow(Painter& p, UiContext& c, std::size_t row, std::size_t 
 
 void TableView::paintBody(Painter& p, UiContext& c) {
     paintedRowHashes_.clear();
-    float bodyH = std::max(0.f, bounds.height - kHeaderHeight);
+    float bodyH = std::max(0.f, bounds.height - headerHeight_);
     if (bodyH <= 0.f) return;
-    RectF body{bounds.x, bounds.y + kHeaderHeight, bounds.width, bodyH};
+    RectF body{bounds.x, bounds.y + headerHeight_, bounds.width, bodyH};
     p.pushClip(c.physical(body));
     auto [rowLo, rowHi] = visibleRowRange();
     auto [colLo, colHi] = visibleColumnRange();
@@ -840,10 +848,10 @@ void TableView::paintBody(Painter& p, UiContext& c) {
 
 void TableView::paintScrollbars(Painter& p, UiContext& c) const {
     float maxY = maxScrollY();
-    float bodyH = std::max(0.f, bounds.height - kHeaderHeight);
+    float bodyH = std::max(0.f, bounds.height - headerHeight_);
     if (maxY > 0.f && bodyH > 20.f) {
         float thumbH = std::min(bodyH, std::max(20.f, bodyH * bodyH / totalHeight()));
-        float thumbY = bounds.y + kHeaderHeight + (bodyH - thumbH) * (scrollY_ / maxY);
+        float thumbY = bounds.y + headerHeight_ + (bodyH - thumbH) * (scrollY_ / maxY);
         c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
                c.theme.scrollbar, 3.f);
     }

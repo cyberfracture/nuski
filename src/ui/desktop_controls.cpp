@@ -608,6 +608,7 @@ Widget* Splitter::second() const noexcept {
 float Splitter::firstPaneSize(float usable, float ratio) const {
     const float lower = std::max(0.f, minFirst.value_or(minPaneSize));
     const float upper = usable - std::max(0.f, minSecond.value_or(minPaneSize));
+    if (firstCollapsible && (ratio <= 0.f || usable * ratio < lower * 0.5f)) return 0.f;
     if (lower > upper) return usable * 0.5f;
     return std::clamp(usable * ratio, lower, upper);
 }
@@ -655,7 +656,7 @@ void Splitter::setSecondVisible(bool show) {
 void Splitter::setRatio(float nextRatio) {
     if (!std::isfinite(nextRatio)) return;
     const float usable = (direction == Direction::Row ? bounds.width : bounds.height) - dividerThickness;
-    float clamped = std::clamp(nextRatio, 0.1f, 0.9f);
+    float clamped = std::clamp(nextRatio, firstCollapsible ? 0.f : 0.1f, 0.9f);
     if (usable > 0.f) clamped = firstPaneSize(usable, clamped) / usable;
     const bool changed = clamped != ratio_;
     ratio_ = clamped;
@@ -681,6 +682,8 @@ SizeF Splitter::measure(float availW, float availH) {
 void Splitter::arrange(RectF box) {
     setBounds(box);
     auto layout = computeLayout(box);
+    if (auto* a = first(); a && firstCollapsible)
+        a->visible = !secondVisible || !layout.first.empty();
     if (auto* a = first(); a && a->visible) a->arrange(layout.first);
     if (auto* b = second(); b && (b->visible || !secondVisible)) b->arrange(layout.second);
 }
@@ -765,11 +768,11 @@ bool Splitter::stepKey(Key key) {
         return true;
     }
     if (key == incKey) {
-        setRatio(ratio_ + 0.05f);
+        setRatio(firstCollapsible && ratio_ == 0.f ? 0.4f : ratio_ + 0.05f);
         return true;
     }
     if (key == Key::Home) {
-        setRatio(0.1f);
+        setRatio(firstCollapsible ? 0.f : 0.1f);
         return true;
     }
     if (key == Key::End) {

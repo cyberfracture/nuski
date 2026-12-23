@@ -305,7 +305,7 @@ bool GapBuffer::matches(std::string_view text) const {
 // including for password fields. Widget::value can also be assigned directly.
 struct LineEdit::VisualLayout {
     struct Key {
-        float width, scale;
+        float width, scale, fontSize;
         std::uint64_t fontRevision;
         gfx::BidiDirection direction;
         bool wrap;
@@ -617,7 +617,7 @@ void LineEdit::VisualLayout::append(std::vector<VisualLine>& out, std::string_vi
             out.push_back({logical, logical, end, true});
         } else {
             const auto line = text.substr(logical, end - logical);
-            const auto starts = gfx::detail::wrappedLineStarts(line, fonts, 14,
+            const auto starts = gfx::detail::wrappedLineStarts(line, fonts, key.fontSize,
                                                                double(key.width) * key.scale,
                                                                params, key.scale);
             for (size_t i = 0; i < starts.size(); ++i) {
@@ -672,7 +672,7 @@ void LineEdit::VisualLayout::update(Key next, std::string_view text,
 std::span<const LineEdit::VisualLine> LineEdit::visualLines(UiContext& c) const {
     if (!layout_) layout_ = std::make_unique<VisualLayout>();
     const auto& fonts = textFonts(c);
-    const VisualLayout::Key key{std::max(1.f, textBounds().width), c.scale,
+    const VisualLayout::Key key{std::max(1.f, textBounds().width), c.scale, compact ? 13.f : 14.f,
                                 fonts.revision(), baseDirection, useWrap()};
     layout_->update(key, value, fonts, buffer_.matches(value));
     return layout_->rows;
@@ -890,7 +890,7 @@ RectF LineEdit::clearBounds() const {
 }
 
 RectF LineEdit::textBounds() const {
-    auto b = inset(bounds, 8, 6);
+    auto b = compact ? inset(bounds, 4, 2) : inset(bounds, 8, 6);
     if (!multiline_ && leading_) {
         b.x += 26;
         b.width -= 26;
@@ -921,7 +921,7 @@ gfx::ShapedRun LineEdit::shapeLine(std::string_view line, bool withPreedit, size
                                          maskGlyph(fonts), glyphBytes);
     gfx::TextShapeParams params;
     params.direction = baseDirection;
-    return gfx::TextLayout::shape(shown, fonts, 14, params, c.scale);
+    return gfx::TextLayout::shape(shown, fonts, compact ? 13.f : 14.f, params, c.scale);
 }
 
 float LineEdit::lineAlignOffset(const gfx::ShapedRun& run, float availWidth,
@@ -1015,7 +1015,7 @@ void LineEdit::onCancel() {
 }
 
 float LineEdit::maxScroll(size_t rowCount) const {
-    return std::max(0.f, float(rowCount) * lineHeight + 12 - bounds.height);
+    return std::max(0.f, float(rowCount) * lineHeight - textBounds().height);
 }
 
 float LineEdit::maxScroll() const {
@@ -1101,7 +1101,7 @@ void LineEdit::paintLine(Painter& p, UiContext& c, RectF box, const VisualLine& 
     const float align = lineAlignOffset(run, textBounds().width, c.scale);
     const float lineOriginX = box.x + align;
     paintSelection(p, c, box, lineOriginX, run, start, line, glyphBytes);
-    const float px = 14.f * c.scale;
+    const float px = (compact ? 13.f : 14.f) * c.scale;
     const float baseline = detail::centeredBaseline(c.physical(box), textFonts(c).primary().metrics(), px);
     c.glyphs.draw(p, run, lineOriginX * c.scale, baseline, px, c.theme.text, monospace);
     if (hasCaret) paintCaret(p, c, box, lineOriginX, run, relCursor, line, glyphBytes);
@@ -1112,15 +1112,20 @@ void LineEdit::paintPlaceholder(Painter& p, UiContext& c, RectF box) {
     gfx::TextShapeParams params;
     params.direction = baseDirection;
     const auto& fonts = textFonts(c);
-    const auto run = gfx::TextLayout::shape(placeholder, fonts, 14, params, c.scale);
+    const auto run = gfx::TextLayout::shape(placeholder, fonts, compact ? 13.f : 14.f, params, c.scale);
     const float align = lineAlignOffset(run, box.width, c.scale);
-    const float px = 14.f * c.scale;
+    const float px = (compact ? 13.f : 14.f) * c.scale;
     const float baseline = detail::centeredBaseline(c.physical(box), fonts.primary().metrics(), px);
     c.glyphs.draw(p, run, (box.x + align) * c.scale, baseline, px, c.theme.textMuted, monospace);
 }
 
 void LineEdit::paintChrome(Painter& p, UiContext& c) {
     const auto& t = c.theme;
+    if (compact) {
+        const auto edge = states.focused ? t.focusRing : (hovered ? t.borderStrong : t.border);
+        c.surface(p, bounds, t.surface, 0, edge);
+        return;
+    }
     if (!states.focused || focusVisual != FocusVisual::Custom || !showFocusRing(c)) {
         c.surface(p, bounds, t.surfaceSunken, 5, hovered ? t.borderStrong : t.border);
         return;

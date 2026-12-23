@@ -93,9 +93,9 @@ std::string formatRowKey(std::uint64_t hash) {
 
 void paintTreeRowBackground(Painter& p, UiContext& c, RectF box, bool selected, bool hot) {
     if (selected) {
-        c.fill(p, inset(box, 2.f, 1.f), c.theme.selection, 5.f);
+        c.fill(p, inset(box, 2.f, 1.f), c.theme.selection, c.controlRadius(5.f));
     } else if (hot) {
-        c.fill(p, inset(box, 2.f, 1.f), c.theme.surfaceHover, 5.f);
+        c.fill(p, inset(box, 2.f, 1.f), c.theme.surfaceHover, c.controlRadius(5.f));
     }
 }
 
@@ -427,7 +427,10 @@ void TableView::paintHeaderCell(Painter& p, UiContext& c, std::size_t col) {
     if (showSort) {
         RectF iconBox{cell.right() - 22.f, cell.y + (cell.height - 14.f) * 0.5f, 14.f, 14.f};
         auto& mask = sortOrder_ == SortOrder::Ascending ? sortAscMask_ : sortDescMask_;
-        mask.draw(p, c, iconBox, t.accent);
+        if (c.compactDesktop())
+            c.drawChevron(p, iconBox, t.accent, sortOrder_ == SortOrder::Ascending ?
+                          UiContext::Chevron::Up : UiContext::Chevron::Down);
+        else mask.draw(p, c, iconBox, t.accent);
     }
     c.fill(p, {cell.right() - 1.f, cell.y + 6.f, 1.f, std::max(0.f, cell.height - 12.f)}, t.divider);
 }
@@ -500,23 +503,23 @@ void TableView::paintScrollbars(Painter& p, UiContext& c) const {
         float thumbH = std::min(bodyH, std::max(20.f, bodyH * bodyH / totalHeight()));
         float thumbY = bounds.y + kHeaderHeight + (bodyH - thumbH) * (scrollY_ / maxY);
         c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
-               c.theme.scrollbar, 3.f);
+               c.theme.scrollbar, c.controlRadius(3.f));
     }
     float maxX = maxScrollX();
     if (maxX > 0.f && bounds.width > 20.f) {
         float thumbW = std::min(bounds.width, std::max(20.f, bounds.width * bounds.width / totalWidth()));
         float thumbX = bounds.x + (bounds.width - thumbW) * (scrollX_ / maxX);
         c.fill(p, {thumbX, bounds.bottom() - kScrollbarThickness - 2.f, thumbW, kScrollbarThickness},
-               c.theme.scrollbar, 3.f);
+               c.theme.scrollbar, c.controlRadius(3.f));
     }
 }
 
 void TableView::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surface, 6.f);
+    c.fill(p, bounds, c.theme.surface, c.controlRadius(6.f));
     paintBody(p, c);
     paintHeader(p, c);
     paintScrollbars(p, c);
-    c.outline(p, bounds, c.theme.border, 6.f);
+    c.outline(p, bounds, c.theme.border, c.controlRadius(6.f));
 }
 
 bool TableView::handleBodyClick(const PointerButtonEvent& e) {
@@ -780,7 +783,9 @@ void TreeView::paintRow(Painter& p, UiContext& c, std::size_t index) {
     RectF chev = chevronBounds(index);
     if (row.hasChildren) {
         auto& mask = row.expanded ? chevronDownMask_ : chevronRightMask_;
-        mask.draw(p, c, inset(chev, 5.f, 5.f), fg);
+        if (c.compactDesktop())
+            c.drawChevron(p, chev, fg, row.expanded ? UiContext::Chevron::Down : UiContext::Chevron::Right);
+        else mask.draw(p, c, inset(chev, 5.f, 5.f), fg);
     }
     const float textX = chev.right() + 4.f;
     const float availW = std::max(0.f, box.right() - textX - 8.f);
@@ -788,7 +793,7 @@ void TreeView::paintRow(Painter& p, UiContext& c, std::size_t index) {
 }
 
 void TreeView::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surface, 6.f);
+    c.fill(p, bounds, c.theme.surface, c.controlRadius(6.f));
     auto [lo, hi] = visibleRange();
     for (std::size_t i = lo; i < hi; ++i) paintRow(p, c, i);
     float maxY = maxScrollY();
@@ -797,9 +802,9 @@ void TreeView::paint(Painter& p, UiContext& c) {
                                                                   (float(flat_.size()) * kRowHeight)));
         float thumbY = bounds.y + (bounds.height - thumbH) * (scrollY_ / maxY);
         c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
-               c.theme.scrollbar, 3.f);
+               c.theme.scrollbar, c.controlRadius(3.f));
     }
-    c.outline(p, bounds, c.theme.border, 6.f);
+    c.outline(p, bounds, c.theme.border, c.controlRadius(6.f));
 }
 
 void TreeView::activateRow(const std::string& id, bool hasChildren) {

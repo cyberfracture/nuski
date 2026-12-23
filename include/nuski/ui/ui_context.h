@@ -246,6 +246,12 @@ public:
     float scale{1};
     bool followSystemTheme{false};
     bool reducedMotion{false};
+    // Opt in per window. The palette and custom drawing primitives remain independent.
+    void setCompactDesktop(bool enabled);
+    bool compactDesktop() const noexcept { return compactDesktop_; }
+    float controlRadius(float normal) const noexcept { return compactDesktop_ ? 0.f : normal; }
+    enum class Chevron { Down, Up, Right };
+    void drawChevron(Painter&, RectF slot, Color, Chevron direction = Chevron::Down);
     Animator* animator();
     std::uint64_t layoutRevision{};
     std::uint64_t retainedHits{};
@@ -304,6 +310,8 @@ public:
     static gfx::Rgba8 rgba(Color c) { return gfx::Rgba8::unpack(c.rgba8()); }
 
 private:
+    bool compactDesktop_{};
+    IconMask downChevron_, upChevron_, rightChevron_;
     friend struct detail::ScopedFlexScratch;
     struct RetainedFrame;
     detail::FlexScratchFrame& acquireFlexScratch();

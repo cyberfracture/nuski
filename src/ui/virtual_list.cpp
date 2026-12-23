@@ -245,13 +245,13 @@ void VirtualList::drawBackground(Painter& p, UiContext& c, RectF box, size_t i) 
     auto& t = c.theme;
     auto b = inset(box, 3, 2);
     if (i == pressedIndex() && !dragging_)
-        c.fill(p, b, t.surfacePressed, 7);
+        c.fill(p, b, t.surfacePressed, c.controlRadius(7));
     else if (i == current_)
-        c.fill(p, b, t.selection, 7);
+        c.fill(p, b, t.selection, c.controlRadius(7));
     else if (i == hoveredIndex())
-        c.fill(p, b, t.surfaceHover, 7);
+        c.fill(p, b, t.surfaceHover, c.controlRadius(7));
     else if (mode_ == Mode::Cards)
-        c.fill(p, b, t.surfaceRaised, 7);
+        c.fill(p, b, t.surfaceRaised, c.controlRadius(7));
 }
 
 void VirtualList::drawItem(Painter& p, UiContext& c, size_t i) {

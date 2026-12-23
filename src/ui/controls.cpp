@@ -77,10 +77,12 @@ Button::Button(std::string caption, ButtonVariant variant)
     states.focusable = true;
 }
 float Button::buttonExtent() const noexcept {
+    if (compactDesktop()) return 25.f;
     return buttonSize == ButtonSize::Compact ? 30.f : 34.f;
 }
 
 SizeF Button::measure(float, float) {
+    if (compactDesktop()) return sized({std::ceil(textWidth(accessibleName, 12.5f)) + 18, 25});
     return sized({textWidth(accessibleName) + (buttonExtent() - 6), buttonExtent()});
 }
 
@@ -147,13 +149,13 @@ Color Button::focusRingColor(const UiContext& c) const {
     const auto& t = c.theme;
     if (chrome::filled(*this))
         return ensureContrastOnAll(t.focusRing, std::array{t.window, t.surface, t.surfaceRaised}, 3.0);
-    const auto style = chrome::button(*this, t);
+    const auto style = chrome::button(*this, c);
     if (!style.fill.a) return Widget::focusRingColor(c);
     return style.ring(t.focusRing);
 }
 
 Color Button::background(UiContext& c) const {
-    return chrome::button(*this, c.theme).fill;
+    return chrome::button(*this, c).fill;
 }
 
 Color Button::foreground(UiContext& c) const {
@@ -172,19 +174,19 @@ Color Button::foreground(UiContext& c) const {
 void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
     // Each half of a split button clips the same rounded surface to its own hit area.
     const auto* split = dynamic_cast<const SplitButton*>(parent());
-    chrome::button(*this, c.theme).paint(p, c, split ? split->bounds : bounds, radius);
+    chrome::button(*this, c).paint(p, c, split ? split->bounds : bounds, c.controlRadius(radius));
     if (chrome::filled(*this) && chrome::selected(*this) && variant != ButtonVariant::Tonal)
-        c.fill(p, {bounds.x + bounds.width / 2 - 6, bounds.bottom() - 6, 12, 2}, foreground(c), 1);
+        c.fill(p, {bounds.x + bounds.width / 2 - 6, bounds.bottom() - 6, 12, 2}, foreground(c), c.controlRadius(1));
     if (role == SemanticRole::NavItem && states.selected) {
         float h = std::max(0.f, bounds.height - 14.f);
-        if (h > 0.f) c.fill(p, {bounds.x + 2, bounds.y + 7, 3, h}, c.theme.accent, 1.5f);
+        if (h > 0.f) c.fill(p, {bounds.x + 2, bounds.y + 7, 3, h}, c.theme.accent, c.controlRadius(1.5f));
     }
 }
 
 void Button::paint(Painter& p, UiContext& c) {
     paintBackground(p, c, 6);
     if (paintLoading(p, c)) return;
-    textTruncated = chrome::buttonText(p, c, inset(bounds, 9, 0), accessibleName, foreground(c), centered);
+    textTruncated = chrome::buttonText(p, c, inset(bounds, c.compactDesktop() ? 6 : 9, 0), accessibleName, foreground(c), centered);
 }
 
 bool Button::onPointer(const PointerButtonEvent& e, UiContext& c) {
@@ -271,6 +273,8 @@ RadioButton::RadioButton(std::string caption, std::string group, bool checked)
 }
 
 SizeF ToggleSwitch::measure(float, float) {
+    if (compactDesktop() && role == SemanticRole::CheckBox)
+        return sized({showLabel ? std::ceil(textWidth(accessibleName, 12.5f)) + 28 : 18.f, 25});
     if (!showLabel) return sized({role == SemanticRole::Toggle ? 44.f : 26.f, 28});
     return sized({textWidth(accessibleName) + (role == SemanticRole::Toggle ? 50.f : 30.f), 32});
 }
@@ -310,8 +314,9 @@ void drawToggleTrack(Painter& p, UiContext& c, RectF box, SemanticRole role, boo
 void ToggleSwitch::paint(Painter& p, UiContext& c) {
     if (paintLoading(p, c)) return;
     auto& t = c.theme;
+    if (c.compactDesktop() && role == SemanticRole::CheckBox) return chrome::desktopCheck(p, c, *this);
     bool hot = hovered && states.enabled;
-    if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, 6);
+    if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, c.controlRadius(6));
     float width = role == SemanticRole::Toggle ? 36.f : 18.f;
     RectF box{bounds.x + 4, bounds.y + bounds.height / 2 - 9, width, 18};
     drawToggleTrack(p, c, box, role, states.checked, hot);
@@ -403,7 +408,7 @@ size_t SegmentedControl::segmentAt(float x, float y) const {
 }
 
 void SegmentedControl::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceSunken, 7);
+    c.fill(p, bounds, c.theme.surfaceSunken, c.controlRadius(7));
     if (options_.empty()) return;
     float w = bounds.width / options_.size();
     for (size_t i = 0; i < options_.size(); ++i) {
@@ -414,12 +419,12 @@ void SegmentedControl::paint(Painter& p, UiContext& c) {
         Color color = c.theme.text;
         if (i == current_) {
             auto fill = pressed ? c.theme.surfacePressed : c.theme.selection;
-            c.fill(p, pill, fill, 5);
+            c.fill(p, pill, fill, c.controlRadius(5));
             color = ensureContrast(c.theme.link, fill);
         } else if (pressed) {
-            c.fill(p, pill, c.theme.surfacePressed, 5);
+            c.fill(p, pill, c.theme.surfacePressed, c.controlRadius(5));
         } else if (hot) {
-            c.fill(p, pill, c.theme.surfaceHover, 5);
+            c.fill(p, pill, c.theme.surfaceHover, c.controlRadius(5));
         }
         textTruncated |= c.text(p, inset(box, 6, 0), options_[i], color, 14, true);
     }
@@ -462,10 +467,12 @@ ComboBox::ComboBox(std::vector<std::string> options, size_t selected)
 }
 
 SizeF ComboBox::measure(float, float) {
+    if (compactDesktop()) return sized({std::max(100.f, optionWidth() + 30), 25});
     return sized({std::max(96.f, optionWidth() + 42), 34});
 }
 
 void ComboBox::paint(Painter& p, UiContext& c) {
+    if (c.compactDesktop()) return chrome::desktopCombo(p, c, *this);
     chrome::tonal(*this, c.theme).paint(p, c, bounds, 6);
     const auto color = states.enabled ? c.theme.text : c.theme.textDisabled;
     auto label = inset(bounds, 10, 0);
@@ -524,8 +531,8 @@ void StatusPill::paint(Painter& p, UiContext& c) {
     Color bg[]{t.info, t.success, t.warning, t.danger, t.surfaceSunken};
     Color fg[]{t.onInfo, t.onSuccess, t.onWarning, t.onDanger, t.textSecondary};
     auto i = static_cast<size_t>(tone);
-    c.fill(p, bounds, bg[i], bounds.height / 2);
-    if (tone == Tone::Neutral) c.outline(p, bounds, t.border, bounds.height / 2);
+    c.fill(p, bounds, bg[i], c.controlRadius(bounds.height / 2));
+    if (tone == Tone::Neutral) c.outline(p, bounds, t.border, c.controlRadius(bounds.height / 2));
     textTruncated = c.text(p, inset(bounds, 6, 0), accessibleName, fg[i], 12, true);
 }
 } // namespace nuski::ui

@@ -3,6 +3,7 @@
 #include <nuski/ui/overlays.h>
 #include <nuski/ui/icons.h>
 #include "chrome.h"
+#include "vertical_bar.h"
 
 #include <utility>
 
@@ -31,8 +32,9 @@ struct MenuColumns {
     float width() const { return 2 * (padding + itemInset) + check + title + hintWidth() + arrow; }
 };
 
-float itemHeight(const Widget& w) {
-    return w.role == SemanticRole::MenuItem ? 28.f : 9.f;
+float itemHeight(const Widget& w, bool compact) {
+    if (w.role != SemanticRole::MenuItem) return 9.f;
+    return compact ? 24.f : 28.f;
 }
 } // namespace
 
@@ -56,11 +58,15 @@ public:
         const Color bg = states.selected ? t.selection : t.surfaceRaised;
         const Color fg = states.enabled ? ensureContrast(states.selected ? t.onSelection : t.text, bg)
                                         : t.textDisabled;
-        if (states.selected) c.surface(p, bounds, bg, 5, selectionRim(c));
+        if (states.selected) c.surface(p, bounds, bg, c.controlRadius(5), selectionRim(c));
         auto box = inset(bounds, itemInset, 0);
         if (states.checked)
             drawMenuCheck(p, c, {box.x, box.y + (box.height - 16) * 0.5f, 16, 16}, fg);
-        if (arrow) arrow.draw(p, c, {box.right() - columns.arrow, box.y, columns.arrow, box.height}, fg);
+        if (arrow) {
+            const RectF slot{box.right() - columns.arrow, box.y, columns.arrow, box.height};
+            if (c.compactDesktop()) c.drawChevron(p, slot, fg, UiContext::Chevron::Right);
+            else arrow.draw(p, c, slot, fg);
+        }
         paintText(p, c, box, fg, bg);
     }
 
@@ -76,7 +82,7 @@ private:
         const float right = box.right() - columns.arrow;
         box.x += columns.check;
         box.width = std::max(0.f, right - box.x - columns.hintWidth());
-        textTruncated = c.text(p, box, accessibleName, fg, 14);
+        textTruncated = c.text(p, box, accessibleName, fg, c.compactDesktop() ? 12.5f : 14.f);
         if (shortcut.empty()) return;
         const float shortcutWidth = std::min(c.width(shortcut, 12), std::max(0.f, right - box.right()));
         const Color muted = states.enabled ? ensureContrast(c.theme.textMuted, bg) : fg;
@@ -129,12 +135,12 @@ SizeF PopupMenu::measure(float, float) {
     MenuColumns columns;
     contentHeight_ = 2 * padding;
     for (size_t i = 0; i < children().size(); ++i) {
-        contentHeight_ += itemHeight(*children()[i]);
+        contentHeight_ += itemHeight(*children()[i], compactDesktop());
         auto* item = dynamic_cast<MenuEntry*>(children()[i].get());
         if (!item) continue;
         if (checkable_[i] || item->states.checked) columns.check = 22;
         if (item->arrow) columns.arrow = 18;
-        columns.title = std::max(columns.title, textWidth(item->accessibleName, 14));
+        columns.title = std::max(columns.title, textWidth(item->accessibleName, compactDesktop() ? 12.5f : 14.f));
         columns.shortcut = std::max(columns.shortcut, textWidth(item->shortcut, 12));
     }
     for (auto& child : children())
@@ -143,12 +149,15 @@ SizeF PopupMenu::measure(float, float) {
 }
 
 void PopupMenu::layoutItems() {
+    const bool scrolling = compactDesktop() && contentHeight_ > bounds.height;
+    const auto margin = compactDesktop() ? 2.f : padding;
     float y = bounds.y + padding - offset_;
     for (size_t i = 0; i < children().size(); ++i) {
         auto& item = *children()[i];
         item.states.selected = i == current_ && item.role == SemanticRole::MenuItem && item.states.enabled;
-        float h = itemHeight(item);
-        auto b = inset({bounds.x, y, bounds.width, h}, padding, 0);
+        float h = itemHeight(item, compactDesktop());
+        auto b = inset({bounds.x, y, bounds.width, h}, margin, 0);
+        if (scrolling) b.width = std::max(0.f, b.width - detail::VerticalBar::gutter);
         if (item.role != SemanticRole::MenuItem) b = inset(b, 4, 4);
         item.arrange(b);
         y += h;
@@ -296,7 +305,11 @@ void PopupMenu::choose(size_t i, UiContext& c, bool keyboard) {
 }
 
 void PopupMenu::paint(Painter& p, UiContext& c) {
-    c.surface(p, bounds, c.theme.surfaceRaised, 8, c.theme.border);
+    c.surface(p, bounds, c.theme.surfaceRaised, c.controlRadius(8), c.theme.border);
+    if (c.compactDesktop()) {
+        const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
+        bar.paint(p, c, scrollGrab_ >= 0);
+    }
 }
 
 bool PopupMenu::navigate(Key key) {
@@ -355,6 +368,7 @@ void PopupMenu::cancelAncestorHover(UiContext& c) {
 }
 
 void PopupMenu::onCancel() {
+    scrollGrab_ = -1;
     Widget::onCancel();
     lastMove_.reset();
     auto* c = contextPtr();
@@ -422,7 +436,17 @@ void PopupMenu::hoverItem(size_t i, UiContext& c) {
         closeSubmenus(c);
 }
 
+void PopupMenu::scrollFromPointer(float y) {
+    const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
+    offset_ = bar.offsetAt(y, scrollGrab_);
+    layoutItems();
+}
+
 bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext& c) {
+    if (scrollGrab_ >= 0) {
+        scrollFromPointer(e.y);
+        return true;
+    }
     keyboardCue_ = false;
     cancelAncestorHover(c);
     const auto i = itemAt(e.x, e.y);
@@ -439,6 +463,14 @@ bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext& c) {
 }
 
 bool PopupMenu::onPointer(const PointerButtonEvent& e, UiContext& c) {
+    if (c.compactDesktop()) {
+        const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
+        if (bar.pointer(e, scrollGrab_)) {
+            cancelHover(c.loop);
+            if (e.pressed) scrollFromPointer(e.y);
+            return true;
+        }
+    }
     if (!e.pressed || e.button != MouseButton::Left || !openSubmenu_.alive()) return false;
     const auto i = itemAt(e.x, e.y);
     cancelHover(c.loop);
@@ -534,11 +566,11 @@ void ModalDialog::arrange(RectF box) {
 }
 
 void ModalDialog::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceRaised, header_.visible ? 12.f : 0.f);
+    c.fill(p, bounds, c.theme.surfaceRaised, header_.visible ? c.controlRadius(12) : 0.f);
 }
 
 void ModalDialog::paintChildren(Painter& p, UiContext& c) {
-    p.pushClip(c.physical(bounds), gfx::CornerRadii::uniform(header_.visible ? 12.f * c.scale : 0.f));
+    p.pushClip(c.physical(bounds), gfx::CornerRadii::uniform(header_.visible ? c.controlRadius(12) * c.scale : 0.f));
     const auto band = chrome::ChromePalette(c.theme).band;
     if (headerDivider_->visible) c.fill(p, header_.bounds, band);
     if (buttonBar.visible) c.fill(p, buttonBar.bounds, band);
@@ -547,7 +579,7 @@ void ModalDialog::paintChildren(Painter& p, UiContext& c) {
 }
 
 void ModalDialog::paintForeground(Painter& p, UiContext& c) {
-    if (header_.visible) c.outline(p, bounds, c.theme.border, 12);
+    if (header_.visible) c.outline(p, bounds, c.theme.border, c.controlRadius(12));
 }
 
 void ModalDialog::finish(bool result) {

@@ -16,8 +16,11 @@ struct ControlSurface {
     void paint(Painter&, const UiContext&, RectF, float radius) const;
 };
 
+ControlSurface desktopFace(const Widget&, const ThemeTokens&);
+void desktopCombo(Painter&, UiContext&, ComboBox&);
+void desktopCheck(Painter&, UiContext&, ToggleSwitch&);
 ControlSurface tonal(const Widget&, const ThemeTokens&);
-ControlSurface button(const Button&, const ThemeTokens&);
+ControlSurface button(const Button&, const UiContext&);
 bool filled(const Button&);
 bool selected(const Button&);
 bool buttonText(Painter&, UiContext&, RectF, std::string_view, Color, bool centered = false);

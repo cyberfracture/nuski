@@ -31,6 +31,8 @@ MenuButton::MenuButton(std::string caption, std::function<void(PopupMenu&)> popu
     : Button(std::move(caption), variant), populate_(std::move(populate)) {}
 
 SizeF MenuButton::measure(float, float) {
+    if (compactDesktop())
+        return sized({showLabel ? std::ceil(textWidth(accessibleName, 12.5f)) + 34 : 25.f, 25});
     if (!showLabel) return sized({buttonExtent(), buttonExtent()});
     return sized({textWidth(accessibleName) + buttonExtent() - 6 + arrowSlot, buttonExtent()});
 }
@@ -42,12 +44,14 @@ void MenuButton::paint(Painter& p, UiContext& c) {
     const auto color = foreground(c);
     if (showLabel) {
         const bool rtl = resolvedDirection() == LayoutDirection::Rtl;
-        auto text = inset(bounds, 9, 0);
+        const auto pad = c.compactDesktop() ? 6.f : 9.f;
+        auto text = inset(bounds, pad, 0);
         text.width = std::max(0.f, text.width - arrowSlot);
         if (rtl) text.x += arrowSlot;
         textTruncated = chrome::buttonText(p, c, text, accessibleName, color, centered);
         arrow.width = arrowSlot;
-        arrow.x = rtl ? bounds.x + 5 : bounds.right() - arrowSlot - 5;
+        const auto edge = c.compactDesktop() ? 2.f : 5.f;
+        arrow.x = rtl ? bounds.x + edge : bounds.right() - arrowSlot - edge;
     }
     chrome::chevronDown(p, c, arrow, color);
 }

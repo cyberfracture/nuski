@@ -93,11 +93,13 @@ bool filled(const Button& b) {
     return b.variant == ButtonVariant::Primary || b.variant == ButtonVariant::Danger;
 }
 
-ControlSurface button(const Button& b, const ThemeTokens& t) {
+ControlSurface button(const Button& b, const UiContext& c) {
+    const auto& t = c.theme;
     if (b.variant == ButtonVariant::Outline) return outline(b, t);
     if (b.variant == ButtonVariant::Ghost || b.variant == ButtonVariant::AccentText)
         return ghost(b, t);
-    return filled(b) ? solid(b, t) : tonal(b, t);
+    if (filled(b)) return solid(b, t);
+    return c.compactDesktop() ? desktopFace(b, t) : tonal(b, t);
 }
 
 Color ControlSurface::ring(Color preferred) const {
@@ -114,15 +116,17 @@ void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radi
 }
 
 bool buttonText(Painter& p, UiContext& c, RectF box, std::string_view text, Color ink, bool centered) {
+    const float size = c.compactDesktop() ? 12.5f : 14.f;
     if (!centered && c.baseDirection == LayoutDirection::Rtl) {
-        const float spare = std::max(0.f, box.width - std::ceil(c.width(text)));
+        const float spare = std::max(0.f, box.width - std::ceil(c.width(text, size)));
         box.x += spare;
         box.width -= spare;
     }
-    return c.text(p, box, text, ink, 14, centered);
+    return c.text(p, box, text, ink, size, centered);
 }
 
 void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
+    if (c.compactDesktop()) return c.drawChevron(p, box, color);
     const auto r = c.physical(box);
     const auto col = UiContext::rgba(color);
     const float stroke = std::max(0.9f, 0.95f * c.scale);
@@ -137,7 +141,7 @@ void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
 void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF bounds,
                  float cornerRadius, Color color, Color separator) {
     const float width = std::max(1.f, std::round(1.5f * c.scale));
-    const float radius = std::round(cornerRadius * c.scale);
+    const float radius = std::round(c.controlRadius(cornerRadius) * c.scale);
     const auto box = snapped(c.physical(bounds), c.physical(owner.clippedBounds));
     if (!validStrokeBox(box)) return;
     p.strokeRoundedRect(box, gfx::CornerRadii::uniform(radius), width, UiContext::rgba(color));
@@ -151,7 +155,7 @@ void focusRing(Painter& p, const UiContext& c, const Widget& w, Color color) {
     if (w.role == SemanticRole::ComboBox) color = tonal(w, c.theme).ring(color);
     Color separator = clear;
     if (auto* b = dynamic_cast<const Button*>(&w); b && filled(*b)) {
-        const auto style = button(*b, c.theme);
+        const auto style = button(*b, c);
         separator = ensureContrastOnAll(c.theme.surface,
                                         std::array{color, style.fill, style.top, style.bottom}, 3.0);
     }

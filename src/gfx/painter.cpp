@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/painter.h"
+#include "nuski/gfx/sdf_common.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <numbers>
 
 namespace nuski::gfx {
 
@@ -32,18 +38,238 @@ void recordFill(VectorSink& sink, RectF box, CornerRadii radii, Rgba8 color) {
     sink.onCommand(cmd);
 }
 
-void recordStroke(VectorSink& sink, RectF box, CornerRadii radii, float width, Rgba8 color) {
+void recordStroke(VectorSink& sink, RectF box, CornerRadii radii, float width, Rgba8 color,
+                  float dash = 0, float gap = 0) {
     VectorCommand cmd;
     cmd.kind = VectorCmdKind::StrokePath;
     cmd.rect = box;
     cmd.radii = radii.fitted(box);
     cmd.paint.color = color;
     cmd.stroke.width = width;
+    if (gap > 0) {
+        // Vector dashes measure the centerline. The two round caps supply
+        // one stroke width, including the entire mark for a dotted ring.
+        cmd.stroke.cap = LineCap::Round;
+        cmd.stroke.join = LineJoin::Round;
+        cmd.stroke.dashes = {dash - width, gap + width};
+    }
     const float h = width / 2;
     RectF inner{box.x + h, box.y + h, box.width - width, box.height - width};
     if (inner.empty()) return recordFill(sink, box, radii, color);
     detail::roundedPath(cmd.path, inner, {radii.tl - h, radii.tr - h, radii.br - h, radii.bl - h});
     sink.onCommand(cmd);
+}
+
+constexpr unsigned maxDashPrims = 65536;
+
+RectF snappedBounds(Vec2 a, Vec2 b, float padding = 0) {
+    const float x = std::round(std::min(a.x, b.x) - padding);
+    const float y = std::round(std::min(a.y, b.y) - padding);
+    return {x, y, std::round(std::max(a.x, b.x) + padding) - x,
+            std::round(std::max(a.y, b.y) + padding) - y};
+}
+
+RectF dashRectangle(Vec2 from, Vec2 to, Vec2 normal, Vec2 halfBand) {
+    // Shift back half a stroke so each edge owns its starting corner
+    // and stops at the next edge's band, including at the closing seam.
+    const Vec2 offset{normal.y * halfBand.x, -normal.x * halfBand.y};
+    const Vec2 extent{normal.x * halfBand.x, normal.y * halfBand.y};
+    return snappedBounds(from + offset + extent, to + offset - extent);
+}
+
+// Only corner chords and the ends of adjoining edges can share coverage.
+// Take their union before blending, including at the closing seam.
+struct DashCoverage {
+    struct Sample {
+        int x, y;
+        std::uint8_t alpha;
+
+        bool operator<(const Sample& other) const {
+            if (y != other.y) return y < other.y;
+            if (x != other.x) return x < other.x;
+            return alpha > other.alpha;
+        }
+    };
+
+    struct Run {
+        RectF rect;
+        std::uint8_t alpha;
+    };
+
+    std::vector<Sample> samples;
+    std::vector<Run> rectangles;
+    unsigned budget{maxDashPrims};
+
+    bool sample(Vec2 a, Vec2 b, float radius, std::uint8_t alpha, RectF bounds) {
+        if (bounds.empty()) return true;
+        const auto cost = std::uint64_t(bounds.width) * unsigned(bounds.height);
+        if (cost > budget) return false;
+        budget -= unsigned(cost);
+        for (int y = int(bounds.y); y < int(bounds.bottom()); ++y) {
+            for (int x = int(bounds.x); x < int(bounds.right()); ++x) {
+                const float d = sdf::sdCapsule(x + 0.5f, y + 0.5f, a.x, a.y, b.x, b.y, radius);
+                const auto value = std::uint8_t(sdf::sdfCoverage(d) * alpha + 0.5f);
+                if (value) samples.push_back({x, y, value});
+            }
+        }
+        return true;
+    }
+
+    bool add(Vec2 a, Vec2 b, float radius, std::uint8_t alpha, RectF span) {
+        const float left = std::floor(std::min(a.x, b.x) - radius);
+        const float top = std::floor(std::min(a.y, b.y) - radius);
+        const float right = std::ceil(std::max(a.x, b.x) + radius);
+        const float bottom = std::ceil(std::max(a.y, b.y) + radius);
+        const RectF bounds{left, top, right - left, bottom - top};
+        const auto middle = bounds.intersected(span);
+        if (middle.empty()) return sample(a, b, radius, alpha, bounds);
+
+        // Snap both ends the same way so consecutive dashes never share a pixel.
+        const auto dash = snappedBounds(a, b, radius).intersected(span);
+        if (!dash.empty()) rectangles.push_back({dash, alpha});
+        if (middle.width == bounds.width) {
+            return sample(a, b, radius, alpha, {left, top, bounds.width, middle.y - top}) &&
+                   sample(a, b, radius, alpha, {left, middle.bottom(), bounds.width, bottom - middle.bottom()});
+        }
+        return sample(a, b, radius, alpha, {left, top, middle.x - left, bounds.height}) &&
+               sample(a, b, radius, alpha, {middle.right(), top, right - middle.right(), bounds.height});
+    }
+
+    bool paint(Painter& painter, Rgba8 color) {
+        std::sort(samples.begin(), samples.end());
+        // Highest alpha sorts first at each pixel. Coalesce equal horizontal runs.
+        auto end = std::unique(samples.begin(), samples.end(), [](Sample a, Sample b) {
+            return a.x == b.x && a.y == b.y;
+        });
+        for (auto it = samples.begin(); it != end;) {
+            if (rectangles.size() == maxDashPrims) return false;
+            const auto start = *it++;
+            int right = start.x + 1;
+            while (it != end && it->y == start.y && it->x == right && it->alpha == start.alpha) {
+                ++right;
+                ++it;
+            }
+            rectangles.push_back({{float(start.x), float(start.y), float(right - start.x), 1}, start.alpha});
+        }
+        for (const auto& run : rectangles) {
+            color.a = run.alpha;
+            painter.fillRoundedRect(run.rect, {}, color);
+        }
+        return true;
+    }
+};
+
+// Outside this span another segment's cap may reach the same pixel.
+RectF straightSpan(Vec2 a, Vec2 b, Vec2 normal, float radius) {
+    if (normal.y != 0) {
+        const float x = std::ceil(std::min(a.x, b.x) + radius);
+        const float y = std::floor(std::min(a.y, b.y) - radius);
+        return {x, y, std::floor(std::max(a.x, b.x) - radius) - x, std::ceil(std::max(a.y, b.y) + radius) - y};
+    }
+    if (normal.x == 0) return {}; // A chord has no straight span.
+    const float x = std::floor(std::min(a.x, b.x) - radius);
+    const float y = std::ceil(std::min(a.y, b.y) + radius);
+    return {x, y, std::ceil(std::max(a.x, b.x) + radius) - x, std::floor(std::max(a.y, b.y) - radius) - y};
+}
+
+struct DashPath {
+    struct Edge {
+        Vec2 start, end, normal;
+        double length, first;
+        unsigned count;
+
+        Vec2 at(double distance) const {
+            if (distance <= 0) return start;
+            if (distance >= length) return end;
+            return start + (end - start) * float(distance / length);
+        }
+    };
+
+    Rgba8 color;
+    float radius;
+    double period, run;
+    Vec2 point{};
+    double next{}; // Negative when a dash continues across a corner.
+    unsigned remaining{maxDashPrims};
+    bool overflowed{};
+    bool square{}, narrow{};
+    Vec2 halfBand{};
+    std::vector<Edge> edges{};
+
+    bool paint(Painter& painter) const {
+        if (overflowed) return false;
+        DashCoverage coverage;
+        for (const auto& edge : edges) {
+            const auto span = narrow ? RectF{} : straightSpan(edge.start, edge.end, edge.normal, radius);
+            for (unsigned i = 0; i < edge.count; ++i) {
+                const double pos = edge.first + i * period;
+                const auto from = edge.at(pos), to = edge.at(pos + run);
+                if (color.a == 255) painter.drawCapsule(from, to, radius, color);
+                else if (square) painter.fillRoundedRect(dashRectangle(from, to, edge.normal, halfBand), {}, color);
+                else if (!coverage.add(from, to, radius, color.a, span)) return false;
+            }
+        }
+        return coverage.paint(painter, color);
+    }
+
+    void lineTo(Vec2 end, Vec2 normal = {}) {
+        const auto delta = end - point;
+        const double length = std::hypot(double(delta.x), double(delta.y));
+        if (overflowed || length == 0) return;
+        // Count each edge and chord separately. A continuing dash consumes
+        // another piece, and using the last available piece is still valid.
+        const double count = std::ceil((length - next) / period);
+        if (count > remaining) {
+            overflowed = true;
+            return;
+        }
+        if (count > 0) {
+            edges.push_back({point, end, normal, length, next, unsigned(count)});
+            remaining -= unsigned(count);
+            next += (count - 1) * period;
+            if (next + run <= length) next += period;
+        }
+        next -= length;
+        point = end;
+    }
+
+    void corner(Vec2 center, float r, Vec2 normal) {
+        lineTo(center + normal * r, normal);
+        if (r == 0) return;
+        const Vec2 tangent{-normal.y, normal.x};
+        const auto steps = int(std::min(64.f, std::ceil(2 * std::sqrt(r))));
+        for (int i = 1; i < steps; ++i) {
+            const float angle = std::numbers::pi_v<float> * i / (2 * steps);
+            lineTo(center + normal * (r * std::cos(angle)) + tangent * (r * std::sin(angle)));
+        }
+        lineTo(center + tangent * r);
+    }
+
+    void trace(RectF box, CornerRadii radii) {
+        // Opposite bands meet at the midpoint when the stroke is wider
+        // than half the box. Only the transverse thickness is clipped.
+        square = color.a != 255 && std::max({radii.tl, radii.tr, radii.br, radii.bl}) <= 0;
+        halfBand = {radius, radius};
+        if (square) {
+            halfBand = {std::min(radius, box.width / 4), std::min(radius, box.height / 4)};
+            run += 2 * radius; // Butt-ended rectangles include the caps.
+        }
+        const RectF inner{box.x + halfBand.x, box.y + halfBand.y,
+                          box.width - 2 * halfBand.x, box.height - 2 * halfBand.y};
+        const auto [a, b, c, d] = radii.fitted(inner);
+        narrow = std::min(inner.width, inner.height) < 2 * radius + std::max({a, b, c, d});
+        point = {inner.x + a, inner.y};
+        corner({inner.right() - b, inner.y + b}, b, {0, -1});
+        corner({inner.right() - c, inner.bottom() - c}, c, {1, 0});
+        corner({inner.x + d, inner.bottom() - d}, d, {0, 1});
+        corner({inner.x + a, inner.y + a}, a, {-1, 0});
+    }
+};
+
+bool validDash(RectF box, float width, float dash, float gap) {
+    if (box.empty() || !(width > 0) || !(dash > 0) || !(gap >= 0)) return false;
+    return std::isfinite(box.right()) && std::isfinite(box.bottom()) &&
+           std::isfinite(width + dash + gap) && std::isfinite(box.width + box.height);
 }
 
 void recordSprite(VectorSink& sink, const SkylineAtlas* atlas, RectF box, AtlasRegion region, Rgba8 tint) {
@@ -142,6 +368,35 @@ void Painter::strokeRoundedRect(RectF box, CornerRadii radii, float width, Rgba8
     prim.param_8_8 = fixed;
     if (sink_) recordStroke(*sink_, box, radii, fixed / 256.f, color);
     list_.append(prim);
+}
+
+void Painter::strokeDashedRect(RectF box, Color color, float strokeWidth, float dashLen, float gapLen) {
+    strokeDashedRoundedRect(box, {}, color, strokeWidth, dashLen, gapLen);
+}
+
+void Painter::strokeDashedRoundedRect(RectF box, CornerRadii radii, Color ink,
+                                      float strokeWidth, float dashLen, float gapLen) {
+    const auto color = Rgba8::unpack(ink.rgba8());
+    if (!color.a || !validDash(box, strokeWidth, dashLen, gapLen)) return;
+    const float dash = std::max(strokeWidth, dashLen);
+    if (gapLen == 0 || strokeWidth >= std::min(box.width, box.height)) {
+        strokeRoundedRect(box, radii, strokeWidth, color);
+        return;
+    }
+    // A separate painter shares clipping and the semantic ID without sending
+    // raster pieces (or a budget fallback) to the caller's vector sink.
+    Painter raster(list_);
+    raster.setSemanticId(semanticId_);
+    if (sink_) recordStroke(*sink_, box, radii, strokeWidth, color, dash, gapLen);
+
+    constexpr float limit = 0x1p23f; // Pixel centers must remain representable.
+    if (dash >= 2.0 * (box.width + box.height) || std::min(box.x, box.y) < -limit ||
+        std::max(box.right(), box.bottom()) > limit)
+        return raster.strokeRoundedRect(box, radii, strokeWidth, color);
+    const float h = strokeWidth / 2;
+    DashPath path{color, h, double(dash) + gapLen, double(dash) - strokeWidth};
+    path.trace(box, {radii.tl - h, radii.tr - h, radii.br - h, radii.bl - h});
+    if (!path.paint(raster)) raster.strokeRoundedRect(box, radii, strokeWidth, color);
 }
 
 void Painter::drawRoundedRect(RectF box, CornerRadii radii, Rgba8 fillColor,

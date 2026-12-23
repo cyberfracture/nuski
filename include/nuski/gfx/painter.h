@@ -2,12 +2,14 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
+#include "nuski/core/theme.h"
 #include "nuski/gfx/atlas.h"
 #include "nuski/gfx/draw_list.h"
 #include "nuski/gfx/image.h"
 
 #include "nuski/gfx/vector_sink.h"
 
+#include <concepts>
 #include <vector>
 
 namespace nuski::gfx {
@@ -33,6 +35,20 @@ public:
 
     void fillRoundedRect(RectF box, CornerRadii radii, Rgba8 color);
     void strokeRoundedRect(RectF box, CornerRadii radii, float width, Rgba8 color);
+    // Inside the box, clockwise. Dash length includes round caps. For a
+    // dotted focus ring use strokeWidth == dashLen == gapLen == 1.
+    void strokeDashedRect(RectF box, Color color, float strokeWidth, float dashLen, float gapLen);
+    template <std::same_as<Rgba8> C>
+    void strokeDashedRect(RectF box, C color, float strokeWidth, float dashLen, float gapLen) {
+        strokeDashedRoundedRect(box, {}, color, strokeWidth, dashLen, gapLen);
+    }
+    void strokeDashedRoundedRect(RectF box, CornerRadii radii, Color color,
+                                 float strokeWidth, float dashLen, float gapLen);
+    template <std::same_as<Rgba8> C>
+    void strokeDashedRoundedRect(RectF box, CornerRadii radii, C color,
+                                 float strokeWidth, float dashLen, float gapLen) {
+        strokeDashedRoundedRect(box, radii, Color::fromRgba8(color.pack()), strokeWidth, dashLen, gapLen);
+    }
     void drawRoundedRect(RectF box, CornerRadii radii, Rgba8 fillColor,
                          float borderWidth, Rgba8 borderColor);
     void fillVerticalGradient(RectF box, CornerRadii radii, Rgba8 topColor, Rgba8 bottomColor);

@@ -39,6 +39,17 @@ struct PathStroke {
 std::optional<Image> decodePng(std::span<const std::uint8_t> png);
 // Straight RGBA8. Reject axes above 16384 and images above 16 megapixels.
 std::optional<Image> decodeJpeg(std::span<const std::uint8_t> jpeg);
+// Straight RGBA8. Limits apply to the logical GIF screen, each candidate
+// icon, and the native image dimensions before decoding, including PNG/JPEG.
+std::optional<Image> decodeGif(std::span<const std::uint8_t> gif, std::uint32_t maxSide = 4096,
+                               std::uint64_t maxPixels = 16777216);
+std::optional<Image> decodeBmp(std::span<const std::uint8_t> bmp, std::uint32_t maxSide = 4096,
+                               std::uint64_t maxPixels = 16777216);
+std::optional<Image> decodeIco(std::span<const std::uint8_t> ico, std::uint32_t maxSide = 4096,
+                               std::uint64_t maxPixels = 16777216);
+// Detect PNG, JPEG, GIF (first frame), BMP or ICO by signature.
+std::optional<Image> decodeImage(std::span<const std::uint8_t> bytes, std::uint32_t maxSide = 4096,
+                                 std::uint64_t maxPixels = 16777216);
 std::vector<std::uint8_t> encodePng(const Image& image);
 std::optional<Image> rasterizeSvg(std::string_view svg, unsigned width, unsigned height);
 std::optional<MaskImage> rasterizeSvgMask(std::string_view svg, unsigned width, unsigned height);

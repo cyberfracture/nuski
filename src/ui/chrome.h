@@ -16,6 +16,9 @@ struct ControlSurface {
     void paint(Painter&, const UiContext&, RectF, float radius, float width = 1) const;
 };
 
+ControlSurface desktopFace(const Widget&, const ThemeTokens&);
+void desktopCombo(Painter&, UiContext&, ComboBox&);
+void desktopCheck(Painter&, UiContext&, ToggleSwitch&);
 ControlSurface tonal(const Widget&, const ThemeTokens&);
 bool isPushButton(const Button&);
 ThemeStyle buttonStyle(const Button&, ThemeStyle);

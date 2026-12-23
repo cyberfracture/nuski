@@ -41,6 +41,9 @@ public:
     gfx::BidiDirection baseDirection{gfx::BidiDirection::Auto};
     // Square field chrome and 13 px type for dense desktop forms (25 px minimum height).
     bool compact{};
+    SizeF measure(float, float) override;
+    // Height of all visual lines at the current arranged width, including field padding.
+    float contentHeight(UiContext&) const;
     bool clearable{};
     bool readOnly{false};
     bool passwordMode{false};
@@ -139,8 +142,13 @@ private:
     size_t updateViewport(UiContext&, RectF, std::span<const VisualLine>, bool syncIme);
     void positionCaret(UiContext&, RectF, size_t rowIndex, const VisualLine& row);
     void syncIme(UiContext*);
+    bool dense() const noexcept { return compact || compactDesktop(); }
+    float typeSize() const noexcept { return dense() ? 13.f : 14.f; }
     float maxScroll(size_t rowCount) const;
     float maxScroll() const;
+    float scrollGrab_{-1};
+    bool scrollPointer(const PointerButtonEvent&);
+    void scrollFromPointer(float y);
     GlyphSelection paintSelection(Painter&, UiContext&, RectF, float lineOriginX,
                                   const gfx::ShapedRun&, size_t start, std::string_view line,
                                   size_t glyphBytes);

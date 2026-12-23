@@ -5,6 +5,7 @@
 #include <nuski/core/unicode_norm.h>
 #include <nuski/richtext/document_view.h>
 #include <nuski/ui/ui_context.h>
+#include "../ui/vertical_bar.h"
 
 #include <algorithm>
 #include <cmath>
@@ -685,6 +686,22 @@ struct RichTextEditor::Impl {
     bool paintErrors(gfx::Painter&, ui::UiContext&);
     void underline(gfx::Painter&, ui::UiContext&, gfx::RectF) const;
     void prepare(ui::UiContext&);
+    float scrollGrab{-1};
+    ui::detail::VerticalBar scrollBar() const {
+        return {ui::inset(owner.bounds, 1, 1), view.layout().height() - view.bounds.height,
+                view.scrollOffset().y};
+    }
+    void dragScroll(float y, ui::UiContext& ctx) {
+        const float dy = scrollBar().offsetAt(y, scrollGrab) - view.scrollOffset().y;
+        view.onScroll({0, 0, 0, dy}, ctx);
+    }
+    bool scrollPointer(const window::PointerButtonEvent& e, ui::UiContext& ctx) {
+        if (!ctx.compactDesktop()) return false;
+        if (!scrollBar().pointer(e, scrollGrab)) return false;
+        owner.states.pressed = e.pressed;
+        if (e.pressed) dragScroll(e.y, ctx);
+        return true;
+    }
     gfx::RectF cursor(const LineBox** active = nullptr) const;
     gfx::RectF structuralCursor() const;
     const LineBox* adjacentLine(gfx::RectF band, float x, bool forward) const;
@@ -1425,25 +1442,29 @@ gfx::RectF RichTextEditor::Impl::cursor(const LineBox** active) const {
 
 gfx::RectF RichTextEditor::Impl::screen(gfx::RectF r) const {
     auto offset = view.scrollOffset();
-    r.x += owner.bounds.x - offset.x;
-    r.y += owner.bounds.y - offset.y;
+    r.x += view.bounds.x - offset.x;
+    r.y += view.bounds.y - offset.y;
     return r;
 }
 
 gfx::PointF RichTextEditor::Impl::local(float x, float y) const {
-    return view.scrollOffset() + gfx::PointF{x - owner.bounds.x, y - owner.bounds.y};
+    return view.scrollOffset() + gfx::PointF{x - view.bounds.x, y - view.bounds.y};
 }
 
 void RichTextEditor::Impl::prepare(ui::UiContext& ctx) {
-    if (view.bounds.width != owner.bounds.width || view.bounds.height != owner.bounds.height) reveal = true;
-    view.bounds = owner.bounds;
-    view.clippedBounds = owner.clippedBounds;
+    auto box = owner.bounds;
+    if (ctx.compactDesktop()) {
+        box = ui::inset(box, 9, 7);
+        box.width = std::max(0.f, box.width - ui::detail::VerticalBar::gutter);
+    }
+    if (view.bounds.width != box.width || view.bounds.height != box.height) reveal = true;
+    view.bounds = box;
+    view.clippedBounds = box.intersected(owner.clippedBounds);
     // Synchronize lazy layout and restore the previous viewport after an edit.
     view.onScroll({0, 0, restoreScroll.x, restoreScroll.y}, ctx);
     restoreScroll = {};
     if (!std::exchange(reveal, false)) return;
     auto c = screen(cursor());
-    auto box = owner.bounds;
     float dx = std::min(0.f, c.x - box.x) + std::max(0.f, c.right() - box.right());
     float dy = std::min(0.f, c.y - box.y) + std::max(0.f, c.bottom() - box.bottom());
     view.onScroll({0, 0, dx, dy}, ctx);
@@ -1491,8 +1512,12 @@ bool RichTextEditor::Impl::paintErrors(gfx::Painter& p, ui::UiContext& ctx) {
 void RichTextEditor::paint(gfx::Painter& p, ui::UiContext& ctx) {
     auto& d = *impl_;
     d.prepare(ctx);
+    if (ctx.compactDesktop()) {
+        ctx.surface(p, bounds, ctx.theme.surface, 0, states.focused ? ctx.theme.focusRing : ctx.theme.border);
+        d.scrollBar().paint(p, ctx, d.scrollGrab >= 0);
+    }
     d.view.paint(p, ctx);
-    p.pushClip(ctx.physical(clippedBounds));
+    p.pushClip(ctx.physical(d.view.clippedBounds));
     auto color = ctx.theme.selection;
     color.a = std::min<std::uint8_t>(color.a, 110);
     for (auto r : layout().selectionRects(anchor(), caret())) ctx.fill(p, d.screen(r), color);
@@ -1643,6 +1668,7 @@ window::CursorShape RichTextEditor::cursorShape() const { return window::CursorS
 bool RichTextEditor::onPointer(const window::PointerButtonEvent& e, ui::UiContext& ctx) {
     auto& d = *impl_;
     d.prepare(ctx);
+    if (d.scrollPointer(e, ctx)) return true;
     auto local = d.local(e.x, e.y);
     auto pos = layout().hitTest(local);
     if (e.button == window::MouseButton::Right && e.pressed) {
@@ -1668,6 +1694,10 @@ bool RichTextEditor::onPointer(const window::PointerButtonEvent& e, ui::UiContex
 bool RichTextEditor::onMove(const window::PointerMoveEvent& e, ui::UiContext& ctx) {
     if (!states.pressed || impl_->multiClick) return false;
     impl_->prepare(ctx);
+    if (impl_->scrollGrab >= 0) {
+        impl_->dragScroll(e.y, ctx);
+        return true;
+    }
     impl_->pressedLink.clear();
     setCaret(layout().hitTest(impl_->local(e.x, e.y)), true);
     return true;
@@ -1684,6 +1714,7 @@ bool RichTextEditor::onScroll(const window::ScrollEvent& e, ui::UiContext& ctx) 
 }
 
 void RichTextEditor::onCancel() {
+    impl_->scrollGrab = -1;
     Widget::onCancel();
     impl_->multiClick = false;
     impl_->pressedLink.clear();

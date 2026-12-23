@@ -58,3 +58,8 @@ target_link_libraries(test_dnd PRIVATE Nuski::ui nuski_warnings)
 target_compile_definitions(test_dnd PRIVATE
   NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_dnd COMMAND test_dnd)
+add_executable(test_compact_desktop tests/test_compact_desktop.cpp)
+target_link_libraries(test_compact_desktop PRIVATE nuski_ui nuski_gfx nuski_core nuski_warnings)
+target_compile_definitions(test_compact_desktop PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_compact_desktop COMMAND test_compact_desktop)

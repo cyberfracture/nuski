@@ -1,0 +1,1005 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/richtext/layout.h>
+#include <nuski/core/unicode_norm.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <tuple>
+#include <utility>
+
+namespace nuski::richtext {
+namespace {
+using namespace gfx;
+
+float dimension(float n) {
+    return std::isfinite(n) ? std::clamp(n, 0.f, 1000000.f) : 0;
+}
+
+EdgeInsets margins(const BlockStyle& s) {
+    auto safe = [](float n) { return std::isfinite(n) ? std::clamp(n, -1000000.f, 1000000.f) : 0.f; };
+    const auto& m = s.margins;
+    return {safe(m.left), safe(m.top), safe(m.right), safe(m.bottom)};
+}
+
+float requested(const BlockStyle& s, float available) {
+    if (s.widthPx > 0) return dimension(s.widthPx);
+    return available * std::min(100.f, dimension(s.widthPercent)) / 100;
+}
+
+float constrained(const BlockStyle& s, float width) {
+    if (s.maxWidth > 0) width = std::min(width, s.maxWidth);
+    return std::max({1.f, dimension(s.minWidth), width});
+}
+
+EdgeInsets insets(const BlockStyle& s, float fraction = 1) {
+    const auto& b = s.borders;
+    return {dimension(s.padding.left) + fraction * b.left.thickness(),
+            dimension(s.padding.top) + fraction * b.top.thickness(),
+            dimension(s.padding.right) + fraction * b.right.thickness(),
+            dimension(s.padding.bottom) + fraction * b.bottom.thickness()};
+}
+
+float collapse(float a, float b) {
+    return std::max({a, b, 0.f}) + std::min({a, b, 0.f});
+}
+
+struct Shelf {
+    RectF box;
+    FloatMode side;
+};
+
+struct Lane {
+    float x, width;
+};
+
+struct Flow {
+    Lane area;
+    std::vector<Shelf> shelves{};
+
+    float clear(float y, ClearMode mode) const {
+        for (const auto& shelf : shelves) {
+            bool left = shelf.side == FloatMode::Left;
+            if (mode == ClearMode::Both || (left && mode == ClearMode::Left) ||
+                (!left && mode == ClearMode::Right)) y = std::max(y, shelf.box.bottom());
+        }
+        return y;
+    }
+
+    Lane space(float& y, float needed, float height) const {
+        for (;;) {
+            float left = area.x, right = left + area.width;
+            float next = std::numeric_limits<float>::infinity();
+            for (const auto& shelf : shelves) {
+                if (shelf.box.bottom() <= y || shelf.box.y >= y + height) continue;
+                if (shelf.side == FloatMode::Left) left = std::max(left, shelf.box.right());
+                else right = std::min(right, shelf.box.x);
+                next = std::min(next, shelf.box.bottom());
+            }
+            if (right - left >= needed || !std::isfinite(next))
+                return {left, std::max(1.f, right - left)};
+            y = next;
+        }
+    }
+};
+
+struct Piece {
+    InlineRun run;
+    float ascent{}, descent{}, shift{};
+    std::uint8_t level{};
+    bool breakAfter{}, newline{};
+    bool endsWord() const { return breakAfter || newline; }
+    bool needsSplit(float width) const { return !run.image && run.rect.width > width; }
+};
+
+struct Widths {
+    float minimum{}, preferred{};
+};
+
+struct Shaper {
+    const FontCollection& fonts;
+    const FontCollection* mono;
+    DocumentImageCache* cache;
+    std::uint64_t generation;
+    float base, scale;
+    BidiDirection inherited{BidiDirection::Auto};
+
+    ShapedRun shapeText(std::string_view text, const InlineRun& r, const FontCollection& collection,
+                        const TextShapeParams& params) const {
+        const auto& s = r.style;
+        if (!s.fontFamily.empty() && s.fontFamily != "monospace") {
+            for (std::uint32_t i = 0; i < collection.faceCount(); ++i) {
+                const auto& face = collection.face(i);
+                if (face.names().family == s.fontFamily)
+                    return TextLayout::shape(text, face, r.fontSize, params, scale, i);
+            }
+        }
+        return TextLayout::shape(text, collection, r.fontSize, params, scale, s.bold ? 700 : 400, s.italic);
+    }
+
+    void image(Piece& p, const InlineSpan& span) const {
+        auto& r = p.run;
+        r.image = true;
+        r.imageKey = span.imageKey;
+        r.altText = span.altText;
+        auto entry = cache ? cache->find(generation, r.imageKey) : nullptr;
+        float w = entry ? float(entry->width) : base;
+        float h = entry ? float(entry->height) : base;
+        r.rect.width = dimension(span.imgWidth);
+        r.rect.height = dimension(span.imgHeight);
+        if (!r.rect.width) r.rect.width = r.rect.height ? r.rect.height * w / h : w;
+        if (!r.rect.height) r.rect.height = r.rect.width * h / w;
+        p.ascent = r.rect.height = dimension(r.rect.height);
+        r.rect.width = dimension(r.rect.width);
+    }
+
+    void shape(Piece& p, std::string_view str) const {
+        auto& r = p.run;
+        r.usesMonospaceFont = r.style.monospace && mono;
+        const auto& collection = r.usesMonospaceFont ? *mono : fonts;
+        TextShapeParams params;
+        params.direction = p.level % 2 ? BidiDirection::Rtl : BidiDirection::Ltr;
+        r.shaped = shapeText(str, r, collection, params);
+        r.rect.width = float(r.shaped.width()) / scale;
+        auto metrics = [&](const FontFace& f) {
+            auto m = f.metrics();
+            float factor = r.fontSize / std::max(1, int(m.units_per_em));
+            p.ascent = std::max(p.ascent, m.ascent * factor);
+            p.descent = std::max(p.descent, (std::max(0, int(m.line_gap)) - m.descent) * factor);
+        };
+        metrics(collection.primary());
+        for (const auto& g : r.shaped.glyphs)
+            if (g.face_id) metrics(collection.face(g.face_id));
+        r.rect.height = p.ascent + p.descent;
+    }
+
+    void style(Piece& p, const Block& b, const InlineSpan* span) const {
+        auto& r = p.run;
+        if (span) r.style = span->style;
+        float size = base;
+        if (b.kind == BlockKind::Heading) {
+            size *= 2.2f - std::clamp(b.style.headingLevel, 1, 6) * .2f;
+            r.style.bold = true;
+        }
+        if (b.kind == BlockKind::Pre || r.style.fontFamily == "monospace") r.style.monospace = true;
+        if (r.style.verticalAlign != VerticalAlign::Normal) {
+            p.shift = size * (r.style.verticalAlign == VerticalAlign::Sub ? .2f : -.35f);
+            size *= .75f;
+        }
+        if (r.style.fontSizePx > 0) size = r.style.fontSizePx;
+        r.fontSize = std::clamp(size, 1.f, 512.f);
+    }
+
+    Piece piece(const Block& b, std::size_t index, std::size_t pos, std::size_t end,
+                const InlineSpan* span, std::uint8_t level) const {
+        Piece p{};
+        p.run.start = {index, pos};
+        p.run.end = {index, end};
+        p.level = level;
+        style(p, b, span);
+        if (span && span->isImage) image(p, *span);
+        else shape(p, std::string_view(b.text).substr(pos, end - pos));
+        return p;
+    }
+
+    // Split at style and embedding boundaries while retaining paragraph levels.
+    // Legal line breaks are independent of the boundaries between spans.
+    std::vector<Piece> pieces(const Block& b, std::size_t index) const;
+};
+
+struct Breaks {
+    std::vector<LineBreakPoint> points;
+    std::size_t i{};
+    std::size_t next(std::size_t pos, std::size_t end) {
+        while (i < points.size() && points[i].byte_offset <= pos) ++i;
+        return i < points.size() ? std::min(end, points[i].byte_offset) : end;
+    }
+};
+
+const InlineSpan* spanAt(const Block& b, std::size_t pos, std::size_t& end) {
+    auto it = std::lower_bound(b.spans.begin(), b.spans.end(), pos,
+        [](const auto& span, auto offset) { return span.start + span.length <= offset; });
+    if (it == b.spans.end()) return nullptr;
+    if (it->start > pos) {
+        end = std::min(end, it->start);
+        return nullptr;
+    }
+    auto limit = it->start + it->length;
+    end = it->isImage ? limit : std::min(end, limit);
+    return &*it;
+}
+
+std::vector<Piece> Shaper::pieces(const Block& b, std::size_t index) const {
+    std::vector<Piece> out;
+    std::string_view text = b.text;
+    Breaks breaks{findLineBreakPoints(text)};
+    std::size_t pos = 0;
+    for (;;) {
+        auto stop = std::min(text.size(), text.find_first_of("\r\n", pos));
+        auto bidi = resolveBidiParagraph(text.substr(pos, stop - pos), inherited);
+        auto origin = pos;
+        for (const auto& run : bidi.logical_runs) {
+            while (pos < origin + run.end_byte) {
+                auto br = breaks.next(pos, stop);
+                auto end = std::min(br, origin + run.end_byte);
+                auto span = spanAt(b, pos, end);
+                out.push_back(piece(b, index, pos, end, span, run.level));
+                out.back().breakAfter = end == br || out.back().run.image;
+                pos = end;
+            }
+        }
+        if (origin == stop) out.push_back(piece(b, index, origin, origin, nullptr, bidi.base_level));
+        out.back().newline = true;
+        if (stop == text.size()) break;
+        pos = stop + 1;
+        if (text[stop] == '\r' && pos < text.size() && text[pos] == '\n') ++pos;
+    }
+    return out;
+}
+
+Widths textWidths(const Shaper& shaper, const Block& b) {
+    Widths w;
+    float word = 0, line = 0;
+    for (const auto& p : shaper.pieces(b, 0)) {
+        line += p.run.rect.width;
+        word += p.run.rect.width;
+        w.preferred = std::max(w.preferred, line);
+        w.minimum = std::max(w.minimum, word);
+        if (p.breakAfter) word = 0;
+        if (p.newline) line = word = 0;
+    }
+    if (b.kind == BlockKind::Pre) w.minimum = w.preferred;
+    return w;
+}
+
+Widths intrinsic(const Shaper&, const Block&);
+
+std::string marker(const BlockStyle& style) {
+    switch (style.listMarker) {
+    case ListMarker::Decimal: return std::to_string(style.listIndex) + ".";
+    case ListMarker::Disc: return "•";
+    case ListMarker::Circle: return "○";
+    case ListMarker::Square: return "▪";
+    default: return {};
+    }
+}
+
+struct Row {
+    float width{}, ascent{}, descent{};
+    std::vector<Piece> pieces;
+
+    void add(Piece p) {
+        width += p.run.rect.width;
+        ascent = std::max(ascent, p.ascent - p.shift);
+        descent = std::max(descent, p.descent + p.shift);
+        pieces.push_back(std::move(p));
+    }
+
+    std::vector<std::size_t> visual() const {
+        std::vector<std::uint8_t> levels;
+        for (const auto& p : pieces) levels.push_back(p.level);
+        std::vector<std::size_t> order;
+        reorderVisualLevels(levels, order);
+        return order;
+    }
+};
+
+float aligned(TextAlign align, float extra) {
+    if (align == TextAlign::Right) return extra;
+    return align == TextAlign::Center ? extra / 2 : 0;
+}
+
+struct Cell {
+    const TableCell* source;
+    std::size_t row, bottom, left, right;
+    RectF rect{};
+    std::size_t fill{};
+};
+
+// One expiry per column avoids allocating a rows x columns occupancy grid.
+struct Grid {
+    std::vector<Cell> cells;
+    std::vector<float> columns;
+    float spacing;
+
+    explicit Grid(const TableData& table) : spacing(table.borderCollapse ? 0 : dimension(table.cellSpacing)) {
+        auto starts = table.cellColumns();
+        for (std::size_t row = 0; row < table.rows.size(); ++row) {
+            for (const auto& c : table.rows[row].cells) {
+                auto col = starts[cells.size()];
+                auto bottom = row + std::min(c.rowSpan, table.rows.size() - row);
+                cells.push_back({&c, row, bottom, col, col + c.colSpan});
+                columns.resize(std::max(columns.size(), col + c.colSpan));
+            }
+        }
+    }
+
+    void require(std::vector<float>& widths, const Cell& c, float need) const {
+        float total = spacing * float(c.right - c.left - 1);
+        for (auto i = c.left; i < c.right; ++i) total += widths[i];
+        float extra = std::max(0.f, need - total) / float(c.right - c.left);
+        for (auto i = c.left; i < c.right; ++i) widths[i] += extra;
+    }
+
+    void fixed(float width) {
+        for (const auto& c : cells) {
+            if (c.row) break;
+            require(columns, c, requested(c.source->style, width));
+        }
+        auto unset = std::count(columns.begin(), columns.end(), 0.f);
+        float remaining = width - std::accumulate(columns.begin(), columns.end(), 0.f);
+        for (auto& w : columns) {
+            if (!unset) w += std::max(0.f, remaining) / float(columns.size());
+            else if (!w) w = std::max(1.f, remaining / float(unset));
+        }
+    }
+
+    Widths measure(const Cell& c, const Shaper& shaper, float width, bool collapsed) const {
+        Widths w;
+        for (const auto& block : c.source->content()) {
+            auto inner = intrinsic(shaper, block);
+            w.minimum = std::max(w.minimum, inner.minimum);
+            w.preferred = std::max(w.preferred, inner.preferred);
+        }
+        const auto& s = c.source->style;
+        auto pad = insets(s, collapsed ? .5f : 1.f);
+        w.minimum = std::max({w.minimum + pad.left + pad.right, s.minWidth, s.widthPx, 1.f});
+        w.preferred = std::max({w.preferred + pad.left + pad.right, w.minimum, requested(s, width)});
+        return w;
+    }
+
+    std::vector<float> limits(const Shaper& shaper, float available, bool collapsed) {
+        auto preferred = columns;
+        for (bool spanning : {false, true}) {
+            for (const auto& c : cells) {
+                if ((c.right - c.left > 1) != spanning) continue;
+                auto w = measure(c, shaper, available, collapsed);
+                require(columns, c, w.minimum);
+                require(preferred, c, w.preferred);
+            }
+        }
+        for (std::size_t i = 0; i < columns.size(); ++i)
+            preferred[i] = std::max(preferred[i], columns[i]);
+        return preferred;
+    }
+
+    void automatic(const Shaper& shaper, float available, bool collapsed, bool stretch) {
+        auto preferred = limits(shaper, available, collapsed);
+        float lo = std::accumulate(columns.begin(), columns.end(), 0.f);
+        float hi = std::accumulate(preferred.begin(), preferred.end(), 0.f);
+        float fraction = hi > lo ? std::clamp((available - lo) / (hi - lo), 0.f, 1.f) : 0;
+        float surplus = stretch ? std::max(0.f, available - hi) : 0;
+        for (std::size_t i = 0; i < columns.size(); ++i)
+            columns[i] += (preferred[i] - columns[i]) * fraction + surplus / float(columns.size());
+    }
+};
+
+// Resolve shared edges by width, then solid > dashed > dotted. Splitting
+// at endpoints handles a spanning cell opposite several shorter edges.
+struct Edges {
+    struct Event {
+        std::size_t at, id;
+        bool start;
+    };
+    struct Candidate {
+        Border edge;
+        bool bottomEdge;
+    };
+    std::vector<Candidate> borders;
+    std::map<std::pair<bool, std::size_t>, std::vector<Event>> groups;
+
+    void add(bool vertical, std::size_t axis, std::size_t from, std::size_t to, Border border,
+             bool bottomEdge = false) {
+        border.width = border.thickness();
+        if (!border.width || from == to) return;
+        auto& events = groups[{vertical, axis}];
+        events.push_back({from, borders.size(), true});
+        events.push_back({to, borders.size(), false});
+        borders.push_back({border, bottomEdge});
+    }
+
+    void box(std::size_t left, std::size_t top, std::size_t right, std::size_t bottom, Borders b) {
+        add(false, top, left, right, b.top);
+        add(true, left, top, bottom, b.left);
+        add(true, right, top, bottom, b.right);
+        add(false, bottom, left, right, b.bottom, true);
+    }
+
+    void resolve(std::vector<BorderLine>& out, const std::vector<float>& x, const TableBox& table) {
+        auto y = [&](std::size_t r) { return r ? table.rowBottoms[r - 1] : table.rect.y; };
+        for (auto& [axis, events] : groups) {
+            auto point = [&](std::size_t t) {
+                return axis.first ? PointF{x[axis.second], y(t)} : PointF{x[t], y(axis.second)};
+            };
+            std::sort(events.begin(), events.end(), [](auto a, auto b) { return a.at < b.at; });
+            std::map<std::tuple<float, BorderStyle, std::size_t>, Candidate> active;
+            auto prev = events.front().at;
+            for (auto e : events) {
+                if (prev < e.at && !active.empty()) {
+                    const auto& winner = active.begin()->second;
+                    out.push_back({point(prev), point(e.at), winner.edge, winner.bottomEdge});
+                }
+                auto b = borders[e.id];
+                auto key = std::tuple{-b.edge.width, b.edge.style, e.id};
+                if (e.start) active.emplace(key, b);
+                else active.erase(key);
+                prev = e.at;
+            }
+        }
+    }
+};
+
+float indent(const Block& b, float base) {
+    int depth = std::clamp(b.style.quoteDepth, 0, 32);
+    if (b.kind == BlockKind::Blockquote) depth = std::max(1, depth);
+    if (b.kind == BlockKind::ListItem) depth += 1 + std::clamp(b.style.listDepth, 0, 32);
+    return float(depth) * 1.5f * base;
+}
+
+Widths tableWidths(const Shaper& shaper, const TableData& data) {
+    Grid grid(data);
+    float spacing = grid.spacing * float(grid.columns.size() + 1);
+    auto preferred = grid.limits(shaper, 0, data.borderCollapse);
+    return {std::accumulate(grid.columns.begin(), grid.columns.end(), spacing),
+            std::accumulate(preferred.begin(), preferred.end(), spacing)};
+}
+
+Widths intrinsic(const Shaper& shaper, const Block& b) {
+    bool table = b.kind == BlockKind::Table;
+    auto w = table ? tableWidths(shaper, b.table) : textWidths(shaper, b);
+    Widths children;
+    for (const auto& child : b.children) {
+        auto nested = intrinsic(shaper, child);
+        auto m = margins(child.style);
+        float gap = children.minimum ? dimension(b.style.flexGap) : 0;
+        auto combine = [&](float current, float next) {
+            next += m.left + m.right;
+            return b.style.flexRow ? current + gap + next : std::max(current, next);
+        };
+        children.minimum = combine(children.minimum, nested.minimum);
+        children.preferred = combine(children.preferred, nested.preferred);
+    }
+    auto pad = insets(b.style, table && b.table.borderCollapse ? .5f : 1.f);
+    float extra = pad.left + pad.right + indent(b, shaper.base);
+    w.minimum = std::max({std::max(w.minimum, children.minimum) + extra,
+                          dimension(b.style.minWidth), dimension(b.style.widthPx)});
+    w.preferred = std::max(std::max(w.preferred, children.preferred) + extra, w.minimum);
+    return w;
+}
+
+bool wraps(const Block& b) {
+    return b.kind != BlockKind::Pre && b.kind != BlockKind::Table && b.children.empty();
+}
+
+float wordWidth(const std::vector<Piece>& parts, std::size_t i) {
+    float width = 0;
+    for (; i < parts.size(); ++i) {
+        width += parts[i].run.rect.width;
+        if (parts[i].endsWord()) break;
+    }
+    return width;
+}
+
+} // namespace
+
+class LayoutBuilder {
+    RichLayout out;
+    Shaper shaper;
+    std::size_t index{};
+    TextAlign alignment{TextAlign::Left};
+    bool measuring{};
+
+    struct Inherit {
+        LayoutBuilder& owner;
+        BidiDirection direction;
+        TextAlign align;
+        Inherit(LayoutBuilder& builder, const BlockStyle& s)
+            : owner(builder), direction(builder.shaper.inherited), align(builder.alignment) {
+            if (s.direction != BidiDirection::Auto) owner.shaper.inherited = s.direction;
+            if (s.align != TextAlign::Left) owner.alignment = s.align;
+        }
+        ~Inherit() {
+            owner.shaper.inherited = direction;
+            owner.alignment = align;
+        }
+    };
+
+    void border(RectF r, const BlockStyle& s) {
+        auto add = [&](PointF from, PointF to, Border edge, bool bottomEdge = false) {
+            edge.width = edge.thickness();
+            if (edge.width) out.borders_.push_back({from, to, edge, bottomEdge});
+        };
+        add({r.x, r.y}, {r.right(), r.y}, s.borders.top);
+        add({r.x, r.y}, {r.x, r.bottom()}, s.borders.left);
+        add({r.right(), r.y}, {r.right(), r.bottom()}, s.borders.right);
+        add({r.x, r.bottom()}, {r.right(), r.bottom()}, s.borders.bottom, true);
+    }
+
+    void addRun(InlineRun r) {
+        out.width_ = std::max(out.width_, r.rect.right());
+        out.height_ = std::max(out.height_, r.rect.bottom());
+        if (r.style.background) out.fills_.push_back({r.rect, *r.style.background});
+        out.runs_.push_back(std::move(r));
+    }
+
+    std::vector<Piece> markers;
+
+    float prepareMarker(const Block& b, float left, float minX) {
+        auto str = marker(b.style);
+        if (str.empty()) return 0;
+        auto& p = markers.emplace_back();
+        p.run.start = p.run.end = {index, 0};
+        p.run.marker = true;
+        p.run.altText = str;
+        shaper.style(p, b, nullptr);
+        shaper.shape(p, str);
+        float needed = p.run.rect.width + shaper.base * .3f;
+        p.run.rect.x = std::max(minX, left - needed);
+        return std::max(0.f, needed - (left - minX));
+    }
+
+    void addMarkers(float baseline) {
+        for (auto& p : markers) {
+            p.run.baseline = baseline;
+            p.run.rect.y = baseline - p.ascent;
+            addRun(std::move(p.run));
+        }
+        markers.clear();
+    }
+
+    void commit(Row& row, Lane lane, float& y, bool justify) {
+        float extra = std::max(0.f, lane.width - row.width);
+        float x = lane.x + aligned(alignment, extra);
+        float baseline = y + row.ascent;
+        LineBox line{{x, y, row.width, row.ascent + row.descent}, out.runs_.size()};
+        addMarkers(baseline);
+        float gap = 0;
+        if (justify && alignment == TextAlign::Justify) {
+            auto count = std::count_if(row.pieces.begin(), row.pieces.end(), [](auto& p) { return p.breakAfter; });
+            if (count > 1) gap = extra / float(count - 1);
+        }
+        for (auto i : row.visual()) {
+            auto& p = row.pieces[i];
+            auto& r = p.run;
+            r.rect.x = x;
+            r.baseline = baseline + p.shift;
+            r.rect.y = r.baseline - p.ascent;
+            line.rect.width = r.rect.right() - line.rect.x;
+            x = r.rect.right() + (p.breakAfter ? gap : 0);
+            addRun(std::move(r));
+        }
+        line.runCount = out.runs_.size() - line.firstRun;
+        out.lines_.push_back(line);
+        y += line.rect.height;
+        row = {};
+    }
+
+    // Emergency wrap only at extended grapheme boundaries.
+    void split(const Block& b, const Flow& flow, Piece& p, Row& row, Lane& lane, float& y) {
+        auto start = p.run.start.utf8Offset;
+        auto str = std::string_view(b.text).substr(start, p.run.end.utf8Offset - start);
+        for (auto cluster : segmentGraphemes(str)) {
+            Piece part{};
+            part.level = p.level;
+            part.shift = p.shift;
+            part.run.style = p.run.style;
+            part.run.fontSize = p.run.fontSize;
+            part.run.start = {index, start + cluster.start_byte};
+            part.run.end = {index, start + cluster.end_byte};
+            shaper.shape(part, str.substr(cluster.start_byte, cluster.end_byte - cluster.start_byte));
+            if (!row.pieces.empty() && row.width + part.run.rect.width > lane.width) {
+                commit(row, lane, y, false);
+                lane = flow.space(y, part.run.rect.width, part.run.rect.height);
+            }
+            row.add(std::move(part));
+        }
+    }
+
+    void fitPiece(const Flow& flow, const Piece& p, float needed, Row& row, Lane& lane, float& y) {
+        float height = std::max(row.ascent, p.ascent - p.shift) + std::max(row.descent, p.descent + p.shift);
+        float top = y;
+        auto space = flow.space(top, std::min(flow.area.width, row.width + needed), height);
+        if (!row.pieces.empty() && (top != y || row.width + needed > space.width)) {
+            commit(row, lane, y, true);
+            space = flow.space(y, std::min(flow.area.width, needed), p.run.rect.height);
+        } else y = top;
+        lane = space;
+    }
+
+    float paragraph(const Block& b, const Flow& flow, float y) {
+        auto parts = shaper.pieces(b, index);
+        Row row{};
+        Lane lane = flow.area;
+        bool wrap = b.kind != BlockKind::Pre;
+        bool word = true;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            auto& p = parts[i];
+            auto needed = word ? wordWidth(parts, i) : p.run.rect.width;
+            if (wrap) fitPiece(flow, p, needed, row, lane, y);
+            bool newline = p.newline;
+            word = p.endsWord();
+            if (wrap && p.needsSplit(lane.width))
+                split(b, flow, p, row, lane, y);
+            else row.add(std::move(p));
+            if (newline) commit(row, lane, y, false);
+        }
+        ++index;
+        return y;
+    }
+
+    float flex(const Block& b, Lane area, float y) {
+        float gap = dimension(b.style.flexGap);
+        float free = area.width - gap * float(b.children.size() - 1);
+        std::size_t automatic = 0;
+        for (const auto& child : b.children) {
+            float explicitWidth = requested(child.style, area.width);
+            free -= explicitWidth;
+            if (!explicitWidth) ++automatic;
+        }
+        float share = free / float(std::max<std::size_t>(1, automatic));
+        float bottom = y;
+        for (const auto& child : b.children) {
+            auto w = requested(child.style, area.width);
+            w = constrained(child.style, w ? w : share);
+            auto m = margins(child.style);
+            auto box = block(child, {{area.x + m.left, std::max(1.f, w - m.left - m.right)}}, y + m.top);
+            bottom = std::max(bottom, box.bottom() + m.bottom);
+            area.x += w + gap;
+        }
+        return bottom;
+    }
+
+    Lane atomicLane(const Block& b, const Flow& flow, float& top, float height, float width) {
+        auto m = margins(b.style);
+        float needed = constrained(b.style, width);
+        if (!width && !flow.shelves.empty()) needed = std::max(needed, intrinsic(shaper, b).minimum);
+        return flow.space(top, needed + m.left + m.right, height);
+    }
+
+    Flow position(const Block& b, const Flow& flow, float& top, float height) {
+        const auto& s = b.style;
+        auto m = margins(s);
+        auto width = requested(s, flow.area.width);
+        bool floating = s.floatMode != FloatMode::None;
+        if (floating && !width) width = std::min(flow.area.width, intrinsic(shaper, b).preferred);
+        bool around = !floating && !width && wraps(b);
+        auto lane = around ? flow.area : atomicLane(b, flow, top, height, width);
+        float right = lane.x + lane.width;
+        lane.x += m.left;
+        lane.width = constrained(s, width ? width : lane.width - m.left - m.right);
+        if (s.floatMode == FloatMode::Right) lane.x = right - lane.width - m.right;
+        return {lane, around ? flow.shelves : std::vector<Shelf>{}};
+    }
+
+    RectF place(const Block& b, const Flow& flow, float& top, EdgeInsets outer) {
+        auto placed = position(b, flow, top, 1);
+        // Inline flow checks each line. For an atomic box, measure only
+        // when a lower shelf can intersect it below its first pixel.
+        auto lower = [top](const Shelf& s) { return s.box.y > top; };
+        if (placed.shelves.empty() && std::any_of(flow.shelves.begin(), flow.shelves.end(), lower)) {
+            // Bound work for nested floats. A measurement pass can
+            // conservatively reserve lower shelves without probing again.
+            if (measuring) {
+                auto lane = position(b, flow, top, std::numeric_limits<float>::infinity());
+                return block(b, std::move(lane), top + outer.top);
+            }
+            LayoutBuilder probe(shaper);
+            probe.measuring = true;
+            probe.alignment = alignment;
+            auto size = probe.block(b, placed, top + outer.top);
+            placed = position(b, flow, top, outer.top + size.height + outer.bottom);
+        }
+        return block(b, std::move(placed), top + outer.top);
+    }
+
+    float sequence(const std::vector<Block>& blocks, Lane area, float y) {
+        Flow flow{area};
+        float margin = 0;
+        for (const auto& b : blocks) {
+            const auto& s = b.style;
+            auto m = margins(s);
+            bool floating = s.floatMode != FloatMode::None;
+            // Floats clear and reserve their full margin box. Only normal
+            // flow collapses margins before positioning the border box.
+            auto top = flow.clear(y + (floating ? margin : collapse(margin, m.top)), s.clear);
+            auto rect = place(b, flow, top, floating ? m : EdgeInsets{});
+            if (floating) {
+                rect.x -= m.left;
+                rect.width += m.left + m.right;
+                rect.y = top;
+                rect.height += m.top + m.bottom;
+                flow.shelves.push_back({rect, s.floatMode});
+            } else {
+                y = rect.bottom();
+                margin = m.bottom;
+            }
+        }
+        return flow.clear(y + margin, ClearMode::Both);
+    }
+
+    float cell(Cell& c, float y, const std::vector<float>& x, const Grid& grid, bool collapsed) {
+        auto& s = c.source->style;
+        Inherit inherited(*this, s);
+        auto pad = insets(s, collapsed ? .5f : 1.f);
+        c.rect = {x[c.left], y, x[c.right] - x[c.left] - grid.spacing, 0};
+        c.fill = out.fills_.size();
+        out.fills_.push_back({{}, s.background.value_or(Color{0, 0, 0, 0})});
+        Lane lane{c.rect.x + pad.left, std::max(1.f, c.rect.width - pad.left - pad.right)};
+        return sequence(c.source->content(), lane, y + pad.top) + pad.bottom;
+    }
+
+    std::vector<float> tableCells(Grid& grid, TableBox& meta, const TableData& data) {
+        std::vector<float> x{meta.rect.x + grid.spacing};
+        for (float w : grid.columns) x.push_back(x.back() + w + grid.spacing);
+        meta.rect.width = x.back() - meta.rect.x;
+        float y = meta.rect.y + grid.spacing;
+        meta.rowBottoms.resize(data.rows.size());
+        std::size_t i = 0;
+        bool header = true;
+        std::size_t groupEnd = 0;
+        for (std::size_t r = 0; r < data.rows.size(); ++r) {
+            auto& bottom = meta.rowBottoms[r];
+            bottom = std::max(bottom, y + 1);
+            while (i < grid.cells.size() && grid.cells[i].row == r) {
+                auto& c = grid.cells[i++];
+                groupEnd = std::max(groupEnd, c.bottom);
+                auto& last = meta.rowBottoms[c.bottom - 1];
+                last = std::max(last, cell(c, y, x, grid, data.borderCollapse));
+            }
+            y = bottom + grid.spacing;
+            header = header && data.rows[r].isHeader;
+            if (header) meta.headerBottom = bottom;
+            else if (r + 1 >= groupEnd) meta.groupBottoms.push_back(bottom);
+        }
+        meta.rect.height = y - meta.rect.y;
+        // Keep trailing spacing on the last row's page.
+        if (meta.groupBottoms.empty()) meta.groupBottoms.push_back(y);
+        meta.groupBottoms.back() = meta.rect.bottom();
+        return x;
+    }
+
+    RectF table(const Block& b, Lane area, float y) {
+        const auto& data = b.table;
+        Grid grid(data);
+        auto available = std::max(1.f, area.width - grid.spacing * float(grid.columns.size() + 1));
+        if (data.fixedLayout) grid.fixed(available);
+        else grid.automatic(shaper, available, data.borderCollapse, requested(b.style, area.width) > 0);
+        TableBox meta{};
+        meta.rect = {area.x, y, 0, 0};
+        auto x = tableCells(grid, meta, data);
+        Edges shared;
+        for (auto& c : grid.cells) {
+            c.rect.height = meta.rowBottoms[c.bottom - 1] - c.rect.y;
+            out.fills_[c.fill].rect = c.rect;
+            meta.cells.push_back(c.rect);
+            if (data.borderCollapse) shared.box(c.left, c.row, c.right, c.bottom, c.source->style.borders);
+            else border(c.rect, c.source->style);
+        }
+        if (data.borderCollapse) {
+            shared.box(0, 0, grid.columns.size(), data.rows.size(), b.style.borders);
+            shared.resolve(out.borders_, x, meta);
+        }
+        out.tables_.push_back(std::move(meta));
+        return out.tables_.back().rect;
+    }
+
+    float content(const Block& b, Flow& flow, float y) {
+        if (b.kind == BlockKind::Table) {
+            auto box = table(b, flow.area, y);
+            flow.area.width = box.width;
+            return box.bottom();
+        }
+        if (b.kind == BlockKind::Hr) {
+            out.fills_.push_back({{flow.area.x, y, flow.area.width, 1}, {128, 128, 128}});
+            ++index;
+            return y + 1;
+        }
+        if (!b.text.empty() || b.children.empty()) y = paragraph(b, flow, y);
+        if (b.children.empty()) return y;
+        if (b.style.flexRow) return flex(b, flow.area, y);
+        return sequence(b.children, flow.area, y);
+    }
+
+    RectF block(const Block& b, Flow flow, float y) {
+        Inherit inherited(*this, b.style);
+        bool tableBlock = b.kind == BlockKind::Table;
+        bool collapsed = tableBlock && b.table.borderCollapse;
+        auto pad = insets(b.style, collapsed ? .5f : 1.f);
+        auto firstLine = out.lines_.size(), firstBorder = out.borders_.size();
+        auto pending = markers.size();
+        float minX = flow.area.x + pad.left;
+        pad.left += indent(b, shaper.base);
+        pad.left += prepareMarker(b, flow.area.x + pad.left, minX);
+        RectF rect{flow.area.x, y, flow.area.width, 0};
+        auto fill = out.fills_.size();
+        if (b.style.background) out.fills_.push_back({{}, *b.style.background});
+        flow.area.x += pad.left;
+        flow.area.width = std::max(1.f, rect.width - pad.left - pad.right);
+        rect.height = content(b, flow, y + pad.top) - y + pad.bottom;
+        if (markers.size() > pending) markers.resize(pending);
+        rect.width = flow.area.width + pad.left + pad.right;
+        if (b.style.background) out.fills_[fill].rect = rect;
+        if (!collapsed) border(rect, b.style);
+        if (tableBlock) {
+            auto& meta = out.tables_.back();
+            meta.rect = rect;
+            meta.groupBottoms.back() = rect.bottom();
+            meta.lines = {firstLine, out.lines_.size() - firstLine};
+            meta.borders = {firstBorder, out.borders_.size() - firstBorder};
+            meta.fills = {fill, out.fills_.size() - fill};
+        }
+        out.width_ = std::max(out.width_, rect.right());
+        out.height_ = std::max(out.height_, rect.bottom());
+        return rect;
+    }
+
+public:
+    explicit LayoutBuilder(Shaper s) : shaper(s) {}
+    RichLayout build(const RichDocument& doc, float width) {
+        out.generation_ = doc.generation;
+        out.scale_ = shaper.scale;
+        out.width_ = width;
+        for (auto part : doc.textBlocks()) {
+            out.text_.push_back(part.block->text);
+            out.separators_.push_back(part.separator);
+        }
+        float bottom = sequence(doc.blocks, {0, width}, 0);
+        out.height_ = std::max(out.height_, bottom);
+        return std::move(out);
+    }
+};
+
+RichLayout RichLayoutEngine::layout(const RichDocument& doc, const FontCollection& fonts, float width,
+                                    float base, float scale, DocumentImageCache* images,
+                                    const FontCollection* monospace) {
+    Shaper shaper{fonts, monospace, images, doc.generation, std::clamp(dimension(base), 1.f, 512.f),
+                  std::clamp(dimension(scale), .125f, 16.f)};
+    return LayoutBuilder(shaper).build(doc, std::max(1.f, dimension(width)));
+}
+
+RectF tileRect(RectF r, const DocumentImageCache::Entry& entry, const DocumentImageCache::Tile& tile) {
+    if (!entry.width || !entry.height) return {};
+    float sx = r.width / float(entry.width), sy = r.height / float(entry.height);
+    return {r.x + sx * tile.x, r.y + sy * tile.y, sx * tile.image.width, sy * tile.image.height};
+}
+
+std::string_view RichLayout::text(std::size_t index) const {
+    if (index >= text_.size()) return {};
+    return text_[index];
+}
+
+DocPos RichLayout::end() const {
+    if (text_.empty()) return {};
+    return {text_.size() - 1, text_.back().size()};
+}
+
+DocPos RichLayout::hitTest(PointF point) const {
+    auto best = std::pair{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
+    const InlineRun* match = nullptr;
+    for (const auto& line : lines_) {
+        float dy = std::max({0.f, line.rect.y - point.y, point.y - line.rect.bottom()});
+        if (dy > best.first) continue;
+        for (std::size_t i = 0; i < line.runCount; ++i) {
+            const auto& r = runs_[line.firstRun + i];
+            float dx = std::max({0.f, r.rect.x - point.x, point.x - r.rect.right()});
+            auto distance = std::pair{dy, dx};
+            if (distance >= best) continue;
+            best = distance;
+            match = &r;
+        }
+    }
+    if (!match) return {};
+    if (match->marker) return match->start;
+    float x = point.x - match->rect.x;
+    if (match->image) return x < match->rect.width / 2 ? match->start : match->end;
+    auto pos = match->start;
+    pos.utf8Offset += match->shaped.hitTest(x * scale_);
+    return pos;
+}
+
+std::string RichLayout::linkAt(PointF point) const {
+    for (auto it = runs_.rbegin(); it != runs_.rend(); ++it) {
+        const auto& r = *it;
+        if (r.style.href.empty()) continue;
+        auto b = r.rect;
+        if (point.x >= b.x && point.x < b.right() && point.y >= b.y && point.y < b.bottom())
+            return r.style.href;
+    }
+    return {};
+}
+
+namespace {
+
+void appendSelection(std::vector<RectF>& rects, const InlineRun& r, DocPos a, DocPos b, float scale) {
+    if (r.marker || r.start >= b || r.end <= a) return;
+    if (r.image) {
+        rects.push_back(r.rect);
+        return;
+    }
+    auto first = std::max(a, r.start).utf8Offset - r.start.utf8Offset;
+    auto last = std::min(b, r.end).utf8Offset - r.start.utf8Offset;
+    for (auto span : r.shaped.selectionRects(first, last)) {
+        RectF rect{r.rect.x + float(span.x0) / scale, r.rect.y, float(span.width()) / scale, r.rect.height};
+        if (!rects.empty() && rects.back().y == rect.y && rects.back().height == rect.height &&
+            std::abs(rects.back().right() - rect.x) < .01f)
+            rects.back().width += rect.width;
+        else rects.push_back(rect);
+    }
+}
+
+std::size_t boundary(std::string_view text, std::size_t offset) {
+    offset = std::min(offset, text.size());
+    while (offset && offset < text.size() && (text[offset] & 0xc0) == 0x80) --offset;
+    return offset;
+}
+
+struct Folded {
+    std::string bytes;
+    std::vector<std::size_t> offsets;
+    bool boundary(std::size_t pos) const {
+        return !pos || offsets[pos] != offsets[pos - 1];
+    }
+    explicit Folded(std::string_view source) {
+        for (std::size_t i = 0; i < source.size();) {
+            auto next = decodeUtf8(source, i).next_byte;
+            auto scalar = source.substr(i, next - i);
+            bytes += core::caseFold(scalar);
+            offsets.resize(bytes.size(), i);
+            i = next;
+        }
+        offsets.push_back(source.size());
+    }
+};
+
+} // namespace
+
+std::string RichLayout::selectedPlainText(DocPos a, DocPos b) const {
+    if (b < a) std::swap(a, b);
+    b = std::min(end(), b);
+    std::string selected;
+    for (auto i = a.blockIndex; i < text_.size() && i <= b.blockIndex; ++i) {
+        if (i > a.blockIndex) selected += separators_[i];
+        auto first = i == a.blockIndex ? boundary(text_[i], a.utf8Offset) : 0;
+        auto last = i == b.blockIndex ? boundary(text_[i], b.utf8Offset) : text_[i].size();
+        if (last > first) selected += text(i).substr(first, last - first);
+    }
+    return selected;
+}
+
+std::vector<RectF> RichLayout::selectionRects(DocPos a, DocPos b) const {
+    if (b < a) std::swap(a, b);
+    std::vector<RectF> result;
+    if (a == b) return result;
+    for (const auto& r : runs_) appendSelection(result, r, a, b, scale_);
+    return result;
+}
+
+std::vector<FindMatch> RichLayout::findText(std::string_view query) const {
+    if (!core::isValidUtf8(query)) return {};
+    auto needle = core::caseFold(query);
+    if (needle.empty()) return {};
+    std::vector<FindMatch> matches;
+    for (std::size_t i = 0; i < text_.size(); ++i) {
+        Folded source(text_[i]);
+        std::size_t pos = 0;
+        while ((pos = source.bytes.find(needle, pos)) != std::string::npos) {
+            auto end = pos + needle.size();
+            if (source.boundary(pos) && source.boundary(end)) {
+                matches.push_back({{i, source.offsets[pos]}, {i, source.offsets[end]}, {}});
+                pos = end;
+            } else ++pos;
+        }
+    }
+    for (const auto& r : runs_) {
+        auto it = std::lower_bound(matches.begin(), matches.end(), r.start,
+                                   [](const auto& m, DocPos p) { return m.end <= p; });
+        for (; it != matches.end() && it->start < r.end; ++it)
+            appendSelection(it->rects, r, it->start, it->end, scale_);
+    }
+    return matches;
+}
+
+} // namespace nuski::richtext

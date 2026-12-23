@@ -18,18 +18,38 @@ struct NotificationOptions {
     std::int32_t timeoutMs{10000};
 };
 
+struct NotificationAction {
+    std::string key, label;
+};
+
+struct NotificationRequest {
+    std::string title, body;
+    std::uint32_t replacesId{};
+    std::string category, soundName;
+    bool suppressSound{};
+    std::vector<NotificationAction> actions;
+    std::int32_t timeoutMs{10000};
+};
+
 // The session must outlive this object. Keep it alive to receive clicks.
 class DesktopNotification final {
 public:
     explicit DesktopNotification(DbusSession&, NotificationOptions = {});
     // Returns true if queued or handed to the non-Linux fallback.
     bool show(std::string title, std::string body);
+    // Returns whether queued. A failed reply or a fallback yields ID zero.
+    bool send(NotificationRequest, std::function<void(std::uint32_t)> callback = {});
+    bool close(std::uint32_t id);
     std::function<void(std::string_view title, std::string_view body)> fallback;
     Signal<> clicked;
+    Signal<std::uint32_t, std::string> actionInvoked;
+    Signal<std::uint32_t, std::uint32_t> closed;
+    Signal<std::uint32_t, std::string> activationTokenReceived;
 
 private:
     void receive(const core::dbus::Message&);
-    void remember(const core::dbus::Message&, std::uint64_t generation);
+    void notificationEvent(const core::dbus::Message&, std::uint32_t id);
+    std::uint32_t remember(const core::dbus::Message&, std::uint64_t generation, std::uint32_t replaces);
     [[maybe_unused]] DbusSession& session_;
     NotificationOptions options_;
     std::unordered_set<std::uint32_t> notification_ids_;

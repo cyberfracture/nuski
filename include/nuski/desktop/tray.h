@@ -31,6 +31,11 @@ public:
 #ifdef __linux__
     // Use a dedicated session for the lifetime of the exported item.
     explicit SystemTrayIcon(std::unique_ptr<DbusSession>, TrayOptions = {});
+    // Update the exported StatusNotifierItem and DBusMenu on the loop thread.
+    void setIcon(gfx::Image);
+    void setTitle(std::string);
+    void setTooltip(std::string title, std::string body);
+    void setMenu(std::vector<TrayAction>);
 #endif
     ~SystemTrayIcon();
     [[nodiscard]] bool isAvailable() const noexcept;

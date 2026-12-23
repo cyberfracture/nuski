@@ -92,7 +92,7 @@ struct Bus {
     }
 
     void writeBytes(const void* data, std::size_t size) {
-        CHECK(send(peer, data, size, MSG_NOSIGNAL) == static_cast<ssize_t>(size));
+        CHECK(::write(peer, data, size) == static_cast<ssize_t>(size));
         CHECK(loop.runOnce(100));
     }
 
@@ -112,6 +112,9 @@ struct Bus {
         writeBytes(ok.data(), 4);
         quiet();
         writeBytes(ok.data() + 4, ok.size() - 4);
+        expectLine("NEGOTIATE_UNIX_FD\r\n");
+        constexpr std::string_view reject = "ERROR unsupported\r\n";
+        writeBytes(reject.data(), reject.size());
         expectLine("BEGIN\r\n");
         auto hello = receive();
         CHECK(hello.member == "Hello" && hello.destination == busName);
@@ -149,6 +152,7 @@ void correlation() {
     CHECK(!session.ready());
     bus.hello();
     CHECK(session.ready());
+    CHECK(!session.supportsUnixFds());
     auto first = bus.receive();
     auto second = bus.receive();
     CHECK(first.serial != second.serial);
@@ -167,9 +171,34 @@ void correlation() {
     CHECK(!session.call(call));
 }
 
+void disconnectLifetime() {
+    Bus bus;
+    auto session = std::make_shared<DbusSession>(bus.loop, bus.takeClient());
+    bus.hello();
+    bool disconnected{}, replied{};
+    auto guard = session->disconnected.connect([&] { disconnected = true; });
+    std::weak_ptr<DbusSession> weak = session;
+    auto call = Message::call("org.example.Service", "/item", "org.example.Service", "Test");
+    CHECK(session->call(std::move(call), [keep = session, &replied](const Message&) {
+        CHECK(keep);
+        replied = true;
+    }));
+    session.reset();
+    close(std::exchange(bus.peer, -1));
+    CHECK(bus.loop.runOnce(100));
+    CHECK(disconnected && weak.expired() && !replied);
+    CHECK(bus.loop.activeFdWatchCount() == 0);
+}
+
+void checkAllowedHints(const Message& m) {
+    for (const auto& entry : m.body[6].items)
+        CHECK(entry.items[0].string != "x-kde-urls");
+}
+
 void checkNotify(const Message& m) {
     CHECK(m.destination == notifications && m.member == "Notify");
     CHECK(m.signature() == "susssasa{sv}i");
+    checkAllowedHints(m);
     CHECK(m.body[0].string == "Demo");
     CHECK(m.body[2].string == "demo-icon");
     CHECK(m.body[3].string == "Title");
@@ -223,6 +252,192 @@ void notificationClicks() {
     CHECK(clicks == 2);
 }
 
+void checkRichNotify(const Message& m) {
+    CHECK(m.destination == notifications && m.member == "Notify");
+    CHECK(m.signature() == "susssasa{sv}i");
+    CHECK(m.body[1].bits == 17);
+    CHECK(m.body[3].string == "New mail");
+    CHECK(m.body[4].string == "A &amp; B");
+    CHECK(m.body[7].asInt() == 2450);
+    const auto& actions = m.body[5].items;
+    CHECK(actions.size() == 4);
+    CHECK(actions[0].string == "archive" && actions[1].string == "Archive");
+    CHECK(actions[2].string == "reply" && actions[3].string == "Reply");
+    checkAllowedHints(m);
+    const auto& hints = m.body[6].items;
+    CHECK(hints.size() == 4);
+    CHECK(hints[1].items[0].string == "category");
+    CHECK(hints[1].items[1].items[0].string == "email.arrived");
+    CHECK(hints[2].items[0].string == "sound-name");
+    CHECK(hints[2].items[1].items[0].string == "message");
+    CHECK(hints[3].items[0].string == "suppress-sound");
+    CHECK(hints[3].items[1].items[0].signature == "b");
+    CHECK(hints[3].items[1].items[0].bits == 1);
+}
+
+Message noteSignal(std::string member, std::string value) {
+    auto signal = Message::call("", "/org/freedesktop/Notifications", notifications, std::move(member),
+                                {V::number('u', 17), V::text(std::move(value))});
+    signal.type = Type::Signal;
+    return signal;
+}
+
+void checkNoteEvents(Bus& bus, DesktopNotification& note) {
+    std::string action, token;
+    unsigned reason{};
+    auto a = note.actionInvoked.connect([&](unsigned id, std::string key) {
+        CHECK(id == 17);
+        action = key;
+    });
+    auto t = note.activationTokenReceived.connect([&](unsigned id, std::string value) {
+        CHECK(id == 17);
+        token = value;
+    });
+    auto c = note.closed.connect([&](unsigned id, unsigned value) {
+        CHECK(id == 17);
+        reason = value;
+    });
+    bus.deliver(noteSignal("ActivationToken", "spoofed"), ":1.77");
+    CHECK(token.empty());
+    bus.deliver(noteSignal("ActivationToken", "activate"));
+    bus.deliver(noteSignal("ActionInvoked", "reply"));
+    CHECK(token == "activate" && action == "reply");
+    CHECK(note.close(17));
+    auto close = bus.receive();
+    CHECK(close.member == "CloseNotification" && close.destination == notifications);
+    CHECK(close.signature() == "u" && close.body[0].bits == 17);
+    bus.deliver(close.reply());
+    CHECK(!reason);
+    bus.action(17, ":1.8", true);
+    CHECK(reason == 2 && !note.close(17));
+    bus.deliver(noteSignal("ActionInvoked", "archive"));
+    CHECK(action == "reply");
+}
+
+void richNotifications() {
+    Bus bus;
+    DbusSession session(bus.loop, bus.takeClient());
+    DesktopNotification note(session);
+    bus.hello();
+    CHECK(bus.receive().member == "AddMatch");
+    CHECK(bus.receive().member == "AddMatch");
+    unsigned id{};
+    auto record = [&](unsigned value) { id = value; };
+    CHECK(note.send({}, record));
+    auto first = bus.receive();
+    bus.change(notifications, "", ":1.8");
+    bus.deliver(first.reply({V::number('u', 17)}));
+    CHECK(id == 17);
+    NotificationRequest request{"New mail", "A & B", id, "email.arrived", "message", true,
+                                {{"archive", "Archive"}, {"reply", "Reply"}}, 2450};
+    id = 0;
+    CHECK(note.send(request, record));
+    auto replace = bus.receive();
+    checkRichNotify(replace);
+    bus.deliver(replace.reply({V::number('u', 17)}));
+    CHECK(id == 17);
+    checkNoteEvents(bus, note);
+    CHECK(note.send(request, record));
+    bus.deliver(bus.receive().reply({V::text("wrong type")}));
+    CHECK(!id);
+}
+
+void notificationLifetime() {
+    Bus bus;
+    DbusSession session(bus.loop, bus.takeClient());
+    auto note = std::make_unique<DesktopNotification>(session);
+    bus.hello();
+    CHECK(bus.receive().member == "AddMatch");
+    CHECK(bus.receive().member == "AddMatch");
+    CHECK(note->show("First", ""));
+    bus.deliver(bus.receive().reply({V::number('u', 17)}));
+    bool invoked{};
+    CHECK(note->send({}, [&](auto) { invoked = true; }));
+    auto pending = bus.receive();
+    auto action = note->actionInvoked.connect([&](auto, auto) { note.reset(); });
+    bus.action(17);
+    CHECK(!note);
+    bus.deliver(pending.reply({V::number('u', 18)}));
+    CHECK(!invoked);
+}
+
+V trayProperty(Bus& bus, std::string name) {
+    bus.deliver(Message::call("", "/StatusNotifierItem", "org.freedesktop.DBus.Properties", "Get",
+                              {V::text("org.kde.StatusNotifierItem"), V::text(std::move(name))}));
+    auto response = bus.receive();
+    CHECK(response.signature() == "v");
+    return std::move(response.body[0].items[0]);
+}
+
+void checkItemSignal(Bus& bus, std::string_view name) {
+    auto m = bus.receive();
+    CHECK(m.type == Type::Signal);
+    CHECK(m.member == name && m.interface == "org.kde.StatusNotifierItem");
+    CHECK(m.path == "/StatusNotifierItem" && m.body.empty());
+}
+
+void trayUpdates(Bus& bus, SystemTrayIcon& tray) {
+    tray.setIcon({2, 1, {1, 2}});
+    tray.setTitle(std::string("bad\0title", 9));
+    tray.setTooltip("bad", "\xff");
+    tray.setMenu({{"bad", "\xff"}});
+    bus.quiet();
+    CHECK(trayProperty(bus, "Title").string == "Nuski");
+    tray.setIcon({1, 1, {5, 6, 7, 8}});
+    checkItemSignal(bus, "NewIcon");
+    auto pixmap = trayProperty(bus, "IconPixmap");
+    auto& bytes = pixmap.items[0].items[2].items;
+    CHECK(bytes.size() == 4);
+    CHECK(bytes[0].bits == 8 && bytes[1].bits == 5);
+    tray.setTitle("Mail");
+    checkItemSignal(bus, "NewTitle");
+    checkItemSignal(bus, "NewToolTip");
+    CHECK(trayProperty(bus, "ToolTip").items[2].string == "Mail");
+    tray.setTooltip("Inbox", "99+ unread");
+    checkItemSignal(bus, "NewToolTip");
+    tray.setTitle("Updated");
+    checkItemSignal(bus, "NewTitle");
+    bus.quiet();
+    CHECK(trayProperty(bus, "Title").string == "Updated");
+    CHECK(trayProperty(bus, "Id").string == "Nuski");
+    auto tooltip = trayProperty(bus, "ToolTip");
+    CHECK(tooltip.signature == "(sa(iiay)ss)");
+    CHECK(tooltip.items[2].string == "Inbox" && tooltip.items[3].string == "99+ unread");
+    tray.setIcon({});
+    checkItemSignal(bus, "NewIcon");
+    CHECK(trayProperty(bus, "IconName").string == "application-x-executable");
+}
+
+void menuUpdates(Bus& bus, SystemTrayIcon& tray) {
+    tray.setMenu({{"reply", "Reply"}});
+    auto signal = bus.receive();
+    CHECK(signal.type == Type::Signal && signal.member == "LayoutUpdated");
+    CHECK(signal.path == "/Menu" && signal.interface == "com.canonical.dbusmenu");
+    CHECK(signal.signature() == "ui" && signal.body[0].bits == 2 && !signal.body[1].bits);
+    bus.deliver(Message::call("", "/Menu", signal.interface, "GetLayout",
+                              {V::integer(0), V::integer(-1), V::array("s")}));
+    auto layout = bus.receive();
+    CHECK(layout.signature() == "u(ia{sv}av)" && layout.body[0].bits == 2);
+    auto& child = layout.body[1].items[2].items[0].items[0];
+    CHECK(child.items[1].items[0].items[1].items[0].string == "Reply");
+    std::string key;
+    auto select = tray.menuActionTriggered.connect([&](std::string id) { key = id; });
+    auto click = [&](int id) {
+        bus.deliver(Message::call("", "/Menu", signal.interface, "Event",
+                                  {V::integer(id), V::text("clicked"), V::variant(V::integer(0)),
+                                   V::number('u', 0)}));
+        CHECK(bus.receive().type == Type::Return);
+    };
+    click(1);
+    CHECK(key.empty());
+    click(child.items[0].asInt());
+    CHECK(key == "reply");
+    tray.setMenu({});
+    CHECK(bus.receive().body[0].bits == 3);
+    CHECK(bus.receive().member == "PropertiesChanged");
+    CHECK(trayProperty(bus, "Menu").string == "/NO_DBUSMENU");
+}
+
 void trayMethods(Bus& bus, SystemTrayIcon& tray) {
     constexpr auto item = "org.kde.StatusNotifierItem";
     constexpr auto path = "/StatusNotifierItem";
@@ -273,6 +488,8 @@ void trayAvailability() {
     bus.deliver(registration.reply());
     CHECK(tray.isAvailable());
     trayMethods(bus, tray);
+    trayUpdates(bus, tray);
+    menuUpdates(bus, tray);
     bus.change(watcher, ":1.8", "");
     CHECK(!tray.isAvailable());
 }
@@ -293,7 +510,10 @@ int main() {
     invalidTargets();
 #ifdef __linux__
     correlation();
+    disconnectLifetime();
     notificationClicks();
+    richNotifications();
+    notificationLifetime();
     trayAvailability();
 #else
     fallback();

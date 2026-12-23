@@ -21,6 +21,8 @@ public:
     ~DbusSession();
 
     [[nodiscard]] bool ready() const noexcept;
+    // Descriptor-bearing calls require a negotiated session.
+    [[nodiscard]] bool supportsUnixFds() const noexcept;
     // Returns the assigned serial, or zero if the message could not be queued.
     // Queued calls wait for Hello. Destruction cancels outstanding callbacks.
     std::uint32_t call(core::dbus::Message, Reply = {});
@@ -31,6 +33,8 @@ public:
 
     Signal<const core::dbus::Message&> signalReceived;
     Signal<const core::dbus::Message&> methodReceived;
+    // Transport failure only. Destruction silently cancels pending work.
+    Signal<> disconnected;
 
 private:
     struct Impl;

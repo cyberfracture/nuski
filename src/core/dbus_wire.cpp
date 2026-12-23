@@ -3,12 +3,19 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <nuski/core/dbus_wire.h>
+#include <system_error>
 #include <utility>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #ifdef __linux__
-#include <cerrno>
 #include <poll.h>
 #include <sys/socket.h>
 #endif
@@ -24,11 +31,40 @@ std::string signatures(const Values& items) {
     return result;
 }
 } // namespace
+OwnedFd::~OwnedFd() {
+    if (!valid())
+        return;
+#ifdef _WIN32
+    ::_close(fd_);
+#else
+    ::close(fd_);
+#endif
+}
+OwnedFd& OwnedFd::operator=(OwnedFd&& other) noexcept {
+    OwnedFd previous(std::move(other));
+    std::swap(fd_, previous.fd_);
+    return *this;
+}
+int OwnedFd::release() noexcept {
+    return std::exchange(fd_, -1);
+}
+OwnedFd OwnedFd::duplicate(int fd) noexcept {
+    if (fd < 0)
+        return {};
+#ifdef _WIN32
+    return OwnedFd(::_dup(fd));
+#else
+    return OwnedFd(::fcntl(fd, F_DUPFD_CLOEXEC, 0));
+#endif
+}
 V V::number(char type, std::uint64_t value) {
     return {{type}, value, {}, {}};
 }
 V V::integer(std::int32_t v) {
     return number('i', static_cast<std::uint32_t>(v));
+}
+V V::unixFd(std::uint32_t index) {
+    return number('h', index);
 }
 V V::boolean(bool v) {
     return number('b', v);
@@ -58,6 +94,23 @@ std::int32_t V::asInt() const {
 }
 double V::asDouble() const {
     return std::bit_cast<double>(bits);
+}
+Message::Message(const Message& other)
+    : type(other.type), flags(other.flags), serial(other.serial), replySerial(other.replySerial),
+      path(other.path), interface(other.interface), member(other.member), error(other.error),
+      destination(other.destination), sender(other.sender), body(other.body) {
+    fds.reserve(other.fds.size());
+    for (const auto& fd : other.fds) {
+        auto copy = OwnedFd::duplicate(fd.get());
+        if (fd.valid() && !copy.valid())
+            throw std::system_error(errno, std::generic_category(), "Duplicating D-Bus descriptor");
+        fds.push_back(std::move(copy));
+    }
+}
+Message& Message::operator=(const Message& other) {
+    if (this != &other)
+        *this = Message(other);
+    return *this;
 }
 std::string Message::signature() const {
     return signatures(body);
@@ -182,9 +235,19 @@ void checkText(char t, View s) {
 std::size_t aligned(std::size_t p, unsigned a) {
     return (p + a - 1) & ~std::size_t(a - 1);
 }
+void checkFds(const std::vector<OwnedFd>& fds) {
+    require(fds.size() <= maxUnixFds);
+    for (const auto& fd : fds)
+        require(fd.valid());
+}
+void checkNumber(char t, std::uint64_t bits, std::size_t fdCount) {
+    require(t != 'b' || bits <= 1);
+    require(t != 'h' || bits < fdCount);
+}
 
 struct Writer {
     Bytes bytes;
+    std::size_t fdCount{};
     void pad(unsigned a) { bytes.resize(aligned(bytes.size(), a)); }
     void put(std::uint64_t x, unsigned n) {
         pad(n);
@@ -237,7 +300,7 @@ struct Writer {
         else if (in(t, "sog"))
             text(t, v.string);
         else {
-            require(t != 'b' || v.bits <= 1);
+            checkNumber(t, v.bits, fdCount);
             put(v.bits, a);
         }
         require(bytes.size() <= maxMessageSize);
@@ -246,7 +309,7 @@ struct Writer {
 struct Reader {
     Span bytes;
     bool little;
-    std::size_t pos{}, count{};
+    std::size_t pos{}, count{}, fdCount{};
     void pad(unsigned a) {
         auto end = aligned(pos, a);
         require(end <= bytes.size());
@@ -309,7 +372,7 @@ struct Reader {
             v.string = text(t);
         else {
             v.bits = get(a);
-            require(t != 'b' || v.bits <= 1);
+            checkNumber(t, v.bits, fdCount);
         }
         return v;
     }
@@ -317,7 +380,7 @@ struct Reader {
 struct Header {
     Message m;
     std::string sig;
-    std::size_t body{}, end{}, total{};
+    std::size_t body{}, end{}, total{}, fdCount{};
 };
 void fixed(Reader& r, Header& h) {
     auto order = r.get(1);
@@ -365,7 +428,7 @@ void assign(Header& h, unsigned id, const V& v) {
     else if (id == 8)
         h.sig = v.string;
     else if (id == 9)
-        require(v.bits == 0);
+        h.fdCount = static_cast<std::size_t>(v.bits);
     else
         h.m.*names[id] = v.string;
 }
@@ -405,6 +468,8 @@ void header(Writer& w, const Message& m, View sig) {
         field(w, 5, V::number('u', m.replySerial));
     if (!sig.empty())
         field(w, 8, V::text(std::string(sig), 'g'));
+    if (!m.fds.empty())
+        field(w, 9, V::number('u', m.fds.size()));
     w.patch(12, w.bytes.size() - 16);
     w.pad(8);
 }
@@ -422,6 +487,8 @@ Bytes encode(const Message& m) {
         auto sig = m.signature();
         signature(sig);
         Writer w;
+        checkFds(m.fds);
+        w.fdCount = m.fds.size();
         header(w, m, sig);
         auto start = w.bytes.size();
         w.sequence(sig, m.body, 0);
@@ -432,13 +499,17 @@ Bytes encode(const Message& m) {
         return {};
     }
 }
-std::optional<Message> decode(Span frame) {
+std::optional<Message> decode(Span frame, std::vector<OwnedFd> fds) {
     try {
         Reader r{frame, true};
+        checkFds(fds);
+        r.fdCount = fds.size();
         Header h;
         fixed(r, h);
         require(frame.size() == h.total);
         readFields(r, h);
+        require(h.fdCount == fds.size());
+        h.m.fds = std::move(fds);
         h.m.body = r.sequence(h.sig, 0);
         require(r.pos == frame.size());
         return std::move(h.m);
@@ -452,6 +523,10 @@ void StreamParser::reset() {
     failed_ = false;
 }
 bool StreamParser::feed(Span data, std::vector<Message>& out) {
+    std::vector<OwnedFd> empty;
+    return feed(data, out, empty);
+}
+bool StreamParser::feed(Span data, std::vector<Message>& out, std::vector<OwnedFd>& frameFds) {
     if (failed_)
         return false;
     try {
@@ -469,13 +544,14 @@ bool StreamParser::feed(Span data, std::vector<Message>& out) {
                 if (target_ > 16)
                     continue;
             }
-            auto m = decode(pending_);
+            auto m = frameFds.empty() ? decode(pending_) : decode(pending_, std::exchange(frameFds, {}));
             require(m.has_value());
             out.push_back(std::move(*m));
             reset();
         }
         return true;
     } catch (Invalid&) {
+        frameFds.clear();
         failed_ = true;
         return false;
     }

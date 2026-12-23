@@ -3,7 +3,9 @@
 #include <nuski/desktop/tray.h>
 #include <utility>
 #ifdef __linux__
+#include <nuski/core/unicode_norm.h>
 #include <nuski/desktop/dbus_session.h>
+#include <stdexcept>
 #elif defined(_WIN32)
 #define NOMINMAX
 #include <windows.h>
@@ -24,6 +26,10 @@ constexpr auto menuPath = "/Menu";
 constexpr auto properties = "org.freedesktop.DBus.Properties";
 using V = Value;
 using Values = std::vector<Value>;
+
+bool validText(std::string_view text) {
+    return text.size() < maxMessageSize && text.find('\0') == text.npos && core::isValidUtf8(text);
+}
 
 V pixmap(const gfx::Image& icon) {
     auto result = V::array("(iiay)");
@@ -77,19 +83,26 @@ V menuNode(int id, Values fields, Values children = {}) {
                          V::array("v", std::move(children))});
 }
 
-Message layout(const Message& m, const std::vector<TrayAction>& actions) {
+struct MenuModel {
+    std::vector<TrayAction> actions;
+    std::uint32_t revision{1};
+    std::uint32_t firstId{1};
+};
+
+Message layout(const Message& m, const MenuModel& model) {
     Values children;
-    int id = 0;
-    for (auto& action : actions) {
-        auto node = menuNode(++id, {V::entry("label", V::text(action.label))});
+    auto next = model.firstId;
+    for (const auto& action : model.actions) {
+        auto id = static_cast<std::int32_t>(next++);
+        auto node = menuNode(id, {V::entry("label", V::text(action.label))});
         if (m.body[0].asInt() == id)
-            return m.reply({V::number('u', 1), std::move(node)});
+            return m.reply({V::number('u', model.revision), std::move(node)});
         children.push_back(V::variant(std::move(node)));
     }
     if (m.body[0].asInt() != 0)
         return error(m, "InvalidArgs");
     auto root = menuNode(0, {V::entry("children-display", V::text("submenu"))}, std::move(children));
-    return m.reply({V::number('u', 1), std::move(root)});
+    return m.reply({V::number('u', model.revision), std::move(root)});
 }
 } // namespace
 
@@ -98,13 +111,16 @@ struct SystemTrayIcon::Impl : WeakAnchor {
     // The watcher unregisters the item when this dedicated connection closes.
     std::unique_ptr<DbusSession> session;
     V fields;
-    std::vector<TrayAction> actions;
+    std::string fallbackName;
+    bool customTooltip{};
+    MenuModel model;
     ScopedConnection signals, calls;
     std::uint64_t generation{};
     bool registered{};
 
     Impl(std::unique_ptr<DbusSession> bus, SystemTrayIcon& icon, TrayOptions options)
-        : icon(icon), session(std::move(bus)), fields(itemProperties(options)), actions(std::move(options.menu)) {
+        : icon(icon), session(std::move(bus)), fields(itemProperties(options)),
+          fallbackName(std::move(options.iconName)), model{std::move(options.menu)} {
         if (!session)
             return;
         signals = session->signalReceived.connect(WeakRef(*this), &Impl::changed);
@@ -123,6 +139,34 @@ struct SystemTrayIcon::Impl : WeakAnchor {
     }
 
     bool available() const { return registered && session->ready(); }
+
+    V& property(std::string_view name) {
+        for (auto& entry : fields.items)
+            if (entry.items[0].string == name)
+                return entry.items[1].items[0];
+        throw std::logic_error("Missing StatusNotifierItem property");
+    }
+
+    void emitSignal(const char* path, const char* interface, const char* member, Values args = {}) {
+        if (!session)
+            return;
+        auto signal = Message::call("", path, interface, member, std::move(args));
+        signal.type = Type::Signal;
+        session->send(std::move(signal));
+    }
+
+    void updateMenu(std::vector<TrayAction> actions) {
+        bool changedPath = actions.empty() != model.actions.empty();
+        // A late click on an obsolete layout must not activate a different action.
+        model.firstId += static_cast<std::uint32_t>(model.actions.size());
+        model.actions = std::move(actions);
+        auto& path = property("Menu");
+        path = V::text(model.actions.empty() ? "/NO_DBUSMENU" : menuPath, 'o');
+        emitSignal(menuPath, menu, "LayoutUpdated", {V::number('u', ++model.revision), V::integer(0)});
+        if (changedPath)
+            emitSignal(itemPath, properties, "PropertiesChanged",
+                       {V::text(item), V::array("{sv}", {V::entry("Menu", path)}), V::array("s")});
+    }
 
     void changed(const Message& m) {
         if (!DbusSession::isNameOwnerChanged(m, watcher))
@@ -159,7 +203,7 @@ struct SystemTrayIcon::Impl : WeakAnchor {
         if (m.interface != menu)
             return reply(m, error(m));
         if (m.member == "GetLayout" && m.signature() == "iias")
-            return reply(m, layout(m, actions));
+            return reply(m, layout(m, model));
         if (m.member == "AboutToShow")
             return reply(m, m.reply({V::boolean(false)}));
         if (m.member != "Event" || m.signature() != "isvu")
@@ -170,12 +214,13 @@ struct SystemTrayIcon::Impl : WeakAnchor {
     void menuEvent(const Message& m) {
         reply(m, m.reply());
         auto id = m.body[0].bits;
-        if (m.body[1].string == "clicked" && id && id <= actions.size())
-            icon.menuActionTriggered.emit(actions[id - 1].id);
+        auto index = id - model.firstId;
+        if (m.body[1].string == "clicked" && index < model.actions.size())
+            icon.menuActionTriggered.emit(model.actions[index].id);
     }
 
     void method(const Message& m) {
-        if (m.path == menuPath && !actions.empty())
+        if (m.path == menuPath)
             return menuMethod(m);
         if (m.path != itemPath)
             return reply(m, error(m, "UnknownObject"));
@@ -306,9 +351,12 @@ struct SystemTrayIcon::Impl {
 #endif
 
 namespace {
+bool validIcon(const gfx::Image& image) {
+    return image.width <= 128 && image.height <= 128 && image.pixels.size() == image.width * image.height * 4;
+}
+
 TrayOptions validated(TrayOptions options) {
-    const auto& image = options.icon;
-    if (image.width > 128 || image.height > 128 || image.pixels.size() != image.width * image.height * 4)
+    if (!validIcon(options.icon))
         options.icon = {};
     return options;
 }
@@ -320,6 +368,44 @@ SystemTrayIcon::SystemTrayIcon(EventLoop& loop, TrayOptions options)
 
 SystemTrayIcon::SystemTrayIcon(std::unique_ptr<DbusSession> bus, TrayOptions options)
     : impl_(std::make_unique<Impl>(std::move(bus), *this, validated(std::move(options)))) {}
+
+void SystemTrayIcon::setIcon(gfx::Image image) {
+    if (!validIcon(image))
+        return;
+    auto name = V::text(image.pixels.empty() ? impl_->fallbackName : std::string{});
+    impl_->property("IconName") = name;
+    impl_->property("IconPixmap") = pixmap(image);
+    impl_->property("ToolTip").items[0] = std::move(name);
+    impl_->emitSignal(itemPath, item, "NewIcon");
+}
+
+void SystemTrayIcon::setTitle(std::string title) {
+    if (!validText(title))
+        return;
+    impl_->property("Title") = V::text(title);
+    if (!impl_->customTooltip)
+        impl_->property("ToolTip").items[2] = V::text(std::move(title));
+    impl_->emitSignal(itemPath, item, "NewTitle");
+    if (!impl_->customTooltip)
+        impl_->emitSignal(itemPath, item, "NewToolTip");
+}
+
+void SystemTrayIcon::setTooltip(std::string title, std::string body) {
+    if (!validText(title) || !validText(body))
+        return;
+    auto& tooltip = impl_->property("ToolTip").items;
+    tooltip[2] = V::text(std::move(title));
+    tooltip[3] = V::text(std::move(body));
+    impl_->customTooltip = true;
+    impl_->emitSignal(itemPath, item, "NewToolTip");
+}
+
+void SystemTrayIcon::setMenu(std::vector<TrayAction> actions) {
+    for (const auto& action : actions)
+        if (!validText(action.label))
+            return;
+    impl_->updateMenu(std::move(actions));
+}
 #else
 SystemTrayIcon::SystemTrayIcon(EventLoop& loop, TrayOptions options)
     : impl_(std::make_unique<Impl>(loop, *this, validated(std::move(options)))) {}

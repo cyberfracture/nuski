@@ -4,9 +4,11 @@
 
 #include <utility>
 #ifdef __linux__
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -53,12 +55,89 @@ int openSocket(const UnixAddress& address) {
 bool transient() {
     return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
 }
+
+struct ControlBuffer {
+    alignas(cmsghdr) unsigned char data[CMSG_SPACE(maxUnixFds * sizeof(int))]{};
+
+    void attach(msghdr& msg, const std::vector<OwnedFd>& fds) {
+        msg.msg_control = data;
+        msg.msg_controllen = CMSG_SPACE(fds.size() * sizeof(int));
+        auto* c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
+        for (std::size_t i = 0; i < fds.size(); ++i) {
+            int fd = fds[i].get();
+            std::memcpy(CMSG_DATA(c) + i * sizeof(int), &fd, sizeof fd);
+        }
+    }
+};
+
+// Adopt even the partial set delivered on MSG_CTRUNC before checking for errors.
+bool collectRights(msghdr& msg, std::vector<OwnedFd>& incoming) {
+    for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+            continue;
+        for (std::size_t i = 0; CMSG_LEN(i + sizeof(int)) <= c->cmsg_len; i += sizeof(int)) {
+            int fd;
+            std::memcpy(&fd, CMSG_DATA(c) + i, sizeof fd);
+            incoming.emplace_back(fd);
+        }
+    }
+    return !(msg.msg_flags & MSG_CTRUNC) && incoming.size() <= maxUnixFds;
+}
+
+struct OutgoingQueue {
+    struct Frame {
+        Bytes bytes;
+        std::vector<OwnedFd> fds;
+        std::size_t offset{};
+    };
+    std::deque<Frame> frames;
+    std::size_t bytes{};
+
+    bool empty() const { return frames.empty(); }
+
+    void clear() {
+        frames.clear();
+        bytes = 0;
+    }
+
+    bool push(Bytes data, std::vector<OwnedFd> fds = {}) {
+        if (data.empty() || data.size() + bytes > 2 * maxMessageSize || frames.size() >= 4096)
+            return false;
+        frames.push_back({std::move(data), std::move(fds)});
+        bytes += frames.back().bytes.size();
+        return true;
+    }
+
+    bool write(int socket) {
+        auto& frame = frames.front();
+        iovec io{frame.bytes.data() + frame.offset, frame.bytes.size() - frame.offset};
+        msghdr msg{};
+        msg.msg_iov = &io;
+        msg.msg_iovlen = 1;
+        ControlBuffer control;
+        if (frame.offset == 0 && !frame.fds.empty())
+            control.attach(msg, frame.fds);
+        auto n = sendmsg(socket, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n <= 0)
+            return n < 0 && transient();
+        frame.fds.clear();
+        frame.offset += static_cast<std::size_t>(n);
+        if (frame.offset == frame.bytes.size()) {
+            bytes -= frame.bytes.size();
+            frames.pop_front();
+        }
+        return true;
+    }
+};
 #endif
 } // namespace
 
 #ifdef __linux__
 struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
-    enum class Phase { Offline, Connecting, Auth, Hello, Ready };
+    enum class Phase { Offline, Connecting, Auth, Negotiate, Hello, Ready };
     Phase phase{Phase::Offline};
     EventLoop& loop;
     DbusSession& owner;
@@ -67,15 +146,16 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
     EventLoop::TimerId handshakeTimer{};
     std::string auth;
     StreamParser parser;
-    Bytes outgoing, deferred;
-    std::size_t offset{};
+    OutgoingQueue outgoing, deferred;
+    std::vector<OwnedFd> incoming;
+    bool unixFdCapable_{};
     static constexpr std::uint32_t helloSerial = 1;
     std::uint32_t serial{helloSerial};
     std::unordered_map<std::uint32_t, Reply> pending;
     std::unordered_set<std::string> matches;
 
     Impl(EventLoop& loop, DbusSession& owner) : loop(loop), owner(owner) {}
-    ~Impl() { stop(); }
+    ~Impl() { stop(false); }
 
     void start(std::string_view address) {
         for (const auto& candidate : addresses(address)) {
@@ -85,7 +165,7 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
         }
     }
 
-    void attach(int socket) {
+    void attach(int socket, bool connected = false) {
         fd = socket;
         if (fd < 0)
             return;
@@ -94,10 +174,15 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
             if (auto self = weak.lock())
                 self->stop();
         });
+        if (connected)
+            startAuth();
         armWrite();
     }
 
-    void stop() {
+    void stop(bool notify = true) {
+        if (phase == Phase::Offline)
+            return;
+        unixFdCapable_ = false;
         phase = Phase::Offline;
         if (handshakeTimer)
             loop.cancelTimer(std::exchange(handshakeTimer, 0));
@@ -107,9 +192,15 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
             loop.removeFdWatch(std::exchange(writeWatch, 0));
         if (fd >= 0)
             close(std::exchange(fd, -1));
-        pending.clear();
+        parser.reset();
+        incoming.clear();
         deferred.clear();
         outgoing.clear();
+        // A pending callback may hold the last reference to the session.
+        // Release those captures only after the final access to owner.
+        auto cancelled = std::move(pending);
+        if (notify)
+            owner.disconnected.emit();
     }
 
     void armWrite() {
@@ -120,49 +211,51 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
             });
     }
 
-    bool startAuth() {
+    bool finishConnect() {
         int error{};
         socklen_t len = sizeof error;
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error)
             return false;
+        startAuth();
+        return true;
+    }
+
+    void startAuth() {
         phase = Phase::Auth;
         auto request = externalAuth(geteuid());
-        outgoing.assign(request.begin(), request.end());
+        outgoing.push(Bytes(request.begin(), request.end()));
         readWatch = loop.addReadinessWatch(fd, ReadinessMask::Readable, [weak = weak_from_this()] {
             if (auto self = weak.lock())
                 self->readReady();
         });
-        return true;
     }
 
     void writeReady() {
-        if (phase == Phase::Connecting && !startAuth())
+        if (phase == Phase::Connecting && !finishConnect())
             return stop();
-        auto n = ::send(fd, outgoing.data() + offset, outgoing.size() - offset, MSG_NOSIGNAL | MSG_DONTWAIT);
-        if (n < 0 && transient())
-            return;
-        if (n <= 0)
+        if (!outgoing.empty() && !outgoing.write(fd))
             return stop();
-        offset += n;
-        if (offset == outgoing.size()) {
-            outgoing.clear();
-            offset = 0;
+        if (writeWatch && outgoing.empty())
             loop.removeFdWatch(std::exchange(writeWatch, 0));
-        }
+    }
+
+    std::uint32_t nextSerial() {
+        do {
+            ++serial;
+        } while (serial <= helloSerial || pending.contains(serial));
+        return serial;
     }
 
     std::uint32_t enqueue(Message& message, Reply cb) {
         if (fd < 0 || pending.size() >= 4096)
             return 0;
-        do {
-            ++serial;
-        } while (serial <= helloSerial || pending.contains(serial));
-        message.serial = serial;
+        if (!message.fds.empty() && !unixFdCapable_)
+            return 0;
+        message.serial = nextSerial();
         auto frame = encode(message);
         auto& buffer = phase == Phase::Ready ? outgoing : deferred;
-        if (frame.empty() || frame.size() + buffer.size() > 2 * maxMessageSize)
+        if (!buffer.push(std::move(frame), std::move(message.fds)))
             return 0;
-        buffer.insert(buffer.end(), frame.begin(), frame.end());
         if (cb)
             pending.emplace(serial, std::move(cb));
         if (phase == Phase::Ready)
@@ -170,7 +263,27 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
         return serial;
     }
 
-    bool authenticate(std::span<const std::uint8_t>& data) {
+    bool authLine() {
+        if (!outgoing.empty())
+            return false;
+        if (phase == Phase::Auth) {
+            if (!authAccepted(auth))
+                return false;
+            phase = Phase::Negotiate;
+            constexpr std::string_view request = "NEGOTIATE_UNIX_FD\r\n";
+            return outgoing.push(Bytes(request.begin(), request.end()));
+        }
+        unixFdCapable_ = auth == "AGREE_UNIX_FD\r\n";
+        auto command = auth.substr(0, auth.find_first_of(" \r"));
+        if (!unixFdCapable_ && command != "ERROR" && command != "REJECTED")
+            return false;
+        phase = Phase::Hello;
+        auto hello = busCall("Hello");
+        hello.serial = helloSerial;
+        return outgoing.push(Bytes(beginSession.begin(), beginSession.end())) && outgoing.push(encode(hello));
+    }
+
+    bool authenticate(std::span<const std::uint8_t> data) {
         while (!data.empty()) {
             auth += static_cast<char>(data.front());
             data = data.subspan(1);
@@ -178,16 +291,10 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
                 return false;
             if (!auth.ends_with("\r\n"))
                 continue;
-            if (!authAccepted(auth))
+            if (!data.empty() || !authLine())
                 return false;
-            phase = Phase::Hello;
-            outgoing.insert(outgoing.end(), beginSession.begin(), beginSession.end());
-            auto hello = busCall("Hello");
-            hello.serial = helloSerial;
-            auto frame = encode(hello);
-            outgoing.insert(outgoing.end(), frame.begin(), frame.end());
+            auth.clear();
             armWrite();
-            break;
         }
         return true;
     }
@@ -200,7 +307,7 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
             return stop();
         loop.cancelTimer(std::exchange(handshakeTimer, 0));
         phase = Phase::Ready;
-        outgoing.swap(deferred);
+        std::swap(outgoing, deferred);
         if (!outgoing.empty())
             armWrite();
     }
@@ -218,10 +325,12 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
     }
 
     bool consume(std::span<const std::uint8_t> data) {
-        if (phase == Phase::Auth && !authenticate(data))
+        if (!incoming.empty() && (!unixFdCapable_ || phase != Phase::Ready))
             return false;
+        if (phase == Phase::Auth || phase == Phase::Negotiate)
+            return authenticate(data);
         std::vector<Message> messages;
-        if (!parser.feed(data, messages))
+        if (!parser.feed(data, messages, incoming))
             return false;
         for (const auto& m : messages) {
             dispatch(m);
@@ -231,13 +340,33 @@ struct DbusSession::Impl : std::enable_shared_from_this<Impl> {
         return true;
     }
 
-    void readReady() {
+    bool readChunk() {
         std::uint8_t buf[16384];
-        auto n = recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+        // Stop at the fixed header and frame end, even when several frames
+        // are readable. A later frame's rights must never satisfy an earlier one.
+        auto limit = phase == Phase::Auth || phase == Phase::Negotiate ? sizeof buf : parser.bytesNeeded();
+        iovec io{buf, std::min(sizeof buf, limit)};
+        ControlBuffer control;
+        msghdr msg{};
+        msg.msg_iov = &io;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.data;
+        msg.msg_controllen = sizeof control.data;
+        incoming.reserve(incoming.size() + maxUnixFds);
+        auto n = recvmsg(fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
         if (n < 0 && transient())
-            return;
-        if (n <= 0 || !consume({buf, static_cast<std::size_t>(n)}))
+            return false;
+        if (n < 0 || !collectRights(msg, incoming) || !n || !consume({buf, static_cast<std::size_t>(n)})) {
             stop();
+            return false;
+        }
+        return fd >= 0;
+    }
+
+    void readReady() {
+        for (int i = 0; i < 16 && fd >= 0; ++i)
+            if (!readChunk())
+                break;
     }
 };
 
@@ -247,9 +376,10 @@ DbusSession::DbusSession(EventLoop& loop, std::string_view address)
 }
 DbusSession::DbusSession(EventLoop& loop, int connectedFd)
     : impl_(std::make_shared<Impl>(loop, *this)) {
-    impl_->attach(connectedFd);
+    impl_->attach(connectedFd, true);
 }
-DbusSession::~DbusSession() { impl_->stop(); }
+DbusSession::~DbusSession() { impl_->stop(false); }
+bool DbusSession::supportsUnixFds() const noexcept { return impl_->unixFdCapable_; }
 bool DbusSession::ready() const noexcept { return impl_->phase == Impl::Phase::Ready; }
 
 std::uint32_t DbusSession::call(Message m, Reply cb) {
@@ -270,6 +400,7 @@ bool DbusSession::addMatch(std::string rule) {
 #else
 DbusSession::DbusSession(EventLoop&, std::string_view) {}
 DbusSession::~DbusSession() = default;
+bool DbusSession::supportsUnixFds() const noexcept { return false; }
 bool DbusSession::ready() const noexcept { return false; }
 std::uint32_t DbusSession::call(Message, Reply) { return 0; }
 bool DbusSession::send(Message) { return false; }

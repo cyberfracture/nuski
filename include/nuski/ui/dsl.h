@@ -444,6 +444,18 @@ public:
         return std::move(*this);
     }
 
+    [[nodiscard]] Builder&& gap(float px) requires std::derived_from<W, FlowBox> {
+        return gap(px, px);
+    }
+
+    [[nodiscard]] Builder&& gap(float rowGapPx, float columnGapPx)
+        requires std::derived_from<W, FlowBox>
+    {
+        widget_->rowGap = rowGapPx;
+        widget_->columnGap = columnGapPx;
+        return std::move(*this);
+    }
+
     [[nodiscard]] Builder&& gap(float px)
         requires std::derived_from<W, FlexBox> || std::derived_from<W, GridBox>
     {
@@ -857,6 +869,13 @@ Builder<FlexBox> col(Children&&... children) {
     auto box = std::make_unique<FlexBox>(Direction::Column);
     (detail::appendChild(*box, std::move(children)), ...);
     return Builder<FlexBox>(std::move(box));
+}
+
+template <detail::ChildArg... Children>
+Builder<FlowBox> flowBox(Children&&... children) {
+    auto box = std::make_unique<FlowBox>();
+    (detail::appendChild(*box, std::move(children)), ...);
+    return Builder<FlowBox>(std::move(box));
 }
 
 template <detail::ChildArg... Children>

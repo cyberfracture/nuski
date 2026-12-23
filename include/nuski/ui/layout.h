@@ -22,6 +22,18 @@ public:
     void arrange(RectF) override;
 };
 
+class FlowBox : public Widget {
+public:
+    explicit FlowBox(float rowGap = 0.f, float columnGap = 0.f)
+        : rowGap(rowGap), columnGap(columnGap) {}
+    float rowGap, columnGap;
+    SizeF measure(float, float) override;
+    void arrange(RectF) override;
+
+private:
+    SizeF layoutRows(RectF box, bool place);
+};
+
 struct GridTrack {
     enum class Kind { Fixed, Auto, Fr, MinMax };
     Kind kind{Kind::Fr};

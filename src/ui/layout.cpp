@@ -932,6 +932,42 @@ void measureSpanRowItems(const PlacedVec& items, const std::vector<GridTrack>& r
 }
 } // namespace
 
+SizeF FlowBox::layoutRows(RectF box, bool place) {
+    const bool rtl = resolvedDirection() == LayoutDirection::Rtl;
+    const float gap = sanitizeNonNeg(columnGap);
+    bool hasItemOnLine = false;
+    float x = 0.f, y = 0.f, lineHeight = 0.f, widest = 0.f;
+    for (const auto& child : children()) {
+        if (!child->visible) continue;
+        const auto size = child->measureCached(box.width, std::numeric_limits<float>::infinity());
+        const float w = std::min(box.width, sanitizeNonNeg(size.width));
+        const float h = sanitizeNonNeg(size.height);
+        if (hasItemOnLine && x + gap + w > box.width) {
+            y += lineHeight + sanitizeNonNeg(rowGap);
+            x = lineHeight = 0.f;
+        } else if (hasItemOnLine) {
+            x += gap;
+        }
+        hasItemOnLine = true;
+        if (place) child->arrange({rtl ? box.right() - x - w : box.x + x, box.y + y, w, h});
+        x += w;
+        widest = std::max(widest, x);
+        lineHeight = std::max(lineHeight, h);
+    }
+    return {widest, y + lineHeight};
+}
+
+SizeF FlowBox::measure(float w, float) {
+    const float width = sized({std::max(0.f, w), 0.f}).width;
+    return sized(layoutRows({0.f, 0.f, width, 0.f}, false));
+}
+
+void FlowBox::arrange(RectF box) {
+    box.width = sanitizeNonNeg(box.width);
+    setBounds(box);
+    layoutRows(box, true);
+}
+
 SizeF FlexBox::measure(float w, float h) {
     Axes axes{direction == Direction::Row};
     auto pad = effectiveInsets(*this);

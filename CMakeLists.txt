@@ -102,6 +102,7 @@ set(NUSKI_DESKTOP_SOURCES "")
 set(NUSKI_DOCK_SOURCES "")
 set(NUSKI_CANVAS_SOURCES "")
 set(NUSKI_PDF_SOURCES "")
+set(NUSKI_RICHTEXT_SOURCES "")
 set(NUSKI_DEVTOOLS_SOURCES "")
 set(NUSKI_STORE_SOURCES "")
 set(NUSKI_NET_SOURCES "")
@@ -123,6 +124,7 @@ foreach(frag
   src/dock/dock.cmake
   src/canvas/canvas.cmake
   src/pdf/pdf.cmake
+  src/richtext/richtext.cmake
   src/devtools/devtools.cmake
   src/store/store.cmake
   src/net/net.cmake)
@@ -256,6 +258,7 @@ endif()
 nuski_add_optional_module(nuski_dock dock NUSKI_DOCK_SOURCES nuski_ui nuski_window)
 nuski_add_optional_module(nuski_canvas canvas NUSKI_CANVAS_SOURCES nuski_ui nuski_gfx)
 nuski_add_optional_module(nuski_pdf pdf NUSKI_PDF_SOURCES nuski_gfx nuski_core)
+nuski_add_optional_module(nuski_richtext richtext NUSKI_RICHTEXT_SOURCES nuski_ui nuski_gfx nuski_pdf)
 nuski_add_optional_module(nuski_devtools devtools NUSKI_DEVTOOLS_SOURCES nuski_agent nuski_ui)
 nuski_add_optional_module(nuski_store store NUSKI_STORE_SOURCES nuski_core)
 nuski_add_optional_module(nuski_net net NUSKI_NET_SOURCES nuski_core)

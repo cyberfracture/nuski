@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/richtext/document_view.h>
+#include <nuski/core/unicode_norm.h>
+#include <nuski/ui/ui_context.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <utility>
+
+namespace nuski::richtext {
+namespace {
+using namespace gfx;
+
+bool isWord(std::string_view str, std::size_t at) {
+    auto cp = decodeUtf8(str, at).codepoint;
+    return cp == U'_' || core::isLetterOrNumber(cp);
+}
+
+float clamped(float n, float maximum) {
+    return std::isfinite(n) ? std::clamp(n, 0.f, std::max(0.f, maximum)) : 0;
+}
+
+void repaint(ui::UiContext* ctx) {
+    if (ctx && ctx->window) ctx->window->requestFrame();
+}
+
+// Snap shared source boundaries once in physical pixels. Independent
+// rounding of tile widths leaves gaps at fractional zoom.
+RectF snappedTile(RectF box, const DocumentImageCache::Entry& entry, const DocumentImageCache::Tile& tile) {
+    auto x = [&](unsigned u) { return std::round(box.x + box.width * (float(u) / entry.width)); };
+    auto y = [&](unsigned v) { return std::round(box.y + box.height * (float(v) / entry.height)); };
+    return {x(tile.x), y(tile.y), x(tile.x + tile.image.width) - x(tile.x),
+            y(tile.y + tile.image.height) - y(tile.y)};
+}
+
+Image reduced(const Image& image, unsigned width, unsigned height) {
+    Image result{width, height, std::vector<std::uint8_t>(width * height * 4)};
+    for (unsigned y = 0; y < height; ++y) {
+        unsigned v = (2 * y + 1) * image.height / (2 * height);
+        for (unsigned x = 0; x < width; ++x) {
+            unsigned u = (2 * x + 1) * image.width / (2 * width);
+            std::copy_n(image.pixels.data() + (v * image.width + u) * 4, 4,
+                        result.pixels.data() + (y * width + x) * 4);
+        }
+    }
+    return result;
+}
+
+// Tile storage can be recycled between paints, even with the same document
+// generation and image key. Hash unaligned RGBA words and the final odd pixel.
+std::uint64_t pixelHash(const Image& image) {
+    std::uint64_t hash = 14695981039346656037ull;
+    auto data = image.pixels.data();
+    auto remaining = image.pixels.size();
+    while (remaining >= 8) {
+        std::uint64_t word;
+        std::memcpy(&word, data, 8);
+        hash = std::rotl((hash ^ word) * 1099511628211ull, 27);
+        data += 8;
+        remaining -= 8;
+    }
+    std::uint64_t tail = 0;
+    if (remaining) std::memcpy(&tail, data, remaining);
+    return (hash ^ tail) * 1099511628211ull;
+}
+
+// Mirror SkylineAtlas::Page::place. A partial shelf only accepts its own
+// height bucket, and spare height cannot be pooled across pinned pages.
+struct ShelfPage {
+    struct Shelf { unsigned height, used; };
+    std::vector<Shelf> shelves;
+    unsigned nextY{};
+
+    bool place(const Image& image, unsigned limit) {
+        constexpr auto side = SkylineAtlas::initialSize;
+        unsigned width = std::min(image.width, limit) + 2u;
+        unsigned height = (std::min(image.height, limit) + 5u) & ~3u;
+        for (auto& shelf : shelves) {
+            if (shelf.height != height || shelf.used + width > side) continue;
+            shelf.used += width;
+            return true;
+        }
+        if (width > side || nextY + height > side) return false;
+        shelves.push_back({height, width});
+        nextY += height;
+        return true;
+    }
+};
+
+struct TileSprite {
+    const Image& image;
+    std::string key;
+    std::optional<AtlasRegion> region{};
+
+    void upload(ui::SpriteAtlasCache& sprites, unsigned limit) {
+        auto width = std::min(image.width, limit), height = std::min(image.height, limit);
+        auto id = key + "/" + std::to_string(width) + "/" + std::to_string(height);
+        region = sprites.find(id);
+        if (region) return;
+        if (width == image.width && height == image.height) region = sprites.get(std::move(id), image);
+        else region = sprites.get(std::move(id), reduced(image, width, height));
+    }
+
+    void draw(Painter& painter, RectF bounds) const {
+        if (region) return painter.drawSprite(bounds, *region);
+        // Even a 1x1 upload is impossible if other frames lock every page.
+        auto p = image.pixels.data() + (image.height / 2 * image.width + image.width / 2) * 4;
+        painter.fillRoundedRect(bounds, {}, {p[0], p[1], p[2], p[3]});
+    }
+};
+
+struct TileSprites {
+    ui::SpriteAtlasCache& sprites;
+    // Scope borrowed tiles and their content keys to this paint. Repeated
+    // runs and upload retries share one hash, with no stale keys next frame.
+    using Id = std::pair<std::string_view, std::size_t>;
+    std::map<Id, TileSprite> tiles{};
+    std::uint64_t token{reinterpret_cast<std::uintptr_t>(this)};
+    ~TileSprites() { sprites.atlas.releaseFrameFence(token); }
+
+    void add(std::uint64_t generation, Id id, const Image& image) {
+        if (tiles.contains(id)) return;
+        auto key = "richtext/" + std::to_string(generation) + "/" + std::string(id.first) + "/" +
+                   std::to_string(id.second) + "/" + std::to_string(image.width) + "/" +
+                   std::to_string(image.height) + "/" + std::to_string(pixelHash(image));
+        tiles.emplace(id, TileSprite{image, std::move(key)});
+    }
+
+    bool fits(unsigned limit) const {
+        ShelfPage pages[3];
+        for (const auto& item : tiles) {
+            const auto& image = item.second.image;
+            if (!pages[0].place(image, limit) && !pages[1].place(image, limit) &&
+                !pages[2].place(image, limit)) return false;
+        }
+        return true;
+    }
+
+    unsigned tileLimit() const {
+        unsigned high = DocumentImageCache::maxTileSide;
+        if (tiles.size() > 3) {
+            auto across = static_cast<unsigned>(std::ceil(std::sqrt(double(tiles.size()) / 3)));
+            unsigned bucket = (SkylineAtlas::initialSize / across) & ~3u;
+            high = bucket > 5 ? bucket - 5 : 1;
+        }
+        if (fits(high)) return high;
+        unsigned low = 1;
+        while (high - low > 1) {
+            auto mid = low + (high - low) / 2;
+            if (fits(mid)) low = mid;
+            else high = mid;
+        }
+        return low;
+    }
+
+    void prepare() {
+        if (tiles.empty()) return;
+        // Existing UI sprites may fragment the atlas. Retry before emitting
+        // any draw commands so a retry can safely reclaim our earlier pages.
+        for (unsigned limit = tileLimit(); ; limit = std::max(1u, limit / 2)) {
+            bool complete = true;
+            for (auto& item : tiles) {
+                auto& tile = item.second;
+                tile.upload(sprites, limit);
+                if (tile.region) sprites.atlas.pinPageForRead(tile.region->page, token);
+                else complete = false;
+                if (!complete && limit > 1) break;
+            }
+            if (complete || limit == 1) return;
+            sprites.atlas.releaseFrameFence(token);
+        }
+    }
+};
+
+struct Canvas {
+    Painter& painter;
+    ui::UiContext& ctx;
+    const RichLayout& layout;
+    DocumentImageCache* cache;
+    PointF origin;
+    RectF clip;
+    float factor;
+
+    RectF map(RectF r) const {
+        return {origin.x + r.x * factor, origin.y + r.y * factor, r.width * factor, r.height * factor};
+    }
+
+    void fill(RectF r, Color color) const {
+        auto box = map(r).intersected(clip);
+        if (!box.empty() && color.a) painter.fillRoundedRect(box, {}, ui::UiContext::rgba(color));
+    }
+
+    void border(const BorderLine& line) const {
+        bool vertical = line.from.x == line.to.x;
+        auto a = origin + line.from * factor;
+        auto b = origin + line.to * factor;
+        float w = line.edge.width * factor;
+        RectF box = vertical ? RectF{a.x - w / 2, a.y, w, b.y - a.y}
+                             : RectF{a.x, a.y - w / 2, b.x - a.x, w};
+        auto visible = box.intersected(clip);
+        if (visible.empty()) return;
+        if (line.edge.style == BorderStyle::Solid) {
+            painter.fillRoundedRect(visible, {}, ui::UiContext::rgba(line.edge.color));
+            return;
+        }
+        // Clip the other three sides, preserving the phase along this edge.
+        painter.pushClip(visible);
+        if (vertical) box.width = 3 * w;
+        else box.height = 3 * w;
+        bool dotted = line.edge.style == BorderStyle::Dotted;
+        painter.strokeDashedRect(box, line.edge.color, w, dotted ? w : 3 * w, dotted ? w : 2 * w);
+        painter.popClip();
+    }
+
+    void collectTiles(TileSprites& sprites) const {
+        if (!cache) return;
+        for (const auto& r : layout.runs()) {
+            if (!r.image || map(r.rect).intersected(clip).empty()) continue;
+            auto entry = cache->find(layout.generation(), r.imageKey);
+            if (!entry) continue;
+            for (std::size_t i = 0; i < entry->tiles.size(); ++i) {
+                const auto& tile = entry->tiles[i];
+                if (!snappedTile(map(r.rect), *entry, tile).intersected(clip).empty())
+                    sprites.add(layout.generation(), {r.imageKey, i}, tile.image);
+            }
+        }
+    }
+
+    void image(const InlineRun& r, RectF box, const TileSprites& sprites) const {
+        auto entry = cache ? cache->find(layout.generation(), r.imageKey) : nullptr;
+        if (!entry) {
+            if (r.altText.empty()) return;
+            float s = ctx.scale;
+            RectF logical{box.x / s, box.y / s, box.width / s, box.height / s};
+            ctx.text(painter, logical, r.altText, ctx.theme.text, r.fontSize * factor / s);
+            return;
+        }
+        for (std::size_t i = 0; i < entry->tiles.size(); ++i) {
+            const auto& tile = entry->tiles[i];
+            auto bounds = snappedTile(box, *entry, tile);
+            if (bounds.intersected(clip).empty()) continue;
+            sprites.tiles.at({r.imageKey, i}).draw(painter, bounds);
+        }
+    }
+
+    void run(const InlineRun& r, const TileSprites& sprites) const {
+        auto box = map(r.rect);
+        if (box.intersected(clip).empty()) return;
+        if (r.image) return image(r, box, sprites);
+        auto color = r.style.foreground.value_or(r.style.href.empty() ? ctx.theme.text : ctx.theme.link);
+        ctx.glyphs.draw(painter, r.shaped, box.x, origin.y + factor * r.baseline,
+                        factor * r.fontSize, color, r.usesMonospaceFont);
+        if (r.style.underline || !r.style.href.empty()) fill({r.rect.x, r.baseline + 1, r.rect.width, 1}, color);
+        if (r.style.strike) fill({r.rect.x, r.baseline - .3f * r.fontSize, r.rect.width, 1}, color);
+    }
+};
+} // namespace
+
+DocumentView::DocumentView(RichDocument doc, DocumentImageCache* images)
+    : Widget(ui::SemanticRole::RichText), images_(images) {
+    states.focusable = true;
+    preferred = {480, 320};
+    setDocument(std::move(doc));
+}
+
+void DocumentView::setDocument(RichDocument doc) {
+    auto plain = doc.plainText();
+    onCancel();
+    document_ = std::move(doc);
+    value = std::move(plain);
+    layout_ = {};
+    width_ = 0;
+    anchor_ = caret_ = {};
+    pendingSelectAll_ = false;
+    offset_ = {};
+    matches_.clear();
+    current_ = 0;
+    reveal_ = !query_.empty();
+    repaint(contextPtr());
+    hover({});
+}
+
+void DocumentView::setImageCache(DocumentImageCache* images) {
+    images_ = images;
+    width_ = 0;
+    repaint(contextPtr());
+}
+
+void DocumentView::setZoom(float zoom) {
+    if (!std::isfinite(zoom)) return;
+    onCancel();
+    zoom_ = std::clamp(zoom, .5f, 3.f);
+    repaint(contextPtr());
+    hover({});
+}
+
+void DocumentView::ensureLayout(ui::UiContext& ctx) {
+    float width = std::max(1.f, bounds.width / zoom_);
+    float scale = zoom_ * ctx.scale;
+    auto& fonts = ctx.glyphs.fonts;
+    auto mono = ctx.glyphs.monospaceFonts();
+    auto revision = mono ? mono->revision() : 0;
+    if (width == width_ && scale == scale_ && fonts.revision() == fontRevision_ && monoRevision_ == revision)
+        return;
+    layout_ = RichLayoutEngine::layout(document_, fonts, width, 14, scale, images_, mono);
+    if (pendingSelectAll_) {
+        caret_ = layout_.end();
+        pendingSelectAll_ = false;
+    }
+    width_ = width;
+    scale_ = scale;
+    fontRevision_ = fonts.revision();
+    monoRevision_ = revision;
+    matches_ = layout_.findText(query_);
+    if (current_ >= matches_.size()) current_ = 0;
+    scrollTo(offset_);
+    if (reveal_) revealMatch();
+}
+
+void DocumentView::paint(Painter& painter, ui::UiContext& ctx) {
+    ensureLayout(ctx);
+    scrollTo(offset_);
+    float factor = zoom_ * ctx.scale;
+    auto box = ctx.physical(bounds);
+    auto clip = ctx.physical(clippedBounds);
+    Canvas canvas{painter, ctx, layout_, images_, {box.x - factor * offset_.x, box.y - factor * offset_.y},
+                  clip, factor};
+    painter.pushClip(clip);
+    for (const auto& fill : layout_.fills()) canvas.fill(fill.rect, fill.color);
+    for (const auto& edge : layout_.borders()) canvas.border(edge);
+    for (std::size_t i = 0; i < matches_.size(); ++i) {
+        Color ink = i == current_ ? Color{255, 154, 0, 180} : Color{255, 224, 60, 130};
+        for (auto rect : matches_[i].rects) canvas.fill(rect, ink);
+    }
+    for (auto rect : layout_.selectionRects(anchor_, caret_)) canvas.fill(rect, ctx.theme.selection);
+    TileSprites sprites{ctx.sprites};
+    canvas.collectTiles(sprites);
+    sprites.prepare();
+    for (const auto& run : layout_.runs()) canvas.run(run, sprites);
+    painter.popClip();
+    // UiContext clears Widget::hovered on leave without dispatching onMove.
+    if (!hovered) hover({});
+}
+
+std::string DocumentView::selectedPlainText() const {
+    return pendingSelectAll_ ? document_.plainText() : layout_.selectedPlainText(anchor_, caret_);
+}
+
+void DocumentView::selectAll() {
+    anchor_ = {};
+    pendingSelectAll_ = !width_;
+    caret_ = layout_.end();
+    repaint(contextPtr());
+}
+
+void DocumentView::selectWord(DocPos pos) {
+    auto str = layout_.text(pos.blockIndex);
+    if (str.empty()) return;
+    auto stops = graphemeBreakOffsets(str);
+    auto it = std::lower_bound(stops.begin(), stops.end(), pos.utf8Offset);
+    auto first = std::min(std::size_t(it - stops.begin()), stops.size() - 2);
+    if (first && !isWord(str, stops[first]) && isWord(str, stops[first - 1])) --first;
+    auto last = first + 1;
+    if (isWord(str, stops[first])) {
+        while (first && isWord(str, stops[first - 1])) --first;
+        while (stops[last] < str.size() && isWord(str, stops[last])) ++last;
+    }
+    anchor_ = {pos.blockIndex, stops[first]};
+    caret_ = {pos.blockIndex, stops[last]};
+}
+
+void DocumentView::hover(std::string href) {
+    if (hoverLink_ == href) return;
+    hoverLink_ = std::move(href);
+    linkHovered.emit(hoverLink_);
+}
+
+window::CursorShape DocumentView::cursorShape() const {
+    return hoverLink_.empty() ? window::CursorShape::Text : window::CursorShape::Pointer;
+}
+
+PointF DocumentView::local(float x, float y) const {
+    return offset_ + PointF{(x - bounds.x) / zoom_, (y - bounds.y) / zoom_};
+}
+
+bool DocumentView::onPointer(const window::PointerButtonEvent& e, ui::UiContext& ctx) {
+    if (e.button != window::MouseButton::Left) return false;
+    ensureLayout(ctx);
+    auto point = local(e.x, e.y);
+    auto link = ui::contains(clippedBounds, e.x, e.y) ? layout_.linkAt(point) : std::string{};
+    if (e.pressed) {
+        states.pressed = true;
+        anchor_ = caret_ = layout_.hitTest(point);
+        pressedLink_ = link;
+        wordSelected_ = e.clickCount >= 2;
+        if (wordSelected_) selectWord(caret_);
+        return true;
+    }
+    if (!states.pressed) return false;
+    if (!wordSelected_) caret_ = layout_.hitTest(point);
+    bool activate = !link.empty() && link == pressedLink_ && anchor_ == caret_;
+    onCancel();
+    if (activate) linkActivated.emit(link);
+    return true;
+}
+
+bool DocumentView::onMove(const window::PointerMoveEvent& e, ui::UiContext& ctx) {
+    ensureLayout(ctx);
+    auto point = local(e.x, e.y);
+    if (states.pressed && !wordSelected_) {
+        caret_ = layout_.hitTest(point);
+        if (caret_ != anchor_) pressedLink_.clear();
+    }
+    hover(ui::contains(clippedBounds, e.x, e.y) ? layout_.linkAt(point) : std::string{});
+    return true;
+}
+
+void DocumentView::onCancel() {
+    Widget::onCancel();
+    pressedLink_.clear();
+    wordSelected_ = false;
+}
+
+void DocumentView::onFocus(bool focused) {
+    if (focused) return;
+    onCancel();
+    hover({});
+}
+
+void DocumentView::scrollTo(PointF point) {
+    offset_ = {clamped(point.x, layout_.width() - bounds.width / zoom_),
+               clamped(point.y, layout_.height() - bounds.height / zoom_)};
+}
+
+bool DocumentView::canConsumeScroll(float dx, float dy) const {
+    if (!std::isfinite(dx) || !std::isfinite(dy)) return false;
+    auto x = clamped(offset_.x + dx / zoom_, layout_.width() - bounds.width / zoom_);
+    auto y = clamped(offset_.y + dy / zoom_, layout_.height() - bounds.height / zoom_);
+    return x != offset_.x || y != offset_.y;
+}
+
+bool DocumentView::onScroll(const window::ScrollEvent& e, ui::UiContext& ctx) {
+    ensureLayout(ctx);
+    float dx = e.deltaX, dy = e.deltaY;
+    if (e.mods & window::ModCtrl) {
+        setZoom(zoom_ - .001f * dy);
+        return true;
+    }
+    if ((e.mods & window::ModShift) && !dx) std::swap(dx, dy);
+    if (!canConsumeScroll(dx, dy)) return false;
+    scrollTo(offset_ + PointF{dx / zoom_, dy / zoom_});
+    hover(ui::contains(clippedBounds, e.x, e.y) ? layout_.linkAt(local(e.x, e.y)) : std::string{});
+    return true;
+}
+
+bool DocumentView::onKey(const window::KeyEvent& e, ui::UiContext& ctx) {
+    if (!e.pressed || !(e.mods & (window::ModCtrl | window::ModSuper))) return false;
+    ensureLayout(ctx);
+    if (e.key == window::Key::A) selectAll();
+    else if (e.key == window::Key::C && anchor_ != caret_) ctx.copy(selectedPlainText());
+    else return false;
+    return true;
+}
+
+void DocumentView::setFindQuery(std::string query) {
+    query_ = std::move(query);
+    matches_ = layout_.findText(query_);
+    current_ = 0;
+    reveal_ = !query_.empty();
+    revealMatch();
+    repaint(contextPtr());
+}
+
+void DocumentView::revealMatch() {
+    if (matches_.empty() || matches_[current_].rects.empty()) return;
+    reveal_ = false;
+    auto rect = matches_[current_].rects.front();
+    scrollTo({rect.x - 8, rect.y - bounds.height / zoom_ * .25f});
+}
+
+bool DocumentView::nextFindMatch() {
+    if (matches_.empty()) return false;
+    current_ = (current_ + 1) % matches_.size();
+    revealMatch();
+    repaint(contextPtr());
+    return true;
+}
+
+bool DocumentView::prevFindMatch() {
+    if (matches_.empty()) return false;
+    current_ = current_ ? current_ - 1 : matches_.size() - 1;
+    revealMatch();
+    repaint(contextPtr());
+    return true;
+}
+
+} // namespace nuski::richtext

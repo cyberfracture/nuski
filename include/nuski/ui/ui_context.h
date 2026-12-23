@@ -73,6 +73,14 @@ private:
     unsigned cachedPx_{};
 };
 
+// Half-open UTF-8 range in the displayed run. Shaped glyphs keep their
+// original cluster offsets even when the visual order differs from the text.
+struct GlyphSelection {
+    std::size_t begin{}, end{};
+    Color foreground{};
+    bool contains(std::size_t byte) const noexcept { return byte >= begin && byte < end; }
+};
+
 class GlyphAtlasCache {
 public:
     explicit GlyphAtlasCache(gfx::FontFace face)
@@ -94,7 +102,7 @@ public:
     std::uint64_t glyphMapGeneration() const noexcept { return glyphMapGeneration_; }
     void invalidateGlyphMap() const;
     void draw(Painter&, const gfx::ShapedRun&, float x, float baseline, float px, Color,
-              bool monospace = false);
+              bool monospace = false, GlyphSelection selection = {});
     std::optional<gfx::AtlasRegion> mask(std::string key, const gfx::MaskImage&);
 
 private:

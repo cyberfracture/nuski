@@ -726,11 +726,12 @@ const GlyphAtlasCache::Glyph* GlyphAtlasCache::lookup(std::uint32_t faceId, std:
 }
 
 void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float baseline, float px,
-                           Color color, bool monospace) {
+                           Color color, bool monospace, GlyphSelection selection) {
     syncFontRevision();
     const bool useMonospace = monospace && monospaceFonts_.has_value();
     const auto& collection = useMonospace ? *monospaceFonts_ : fonts;
     const auto tint = UiContext::rgba(color);
+    const auto selected = UiContext::rgba(selection.foreground);
     if (!validRasterRequest(px, 0)) {
         countMissingGlyphs(run, missingGlyphs);
         return;
@@ -751,7 +752,8 @@ void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float
         const RectF b{float(std::floor(pos)) + glyph->left,
                       std::round(baseline - g.offset_y / 64.f) - glyph->top,
                       glyph->width, glyph->height};
-        p.drawGlyph(b, glyph->region, tint, gfx::StemDarkening);
+        const auto ink = selection.contains(g.cluster_byte) ? selected : tint;
+        p.drawGlyph(b, glyph->region, ink, gfx::StemDarkening);
     }
 }
 

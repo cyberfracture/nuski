@@ -1046,12 +1046,12 @@ void LineEdit::syncIme(UiContext* c) {
     updateViewport(*c, textBounds(), visualLines(*c), true);
 }
 
-void LineEdit::paintSelection(Painter& p, UiContext& c, RectF box, float lineOriginX,
-                              const gfx::ShapedRun& run, size_t start, std::string_view line,
-                              size_t glyphBytes) {
+GlyphSelection LineEdit::paintSelection(Painter& p, UiContext& c, RectF box, float lineOriginX,
+                                        const gfx::ShapedRun& run, size_t start,
+                                        std::string_view line, size_t glyphBytes) {
     const size_t end = start + line.size();
     auto [a, b] = std::minmax(cursor_, anchor_);
-    if (a >= b || a > end || b <= start) return;
+    if (a >= b || a > end || b <= start) return {};
     const size_t dispA = toDisplayOffset(line, std::max(a, start) - start, glyphBytes);
     const size_t dispB = toDisplayOffset(line, std::min(b, end) - start, glyphBytes);
     for (const auto& rect : run.selectionRects(dispA, dispB)) {
@@ -1065,6 +1065,7 @@ void LineEdit::paintSelection(Painter& p, UiContext& c, RectF box, float lineOri
             c.fill(p, {runEnd, box.y, box.right() - runEnd, box.height}, c.theme.selection);
         }
     }
+    return {dispA, dispB, c.theme.onSelection};
 }
 
 void LineEdit::paintCaret(Painter& p, UiContext& c, RectF box, float lineOriginX,
@@ -1100,10 +1101,10 @@ void LineEdit::paintLine(Painter& p, UiContext& c, RectF box, const VisualLine& 
     const auto run = shapeLine(line, hasCaret, relCursor, c, glyphBytes);
     const float align = lineAlignOffset(run, textBounds().width, c.scale);
     const float lineOriginX = box.x + align;
-    paintSelection(p, c, box, lineOriginX, run, start, line, glyphBytes);
+    auto selection = paintSelection(p, c, box, lineOriginX, run, start, line, glyphBytes);
     const float px = (compact ? 13.f : 14.f) * c.scale;
     const float baseline = detail::centeredBaseline(c.physical(box), textFonts(c).primary().metrics(), px);
-    c.glyphs.draw(p, run, lineOriginX * c.scale, baseline, px, c.theme.text, monospace);
+    c.glyphs.draw(p, run, lineOriginX * c.scale, baseline, px, c.theme.text, monospace, selection);
     if (hasCaret) paintCaret(p, c, box, lineOriginX, run, relCursor, line, glyphBytes);
 }
 

@@ -3,7 +3,8 @@
 #include <nuski/ui/overlays.h>
 #include "chrome.h"
 
-#include <array>
+#include <algorithm>
+#include <cmath>
 
 namespace nuski::ui {
 namespace {
@@ -76,12 +77,30 @@ Button::Button(std::string caption, ButtonVariant variant)
     : Widget(SemanticRole::Button, std::move(caption)), variant(variant) {
     states.focusable = true;
 }
+
+SizeF Button::buttonSizeHint() const noexcept {
+    const auto* ctx = contextPtr();
+    const auto style = chrome::buttonStyle(*this, ctx ? ctx->style : ThemeStyle{});
+    const auto metrics = resolveButtonMetrics(style.buttonStyle);
+    const bool compact = buttonSize == ButtonSize::Compact;
+    float height = compact ? metrics.compactHeight : metrics.height;
+    float width = 2 * (compact ? metrics.compactPadding : metrics.padding);
+    if (ctx && style.buttonStyle == ButtonStylePreset::Classic) {
+        const auto& font = ctx->font().metrics();
+        const float fontH = font.units_per_em ? 14.f * (font.ascent - font.descent) / font.units_per_em : 14.f;
+        height = std::max(height, std::ceil(fontH) + 10);
+        width += std::clamp(fontH / 2, 12.f, 20.f) - 12;
+    }
+    return {width, height};
+}
+
 float Button::buttonExtent() const noexcept {
-    return buttonSize == ButtonSize::Compact ? 30.f : 34.f;
+    return buttonSizeHint().height;
 }
 
 SizeF Button::measure(float, float) {
-    return sized({textWidth(accessibleName) + (buttonExtent() - 6), buttonExtent()});
+    const auto hint = buttonSizeHint();
+    return sized({textWidth(accessibleName) + hint.width, hint.height});
 }
 
 window::CursorShape Button::cursorShape() const {
@@ -126,8 +145,11 @@ void Button::requestLoadingTick(UiContext& c) {
 }
 
 bool Button::paintLoading(Painter& p, UiContext& c) {
+    return loading() && paintLoading(p, c, foreground(c));
+}
+
+bool Button::paintLoading(Painter& p, UiContext& c, Color color) {
     if (!loading()) return false;
-    const auto color = foreground(c);
     int active = -1;
     if (c.loop && !c.reducedMotion) {
         active = int((c.loop->now().count() / 160) % 3);
@@ -144,47 +166,38 @@ bool Button::paintLoading(Painter& p, UiContext& c) {
 }
 
 Color Button::focusRingColor(const UiContext& c) const {
-    const auto& t = c.theme;
-    if (chrome::filled(*this))
-        return ensureContrastOnAll(t.focusRing, std::array{t.window, t.surface, t.surfaceRaised}, 3.0);
-    const auto style = chrome::button(*this, t);
-    if (!style.fill.a) return Widget::focusRingColor(c);
-    return style.ring(t.focusRing);
+    if (!paintedRadius_ || !chrome::isPushButton(*this)) return Widget::focusRingColor(c);
+    return chrome::button(*this, c).focusRing;
 }
 
 Color Button::background(UiContext& c) const {
-    return chrome::button(*this, c.theme).fill;
+    return chrome::button(*this, c).fill;
 }
 
 Color Button::foreground(UiContext& c) const {
-    if (!interactive()) return c.theme.textDisabled;
-    if (variant == ButtonVariant::Danger) return c.theme.onDanger;
-    if (chrome::filled(*this)) return c.theme.onAccent;
-    if (variant == ButtonVariant::AccentText) {
-        const auto ink = hovered ? c.theme.linkHover : c.theme.link;
-        const auto fill = background(c);
-        return fill.a ? ensureContrast(ink, fill) : ink;
-    }
-    if (chrome::selected(*this)) return ensureContrast(c.theme.link, background(c));
-    return c.theme.text;
+    return chrome::button(*this, c).text;
+}
+
+ButtonAppearance Button::paintBackground(Painter& p, UiContext& c) const {
+    const auto appearance = chrome::button(*this, c);
+    paintedRadius_ = appearance.radius;
+    chrome::paintButton(p, c, *this, appearance);
+    return appearance;
 }
 
 void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
-    // Each half of a split button clips the same rounded surface to its own hit area.
-    const auto* split = dynamic_cast<const SplitButton*>(parent());
-    chrome::button(*this, c.theme).paint(p, c, split ? split->bounds : bounds, radius);
-    if (chrome::filled(*this) && chrome::selected(*this) && variant != ButtonVariant::Tonal)
-        c.fill(p, {bounds.x + bounds.width / 2 - 6, bounds.bottom() - 6, 12, 2}, foreground(c), 1);
-    if (role == SemanticRole::NavItem && states.selected) {
-        float h = std::max(0.f, bounds.height - 14.f);
-        if (h > 0.f) c.fill(p, {bounds.x + 2, bounds.y + 7, 3, h}, c.theme.accent, 1.5f);
-    }
+    auto appearance = chrome::button(*this, c);
+    // Existing push-button subclasses pass 6 for the default corner radius.
+    if (radius != 6 || !chrome::isPushButton(*this)) appearance.radius = radius;
+    paintedRadius_ = appearance.radius;
+    chrome::paintButton(p, c, *this, appearance);
 }
 
 void Button::paint(Painter& p, UiContext& c) {
-    paintBackground(p, c, 6);
-    if (paintLoading(p, c)) return;
-    textTruncated = chrome::buttonText(p, c, inset(bounds, 9, 0), accessibleName, foreground(c), centered);
+    const auto appearance = paintBackground(p, c);
+    if (paintLoading(p, c, appearance.text)) return;
+    const auto text = inset(bounds, chrome::buttonPadding(*this, c.style), 0);
+    textTruncated = chrome::buttonText(p, c, text, accessibleName, appearance.text, centered);
 }
 
 bool Button::onPointer(const PointerButtonEvent& e, UiContext& c) {
@@ -226,17 +239,17 @@ void ToolButton::setMaskProvider(std::string baseKey, std::function<gfx::MaskIma
     mask_.setProvider(std::move(baseKey), std::move(provider));
 }
 SizeF ToolButton::measure(float, float) {
-    auto size = sized({buttonExtent(), buttonExtent()});
+    const float extent = buttonExtent();
+    auto size = sized({extent, extent});
     if (showTextBesideIcon && !accessibleName.empty()) {
-        const float width = buttonExtent() + std::ceil(textWidth(accessibleName)) + toolPadding;
+        const float width = extent + std::ceil(textWidth(accessibleName)) + toolPadding;
         size.width = clampWidth(std::max(size.width, width), minSize.width, maxSize.width);
     }
     return size;
 }
 void ToolButton::paint(Painter& p, UiContext& c) {
-    paintBackground(p, c, 6);
-    if (paintLoading(p, c)) return;
-    auto color = foreground(c);
+    const auto color = paintBackground(p, c).text;
+    if (paintLoading(p, c, color)) return;
     const bool caption = showTextBesideIcon && !accessibleName.empty();
     const bool rtl = resolvedDirection() == LayoutDirection::Rtl;
     auto icon = bounds;

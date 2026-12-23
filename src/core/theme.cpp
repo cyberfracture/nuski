@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace nuski {
 namespace {
@@ -69,6 +70,51 @@ Color shade(Color base, Color end, unsigned amount) noexcept {
             (start * (maxChannel - amount) + finish * amount + maxChannel / 2) / maxChannel);
     };
     return {channel(base.r, end.r), channel(base.g, end.g), channel(base.b, end.b), base.a};
+}
+
+// Between adjacent background luminances the worst contrast peaks at the
+// geometric mean of their WCAG-offset values. Check the two RGB8 samples
+// straddling that peak for each red/green pair. Blue decreases as green rises.
+void refineGap(double low, double high, Color& best, double& score) noexcept {
+    const double peak = std::sqrt(low * high);
+    if (peak <= low * score) return;
+    const auto consider = [&](unsigned r, unsigned g, unsigned b) {
+        const Color candidate{static_cast<std::uint8_t>(r), static_cast<std::uint8_t>(g),
+                              static_cast<std::uint8_t>(b), best.a};
+        const double value = relativeLuminance(candidate) + 0.05;
+        const double result = std::min(value / low, high / value);
+        if (result > score) {
+            best = candidate;
+            score = result;
+        }
+    };
+    for (unsigned r = 0; r <= maxChannel; ++r) {
+        unsigned b = maxChannel;
+        for (unsigned g = 0; g <= maxChannel; ++g) {
+            const double rg = 0.2126 * linearLuminance[r] + 0.7152 * linearLuminance[g];
+            if (rg + 0.05 >= high / score) break;
+            if (rg + 0.0722 + 0.05 <= low * score) continue;
+            while (b && rg + 0.0722 * linearLuminance[b] + 0.05 > peak) --b;
+            consider(r, g, b);
+            if (b < maxChannel) consider(r, g, b + 1);
+        }
+    }
+}
+
+Color bestBetweenSurfaces(Color best, double score, std::span<const Color> backgrounds) noexcept {
+    // The extrema (black and white) have already been checked. Walk the
+    // distinct luminances in order without allocating in this noexcept API.
+    double low = 0;
+    for (;;) {
+        double high = 2;
+        for (Color color : backgrounds) {
+            const double value = relativeLuminance(color) + 0.05;
+            if (value > low) high = std::min(high, value);
+        }
+        if (high == 2) return best;
+        if (low > 0) refineGap(low, high, best, score);
+        low = high;
+    }
 }
 
 struct Palette {
@@ -161,6 +207,15 @@ void setStatusAndOverlays(ThemeTokens& tokens, std::span<const Color> surfaces) 
     tokens.shadow = withAlpha(black, dark ? 112 : 52);
 }
 
+void setSemanticRoles(ThemeTokens& tokens, std::span<const Color> surfaces) noexcept {
+    tokens.windowText = ensureContrast(tokens.text, tokens.window);
+    tokens.button = tokens.surfaceRaised;
+    tokens.buttonText = ensureContrast(tokens.text, tokens.button);
+    tokens.alternateBase = blend(withAlpha(tokens.text, 8), tokens.surface);
+    const auto visited = blend(withAlpha(rgb(0x8954C4), 160), tokens.link);
+    tokens.linkVisited = ensureContrastOnAll(visited, surfaces);
+}
+
 } // namespace
 
 Color Color::fromPremultipliedRgba8(std::uint32_t rgba) noexcept {
@@ -227,11 +282,9 @@ Color ensureContrastOnAll(Color foreground, std::span<const Color> backgrounds, 
             best = preferLight ? lighter : darker;
             score = candidateScore;
         }
-        if (score >= ratio) {
-            break;
-        }
+        if (score >= ratio) return best;
     }
-    return best;
+    return bestBetweenSurfaces(best, score, backgrounds);
 }
 
 ThemeTokens themeTokens(Theme theme) noexcept {
@@ -249,6 +302,7 @@ ThemeTokens themeTokens(Theme theme) noexcept {
                               tokens.surfaceSunken, tokens.surfaceHover, tokens.surfacePressed};
     setTextAndControls(tokens, text, rgb(palette.accent), surfaces);
     setStatusAndOverlays(tokens, surfaces);
+    setSemanticRoles(tokens, surfaces);
     return tokens;
 }
 
@@ -268,6 +322,7 @@ ThemeTokens themeTokensFromPalette(const SystemPalette& palette) noexcept {
     const auto accent = blend(palette.accent, tokens.surface);
     setPaletteTextAndControls(tokens, text, muted, accent, surfaces);
     setStatusAndOverlays(tokens, surfaces);
+    setSemanticRoles(tokens, surfaces);
     return tokens;
 }
 

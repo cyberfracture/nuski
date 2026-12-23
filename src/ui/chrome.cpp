@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "chrome.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 
@@ -17,37 +18,6 @@ Color tint(Color base, Color ink, std::uint8_t alpha) {
 
 ControlSurface flat(Color fill, Color rim = clear) {
     return {fill, rim, fill, fill};
-}
-
-ControlSurface ghost(const Button& b, const ThemeTokens& t) {
-    if (!b.interactive()) return flat(clear);
-    if (b.states.pressed) return flat(t.surfacePressed);
-    if (selected(b)) return flat(t.selection, ChromePalette(t).selectionRim);
-    return flat(b.hovered ? t.surfaceHover : clear);
-}
-
-ControlSurface outline(const Button& b, const ThemeTokens& t) {
-    if (!b.interactive()) return flat(clear, t.border);
-    auto style = ghost(b, t);
-    style.rim = t.borderStrong;
-    if (selected(b) || b.hovered || b.states.pressed)
-        style.rim = ensureContrast(t.link, style.fill, 3.0);
-    return style;
-}
-
-Color solidFill(const Button& b, const ThemeTokens& t) {
-    const bool danger = b.variant == ButtonVariant::Danger;
-    if (!b.states.pressed && !b.hovered) return danger ? t.danger : t.accent;
-    if (danger) return tint(t.danger, readableText(t.onDanger), b.states.pressed ? 46 : 22);
-    return b.states.pressed ? t.accentPressed : t.accentHover;
-}
-
-ControlSurface solid(const Button& b, const ThemeTokens& t) {
-    const Color ink = b.variant == ButtonVariant::Danger ? t.onDanger : t.onAccent;
-    const Color base = ensureContrast(solidFill(b, t), ink);
-    const Color rim = ensureContrast(tint(base, {}, 16), ink);
-    const Color top = ensureContrast(tint(base, white, b.states.pressed ? 4 : 13), ink);
-    return {base, rim, top, base};
 }
 
 RectF snapped(RectF r, RectF clip) {
@@ -82,35 +52,85 @@ ControlSurface tonal(const Widget& w, const ThemeTokens& t) {
     return {base, rim, base, tint(base, t.text, 8)};
 }
 
-bool selected(const Button& b) {
-    if (b.states.selected || b.states.expanded) return true;
-    return b.states.checked && (b.role == SemanticRole::Button || dynamic_cast<const ToggleButton*>(&b));
+bool isPushButton(const Button& b) {
+    return (b.role == SemanticRole::Button || b.role == SemanticRole::Toggle) &&
+           !dynamic_cast<const ToggleSwitch*>(&b);
 }
 
-bool filled(const Button& b) {
-    if (!b.interactive()) return false;
-    if (b.variant == ButtonVariant::Tonal) return b.states.selected || b.states.checked;
-    return b.variant == ButtonVariant::Primary || b.variant == ButtonVariant::Danger;
+ThemeStyle buttonStyle(const Button& b, ThemeStyle style) {
+    if (!isPushButton(b)) return {};
+    if (const auto* split = dynamic_cast<const SplitButton*>(b.parent()))
+        style.buttonStyle = split->buttonStyleOverride.value_or(style.buttonStyle);
+    style.buttonStyle = b.buttonStyleOverride.value_or(style.buttonStyle);
+    return style;
 }
 
-ControlSurface button(const Button& b, const ThemeTokens& t) {
-    if (b.variant == ButtonVariant::Outline) return outline(b, t);
-    if (b.variant == ButtonVariant::Ghost || b.variant == ButtonVariant::AccentText)
-        return ghost(b, t);
-    return filled(b) ? solid(b, t) : tonal(b, t);
+float buttonPadding(const Button& b, ThemeStyle style) {
+    const auto metrics = resolveButtonMetrics(buttonStyle(b, style).buttonStyle);
+    return b.buttonSize == ButtonSize::Compact ? metrics.compactPadding : metrics.padding;
+}
+
+namespace {
+bool focusVisible(const Button& b, const UiContext& c) {
+    return b.states.focused && (b.focusVisual == FocusVisual::Always ||
+           (b.focusVisual == FocusVisual::Auto && c.focusVisible()));
+}
+
+// Navigation and menu items have their own selection affordances.
+ButtonAppearance itemAppearance(const Button& b, const ThemeTokens& t) {
+    ButtonAppearance a{};
+    a.radius = b.focusCornerRadius;
+    a.fill = clear;
+    a.text = t.textDisabled;
+    if (b.interactive()) {
+        if (b.states.pressed) a.fill = t.surfacePressed;
+        else if (b.states.selected) a.fill = t.selection;
+        else if (b.hovered) a.fill = t.surfaceHover;
+        a.text = b.states.selected ? ensureContrast(t.link, a.fill) : t.text;
+    }
+    a.gradientTop = a.fill;
+    return a;
+}
+} // namespace
+
+ButtonAppearance button(const Button& b, const UiContext& c) {
+    if (!isPushButton(b)) return itemAppearance(b, c.theme);
+    const bool enabled = b.interactive();
+    const auto variant = !enabled && dynamic_cast<const ToolButton*>(&b) ? ButtonVariant::Ghost : b.variant;
+    const ButtonVisualState state{variant, b.buttonSize, enabled, b.hovered,
+                                  b.states.pressed || b.states.expanded, b.states.checked || b.states.selected,
+                                  focusVisible(b, c), b.isDefault, b.loading()};
+    return resolveButtonAppearance(c.theme, buttonStyle(b, c.style), state, b.bounds.height);
+}
+
+void paintButton(Painter& p, const UiContext& c, const Button& b, const ButtonAppearance& a) {
+    // Clip both halves of a split button against one shared outer shape.
+    const auto* split = dynamic_cast<const SplitButton*>(b.parent());
+    const ControlSurface surface{a.fill, a.borderWidth > 0 ? a.border : clear, a.gradientTop, a.fill};
+    const auto box = split ? split->bounds : b.bounds;
+    surface.paint(p, c, box, a.radius, a.borderWidth);
+    // A visible focus ring supplies its own inner stroke over this same edge.
+    if (a.borderSeparator.a && a.borderWidth > 0 && !focusVisible(b, c))
+        c.outline(p, inset(box, a.borderWidth, a.borderWidth), a.borderSeparator,
+                  std::max(0.f, a.radius - a.borderWidth));
+    if (a.checkedIndicator && !b.states.expanded)
+        c.fill(p, {b.bounds.x + b.bounds.width / 2 - 6, b.bounds.bottom() - 6, 12, 2}, a.text, 1);
+    if (b.role == SemanticRole::NavItem && b.states.selected)
+        c.fill(p, {b.bounds.x + 2, b.bounds.y + 7, 3, b.bounds.height - 14}, c.theme.accent, 1.5f);
 }
 
 Color ControlSurface::ring(Color preferred) const {
     return ensureContrastOnAll(preferred, std::array{fill, top, bottom}, 3.0);
 }
 
-void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radius) const {
+void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radius, float width) const {
     if (!fill.a && !rim.a) return;
     const auto bounds = c.physical(box);
     const auto r = snapped(bounds, bounds);
     box = {r.x / c.scale, r.y / c.scale, r.width / c.scale, r.height / c.scale};
-    c.surface(p, box, fill, radius, rim);
-    if (top != bottom) c.gradientFill(p, inset(box, 1, 1), top, bottom, std::max(0.f, radius - 1));
+    c.surface(p, box, fill, radius, rim, width);
+    if (top != bottom)
+        c.gradientFill(p, inset(box, width, width), top, bottom, std::max(0.f, radius - width));
 }
 
 bool buttonText(Painter& p, UiContext& c, RectF box, std::string_view text, Color ink, bool centered) {
@@ -147,14 +167,41 @@ void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF boun
                         std::max(1.f, std::round(c.scale)), UiContext::rgba(separator));
 }
 
-void focusRing(Painter& p, const UiContext& c, const Widget& w, Color color) {
+namespace {
+void dottedFocus(Painter& p, const UiContext& c, const Button& b, Color ink) {
+    const float pad = std::round(5.f * c.scale);
+    const auto box = inset(snapped(c.physical(b.bounds), c.physical(b.clippedBounds)), pad, pad);
+    if (!validStrokeBox(box)) return;
+    const float dot = std::max(1.f, std::round(c.scale));
+    const auto mark = [&](float x, float y) {
+        p.fillRoundedRect({x, y, dot, dot}, {}, UiContext::rgba(ink));
+    };
+    // Keep pathological off-screen bounds from generating unbounded draw lists.
+    const float step = std::max(2 * dot, std::ceil(std::max(box.width, box.height) / 2048));
+    for (float dx = 0; dx <= box.width - dot; dx += step) {
+        mark(box.x + dx, box.y);
+        mark(box.x + dx, box.bottom() - dot);
+    }
+    for (float dy = step; dy < box.height - dot; dy += step) {
+        mark(box.x, box.y + dy);
+        mark(box.right() - dot, box.y + dy);
+    }
+}
+} // namespace
+
+void focusRing(Painter& p, const UiContext& c, const Widget& w, Color color,
+               std::optional<float> paintedRadius) {
     if (w.role == SemanticRole::ComboBox) color = tonal(w, c.theme).ring(color);
     Color separator = clear;
-    if (auto* b = dynamic_cast<const Button*>(&w); b && filled(*b)) {
-        const auto style = button(*b, c.theme);
-        separator = ensureContrastOnAll(c.theme.surface,
-                                        std::array{color, style.fill, style.top, style.bottom}, 3.0);
+    float radius = w.focusCornerRadius;
+    if (const auto* b = dynamic_cast<const Button*>(&w); b && paintedRadius) {
+        if (w.focusCornerRadius == 6) radius = *paintedRadius;
+        if (isPushButton(*b)) {
+            const auto a = button(*b, c);
+            if (a.dottedFocus) dottedFocus(p, c, *b, a.text);
+            separator = a.focusSeparator;
+        }
     }
-    focusStroke(p, c, w, w.bounds, w.focusCornerRadius, color, separator);
+    focusStroke(p, c, w, w.bounds, radius, color, separator);
 }
 } // namespace nuski::ui::chrome

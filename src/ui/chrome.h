@@ -13,16 +13,18 @@ struct ChromePalette {
 struct ControlSurface {
     Color fill, rim, top, bottom;
     Color ring(Color preferred) const;
-    void paint(Painter&, const UiContext&, RectF, float radius) const;
+    void paint(Painter&, const UiContext&, RectF, float radius, float width = 1) const;
 };
 
 ControlSurface tonal(const Widget&, const ThemeTokens&);
-ControlSurface button(const Button&, const ThemeTokens&);
-bool filled(const Button&);
-bool selected(const Button&);
+bool isPushButton(const Button&);
+ThemeStyle buttonStyle(const Button&, ThemeStyle);
+float buttonPadding(const Button&, ThemeStyle);
+ButtonAppearance button(const Button&, const UiContext&);
+void paintButton(Painter&, const UiContext&, const Button&, const ButtonAppearance&);
 bool buttonText(Painter&, UiContext&, RectF, std::string_view, Color, bool centered = false);
 void chevronDown(Painter&, UiContext&, RectF, Color);
 void focusStroke(Painter&, const UiContext&, const Widget& owner, RectF, float radius, Color,
                  Color separator = {0, 0, 0, 0});
-void focusRing(Painter&, const UiContext&, const Widget&, Color);
+void focusRing(Painter&, const UiContext&, const Widget&, Color, std::optional<float> paintedRadius);
 } // namespace nuski::ui::chrome

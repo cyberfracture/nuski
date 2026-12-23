@@ -265,6 +265,8 @@ void Widget::paintTree(Painter& p, UiContext& c) {
     const auto sid = c.registerFrameId(nodeId(), semanticId);
     p.setSemanticId(sid);
     textTruncated = false;
+    auto* button = dynamic_cast<Button*>(this);
+    if (button) button->paintedRadius_.reset();
     if (auto* list = dynamic_cast<const VirtualList*>(this)) {
         const auto previous = std::exchange(c.nextVirtualRow_, list->visibleRange().first);
         paint(p, c);
@@ -276,7 +278,7 @@ void Widget::paintTree(Painter& p, UiContext& c) {
     p.setSemanticId(sid);
     paintForeground(p, c);
     if (shouldPaintFocusRing(c))
-        chrome::focusRing(p, c, *this, focusRingColor(c));
+        chrome::focusRing(p, c, *this, focusRingColor(c), button ? button->paintedRadius_ : std::nullopt);
     p.popClip();
 }
 } // namespace nuski::ui

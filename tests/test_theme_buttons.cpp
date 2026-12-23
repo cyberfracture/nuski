@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/gfx/software_backend.h>
+#include <nuski/ui/dsl.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <source_location>
+#include <stdexcept>
+
+namespace {
+using namespace nuski;
+using namespace nuski::ui;
+using Preset = ButtonStylePreset;
+
+constexpr std::array presets{Preset::Classic, Preset::ModernFlat, Preset::Soft, Preset::Pill,
+                             Preset::Square, Preset::Outline, Preset::Compact};
+constexpr std::array variants{ButtonVariant::Primary, ButtonVariant::Tonal, ButtonVariant::Ghost,
+                              ButtonVariant::Danger, ButtonVariant::Outline, ButtonVariant::AccentText};
+constexpr std::array states{
+    ButtonVisualState{}, ButtonVisualState{.hovered = true}, ButtonVisualState{.pressed = true},
+    ButtonVisualState{.checked = true}, ButtonVisualState{.focused = true},
+    ButtonVisualState{.isDefault = true}, ButtonVisualState{.loading = true},
+    ButtonVisualState{.enabled = false}, ButtonVisualState{.hovered = true, .pressed = true, .focused = true},
+    ButtonVisualState{.checked = true, .focused = true, .loading = true},
+};
+
+void check(bool ok, std::source_location at = std::source_location::current()) {
+    if (!ok) throw std::runtime_error(std::string(at.file_name()) + ":" + std::to_string(at.line()));
+}
+
+void exactContrast() {
+    // No neutral RGB8 gray can reach 4.58 against both ends of the scale.
+    const Color black{}, white{255, 255, 255};
+    const std::array hosts{white, black, white};
+    const auto result = ensureContrastOnAll(white, hosts, 4.58);
+    check(contrast(result, black) >= 4.58 && contrast(result, white) >= 4.58);
+    const auto best = ensureContrastOnAll(white, hosts, 7);
+    check(std::min(contrast(best, white), contrast(best, black)) > std::sqrt(21.) - 0.00001);
+    check(ensureContrastOnAll(result, hosts) == result);
+    check(ensureContrastOnAll(result, {}) == result);
+}
+
+void verifyBoundary(const ThemeTokens& t, const ButtonAppearance& a, const ButtonVisualState& state) {
+    if (!state.enabled && !a.fill.a) {
+        const bool plain = state.variant == ButtonVariant::Ghost || state.variant == ButtonVariant::AccentText;
+        check(a.border == t.border && a.borderWidth == (plain ? 0 : 1));
+        return;
+    }
+    check(contrast(a.border, t.window) >= 3);
+    if (a.borderSeparator.a) {
+        check(contrast(a.border, a.borderSeparator) >= 3);
+        check(contrast(a.borderSeparator, a.fill) >= 3);
+        check(contrast(a.borderSeparator, a.gradientTop) >= 3);
+    } else {
+        for (auto host : {t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase})
+            check(contrast(a.border, blend(a.fill, host)) >= 3);
+    }
+}
+
+void verifyAppearance(const ThemeTokens& t, const ButtonAppearance& a, const ButtonVisualState& state) {
+    verifyBoundary(t, a, state);
+    for (auto host : {t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase}) {
+        const auto fill = blend(a.fill, host);
+        check(contrast(a.text, fill) >= 4.5);
+        check(contrast(a.text, blend(a.gradientTop, host)) >= 4.5);
+        check(contrast(a.focusRing, host) >= 3);
+    }
+    if (a.focusSeparator.a) {
+        check(contrast(a.focusSeparator, a.focusRing) >= 3);
+        check(contrast(a.focusSeparator, a.fill) >= 3);
+        check(contrast(a.focusSeparator, a.gradientTop) >= 3);
+    } else if (a.fill.a) {
+        check(contrast(a.focusRing, a.fill) >= 3);
+    }
+}
+
+void verifyBrand(const ThemeTokens& t, Preset preset, const ButtonVisualState& s,
+                 const ButtonAppearance& a) {
+    if (!s.enabled || s.hovered || s.pressed) return;
+    if (preset == Preset::Soft || preset == Preset::Outline) return;
+    if (s.variant == ButtonVariant::Primary) check(a.fill == t.accent);
+    if (s.variant == ButtonVariant::Danger) check(a.fill == t.danger);
+}
+
+void matrix(const ThemeTokens& t) {
+    check(contrast(t.windowText, t.window) >= 4.5);
+    check(contrast(t.buttonText, t.button) >= 4.5);
+    check(contrast(t.text, t.alternateBase) >= 4.5);
+    check(t.alternateBase != t.surface && t.linkVisited != t.link);
+    for (auto surface : {t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase})
+        check(contrast(t.linkVisited, surface) >= 4.5);
+    for (auto preset : presets) {
+        const auto metrics = resolveButtonMetrics(preset);
+        for (auto variant : variants) {
+            for (auto size : {ButtonSize::Regular, ButtonSize::Compact}) {
+                const auto height = size == ButtonSize::Regular ? metrics.height : metrics.compactHeight;
+                for (auto state : states) {
+                    state.variant = variant;
+                    state.size = size;
+                    const auto a = resolveButtonAppearance(t, {preset}, state, height);
+                    verifyAppearance(t, a, state);
+                    verifyBrand(t, preset, state, a);
+                }
+            }
+        }
+    }
+}
+
+void focusHosts() {
+    for (auto member : {&ThemeTokens::window, &ThemeTokens::surface, &ThemeTokens::surfaceRaised,
+                        &ThemeTokens::surfaceSunken, &ThemeTokens::alternateBase}) {
+        auto t = themeTokens();
+        t.window = t.surface = t.surfaceRaised = t.surfaceSunken = t.alternateBase = {255, 255, 255};
+        t.*member = {222, 222, 222};
+        t.focusRing = {140, 140, 140};
+        const auto clear = resolveButtonAppearance(t, {}, {.variant = ButtonVariant::Ghost}, 34);
+        check(contrast(clear.focusRing, t.*member) >= 3);
+        // A fallback chosen against only the fill and white window would accept this text.
+        t.text = t.focusRing;
+        t.focusRing = {};
+        t.button = {32, 32, 32};
+        const auto opaque = resolveButtonAppearance(t, {}, {.focused = true}, 34);
+        check(contrast(opaque.focusRing, t.*member) >= 3);
+        check(contrast(opaque.focusRing, t.button) >= 3);
+    }
+    // No single stroke can cover white, black and mid-gray simultaneously.
+    auto t = themeTokens();
+    t.alternateBase = {};
+    t.button = {118, 118, 118};
+    const auto mixed = resolveButtonAppearance(t, {}, {.focused = true}, 34);
+    for (auto host : {t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase})
+        check(contrast(mixed.focusRing, host) >= 3);
+    check(mixed.focusSeparator.a && contrast(mixed.focusSeparator, t.button) >= 3);
+    check(contrast(mixed.focusSeparator, mixed.focusRing) >= 3);
+}
+
+void allThemes() {
+    for (auto theme : {Theme::System, Theme::Daylight, Theme::Paper, Theme::Amber, Theme::Sage,
+                       Theme::Midnight, Theme::Graphite, Theme::Nord, Theme::SolarizedDark})
+        matrix(themeTokens(theme));
+    matrix(themeTokensFromPalette({false, {242, 244, 248}, {255, 255, 255}, {32, 36, 44},
+                                   {118, 124, 132}, {174, 184, 196}}));
+    matrix(themeTokensFromPalette({true, {18, 20, 25}, {28, 31, 38}, {232, 235, 240},
+                                   {145, 151, 160}, {91, 101, 120}}));
+}
+
+void classic() {
+    auto t = themeTokens();
+    const auto resolve = [&](ButtonVisualState state) { return resolveButtonAppearance(t, {}, state, 34); };
+    const auto rest = resolve({});
+    check(rest.radius == 6 && rest.borderWidth == 1 && rest.border == t.borderStrong);
+    check(rest.fill == t.button && rest.text == t.buttonText);
+    auto accent = t.accent;
+    accent.a = 33;
+    const auto tinted = blend(accent, t.button);
+    check(resolve({.hovered = true}).fill == tinted);
+    for (auto state : {ButtonVisualState{.checked = true}, ButtonVisualState{.pressed = true}}) {
+        const auto active = resolve(state);
+        check(active.fill == tinted && active.borderWidth == 2 && active.border == t.accent);
+    }
+    const auto focus = resolve({.focused = true});
+    check(focus.dottedFocus && focus.borderWidth == 2 && focus.border == t.accent);
+    check(resolve({.isDefault = true}).borderWidth == 2);
+    t.accent = {};
+    t.buttonText = {118, 118, 118};
+    t.borderStrong = t.window;
+    check(resolve({.hovered = true}).fill == t.button);
+    check(resolve({}).border == t.text);
+    t.text = t.window;
+    check(resolve({}).border == Color{});
+}
+
+struct Scene {
+    UiContext ctx;
+    FlexBox row;
+    Button& b;
+    gfx::DrawList list;
+    gfx::SoftwareBackend renderer;
+    explicit Scene(const gfx::FontFace& font) : ctx(font), b(row.emplace<Button>("Save")) {
+        row.align = Align::Start;
+        check(renderer.resize(200, 48));
+    }
+    std::uint64_t frame() {
+        ctx.RenderFrame(row, list, 200, 48);
+        renderer.render(list, ctx.glyphs.atlas, ctx.sprites.atlas);
+        return renderer.frameDigest();
+    }
+};
+
+void colors(Scene& s) {
+    const auto classic = s.frame();
+    check(s.frame() == classic && s.ctx.retainedHits == 1);
+    const auto epoch = s.ctx.layoutEpoch();
+    const auto layout = s.ctx.layoutRevision;
+    const auto tokens = s.ctx.tokenRevision();
+    const auto style = s.ctx.controlStyleRevision();
+    auto changed = s.ctx.theme;
+    changed.button = {222, 234, 255};
+    s.ctx.setTheme(changed);
+    s.ctx.setTheme(changed);
+    check(s.ctx.tokenRevision() == tokens + 1 && s.ctx.controlStyleRevision() == style);
+    const auto next = s.frame();
+    check(next != classic && s.ctx.retainedHits == 1);
+    check(s.ctx.layoutEpoch() == epoch && s.ctx.layoutRevision == layout);
+    check(s.ctx.lastMeasureArrangeUs == 0 && s.frame() == next && s.ctx.retainedHits == 2);
+    s.ctx.theme = themeTokens(Theme::Midnight);
+    check(s.frame() != next && s.ctx.tokenRevision() == tokens + 2);
+}
+
+void liveStyles(Scene& s) {
+    const auto classic = s.frame();
+    const auto size = s.b.bounds;
+    const auto node = s.b.nodeId();
+    const auto epoch = s.ctx.layoutEpoch();
+    const auto style = s.ctx.controlStyleRevision();
+    const auto tokens = s.ctx.tokenRevision();
+    const auto hits = s.ctx.retainedHits;
+    s.ctx.setButtonStyle(Preset::Pill);
+    s.ctx.setThemeStyle({Preset::Pill});
+    check(s.ctx.layoutEpoch() == epoch + 1 && s.ctx.controlStyleRevision() == style + 1);
+    const auto pill = s.frame();
+    check(pill != classic && s.ctx.retainedHits == hits);
+    check(s.b.bounds.width > size.width && s.b.bounds.height > size.height);
+    check(s.frame() == pill && s.ctx.retainedHits == hits + 1);
+    s.ctx.setThemeStyle({Preset::Compact});
+    check(s.frame() != pill && s.b.bounds.height < size.height && s.b.bounds.width < size.width);
+    check(s.ctx.tokenRevision() == tokens && s.b.nodeId() == node);
+    s.ctx.style.buttonStyle = Preset::Classic;
+    check(s.frame() == classic && s.ctx.controlStyleRevision() == style + 3);
+}
+
+void overrides(Scene& s) {
+    const auto classic = s.frame();
+    auto hits = s.ctx.retainedHits;
+    s.b.buttonStyleOverride = Preset::Compact;
+    const auto compact = s.frame();
+    check(compact != classic && s.ctx.retainedHits == hits);
+    check(s.frame() == compact && s.ctx.retainedHits == hits + 1);
+    s.ctx.setButtonStyle(Preset::Pill);
+    check(s.frame() == compact);
+    s.b.buttonStyleOverride.reset();
+    const auto pill = s.frame();
+    check(pill != compact && pill != classic);
+    s.b.isDefault = true;
+    check(s.frame() != pill);
+    s.b.isDefault = false;
+    s.ctx.setTheme(themeTokens());
+    s.b.buttonStyleOverride = Preset::Square;
+    s.frame();
+    check(s.b.bounds.height == resolveButtonMetrics(Preset::Square).height);
+    check(s.list.prims()[1].p0 == 0);
+}
+
+void keyboardFocus(const gfx::FontFace& font) {
+    Scene s(font);
+    s.frame();
+    s.ctx.focus(&s.b, FocusReason::Keyboard);
+    const auto focused = s.frame();
+    const auto dots = [&] {
+        return std::ranges::count_if(s.list.prims(), [](const gfx::DrawPrim& p) {
+            return p.kind == std::uint8_t(gfx::PrimKind::RoundedRect) && p.x1 - p.x0 == 1 && p.y1 - p.y0 == 1;
+        });
+    };
+    check(dots() > 10);
+    s.ctx.setFocusVisible(false);
+    check(s.frame() != focused && dots() == 0);
+    s.ctx.setFocusVisible(true);
+    s.ctx.setButtonStyle(Preset::ModernFlat);
+    s.frame();
+    check(dots() == 0 && s.ctx.focused() == &s.b);
+}
+
+void geometry() {
+    const auto theme = themeTokens();
+    check(resolveButtonAppearance(theme, {Preset::Pill}, {}, 52).radius == 26);
+    check(resolveButtonAppearance(theme, {Preset::Square}, {}, 52).radius == 0);
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    check(resolveButtonAppearance(theme, {Preset::Pill}, {.size = ButtonSize::Compact}, nan).radius == 16);
+    check(resolveButtonMetrics(static_cast<Preset>(255)).radius == 6);
+    auto fixed = dsl::button("Fixed").buttonStyle(Preset::Pill).size(72, 45).build();
+    check(fixed->measure(80, 60).height == 45);
+}
+} // namespace
+
+int main() {
+    try {
+        exactContrast();
+        allThemes();
+        focusHosts();
+        classic();
+        geometry();
+        const auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+        check(face.has_value());
+        Scene scene(*face);
+        colors(scene);
+        liveStyles(scene);
+        overrides(scene);
+        keyboardFocus(*face);
+        std::cout << "Theme button tests passed\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

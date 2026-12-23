@@ -259,6 +259,8 @@ struct RetainedNode {
     bool wordWrap{};
     ButtonVariant variant{ButtonVariant::Tonal};
     ButtonSize buttonSize{ButtonSize::Regular};
+    std::optional<ButtonStylePreset> buttonStyleOverride;
+    bool isDefault{};
     bool centered{true};
 };
 
@@ -380,6 +382,8 @@ void captureSpecificFields(const Widget& w, RetainedNode& node) noexcept {
         const auto& btn = static_cast<const Button&>(w);
         node.variant = btn.variant;
         node.buttonSize = btn.buttonSize;
+        node.buttonStyleOverride = btn.buttonStyleOverride;
+        node.isDefault = btn.isDefault;
         node.centered = btn.centered;
     }
 }
@@ -436,7 +440,8 @@ bool matchesSpecificFields(const Widget& w, const RetainedNode& snap) noexcept {
                lbl.wordWrap == snap.wordWrap;
     }
     const auto& btn = static_cast<const Button&>(w);
-    return btn.variant == snap.variant && btn.buttonSize == snap.buttonSize && btn.centered == snap.centered;
+    return btn.variant == snap.variant && btn.buttonSize == snap.buttonSize && btn.centered == snap.centered &&
+           btn.buttonStyleOverride == snap.buttonStyleOverride && btn.isDefault == snap.isDefault;
 }
 
 bool matchesGeometryFields(const Widget& w, const RetainedNode& snap) noexcept {
@@ -568,7 +573,7 @@ struct UiContext::RetainedFrame {
     float width{};
     float height{};
     float scale{};
-    ThemeTokens theme{};
+    std::uint64_t tokenRevision{}, controlStyleRevision{};
     std::uint64_t fontRevision{};
     std::uint64_t glyphMapGeneration{};
     LayoutDirection baseDirection{};
@@ -781,7 +786,41 @@ UiContext::UiContext(gfx::FontFace face, ThemeTokens tokens, EventLoop* loop)
 
 UiContext::UiContext(std::shared_ptr<TextResources> resources, ThemeTokens tokens, EventLoop* loop)
     : resources_(resources ? std::move(resources) : throw std::invalid_argument("null text resources")),
-      theme(tokens), glyphs(resources_->glyphs), loop(loop) {
+      theme(tokens), glyphs(resources_->glyphs), loop(loop), previousTheme_(tokens) {
+}
+
+void UiContext::syncThemeRevisions() {
+    // Also detect legacy writes to the public fields at the frame boundary.
+    if (!sameTheme(theme, previousTheme_)) {
+        previousTheme_ = theme;
+        ++tokenRevision_;
+    }
+    if (style != previousStyle_) {
+        previousStyle_ = style;
+        ++controlStyleRevision_;
+        ++layoutEpoch_;
+        invalidateRetained();
+    }
+}
+
+void UiContext::setTheme(const ThemeTokens& tokens) {
+    if (sameTheme(theme, tokens) && sameTheme(previousTheme_, tokens)) return;
+    theme = tokens;
+    syncThemeRevisions();
+    if (window) window->requestFrame();
+}
+
+void UiContext::setThemeStyle(const ThemeStyle& next) {
+    if (style == next && previousStyle_ == next) return;
+    style = next;
+    syncThemeRevisions();
+    if (window) window->requestFrame();
+}
+
+void UiContext::setButtonStyle(ButtonStylePreset preset) {
+    auto next = style;
+    next.buttonStyle = preset;
+    setThemeStyle(next);
 }
 
 UiContext::~UiContext() {
@@ -1008,7 +1047,8 @@ bool UiContext::matchesRetainedContext() const noexcept {
     const auto& rf = *retainedFrame_;
     return rf.fontRevision == glyphs.fonts.revision() &&
            rf.glyphMapGeneration == glyphs.glyphMapGeneration() &&
-           rf.language == language && rf.baseDirection == baseDirection && sameTheme(theme, rf.theme) &&
+           rf.language == language && rf.baseDirection == baseDirection &&
+           rf.controlStyleRevision == controlStyleRevision_ &&
            matchesAtlasSnapshot(glyphs.atlas, rf.maskAtlas) &&
            matchesAtlasSnapshot(sprites.atlas, rf.spriteAtlas);
 }
@@ -1068,13 +1108,14 @@ void UiContext::invalidateRetained() noexcept {
     retainedFrame_->drawList.clear();
 }
 
-bool UiContext::tryReplayRetained(Widget& root, gfx::DrawList& list, float w, float h,
-                                  float nextScale) {
+bool UiContext::canReuseLayout(Widget& root, float w, float h, float nextScale) const {
     if (!canCheckRetained(root, w, h, nextScale)) return false;
     std::size_t idx = 0;
     if (!verifyRetainedSubtree(root, idx) || idx != retainedFrame_->nodes.size()) return false;
-    if (hasInvalidFocus(root) || hasInvalidPointerState(root)) return false;
-    scale = nextScale;
+    return !hasInvalidFocus(root) && !hasInvalidPointerState(root);
+}
+
+void UiContext::replayRetained(gfx::DrawList& list) {
     ++layoutEpoch_;
     for (const auto& node : retainedFrame_->nodes) {
         if (node.painted) node.ptr->textTruncated = node.textTruncated;
@@ -1083,7 +1124,6 @@ bool UiContext::tryReplayRetained(Widget& root, gfx::DrawList& list, float w, fl
     ++retainedHits;
     syncCursor();
     list = retainedFrame_->drawList;
-    return true;
 }
 
 void UiContext::captureRetained(Widget& root, const gfx::DrawList& list, float w, float h,
@@ -1108,7 +1148,8 @@ void UiContext::captureRetained(Widget& root, const gfx::DrawList& list, float w
     rf.width = w;
     rf.height = h;
     rf.scale = nextScale;
-    rf.theme = theme;
+    rf.tokenRevision = tokenRevision_;
+    rf.controlStyleRevision = controlStyleRevision_;
     rf.fontRevision = glyphs.fonts.revision();
     rf.glyphMapGeneration = glyphs.glyphMapGeneration();
     rf.language = language;
@@ -1139,19 +1180,7 @@ std::uint32_t UiContext::registerFrameId(NodeId node, std::string_view name) {
     return key;
 }
 
-void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h, float factor) {
-    flushDeferred();
-    w = sanitizeDimension(w);
-    h = sanitizeDimension(h);
-    const float nextScale = sanitizeScale(factor);
-    const auto replayStart = std::chrono::steady_clock::now();
-    if (tryReplayRetained(root, list, w, h, nextScale)) {
-        lastMeasureArrangeUs = 0.0;
-        lastPaintTreeUs = elapsedMicroseconds(replayStart);
-        syncA11yTree(root, true);
-        return;
-    }
-    scale = nextScale;
+void UiContext::arrangeRoot(Widget& root, float w, float h) {
     ++layoutEpoch_;
     root.bind(contextCell_);
     const auto measureStart = std::chrono::steady_clock::now();
@@ -1161,6 +1190,26 @@ void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h,
     auto hash = layoutHash(root, std::bit_cast<std::uint32_t>(scale));
     if (hash != previousLayout_) ++layoutRevision;
     previousLayout_ = hash;
+}
+
+void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h, float factor) {
+    flushDeferred();
+    syncThemeRevisions();
+    w = sanitizeDimension(w);
+    h = sanitizeDimension(h);
+    const float nextScale = sanitizeScale(factor);
+    const auto replayStart = std::chrono::steady_clock::now();
+    const bool reuseLayout = canReuseLayout(root, w, h, nextScale);
+    scale = nextScale;
+    lastMeasureArrangeUs = 0.0;
+    // A token change invalidates the drawing, but verified geometry is still usable.
+    if (reuseLayout && retainedFrame_->tokenRevision == tokenRevision_) {
+        replayRetained(list);
+        lastPaintTreeUs = elapsedMicroseconds(replayStart);
+        syncA11yTree(root, true);
+        return;
+    }
+    if (!reuseLayout) arrangeRoot(root, w, h);
     const bool focusCleared = hasInvalidFocus(root);
     if (focusCleared) focus(nullptr);
     const bool pointerCleared = validatePointerState(root);
@@ -1427,8 +1476,8 @@ bool UiContext::handlePlatform(Widget&, const window::PointerLeaveEvent&) {
 
 bool UiContext::handlePlatform(Widget&, const window::ThemeChangedEvent& e) {
     if (!followSystemTheme) return false;
-    theme = e.palette ? themeTokensFromPalette(*e.palette)
-                      : themeTokens(e.dark ? Theme::Midnight : Theme::Daylight);
+    setTheme(e.palette ? themeTokensFromPalette(*e.palette)
+                       : themeTokens(e.dark ? Theme::Midnight : Theme::Daylight));
     return true;
 }
 

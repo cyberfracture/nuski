@@ -40,12 +40,14 @@ void exportOptions(PopupMenu& popup) {
 
 class ButtonPage final : public FlexBox {
 public:
-    ButtonPage(PageHeader& header, Json::Array& catalog) : FlexBox(Direction::Column, 14), catalog_(catalog) {
+    ButtonPage(PageHeader& header, Json::Array& catalog, Widget& appearance)
+        : FlexBox(Direction::Column, 14), catalog_(catalog) {
         semanticId = "buttons";
         auto& reset = item(header.actions.emplace<ToolButton>("", "Reset examples"), "ToolButton", "reset");
         assignIcon(reset, icons::refresh);
         reset.showTextBesideIcon = true;
         reset.keep(reset.clicked.connect(WeakRef<ButtonPage>(*this), &ButtonPage::resetExamples));
+        addPresetSelector(appearance);
         addStyles();
         addToolbar();
         addStates();
@@ -77,6 +79,16 @@ private:
 
     void show(std::string message) {
         feedback_->accessibleName = std::move(message);
+    }
+
+    void addPresetSelector(Widget& host) {
+        host.emplace<Label>("Button Style", 13.f, true);
+        auto& selector = item(host.emplace<ComboBox>(std::vector<std::string>{
+            "Classic", "Modern Flat", "Soft", "Pill", "Square", "Outline", "Compact"}), "ComboBox", "style");
+        selector.accessibleName = "Button Style";
+        selector.keep(selector.changed.connect(WeakRef<ButtonPage>(*this), [](ButtonPage& page, size_t index) {
+            if (auto* ctx = page.contextPtr()) ctx->setButtonStyle(static_cast<ButtonStylePreset>(index));
+        }));
     }
 
     void resetExamples() {
@@ -120,12 +132,13 @@ private:
     void addStyles() {
         auto& card = section("Button styles");
         size_ = &item(card.header.emplace<SegmentedControl>(
-            std::vector<std::string>{"Regular  34 px", "Compact  30 px"}), "SegmentedControl", "size");
+            std::vector<std::string>{"Regular", "Compact"}), "SegmentedControl", "size");
         size_->accessibleName = "Button size";
         size_->flexShrink = 0;
         auto& row = card.body.emplace<FlexBox>(Direction::Row, 6.f);
         row.align = Align::Center;
-        row.preferred.height = 64;
+        row.preferred.height = 68;
+        row.flexShrink = 0;
         for (const auto& style : styles) addStyle(row, style);
     }
 
@@ -204,6 +217,9 @@ private:
 } // namespace
 
 void addButtonPage(ui::Widget& pages, ui::PageHeader& header, core::JsonValue::Array& catalog) {
-    pages.emplace<ButtonPage>(header, catalog);
+    auto* root = &pages;
+    while (root->parent()) root = root->parent();
+    auto* themes = root->find("theme");
+    pages.emplace<ButtonPage>(header, catalog, themes ? *themes : header.actions);
 }
 } // namespace nuski::gallery

@@ -10,6 +10,12 @@ target_compile_definitions(test_buttons PRIVATE
   NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_buttons COMMAND test_buttons)
 
+add_executable(test_theme_buttons tests/test_theme_buttons.cpp)
+target_link_libraries(test_theme_buttons PRIVATE Nuski::ui nuski_warnings)
+target_compile_definitions(test_theme_buttons PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_theme_buttons COMMAND test_theme_buttons)
+
 add_executable(test_editor_reflow tests/test_editor_reflow.cpp)
 target_link_libraries(test_editor_reflow PRIVATE Nuski::ui nuski_warnings)
 target_compile_definitions(test_editor_reflow PRIVATE

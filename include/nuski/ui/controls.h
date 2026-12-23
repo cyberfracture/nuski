@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
+#include <nuski/ui/button_style.h>
 #include <nuski/ui/layout.h>
+
+#include <optional>
 
 namespace nuski::ui {
 class Label : public Widget {
@@ -14,14 +17,13 @@ public:
     void paint(Painter&, UiContext&) override;
 };
 
-enum class ButtonVariant { Primary, Tonal, Ghost, Danger, Outline, AccentText };
-// Intrinsic dimensions in logical pixels. Explicit widget sizing still wins.
-enum class ButtonSize { Regular, Compact };
 class Button : public Widget {
 public:
     explicit Button(std::string caption = {}, ButtonVariant variant = ButtonVariant::Tonal);
     ButtonVariant variant;
     ButtonSize buttonSize{ButtonSize::Regular};
+    std::optional<ButtonStylePreset> buttonStyleOverride;
+    bool isDefault{false};
     bool centered{true};
     Signal<> clicked;
     // Retain focus, the accessible name and the measured size while a command runs.
@@ -38,14 +40,20 @@ public:
     virtual void activate(UiContext&);
 
 protected:
+    SizeF buttonSizeHint() const noexcept;
     float buttonExtent() const noexcept;
     bool paintLoading(Painter&, UiContext&);
+    bool paintLoading(Painter&, UiContext&, Color);
+    ButtonAppearance paintBackground(Painter&, UiContext&) const;
     void paintBackground(Painter&, UiContext&, float radius) const;
     Color focusRingColor(const UiContext&) const override;
     Color background(UiContext&) const;
     Color foreground(UiContext&) const;
 
 private:
+    friend class Widget;
+    // Only a background painted during this paintTree call can shape the focus ring.
+    mutable std::optional<float> paintedRadius_;
     bool loading_{};
     bool loadingTickPending_{};
     void requestLoadingTick(UiContext&);
@@ -107,6 +115,7 @@ public:
     MenuButton& menu;
     ButtonVariant variant;
     ButtonSize buttonSize{ButtonSize::Regular};
+    std::optional<ButtonStylePreset> buttonStyleOverride;
     void setLoading(bool);
     bool loading() const noexcept { return primary.loading(); }
     SizeF measure(float, float) override;

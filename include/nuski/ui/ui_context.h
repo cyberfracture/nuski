@@ -4,6 +4,7 @@
 
 #include <nuski/ui/a11y_observer.h>
 #include <nuski/ui/animation.h>
+#include <nuski/ui/theme_style.h>
 #include <nuski/ui/widget.h>
 #include <nuski/core/theme.h>
 #include <nuski/gfx/text_layout.h>
@@ -228,6 +229,12 @@ public:
     std::string language;
     std::uint64_t windowGeneration{1};
     ThemeTokens theme;
+    ThemeStyle style;
+    void setTheme(const ThemeTokens&);
+    void setThemeStyle(const ThemeStyle&);
+    void setButtonStyle(ButtonStylePreset);
+    std::uint64_t tokenRevision() const noexcept { return tokenRevision_; }
+    std::uint64_t controlStyleRevision() const noexcept { return controlStyleRevision_; }
     GlyphAtlasCache& glyphs;
     SpriteAtlasCache sprites;
     const gfx::FontFace& font() const {
@@ -315,7 +322,10 @@ private:
     bool verifyRetainedNode(const Widget& w, std::size_t idx) const noexcept;
     bool verifyRetainedSubtree(const Widget& w, std::size_t& idx) const noexcept;
     bool captureRetainedSubtree(Widget& w, bool parentPainted, std::size_t& stringBytes) const;
-    bool tryReplayRetained(Widget& root, gfx::DrawList& list, float w, float h, float nextScale);
+    bool canReuseLayout(Widget& root, float w, float h, float nextScale) const;
+    void replayRetained(gfx::DrawList& list);
+    void arrangeRoot(Widget& root, float w, float h);
+    void syncThemeRevisions();
     void captureRetained(Widget& root, const gfx::DrawList& list, float w, float h, float nextScale,
                          std::uint64_t missingGlyphDelta);
     void invalidateRetained() noexcept;
@@ -385,6 +395,9 @@ private:
     std::map<std::pair<Key, std::uint8_t>, std::function<void()>> shortcuts_;
     std::string clipboard_;
     std::uint64_t previousLayout_{}, layoutEpoch_{};
+    ThemeTokens previousTheme_;
+    ThemeStyle previousStyle_;
+    std::uint64_t tokenRevision_{}, controlStyleRevision_{};
     EventLoop::TimerId tooltipTimer_{};
     bool tooltipReady_{};
     std::unordered_map<std::uint32_t, FrameSemanticId> frameIds_;

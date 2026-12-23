@@ -542,6 +542,13 @@ public:
         return std::move(*this);
     }
 
+    [[nodiscard]] Builder&& buttonStyle(ButtonStylePreset style)
+        requires detail::ButtonWidget<W>
+    {
+        widget_->buttonStyleOverride = style;
+        return std::move(*this);
+    }
+
     [[nodiscard]] Builder&& loading(bool value = true)
         requires detail::ButtonWidget<W>
     {

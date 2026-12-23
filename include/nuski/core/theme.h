@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace nuski {
 
@@ -36,8 +37,8 @@ struct Color {
 [[nodiscard]] Color blend(Color foreground, Color background) noexcept;
 [[nodiscard]] Color readableText(Color background, Color light = {255, 255, 255},
                                  Color dark = {}) noexcept;
-// Searches shades toward black and white. If neither direction reaches the
-// requested ratio, returns the candidate with the best minimum contrast.
+// Prefers shades toward black and white. If neither direction reaches the
+// requested ratio, finds the best minimum contrast attainable in RGB8.
 [[nodiscard]] Color ensureContrast(Color foreground, Color background, double ratio = 4.5) noexcept;
 [[nodiscard]] Color ensureContrastOnAll(Color foreground, std::span<const Color> backgrounds,
                                         double ratio = 4.5) noexcept;
@@ -78,7 +79,13 @@ struct ThemeTokens {
     Color scrim;
     Color shadow;
     Color scrollbar;
+    Color windowText;
+    Color button;
+    Color buttonText;
+    Color alternateBase;
+    Color linkVisited;
 };
+static_assert(std::has_unique_object_representations_v<ThemeTokens>);
 
 struct SystemPalette {
     bool dark = false;

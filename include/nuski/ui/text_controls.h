@@ -141,8 +141,9 @@ private:
     void syncIme(UiContext*);
     float maxScroll(size_t rowCount) const;
     float maxScroll() const;
-    void paintSelection(Painter&, UiContext&, RectF, float lineOriginX, const gfx::ShapedRun&,
-                        size_t start, std::string_view line, size_t glyphBytes);
+    GlyphSelection paintSelection(Painter&, UiContext&, RectF, float lineOriginX,
+                                  const gfx::ShapedRun&, size_t start, std::string_view line,
+                                  size_t glyphBytes);
     void paintCaret(Painter&, UiContext&, RectF, float lineOriginX, const gfx::ShapedRun&,
                     size_t relCursor, std::string_view line, size_t glyphBytes);
     void paintLine(Painter&, UiContext&, RectF, const VisualLine&, bool hasCaret);

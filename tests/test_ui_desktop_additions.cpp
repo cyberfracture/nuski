@@ -275,6 +275,24 @@ void testClosableTabs(gfx::FontFace face) {
     s.frame(420, 60);
 }
 
+void testSelectionInk(gfx::FontFace face) {
+    Scene s(face);
+    s.c.theme.text = {15, 20, 32};
+    s.c.theme.onSelection = {245, 250, 255};
+    auto& edit = s.root.emplace<LineEdit>("125");
+    edit.compact = true;
+    s.frame();
+    s.c.focus(&edit);
+    edit.select(2, 1);
+    s.frame();
+    std::vector<std::uint32_t> ink;
+    for (const auto& prim : s.list.prims())
+        if (prim.kind == std::uint8_t(gfx::PrimKind::GlyphMask)) ink.push_back(prim.fill_rgba);
+    check(ink.size() == 3);
+    check(ink[0] == s.c.rgba(s.c.theme.text).premultiply().pack() && ink[0] == ink[2]);
+    check(ink[1] == s.c.rgba(s.c.theme.onSelection).premultiply().pack());
+}
+
 void testCompactDesktop(gfx::FontFace face) {
     Scene s(face);
     auto& split = s.root.emplace<Splitter>();
@@ -728,6 +746,7 @@ int main() {
         testClosableTabs(*face);
         testSplitterBounds(*face);
         testCompactDesktop(*face);
+        testSelectionInk(*face);
         testMenuColumns(*face);
         testMenuChevron(*face);
         testPopupKeys(*face);

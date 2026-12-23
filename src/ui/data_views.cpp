@@ -1607,7 +1607,11 @@ DragAction TreeView::validateDrop(TreeDropTarget target, const window::DragMoveE
     auto validator = validator_;
     auto choice = validator ? validator(target, e) : preferredAction(e.allowedActions);
     if (!self.alive() || revision != dropRevision_) return DragAction::None;
-    if (!validDropMime(e)) return DragAction::None;
+    if (!validDropMime(e)) {
+        dropTarget_.reset();
+        dropAction_ = DragAction::None;
+        return DragAction::None;
+    }
     if (choice == DragAction::None && target.position != DropPosition::OnItem && validator) {
         target.position = DropPosition::OnItem;
         return validateDrop(std::move(target), e);

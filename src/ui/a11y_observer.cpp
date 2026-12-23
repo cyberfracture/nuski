@@ -237,7 +237,8 @@ void collectTable(const TableView& table, Nodes& nodes, std::size_t parent, bool
     const auto first = nodes.size();
     for (auto i = lo; i < hi; ++i) {
         auto n = virtualRow(table, i, table.rowCount(), table.rowBounds(i),
-                            SemanticRole::TableRow, table.selectedRow() == i, nodes[parent].sensitive);
+                            SemanticRole::TableRow, table.isRowSelected(i), nodes[parent].sensitive);
+        n.states.focused &= (table.selectedRow() == i);
         n.clippedBounds = n.clippedBounds.intersected(body);
         if (n.clippedBounds.empty()) continue;
         n.semanticId = nodes[parent].semanticId + "/" + std::to_string(i);
@@ -310,6 +311,7 @@ void collectTree(const TreeView& tree, Nodes& nodes, std::size_t parent, const T
     std::vector<std::size_t> ancestors{parent};
     for (auto i : indices) {
         const auto& row = tree.visibleRows()[i];
+        if (row.separator) continue;
         const auto& identity = rows[i];
         auto n = virtualRow(tree, identity.slot, identity.siblings, tree.rowBounds(i),
                             SemanticRole::TreeItem, tree.selectedId() == row.id, inheritedSensitive);

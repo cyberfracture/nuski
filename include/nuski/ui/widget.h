@@ -182,6 +182,7 @@ protected:
     std::uint64_t structureVersion() const noexcept { return structureVersion_; }
     void setBounds(RectF box);
     SizeF sized(SizeF natural) const;
+    bool compactDesktop() const noexcept;
     float textWidth(std::string_view text, float size = 14) const;
     virtual void paintChildren(Painter&, UiContext&);
     virtual void paintForeground(Painter&, UiContext&) {}

@@ -4,6 +4,7 @@
 
 #include "../gfx/text_wrap.h"
 #include "text_metrics.h"
+#include "vertical_bar.h"
 
 #include <algorithm>
 #include <cmath>
@@ -332,11 +333,15 @@ LineEdit::LineEdit(std::string text) : LineEdit(std::move(text), false) {}
 
 LineEdit::LineEdit(std::string text, bool multi)
     : Widget(multi ? SemanticRole::TextArea : SemanticRole::TextInput), multiline_(multi) {
-    preferred = {200, multi ? 122.f : 34.f};
+    preferred = {200, multi ? 122.f : 0.f};
     states.focusable = true;
     focusVisual = FocusVisual::Custom;
     focusCornerRadius = 5;
     setText(std::move(text));
+}
+
+SizeF LineEdit::measure(float, float) {
+    return sized({200, multiline_ ? 122.f : dense() ? 25.f : 34.f});
 }
 
 void LineEdit::setText(std::string text) {
@@ -672,7 +677,7 @@ void LineEdit::VisualLayout::update(Key next, std::string_view text,
 std::span<const LineEdit::VisualLine> LineEdit::visualLines(UiContext& c) const {
     if (!layout_) layout_ = std::make_unique<VisualLayout>();
     const auto& fonts = textFonts(c);
-    const VisualLayout::Key key{std::max(1.f, textBounds().width), c.scale, compact ? 13.f : 14.f,
+    const VisualLayout::Key key{std::max(1.f, textBounds().width), c.scale, typeSize(),
                                 fonts.revision(), baseDirection, useWrap()};
     layout_->update(key, value, fonts, buffer_.matches(value));
     return layout_->rows;
@@ -890,7 +895,9 @@ RectF LineEdit::clearBounds() const {
 }
 
 RectF LineEdit::textBounds() const {
-    auto b = compact ? inset(bounds, 4, 2) : inset(bounds, 8, 6);
+    auto b = dense() ? inset(bounds, 4, 2) : inset(bounds, 8, 6);
+    if (dense() && !multiline_ && b.height > lineHeight) b.y += (b.height - lineHeight) / 2;
+    if (multiline_ && compactDesktop()) b.width -= detail::VerticalBar::gutter;
     if (!multiline_ && leading_) {
         b.x += 26;
         b.width -= 26;
@@ -921,7 +928,7 @@ gfx::ShapedRun LineEdit::shapeLine(std::string_view line, bool withPreedit, size
                                          maskGlyph(fonts), glyphBytes);
     gfx::TextShapeParams params;
     params.direction = baseDirection;
-    return gfx::TextLayout::shape(shown, fonts, compact ? 13.f : 14.f, params, c.scale);
+    return gfx::TextLayout::shape(shown, fonts, typeSize(), params, c.scale);
 }
 
 float LineEdit::lineAlignOffset(const gfx::ShapedRun& run, float availWidth,
@@ -985,6 +992,7 @@ void LineEdit::selectAtPointer(const PointerButtonEvent& e, UiContext& c) {
 bool LineEdit::onPointer(const PointerButtonEvent& e, UiContext& c) {
     if (e.button != MouseButton::Left) return false;
     states.pressed = e.pressed;
+    if (scrollPointer(e)) return true;
     overClear_ = hovered && contains(clearBounds(), e.x, e.y);
     if (!e.pressed) {
         dragSelect_ = false;
@@ -1000,6 +1008,10 @@ bool LineEdit::onPointer(const PointerButtonEvent& e, UiContext& c) {
 }
 
 bool LineEdit::onMove(const PointerMoveEvent& e, UiContext& c) {
+    if (scrollGrab_ >= 0) {
+        scrollFromPointer(e.y);
+        return true;
+    }
     const bool over = hovered && contains(clearBounds(), e.x, e.y);
     const bool changedHover = std::exchange(overClear_, over) != over;
     if (!states.pressed || clearPressed_ || !dragSelect_) return changedHover && hasClear();
@@ -1009,9 +1021,29 @@ bool LineEdit::onMove(const PointerMoveEvent& e, UiContext& c) {
     return true;
 }
 
+bool LineEdit::scrollPointer(const PointerButtonEvent& e) {
+    if (!multiline_ || !compactDesktop()) return false;
+    const detail::VerticalBar bar(inset(bounds, 1, 1), maxScroll(), scrollY_);
+    if (!bar.pointer(e, scrollGrab_)) return false;
+    if (e.pressed) scrollFromPointer(e.y);
+    return true;
+}
+
+void LineEdit::scrollFromPointer(float y) {
+    const detail::VerticalBar bar(inset(bounds, 1, 1), maxScroll(), scrollY_);
+    scrollY_ = bar.offsetAt(y, scrollGrab_);
+    reveal_ = false;
+    if (layout_) layout_->userScrolled = true;
+}
+
 void LineEdit::onCancel() {
+    scrollGrab_ = -1;
     Widget::onCancel();
     clearPressed_ = overClear_ = dragSelect_ = false;
+}
+
+float LineEdit::contentHeight(UiContext& c) const {
+    return float(visualLines(c).size()) * lineHeight + (dense() ? 4.f : 12.f);
 }
 
 float LineEdit::maxScroll(size_t rowCount) const {
@@ -1102,7 +1134,7 @@ void LineEdit::paintLine(Painter& p, UiContext& c, RectF box, const VisualLine& 
     const float align = lineAlignOffset(run, textBounds().width, c.scale);
     const float lineOriginX = box.x + align;
     auto selection = paintSelection(p, c, box, lineOriginX, run, start, line, glyphBytes);
-    const float px = (compact ? 13.f : 14.f) * c.scale;
+    const float px = typeSize() * c.scale;
     const float baseline = detail::centeredBaseline(c.physical(box), textFonts(c).primary().metrics(), px);
     c.glyphs.draw(p, run, lineOriginX * c.scale, baseline, px, c.theme.text, monospace, selection);
     if (hasCaret) paintCaret(p, c, box, lineOriginX, run, relCursor, line, glyphBytes);
@@ -1113,16 +1145,16 @@ void LineEdit::paintPlaceholder(Painter& p, UiContext& c, RectF box) {
     gfx::TextShapeParams params;
     params.direction = baseDirection;
     const auto& fonts = textFonts(c);
-    const auto run = gfx::TextLayout::shape(placeholder, fonts, compact ? 13.f : 14.f, params, c.scale);
+    const auto run = gfx::TextLayout::shape(placeholder, fonts, typeSize(), params, c.scale);
     const float align = lineAlignOffset(run, box.width, c.scale);
-    const float px = (compact ? 13.f : 14.f) * c.scale;
+    const float px = typeSize() * c.scale;
     const float baseline = detail::centeredBaseline(c.physical(box), fonts.primary().metrics(), px);
     c.glyphs.draw(p, run, (box.x + align) * c.scale, baseline, px, c.theme.textMuted, monospace);
 }
 
 void LineEdit::paintChrome(Painter& p, UiContext& c) {
     const auto& t = c.theme;
-    if (compact) {
+    if (dense()) {
         const auto edge = states.focused ? t.focusRing : (hovered ? t.borderStrong : t.border);
         c.surface(p, bounds, t.surface, 0, edge);
         return;
@@ -1145,7 +1177,7 @@ void LineEdit::paintIcons(Painter& p, UiContext& c) {
     if (!hasClear()) return;
     const auto button = clearBounds();
     const bool hot = hovered && overClear_;
-    if (hot) c.fill(p, inset(button, 2, 2), clearPressed_ ? t.surfacePressed : t.surfaceHover, 11);
+    if (hot) c.fill(p, inset(button, 2, 2), clearPressed_ ? t.surfacePressed : t.surfaceHover, c.controlRadius(11));
     const auto r = c.physical(inset(button, 9, 9));
     const auto color = c.rgba(hot ? t.text : t.textSecondary);
     p.drawCapsule({r.x, r.y}, {r.right(), r.bottom()}, c.scale, color);
@@ -1167,6 +1199,10 @@ void LineEdit::paint(Painter& p, UiContext& c) {
         y += lineHeight;
     }
     p.popClip();
+    if (multiline_ && c.compactDesktop()) {
+        const detail::VerticalBar bar(inset(bounds, 1, 1), maxScroll(rows.size()), scrollY_);
+        bar.paint(p, c, scrollGrab_ >= 0);
+    }
 }
 
 size_t LineEdit::updateViewport(UiContext& c, RectF b, std::span<const VisualLine> rows, bool syncIme) {

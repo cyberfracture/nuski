@@ -79,6 +79,7 @@ Button::Button(std::string caption, ButtonVariant variant)
 }
 
 SizeF Button::buttonSizeHint() const noexcept {
+    if (compactDesktop()) return {18, 25};
     const auto* ctx = contextPtr();
     const auto style = chrome::buttonStyle(*this, ctx ? ctx->style : ThemeStyle{});
     const auto metrics = resolveButtonMetrics(style.buttonStyle);
@@ -99,6 +100,7 @@ float Button::buttonExtent() const noexcept {
 }
 
 SizeF Button::measure(float, float) {
+    if (compactDesktop()) return sized({std::ceil(textWidth(accessibleName, 12.5f)) + 18, 25});
     const auto hint = buttonSizeHint();
     return sized({textWidth(accessibleName) + hint.width, hint.height});
 }
@@ -196,7 +198,7 @@ void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
 void Button::paint(Painter& p, UiContext& c) {
     const auto appearance = paintBackground(p, c);
     if (paintLoading(p, c, appearance.text)) return;
-    const auto text = inset(bounds, chrome::buttonPadding(*this, c.style), 0);
+    const auto text = inset(bounds, c.compactDesktop() ? 6 : chrome::buttonPadding(*this, c.style), 0);
     textTruncated = chrome::buttonText(p, c, text, accessibleName, appearance.text, centered);
 }
 
@@ -284,6 +286,8 @@ RadioButton::RadioButton(std::string caption, std::string group, bool checked)
 }
 
 SizeF ToggleSwitch::measure(float, float) {
+    if (compactDesktop() && role == SemanticRole::CheckBox)
+        return sized({showLabel ? std::ceil(textWidth(accessibleName, 12.5f)) + 28 : 18.f, 25});
     if (!showLabel) return sized({role == SemanticRole::Toggle ? 44.f : 26.f, 28});
     return sized({textWidth(accessibleName) + (role == SemanticRole::Toggle ? 50.f : 30.f), 32});
 }
@@ -303,7 +307,7 @@ void drawCheckmark(Painter& p, UiContext& c, RectF box, Color color) {
 void drawToggleIndicator(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked) {
     auto& t = c.theme;
     if (role == SemanticRole::Toggle) {
-        c.fill(p, {box.x + (checked ? 20 : 2), box.y + 2, 14, 14}, checked ? t.onAccent : t.text, 7);
+        c.fill(p, {box.x + (checked ? 20 : 2), box.y + 2, 14, 14}, checked ? t.onAccent : t.text, c.controlRadius(7));
     } else if (checked) {
         if (role == SemanticRole::Radio)
             c.fill(p, inset(box, 5, 5), t.onAccent, 4);
@@ -313,7 +317,7 @@ void drawToggleIndicator(Painter& p, UiContext& c, RectF box, SemanticRole role,
 }
 void drawToggleTrack(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked, bool hot) {
     auto& t = c.theme;
-    const float radius = role == SemanticRole::CheckBox ? 4.f : 10.f;
+    const float radius = role == SemanticRole::Radio ? 10.f : c.controlRadius(role == SemanticRole::CheckBox ? 4.f : 10.f);
     c.fill(p, box, checked ? t.accent : t.surfaceSunken, radius);
     c.outline(p, box, hot && !checked ? t.accent : t.borderStrong, radius);
     drawToggleIndicator(p, c, box, role, checked);
@@ -323,8 +327,9 @@ void drawToggleTrack(Painter& p, UiContext& c, RectF box, SemanticRole role, boo
 void ToggleSwitch::paint(Painter& p, UiContext& c) {
     if (paintLoading(p, c)) return;
     auto& t = c.theme;
+    if (c.compactDesktop() && role == SemanticRole::CheckBox) return chrome::desktopCheck(p, c, *this);
     bool hot = hovered && states.enabled;
-    if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, 6);
+    if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, c.controlRadius(6));
     float width = role == SemanticRole::Toggle ? 36.f : 18.f;
     RectF box{bounds.x + 4, bounds.y + bounds.height / 2 - 9, width, 18};
     drawToggleTrack(p, c, box, role, states.checked, hot);
@@ -416,7 +421,7 @@ size_t SegmentedControl::segmentAt(float x, float y) const {
 }
 
 void SegmentedControl::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceSunken, 7);
+    c.fill(p, bounds, c.theme.surfaceSunken, c.controlRadius(7));
     if (options_.empty()) return;
     float w = bounds.width / options_.size();
     for (size_t i = 0; i < options_.size(); ++i) {
@@ -427,12 +432,12 @@ void SegmentedControl::paint(Painter& p, UiContext& c) {
         Color color = c.theme.text;
         if (i == current_) {
             auto fill = pressed ? c.theme.surfacePressed : c.theme.selection;
-            c.fill(p, pill, fill, 5);
+            c.fill(p, pill, fill, c.controlRadius(5));
             color = ensureContrast(c.theme.link, fill);
         } else if (pressed) {
-            c.fill(p, pill, c.theme.surfacePressed, 5);
+            c.fill(p, pill, c.theme.surfacePressed, c.controlRadius(5));
         } else if (hot) {
-            c.fill(p, pill, c.theme.surfaceHover, 5);
+            c.fill(p, pill, c.theme.surfaceHover, c.controlRadius(5));
         }
         textTruncated |= c.text(p, inset(box, 6, 0), options_[i], color, 14, true);
     }
@@ -475,10 +480,12 @@ ComboBox::ComboBox(std::vector<std::string> options, size_t selected)
 }
 
 SizeF ComboBox::measure(float, float) {
+    if (compactDesktop()) return sized({std::max(100.f, optionWidth() + 30), 25});
     return sized({std::max(96.f, optionWidth() + 42), 34});
 }
 
 void ComboBox::paint(Painter& p, UiContext& c) {
+    if (c.compactDesktop()) return chrome::desktopCombo(p, c, *this);
     chrome::tonal(*this, c.theme).paint(p, c, bounds, 6);
     const auto color = states.enabled ? c.theme.text : c.theme.textDisabled;
     auto label = inset(bounds, 10, 0);
@@ -537,8 +544,8 @@ void StatusPill::paint(Painter& p, UiContext& c) {
     Color bg[]{t.info, t.success, t.warning, t.danger, t.surfaceSunken};
     Color fg[]{t.onInfo, t.onSuccess, t.onWarning, t.onDanger, t.textSecondary};
     auto i = static_cast<size_t>(tone);
-    c.fill(p, bounds, bg[i], bounds.height / 2);
-    if (tone == Tone::Neutral) c.outline(p, bounds, t.border, bounds.height / 2);
+    c.fill(p, bounds, bg[i], c.controlRadius(bounds.height / 2));
+    if (tone == Tone::Neutral) c.outline(p, bounds, t.border, c.controlRadius(bounds.height / 2));
     textTruncated = c.text(p, inset(bounds, 6, 0), accessibleName, fg[i], 12, true);
 }
 } // namespace nuski::ui

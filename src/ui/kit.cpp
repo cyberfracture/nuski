@@ -40,7 +40,7 @@ public:
         if (badge.empty()) return;
         RectF pill{bounds.right() - (dirty ? 44 : 30), cy - 10, 26, 20};
         if (compact) pill = {bounds.right() - 18, bounds.y, 18, 16};
-        c.fill(p, pill, c.theme.info, 10);
+        c.fill(p, pill, c.theme.info, c.controlRadius(10));
         c.text(p, pill, badge, c.theme.onInfo, 11, true);
     }
 
@@ -125,8 +125,8 @@ Widget& SectionCard::addRow(std::unique_ptr<Widget> row, bool divider) {
 }
 
 void SectionCard::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surface, 10);
-    c.outline(p, bounds, c.theme.border, 10);
+    c.fill(p, bounds, c.theme.surface, c.controlRadius(10));
+    c.outline(p, bounds, c.theme.border, c.controlRadius(10));
 }
 
 SettingRow::SettingRow(std::string title, std::string description, std::unique_ptr<Widget> control)
@@ -245,8 +245,8 @@ void SaveBar::paint(Painter& p, UiContext& c) {
         c.fill(p, {bounds.x, bounds.y, bounds.width, 1}, c.theme.divider);
         return;
     }
-    c.fill(p, bounds, c.theme.surfaceRaised, 8);
-    c.outline(p, bounds, c.theme.border, 8);
+    c.fill(p, bounds, c.theme.surfaceRaised, c.controlRadius(8));
+    c.outline(p, bounds, c.theme.border, c.controlRadius(8));
 }
 
 ResponsiveController::ResponsiveController(float standard, float wide) : standard_(standard), wide_(wide) {

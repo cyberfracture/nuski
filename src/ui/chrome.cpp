@@ -93,8 +93,26 @@ ButtonAppearance itemAppearance(const Button& b, const ThemeTokens& t) {
 }
 } // namespace
 
+static ButtonAppearance desktopButton(const Button& b, const UiContext& c) {
+    const auto face = desktopFace(b, c.theme);
+    ButtonAppearance a{};
+    a.fill = face.bottom;
+    a.gradientTop = face.top;
+    a.border = face.rim;
+    a.borderWidth = 1;
+    a.text = b.interactive() ? c.theme.buttonText : c.theme.textDisabled;
+    a.focusRing = face.ring(c.theme.focusRing);
+    return a;
+}
+
+static bool desktopFaceEnabled(const Button& b, const UiContext& c) {
+    return c.compactDesktop() && b.variant == ButtonVariant::Tonal &&
+           !b.states.checked && !b.states.selected;
+}
+
 ButtonAppearance button(const Button& b, const UiContext& c) {
     if (!isPushButton(b)) return itemAppearance(b, c.theme);
+    if (desktopFaceEnabled(b, c)) return desktopButton(b, c);
     const bool enabled = b.interactive();
     const auto variant = !enabled && dynamic_cast<const ToolButton*>(&b) ? ButtonVariant::Ghost : b.variant;
     const ButtonVisualState state{variant, b.buttonSize, enabled, b.hovered,
@@ -108,15 +126,15 @@ void paintButton(Painter& p, const UiContext& c, const Button& b, const ButtonAp
     const auto* split = dynamic_cast<const SplitButton*>(b.parent());
     const ControlSurface surface{a.fill, a.borderWidth > 0 ? a.border : clear, a.gradientTop, a.fill};
     const auto box = split ? split->bounds : b.bounds;
-    surface.paint(p, c, box, a.radius, a.borderWidth);
+    surface.paint(p, c, box, c.controlRadius(a.radius), a.borderWidth);
     // A visible focus ring supplies its own inner stroke over this same edge.
     if (a.borderSeparator.a && a.borderWidth > 0 && !focusVisible(b, c))
         c.outline(p, inset(box, a.borderWidth, a.borderWidth), a.borderSeparator,
-                  std::max(0.f, a.radius - a.borderWidth));
+                  c.controlRadius(std::max(0.f, a.radius - a.borderWidth)));
     if (a.checkedIndicator && !b.states.expanded)
-        c.fill(p, {b.bounds.x + b.bounds.width / 2 - 6, b.bounds.bottom() - 6, 12, 2}, a.text, 1);
+        c.fill(p, {b.bounds.x + b.bounds.width / 2 - 6, b.bounds.bottom() - 6, 12, 2}, a.text, c.controlRadius(1));
     if (b.role == SemanticRole::NavItem && b.states.selected)
-        c.fill(p, {b.bounds.x + 2, b.bounds.y + 7, 3, b.bounds.height - 14}, c.theme.accent, 1.5f);
+        c.fill(p, {b.bounds.x + 2, b.bounds.y + 7, 3, b.bounds.height - 14}, c.theme.accent, c.controlRadius(1.5f));
 }
 
 Color ControlSurface::ring(Color preferred) const {
@@ -134,15 +152,17 @@ void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radi
 }
 
 bool buttonText(Painter& p, UiContext& c, RectF box, std::string_view text, Color ink, bool centered) {
+    const float size = c.compactDesktop() ? 12.5f : 14.f;
     if (!centered && c.baseDirection == LayoutDirection::Rtl) {
-        const float spare = std::max(0.f, box.width - std::ceil(c.width(text)));
+        const float spare = std::max(0.f, box.width - std::ceil(c.width(text, size)));
         box.x += spare;
         box.width -= spare;
     }
-    return c.text(p, box, text, ink, 14, centered);
+    return c.text(p, box, text, ink, size, centered);
 }
 
 void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
+    if (c.compactDesktop()) return c.drawChevron(p, box, color);
     const auto r = c.physical(box);
     const auto col = UiContext::rgba(color);
     const float stroke = std::max(0.9f, 0.95f * c.scale);
@@ -157,7 +177,7 @@ void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
 void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF bounds,
                  float cornerRadius, Color color, Color separator) {
     const float width = std::max(1.f, std::round(1.5f * c.scale));
-    const float radius = std::round(cornerRadius * c.scale);
+    const float radius = std::round(c.controlRadius(cornerRadius) * c.scale);
     const auto box = snapped(c.physical(bounds), c.physical(owner.clippedBounds));
     if (!validStrokeBox(box)) return;
     p.strokeRoundedRect(box, gfx::CornerRadii::uniform(radius), width, UiContext::rgba(color));

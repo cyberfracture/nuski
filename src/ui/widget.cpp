@@ -161,6 +161,11 @@ bool Widget::interactive() const {
     return true;
 }
 
+bool Widget::compactDesktop() const noexcept {
+    const auto* c = contextPtr();
+    return c && c->compactDesktop();
+}
+
 float Widget::textWidth(std::string_view text, float size) const {
     if (auto* c = contextPtr()) return c->width(text, size);
     return text.size() * size * 0.6f;

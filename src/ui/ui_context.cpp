@@ -1287,8 +1287,8 @@ void UiContext::paintTooltip(Painter& p, float w, float h) {
     RectF b{std::clamp(tip->bounds.x, 0.f, std::max(0.f, w - tw)), std::clamp(ty, 0.f, std::max(0.f, h - 28)),
             tw, 28};
     p.setSemanticId(registerFrameId(tip->nodeId(), tip->semanticId));
-    fill(p, b, theme.tooltip, 5);
-    outline(p, b, theme.border, 5);
+    fill(p, b, theme.tooltip, controlRadius(5));
+    outline(p, b, theme.border, controlRadius(5));
     text(p, inset(b, 10, 0), label, theme.onTooltip, 14, false, tw >= w - 1.f);
 }
 

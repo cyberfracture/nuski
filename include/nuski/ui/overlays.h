@@ -65,6 +65,8 @@ private:
     std::uint64_t hoverGeneration_{};
     size_t pendingIndex_{kNoHighlight};
     float offset_{}, contentHeight_{};
+    float scrollGrab_{-1};
+    void scrollFromPointer(float y);
 };
 
 class ModalDialog : public FlexBox {

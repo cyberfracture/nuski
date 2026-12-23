@@ -799,6 +799,28 @@ void input(ui::UiContext& ctx) {
     e.onFocus(false);
 }
 
+void desktopScroll(ui::UiContext& ctx) {
+    ctx.setCompactDesktop(true);
+    RichDocument doc;
+    doc.blocks.resize(30, paragraph("long text"));
+    RichTextEditor editor(std::move(doc));
+    gfx::DrawList list;
+    ctx.RenderFrame(editor, list, 240, 100);
+    ctx.focus(&editor);
+    editor.setCaret({});
+    ctx.RenderFrame(editor, list, 240, 100);
+    CHECK(editor.scrollOffset().y == 0);
+    CHECK(editor.onPointer({233, 6, window::MouseButton::Left, true}, ctx));
+    CHECK(editor.onMove({233, 95}, ctx));
+    CHECK(editor.onPointer({233, 95, window::MouseButton::Left, false}, ctx));
+    ctx.RenderFrame(editor, list, 240, 100);
+    CHECK(!editor.canConsumeScroll(0, 1));
+    CHECK(editor.scrollOffset().y > 0 && editor.caret() == DocPos{});
+    CHECK(!editor.hasSelection());
+    ctx.focus(nullptr);
+    ctx.setCompactDesktop(false);
+}
+
 } // namespace
 
 int main() {
@@ -833,4 +855,5 @@ int main() {
     tabDispatch(ctx);
     pointerSignals(ctx);
     input(ctx);
+    desktopScroll(ctx);
 }

@@ -76,7 +76,7 @@ public:
         semanticId = "color/swatch/" + accessibleName.substr(1);
     }
     void paint(Painter& p, UiContext& c) override {
-        c.surface(p, inset(bounds, 1, 1), color_, 5, hovered ? c.theme.focusRing : c.theme.borderStrong);
+        c.surface(p, inset(bounds, 1, 1), color_, c.controlRadius(5), hovered ? c.theme.focusRing : c.theme.borderStrong);
     }
 private:
     Color color_;

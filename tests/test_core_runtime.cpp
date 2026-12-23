@@ -23,6 +23,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -315,6 +316,74 @@ void testLoopClockAndTimerCount() {
     check(loop.activeTimerCount() == 1, "One-shot timer expires");
     check(loop.cancelTimer(repeat), "Repeating timer cancellation");
     check(loop.activeTimerCount() == 0, "Timer count tracks cancellation");
+}
+
+void testNextTimerDelay() {
+    const auto clock = std::make_shared<VirtualClock>();
+    HeadlessEventLoop loop(clock);
+    check(!loop.nextTimerDelayMs(), "Empty loop has no host deadline");
+    const auto distant = loop.addTimer(std::numeric_limits<int>::max(), false, [] {});
+    check(loop.nextTimerDelayMs() == std::numeric_limits<int>::max(), "Maximum timer delay fits");
+    loop.addTimer(8, false, [] {});
+    clock->advance(3ms);
+    check(loop.nextTimerDelayMs() == 5, "Host delay tracks the earliest timer");
+    check(!loop.pumpNonBlocking(), "Pumping leaves future timers pending");
+    clock->advance(5ms);
+    check(loop.nextTimerDelayMs() == 0, "Exact deadline is due");
+    clock->advance(40ms);
+    check(loop.nextTimerDelayMs() == 0, "Overdue timer has zero delay");
+    check(loop.pumpNonBlocking(), "Pump fires overdue one-shot");
+    check(loop.cancelTimer(distant), "Distant timer remains cancellable");
+    check(!loop.nextTimerDelayMs(), "Last cancellation clears the deadline");
+    clock->advance(Clock::Time::max() - loop.now() - 2ms);
+    loop.addTimer(10, false, [] {});
+    check(loop.nextTimerDelayMs() == 2, "Saturated deadline stays within the clock range");
+}
+
+void testTimerChangedHook() {
+    HeadlessEventLoop loop;
+    std::vector<std::optional<int>> delays;
+    loop.setTimerChangedHook([&] { delays.push_back(loop.nextTimerDelayMs()); });
+    const auto repeat = loop.addTimer(10, true, [] {});
+    const auto later = loop.addTimer(30, false, [] {});
+    const auto tied = loop.addTimer(10, false, [] {});
+    check(loop.cancelTimer(tied), "Tied timer removed");
+    check(loop.cancelTimer(later), "Later timer removed");
+    check(!loop.cancelTimer(later), "Missing timer ignored");
+    check(delays == std::vector<std::optional<int>>{10}, "Only the first add changes the deadline");
+
+    const auto earlier = loop.addTimer(4, false, [] {});
+    loop.advance(1ms);
+    check(loop.cancelTimer(earlier), "Earlier timer cancelled");
+    check(delays == std::vector<std::optional<int>>{10, 4, 9}, "Hook observes earlier add and cancel");
+    loop.advance(25ms);
+    check(loop.pumpNonBlocking(), "Overdue repeating timer fires once");
+    check(delays == std::vector<std::optional<int>>{10, 4, 9, 10},
+          "Hook sees one coalesced reschedule without a transient empty queue");
+    check(loop.cancelTimer(repeat), "Repeating timer cancelled");
+    loop.addTimer(0, false, [] {});
+    check(loop.pumpNonBlocking(), "Immediate one-shot fires");
+    check(delays == std::vector<std::optional<int>>{10, 4, 9, 10, std::nullopt, 0, std::nullopt},
+          "Hook disarms the host on last cancellation and one-shot expiry");
+}
+
+void testTimerHookLifetime() {
+    auto loop = std::make_unique<HeadlessEventLoop>();
+    const auto later = loop->addTimer(20, false, [] {});
+    int calls = 0;
+    loop->setTimerChangedHook([&] {
+        ++calls;
+        loop->setTimerChangedHook({});
+        check(loop->cancelTimer(later), "Detached hook can cancel another timer");
+    });
+    const auto earlier = loop->addTimer(5, false, [] {});
+    check(loop->cancelTimer(earlier), "Earlier timer removed after hook detached");
+    check(calls == 1, "Detached hook stays inactive");
+
+    loop->addTimer(0, false, [] { check(false, "Timer ran after loop teardown"); });
+    loop->setTimerChangedHook([&] { loop.reset(); });
+    check(loop->pumpNonBlocking(), "Expiry hook ran during pump");
+    check(!loop, "Hook can destroy the loop before timer dispatch");
 }
 
 void testWaitHook() {
@@ -994,6 +1063,30 @@ struct ScriptedReadinessSource final : ReadinessSource {
     int pollCalls = 0;
     std::atomic<int> wakeCalls{0};
 };
+
+void testPumpNonBlocking() {
+    auto source = std::make_shared<ScriptedReadinessSource>();
+    EventLoop loop;
+    loop.setReadinessSource(source);
+    check(!loop.pumpNonBlocking(), "Idle pump returns false");
+    check(source->lastTimeout == 0, "Idle pump polls readiness without waiting");
+
+    std::vector<int> visits;
+    const auto watch = loop.addFdWatch(42, true, [&] { visits.push_back(3); });
+    source->batches.push_back({ReadinessEvent{watch, 42, ReadinessMask::Readable}});
+    loop.addTimer(0, false, [&] { visits.push_back(2); });
+    check(loop.post([&] {
+        visits.push_back(1);
+        throws<std::logic_error>([&] { loop.pumpNonBlocking(); });
+        check(loop.post([&] { visits.push_back(4); }), "Nested post queued");
+    }), "Pump accepts posted work");
+    check(loop.pumpNonBlocking(), "Pump reports dispatched work");
+    check(visits == std::vector{1, 2, 3}, "One pump dispatches posts, due timers and ready watches");
+    check(loop.pumpNonBlocking(), "Next pump dispatches nested post");
+    check(visits == std::vector{1, 2, 3, 4}, "Nested post runs exactly once");
+    check(!loop.pumpNonBlocking(), "Drained pump is idle");
+    check(loop.removeFdWatch(watch), "Host watch removed");
+}
 
 void testHeadlessReadinessWatches() {
     HeadlessEventLoop loop;
@@ -1814,6 +1907,9 @@ int main() {
         testVirtualTimers();
         testTimerCancellation();
         testLoopClockAndTimerCount();
+        testNextTimerDelay();
+        testTimerChangedHook();
+        testTimerHookLifetime();
         testWaitHook();
         testWakeCoalescer();
         testWakeHookScenarios();
@@ -1831,6 +1927,7 @@ int main() {
         testFdWatch();
         testFdWatchWithWaitHook();
 #endif
+        testPumpNonBlocking();
         testHeadlessReadinessWatches();
         testReadinessSourceHook();
         testReadinessSourceEdgeCases();

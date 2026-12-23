@@ -376,6 +376,7 @@ struct EventLoop::Impl {
 
     void teardown() noexcept {
         quit();
+        timerChangedHook.reset();
         std::shared_ptr<ReadinessSource> source;
         source.swap(readinessSource);
         {
@@ -422,17 +423,39 @@ struct EventLoop::Impl {
         }
     }
 
-    int waitTimeout(int requested) {
-        const auto now = clock->now();
-        auto delay = requested < 0 ? Time::max() : Time(requested);
-        if (!timers.empty()) {
-            const auto due = timers.begin()->first.first;
-            delay = std::min(delay, std::max(Time::zero(), due - now));
+    std::optional<Time> nextTimerDeadline() const noexcept {
+        if (timers.empty()) {
+            return std::nullopt;
         }
-        if (delay == Time::max()) {
-            return -1;
+        return timers.begin()->first.first;
+    }
+
+    std::optional<int> nextTimerDelayMs() const noexcept {
+        const auto due = nextTimerDeadline();
+        if (!due) {
+            return std::nullopt;
         }
-        return static_cast<int>(std::min(delay, Time(std::numeric_limits<int>::max())).count());
+        const auto delay = std::clamp(*due - clock->now(), Time::zero(),
+                                      Time(std::numeric_limits<int>::max()));
+        return static_cast<int>(delay.count());
+    }
+
+    int waitTimeout(int requested) const noexcept {
+        const auto delay = nextTimerDelayMs();
+        if (requested < 0) {
+            return delay.value_or(-1);
+        }
+        return std::min(requested, delay.value_or(requested));
+    }
+
+    bool notifyTimerChanged(std::optional<Time> previous) {
+        if (!timerChangedHook || previous == nextTimerDeadline() || stopped) {
+            return false;
+        }
+        // The hook may replace or detach itself while observing the new deadline.
+        const auto hook = timerChangedHook;
+        (*hook)();
+        return true;
     }
 
     std::size_t postCount() {
@@ -466,9 +489,11 @@ struct EventLoop::Impl {
         if (deadline == timerDeadlines.end()) {
             return false;
         }
+        const auto previous = nextTimerDeadline();
         // Captures may cancel other timers when the extracted callback is destroyed.
         auto removed = timers.extract(TimerKey{deadline->second, id});
         timerDeadlines.erase(deadline);
+        notifyTimerChanged(previous);
         return true;
     }
 
@@ -477,6 +502,7 @@ struct EventLoop::Impl {
         if (deadline == timerDeadlines.end()) {
             return false;
         }
+        const auto previous = nextTimerDeadline();
         const auto it = timers.find(TimerKey{deadline->second, id});
         const auto callback = it->second.callback;
         const auto interval = it->second.interval;
@@ -484,6 +510,10 @@ struct EventLoop::Impl {
         timerDeadlines.erase(deadline);
         if (interval != Time::zero()) {
             scheduleTimer(id, deadlineAfter(now, interval), interval, callback);
+        }
+        const bool notified = notifyTimerChanged(previous);
+        if (stopped) {
+            return notified;
         }
         (*callback)();
         return true;
@@ -802,6 +832,7 @@ struct EventLoop::Impl {
     std::deque<Callback> posts;
     std::map<TimerKey, Timer> timers;
     std::map<TimerId, Time> timerDeadlines;
+    std::shared_ptr<Callback> timerChangedHook;
     std::map<FdWatchId, Watch> watches;
     std::vector<ReadinessEvent> scriptedReady;
     std::shared_ptr<ReadinessSource> readinessSource;
@@ -856,11 +887,14 @@ EventLoop::TimerId EventLoop::addTimer(int ms, bool repeating, Callback callback
     if (ms < 0 || (ms == 0 && repeating) || !callback) {
         throw std::invalid_argument("Invalid EventLoop timer");
     }
-    const auto id = nextId(impl_->lastId);
+    const auto impl = impl_;
+    const auto id = nextId(impl->lastId);
     const auto delay = Time(ms);
-    const auto due = deadlineAfter(impl_->clock->now(), delay);
-    impl_->scheduleTimer(id, due, repeating ? delay : Time::zero(),
-                         std::make_shared<Callback>(std::move(callback)));
+    const auto due = deadlineAfter(impl->clock->now(), delay);
+    const auto previous = impl->nextTimerDeadline();
+    impl->scheduleTimer(id, due, repeating ? delay : Time::zero(),
+                        std::make_shared<Callback>(std::move(callback)));
+    impl->notifyTimerChanged(previous);
     return id;
 }
 
@@ -870,6 +904,14 @@ bool EventLoop::cancelTimer(TimerId id) {
 }
 
 std::size_t EventLoop::activeTimerCount() const noexcept { return impl_->timers.size(); }
+
+std::optional<int> EventLoop::nextTimerDelayMs() const noexcept {
+    return impl_->nextTimerDelayMs();
+}
+
+void EventLoop::setTimerChangedHook(Callback hook) {
+    impl_->timerChangedHook = hook ? std::make_shared<Callback>(std::move(hook)) : nullptr;
+}
 
 void EventLoop::setWaitHook(WaitHook hook, WakeHook wakeHook) {
     impl_->setWaitHook(std::move(hook), std::move(wakeHook));
@@ -910,6 +952,8 @@ bool EventLoop::runOnce(int timeoutMs) {
     const auto impl = impl_;
     return impl->runOnce(timeoutMs);
 }
+
+bool EventLoop::pumpNonBlocking() { return runOnce(0); }
 
 void EventLoop::run() {
     const auto impl = impl_;

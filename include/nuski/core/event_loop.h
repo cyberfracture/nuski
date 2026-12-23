@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -166,6 +167,11 @@ public:
     TimerId addTimer(int ms, bool repeating, Callback callback);
     bool cancelTimer(TimerId id);
     [[nodiscard]] std::size_t activeTimerCount() const noexcept;
+    // Loop-thread host timer delay, zero when due and nullopt when idle.
+    [[nodiscard]] std::optional<int> nextTimerDelayMs() const noexcept;
+    // Called synchronously on the loop thread when the earliest deadline changes.
+    // Query nextTimerDelayMs() on installation and from the hook. Pass {} to detach.
+    void setTimerChangedHook(Callback hook);
     // Timer registration and the wait/wake hooks belong to the loop thread.
     // The optional wakeHook may be invoked from any thread outside internal locks.
     void setWaitHook(WaitHook hook, WakeHook wakeHook = {});
@@ -186,6 +192,8 @@ public:
     // Zero polls without blocking, negative waits indefinitely when idle.
     // Returns true if at least one callback ran. Dispatch is non-reentrant.
     bool runOnce(int timeoutMs = 0);
+    // Run one non-blocking host iteration, equivalent to runOnce(0).
+    bool pumpNonBlocking();
     void run();
     // Request terminal shutdown. Callbacks still queued are discarded on destruction.
     void quit() noexcept;

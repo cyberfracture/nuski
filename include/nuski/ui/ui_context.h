@@ -242,6 +242,8 @@ public:
     void setTheme(const ThemeTokens&);
     void setThemeStyle(const ThemeStyle&);
     void setButtonStyle(ButtonStylePreset);
+    void setInterfaceStyle(InterfaceStyle);
+    void setUiDensity(UiDensity);
     std::uint64_t tokenRevision() const noexcept { return tokenRevision_; }
     std::uint64_t controlStyleRevision() const noexcept { return controlStyleRevision_; }
     GlyphAtlasCache& glyphs;
@@ -265,7 +267,15 @@ public:
     // Opt in per window. The palette and custom drawing primitives remain independent.
     void setCompactDesktop(bool enabled);
     bool compactDesktop() const noexcept { return compactDesktop_; }
-    float controlRadius(float normal) const noexcept { return compactDesktop_ ? 0.f : normal; }
+    bool compactMetrics() const noexcept { return compactDesktop_ || style.density == UiDensity::Compact; }
+    float controlRadius(float normal) const noexcept {
+        return compactDesktop_ || style.buttonStyle == ButtonStylePreset::Square ? 0.f : normal;
+    }
+    float uiFontSize(float normal = 14.f) const noexcept {
+        if (compactMetrics() && normal == 14.f) return 12.5f;
+        if (style.density == UiDensity::Comfortable) return normal == 14.f ? 15.5f : normal * (15.5f / 14.f);
+        return normal;
+    }
     enum class Chevron { Down, Up, Right };
     void drawChevron(Painter&, RectF slot, Color, Chevron direction = Chevron::Down);
     Animator* animator();

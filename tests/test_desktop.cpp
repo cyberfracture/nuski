@@ -403,9 +403,73 @@ void trayUpdates(Bus& bus, SystemTrayIcon& tray) {
     auto tooltip = trayProperty(bus, "ToolTip");
     CHECK(tooltip.signature == "(sa(iiay)ss)");
     CHECK(tooltip.items[2].string == "Inbox" && tooltip.items[3].string == "99+ unread");
+
+    std::vector<std::uint8_t> largePixels(16);
+    for (std::size_t i = 0; i < largePixels.size(); ++i)
+        largePixels[i] = static_cast<std::uint8_t>(i + 20);
+    tray.setIcons({{1, 1, {9, 8, 7, 6}}, {2, 2, largePixels}, {2, 2, {}}});
+    checkItemSignal(bus, "NewIcon");
+    auto multi = trayProperty(bus, "IconPixmap");
+    CHECK(multi.items.size() == 2);
+    CHECK(multi.items[0].items[0].asInt() == 1 && multi.items[1].items[0].asInt() == 2);
+    auto& firstBytes = multi.items[0].items[2].items;
+    CHECK(firstBytes[0].bits == 6 && firstBytes[1].bits == 9);
+    CHECK(trayProperty(bus, "IconName").string.empty());
+    auto syncedTooltip = trayProperty(bus, "ToolTip");
+    CHECK(syncedTooltip.items[0].string.empty());
+    auto& tipPixmaps = syncedTooltip.items[1].items;
+    CHECK(tipPixmaps.size() == 2);
+    CHECK(tipPixmaps[0].items[0].asInt() == 1 && tipPixmaps[1].items[0].asInt() == 2);
+
     tray.setIcon({});
     checkItemSignal(bus, "NewIcon");
     CHECK(trayProperty(bus, "IconName").string == "application-x-executable");
+}
+
+void menuPlasma6(Bus& bus, int itemId, std::string& key) {
+    constexpr auto iface = "com.canonical.dbusmenu";
+    bus.deliver(Message::call("", "/Menu", iface, "GetGroupProperties",
+                              {V::array("i"), V::array("s")}));
+    auto group = bus.receive();
+    CHECK(group.signature() == "a(ia{sv})");
+    const auto& rows = group.body[0].items;
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].items[0].asInt() == 0 && rows[1].items[0].asInt() == itemId);
+    const auto& props = rows[1].items[1].items;
+    CHECK(props.size() == 4);
+    CHECK(props[0].items[0].string == "label");
+    CHECK(props[0].items[1].items[0].string == "Reply");
+    CHECK(props[1].items[0].string == "type" && props[1].items[1].items[0].string == "standard");
+    CHECK(props[2].items[0].string == "enabled" && props[2].items[1].items[0].bits == 1);
+    CHECK(props[3].items[0].string == "visible" && props[3].items[1].items[0].bits == 1);
+    CHECK(rows[0].items[1].items[0].items[0].string == "children-display");
+
+    bus.deliver(Message::call("", "/Menu", iface, "GetGroupProperties",
+                              {V::array("i", {V::integer(itemId)}), V::array("s", {V::text("enabled")})}));
+    auto filtered = bus.receive();
+    CHECK(filtered.body[0].items.size() == 1);
+    const auto& only = filtered.body[0].items[0].items[1].items;
+    CHECK(only.size() == 1 && only[0].items[0].string == "enabled");
+
+    bus.deliver(Message::call("", "/Menu", iface, "GetProperty",
+                              {V::integer(itemId), V::text("label")}));
+    auto property = bus.receive();
+    CHECK(property.signature() == "v" && property.body[0].items[0].string == "Reply");
+
+    key.clear();
+    auto event = V::structure({V::integer(itemId), V::text("clicked"), V::variant(V::integer(0)),
+                               V::number('u', 0)});
+    bus.deliver(Message::call("", "/Menu", iface, "EventGroup", {V::array("(isvu)", {event})}));
+    auto result = bus.receive();
+    CHECK(result.signature() == "ai" && result.body[0].items.empty());
+    CHECK(key == "reply");
+
+    bus.deliver(Message::call("", "/Menu", "org.freedesktop.DBus.Introspectable", "Introspect"));
+    auto xml = bus.receive();
+    CHECK(xml.signature() == "s");
+    CHECK(xml.body[0].string.find("GetGroupProperties") != std::string::npos);
+    CHECK(xml.body[0].string.find("GetProperty") != std::string::npos);
+    CHECK(xml.body[0].string.find("EventGroup") != std::string::npos);
 }
 
 void menuUpdates(Bus& bus, SystemTrayIcon& tray) {
@@ -432,6 +496,7 @@ void menuUpdates(Bus& bus, SystemTrayIcon& tray) {
     CHECK(key.empty());
     click(child.items[0].asInt());
     CHECK(key == "reply");
+    menuPlasma6(bus, child.items[0].asInt(), key);
     tray.setMenu({});
     CHECK(bus.receive().body[0].bits == 3);
     CHECK(bus.receive().member == "PropertiesChanged");
@@ -457,6 +522,17 @@ void trayMethods(Bus& bus, SystemTrayIcon& tray) {
     bus.deliver(Message::call("", path, item, "Activate", {V::integer(1), V::integer(2)}));
     CHECK(bus.receive().type == Type::Return);
     CHECK(activated == 1);
+    bus.deliver(Message::call("", path, item, "ContextMenu", {V::integer(1), V::integer(2)}));
+    CHECK(bus.receive().type == Type::Return);
+    bus.deliver(Message::call("", path, item, "Scroll", {V::integer(1), V::text("vertical")}));
+    CHECK(bus.receive().type == Type::Return);
+    CHECK(activated == 1);
+    bus.deliver(Message::call("", path, "org.freedesktop.DBus.Introspectable", "Introspect"));
+    auto xml = bus.receive();
+    CHECK(xml.signature() == "s");
+    CHECK(xml.body[0].string.find("IconThemePath") != std::string::npos);
+    CHECK(xml.body[0].string.find("ContextMenu") != std::string::npos);
+    CHECK(xml.body[0].string.find("Scroll") != std::string::npos);
     bus.deliver(Message::call("", "/Menu", "com.canonical.dbusmenu", "Event",
                               {V::integer(1), V::text("clicked"), V::variant(V::integer(0)),
                                V::number('u', 0)}));

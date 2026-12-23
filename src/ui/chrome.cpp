@@ -42,14 +42,33 @@ ChromePalette::ChromePalette(const ThemeTokens& t)
       selectionRim(tint(t.border, t.accent, 96)),
       band(dark ? tint(t.surfaceRaised, t.surfaceSunken, 56) : tint(t.surfaceRaised, t.text, 6)) {}
 
-ControlSurface tonal(const Widget& w, const ThemeTokens& t) {
+namespace {
+ControlSurface styledTonalSurface(const ChromePalette& palette, const ThemeTokens& t,
+                                  Color base, Color rim, bool hovered, InterfaceStyle mode) {
+    if (mode == InterfaceStyle::Flat) return {base, rim, base, base};
+    if (mode == InterfaceStyle::Minimal) {
+        const Color quiet = hovered ? base : t.surface;
+        return {quiet, hovered ? rim : t.border, quiet, quiet};
+    }
+    if (mode == InterfaceStyle::HighContrast)
+        return {base, ensureContrastOnAll(t.borderStrong, std::array{base, t.window}, 3.0), base, base};
+    if (mode == InterfaceStyle::Sculpted) {
+        const Color top = tint(base, white, palette.dark ? 34 : 22);
+        const Color bottom = tint(base, {}, palette.dark ? 30 : 16);
+        return {base, rim, top, bottom};
+    }
+    if (palette.dark) return {base, rim, tint(base, white, 15), base};
+    return {base, rim, base, tint(base, t.text, 8)};
+}
+} // namespace
+
+ControlSurface tonal(const Widget& w, const ThemeTokens& t, ThemeStyle style) {
     if (!w.interactive()) return flat(t.surfaceSunken, t.divider);
     if (w.states.pressed || w.states.expanded) return flat(t.surfacePressed, t.border);
     const ChromePalette palette(t);
     const Color base = w.hovered ? t.surfaceHover : t.surfaceRaised;
     const Color rim = w.hovered ? t.border : palette.hairline;
-    if (palette.dark) return {base, rim, tint(base, white, 15), base};
-    return {base, rim, base, tint(base, t.text, 8)};
+    return styledTonalSurface(palette, t, base, rim, w.hovered, style.interfaceStyle);
 }
 
 bool isPushButton(const Button& b) {
@@ -66,7 +85,8 @@ ThemeStyle buttonStyle(const Button& b, ThemeStyle style) {
 }
 
 float buttonPadding(const Button& b, ThemeStyle style) {
-    const auto metrics = resolveButtonMetrics(buttonStyle(b, style).buttonStyle);
+    const auto resolved = buttonStyle(b, style);
+    const auto metrics = resolveButtonMetrics(resolved.buttonStyle, resolved);
     return b.buttonSize == ButtonSize::Compact ? metrics.compactPadding : metrics.padding;
 }
 
@@ -121,20 +141,30 @@ ButtonAppearance button(const Button& b, const UiContext& c) {
     return resolveButtonAppearance(c.theme, buttonStyle(b, c.style), state, b.bounds.height);
 }
 
+namespace {
+void paintButtonDecorations(Painter& p, const UiContext& c, const Button& b,
+                            const ButtonAppearance& a) {
+    if (a.checkedIndicator && !b.states.expanded)
+        c.fill(p, {b.bounds.x + b.bounds.width / 2 - 6, b.bounds.bottom() - 6, 12, 2}, a.text,
+               c.controlRadius(1));
+    if (b.role == SemanticRole::NavItem && b.states.selected)
+        c.fill(p, {b.bounds.x + 2, b.bounds.y + 7, 3, b.bounds.height - 14}, c.theme.accent,
+               c.controlRadius(1.5f));
+}
+} // namespace
+
 void paintButton(Painter& p, const UiContext& c, const Button& b, const ButtonAppearance& a) {
     // Clip both halves of a split button against one shared outer shape.
     const auto* split = dynamic_cast<const SplitButton*>(b.parent());
     const ControlSurface surface{a.fill, a.borderWidth > 0 ? a.border : clear, a.gradientTop, a.fill};
     const auto box = split ? split->bounds : b.bounds;
-    surface.paint(p, c, box, c.controlRadius(a.radius), a.borderWidth);
+    const float radius = c.compactDesktop() ? 0.f : a.radius;
+    surface.paint(p, c, box, radius, a.borderWidth);
     // A visible focus ring supplies its own inner stroke over this same edge.
     if (a.borderSeparator.a && a.borderWidth > 0 && !focusVisible(b, c))
         c.outline(p, inset(box, a.borderWidth, a.borderWidth), a.borderSeparator,
-                  c.controlRadius(std::max(0.f, a.radius - a.borderWidth)));
-    if (a.checkedIndicator && !b.states.expanded)
-        c.fill(p, {b.bounds.x + b.bounds.width / 2 - 6, b.bounds.bottom() - 6, 12, 2}, a.text, c.controlRadius(1));
-    if (b.role == SemanticRole::NavItem && b.states.selected)
-        c.fill(p, {b.bounds.x + 2, b.bounds.y + 7, 3, b.bounds.height - 14}, c.theme.accent, c.controlRadius(1.5f));
+                  std::max(0.f, radius - a.borderWidth));
+    paintButtonDecorations(p, c, b, a);
 }
 
 Color ControlSurface::ring(Color preferred) const {
@@ -152,7 +182,7 @@ void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radi
 }
 
 bool buttonText(Painter& p, UiContext& c, RectF box, std::string_view text, Color ink, bool centered) {
-    const float size = c.compactDesktop() ? 12.5f : 14.f;
+    const float size = c.uiFontSize();
     if (!centered && c.baseDirection == LayoutDirection::Rtl) {
         const float spare = std::max(0.f, box.width - std::ceil(c.width(text, size)));
         box.x += spare;
@@ -162,7 +192,7 @@ bool buttonText(Painter& p, UiContext& c, RectF box, std::string_view text, Colo
 }
 
 void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
-    if (c.compactDesktop()) return c.drawChevron(p, box, color);
+    if (c.compactMetrics()) return c.drawChevron(p, box, color);
     const auto r = c.physical(box);
     const auto col = UiContext::rgba(color);
     const float stroke = std::max(0.9f, 0.95f * c.scale);
@@ -177,7 +207,8 @@ void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
 void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF bounds,
                  float cornerRadius, Color color, Color separator) {
     const float width = std::max(1.f, std::round(1.5f * c.scale));
-    const float radius = std::round(c.controlRadius(cornerRadius) * c.scale);
+    const float logicalRadius = c.compactDesktop() ? 0.f : cornerRadius;
+    const float radius = std::round(logicalRadius * c.scale);
     const auto box = snapped(c.physical(bounds), c.physical(owner.clippedBounds));
     if (!validStrokeBox(box)) return;
     p.strokeRoundedRect(box, gfx::CornerRadii::uniform(radius), width, UiContext::rgba(color));
@@ -211,7 +242,7 @@ void dottedFocus(Painter& p, const UiContext& c, const Button& b, Color ink) {
 
 void focusRing(Painter& p, const UiContext& c, const Widget& w, Color color,
                std::optional<float> paintedRadius) {
-    if (w.role == SemanticRole::ComboBox) color = tonal(w, c.theme).ring(color);
+    if (w.role == SemanticRole::ComboBox) color = tonal(w, c.theme, c.style).ring(color);
     Color separator = clear;
     float radius = w.focusCornerRadius;
     if (const auto* b = dynamic_cast<const Button*>(&w); b && paintedRadius) {

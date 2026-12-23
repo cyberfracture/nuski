@@ -68,7 +68,7 @@ public:
             drawMenuCheck(p, c, {box.x, box.y + (box.height - 16) * 0.5f, 16, 16}, fg);
         if (arrow) {
             const RectF slot{box.right() - columns.arrow, box.y, columns.arrow, box.height};
-            if (c.compactDesktop()) c.drawChevron(p, slot, fg, UiContext::Chevron::Right);
+            if (c.compactMetrics()) c.drawChevron(p, slot, fg, UiContext::Chevron::Right);
             else arrow.draw(p, c, slot, fg);
         }
         paintText(p, c, box, fg, bg);
@@ -86,7 +86,7 @@ private:
         const float right = box.right() - columns.arrow;
         box.x += columns.check;
         box.width = std::max(0.f, right - box.x - columns.hintWidth());
-        textTruncated = c.text(p, box, accessibleName, fg, menuTextSize(c.compactDesktop()));
+        textTruncated = c.text(p, box, accessibleName, fg, menuTextSize(c.compactMetrics()));
         if (shortcut.empty()) return;
         const float shortcutWidth = std::min(c.width(shortcut, 12), std::max(0.f, right - box.right()));
         const Color muted = states.enabled ? ensureContrast(c.theme.textMuted, bg) : fg;
@@ -139,29 +139,29 @@ SizeF PopupMenu::measure(float, float height) {
     MenuColumns columns;
     contentHeight_ = 2 * padding;
     for (size_t i = 0; i < children().size(); ++i) {
-        contentHeight_ += itemHeight(*children()[i], compactDesktop());
+        contentHeight_ += itemHeight(*children()[i], compactMetrics());
         auto* item = dynamic_cast<MenuEntry*>(children()[i].get());
         if (!item) continue;
         if (checkable_[i] || item->states.checked) columns.check = 22;
         if (item->arrow) columns.arrow = 18;
-        columns.title = std::max(columns.title, textWidth(item->accessibleName, menuTextSize(compactDesktop())));
+        columns.title = std::max(columns.title, textWidth(item->accessibleName, menuTextSize(compactMetrics())));
         columns.shortcut = std::max(columns.shortcut, textWidth(item->shortcut, 12));
     }
     for (auto& child : children())
         if (auto* item = dynamic_cast<MenuEntry*>(child.get())) item->columns = columns;
-    const bool scrolling = compactDesktop() && contentHeight_ > height;
+    const bool scrolling = compactMetrics() && contentHeight_ > height;
     const float gutter = scrolling ? detail::VerticalBar::gutter : 0.f;
     return sized({std::max(minimumWidth, columns.width() + gutter), contentHeight_});
 }
 
 void PopupMenu::layoutItems() {
-    const bool scrolling = compactDesktop() && contentHeight_ > bounds.height;
-    const auto margin = compactDesktop() ? 2.f : padding;
+    const bool scrolling = compactMetrics() && contentHeight_ > bounds.height;
+    const auto margin = compactMetrics() ? 2.f : padding;
     float y = bounds.y + padding - offset_;
     for (size_t i = 0; i < children().size(); ++i) {
         auto& item = *children()[i];
         item.states.selected = i == current_ && item.role == SemanticRole::MenuItem && item.states.enabled;
-        float h = itemHeight(item, compactDesktop());
+        float h = itemHeight(item, compactMetrics());
         auto b = inset({bounds.x, y, bounds.width, h}, margin, 0);
         if (scrolling) b.width = std::max(0.f, b.width - detail::VerticalBar::gutter);
         if (item.role != SemanticRole::MenuItem) b = inset(b, 4, 4);
@@ -312,7 +312,7 @@ void PopupMenu::choose(size_t i, UiContext& c, bool keyboard) {
 
 void PopupMenu::paint(Painter& p, UiContext& c) {
     c.surface(p, bounds, c.theme.surfaceRaised, c.controlRadius(8), c.theme.border);
-    if (c.compactDesktop()) {
+    if (c.compactMetrics()) {
         const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
         bar.paint(p, c, scrollGrab_ >= 0);
     }
@@ -469,7 +469,7 @@ bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext& c) {
 }
 
 bool PopupMenu::onPointer(const PointerButtonEvent& e, UiContext& c) {
-    if (c.compactDesktop()) {
+    if (c.compactMetrics()) {
         const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
         if (bar.pointer(e, scrollGrab_)) {
             cancelHover(c.loop);

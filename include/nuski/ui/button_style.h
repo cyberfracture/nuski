@@ -42,6 +42,7 @@ struct ButtonAppearance {
 };
 
 [[nodiscard]] ButtonMetrics resolveButtonMetrics(ButtonStylePreset) noexcept;
+[[nodiscard]] ButtonMetrics resolveButtonMetrics(ButtonStylePreset, const ThemeStyle&) noexcept;
 [[nodiscard]] ButtonAppearance resolveButtonAppearance(const ThemeTokens&, const ThemeStyle&,
                                                         const ButtonVisualState&,
                                                         float arrangedHeight) noexcept;

@@ -250,9 +250,9 @@ bool ScrollArea::barsVisible(const UiContext& c) const {
 
 void ScrollArea::paintForeground(Painter& p, UiContext& c) {
     if (!barsVisible(c)) return;
-    if (c.compactDesktop() && maximum() > 0)
+    if (c.compactMetrics() && maximum() > 0)
         c.fill(p, {bounds.right() - gutter, bounds.y, gutter, trackHeight()}, c.theme.surfaceSunken);
-    if (c.compactDesktop() && maximumX() > 0)
+    if (c.compactMetrics() && maximumX() > 0)
         c.fill(p, {bounds.x, bounds.bottom() - gutter, trackWidth(), gutter}, c.theme.surfaceSunken);
     if (maximum() > 0) c.fill(p, handle(), tracking_ ? c.theme.accent : c.theme.scrollbar, c.controlRadius(3));
     if (maximumX() > 0) c.fill(p, handleX(), trackingX_ ? c.theme.accent : c.theme.scrollbar, c.controlRadius(3));

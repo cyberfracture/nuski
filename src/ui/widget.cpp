@@ -166,6 +166,11 @@ bool Widget::compactDesktop() const noexcept {
     return c && c->compactDesktop();
 }
 
+bool Widget::compactMetrics() const noexcept {
+    const auto* c = contextPtr();
+    return c && c->compactMetrics();
+}
+
 float Widget::textWidth(std::string_view text, float size) const {
     if (auto* c = contextPtr()) return c->width(text, size);
     return text.size() * size * 0.6f;

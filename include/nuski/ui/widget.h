@@ -99,6 +99,7 @@ public:
     Widget* find(std::string_view id);
     bool within(const Widget& ancestor) const;
     bool interactive() const;
+    bool compactMetrics() const noexcept;
     bool focusable() const noexcept { return states.focusable && focusPolicy != FocusPolicy::None; }
     void keep(ScopedConnection connection) { connections_.push_back(std::move(connection)); }
 

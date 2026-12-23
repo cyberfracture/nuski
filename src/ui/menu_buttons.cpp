@@ -32,6 +32,34 @@ RectF menuAnchor(const MenuButton& button) {
     return split ? split->bounds : button.bounds;
 }
 
+struct IconLabelLayout {
+    RectF icon;
+    RectF text;
+};
+
+IconLabelLayout iconLabelLayout(RectF content, float iconSize, float textWidth,
+                                bool centered, bool rtl) {
+    const float iconW = std::min(iconSize, content.width);
+    const float textW = std::min(textWidth, std::max(0.f, content.width - iconW - 5.f));
+    const float group = iconW + (textW > 0.f ? 5.f + textW : 0.f);
+    float start = centered ? content.x + (content.width - group) * 0.5f
+                           : rtl ? content.right() - group : content.x;
+    start = std::clamp(start, content.x, std::max(content.x, content.right() - group));
+    const float iconX = rtl ? start + group - iconW : start;
+    const float textX = rtl ? start : start + iconW + 5.f;
+    return {{iconX, content.y, iconW, content.height}, {textX, content.y, textW, content.height}};
+}
+
+std::pair<RectF, RectF> splitChevron(RectF content, bool rtl, bool compact) {
+    RectF arrow{content.x, content.y, std::min(arrowSlot, content.width), content.height};
+    arrow.x = rtl ? content.x : content.right() - arrow.width;
+    if (compact) arrow.x += rtl ? -4.f : 4.f;
+    auto rest = content;
+    rest.width = std::max(0.f, rest.width - std::min(arrowSlot, content.width));
+    if (rtl) rest.x += std::min(arrowSlot, content.width);
+    return {rest, arrow};
+}
+
 // OverlayStack stores the opening rectangle. A preset change can move the
 // opener while its menu is still active, so follow its newly arranged bounds.
 class ButtonPopup final : public PopupMenu {
@@ -65,30 +93,61 @@ MenuButton::MenuButton(std::string caption, std::function<void(PopupMenu&)> popu
     : Button(std::move(caption), variant), populate_(std::move(populate)) {}
 
 SizeF MenuButton::measure(float, float) {
-    if (compactDesktop())
-        return sized({showLabel ? std::ceil(textWidth(accessibleName, 12.5f)) + 34 : 25.f, 25});
+    const auto* ctx = contextPtr();
+    const float fontSize = ctx ? ctx->uiFontSize() : 14.f;
+    const float iconWidth = hasMask() && showLabel && !accessibleName.empty() ? iconSize + 5.f : 0.f;
+    const float chevronWidth = showChevron ? arrowSlot : 0.f;
+    if (compactMetrics()) {
+        const float width = showLabel ? std::ceil(textWidth(accessibleName, fontSize)) + 14 + chevronWidth + iconWidth
+                                      : 25.f;
+        return sized({width, 25});
+    }
     const auto hint = buttonSizeHint();
     if (!showLabel) return sized({hint.height, hint.height});
-    return sized({textWidth(accessibleName) + hint.width + arrowSlot, hint.height});
+    return sized({textWidth(accessibleName, fontSize) + hint.width + chevronWidth + iconWidth, hint.height});
 }
+
+namespace {
+bool paintLabeledMenu(Painter& p, UiContext& c, MenuButton& b, IconMask* icon, Color color,
+                      bool rtl, RectF& arrow) {
+    const float reserved = b.showChevron ? arrowSlot : 0.f;
+    const auto padding = std::min(c.compactMetrics() ? 6.f : chrome::buttonPadding(b, c.style),
+                                  std::max(0.f, (b.bounds.width - reserved) / 2));
+    auto text = inset(b.bounds, padding, 0);
+    if (b.showChevron) {
+        const auto parts = splitChevron(text, rtl, c.compactMetrics());
+        text = parts.first;
+        arrow = parts.second;
+    }
+    if (!icon) return chrome::buttonText(p, c, text, b.accessibleName, color, b.centered);
+    const auto layout = iconLabelLayout(text, b.iconSize, c.width(b.accessibleName, c.uiFontSize()),
+                                        b.centered, rtl);
+    icon->draw(p, c, layout.icon, color);
+    return !b.accessibleName.empty() && chrome::buttonText(p, c, layout.text, b.accessibleName, color, false);
+}
+} // namespace
 
 void MenuButton::paint(Painter& p, UiContext& c) {
     const auto color = paintBackground(p, c).text;
     if (!dynamic_cast<const SplitButton*>(parent()) && paintLoading(p, c, color)) return;
-    auto arrow = bounds;
-    if (showLabel) {
-        const bool rtl = resolvedDirection() == LayoutDirection::Rtl;
-        const auto padding = std::min(c.compactDesktop() ? 6.f : chrome::buttonPadding(*this, c.style),
-                                      std::max(0.f, (bounds.width - arrowSlot) / 2));
-        auto text = inset(bounds, padding, 0);
-        arrow.width = std::min(arrowSlot, text.width);
-        arrow.x = rtl ? text.x : text.right() - arrow.width;
-        if (c.compactDesktop()) arrow.x += rtl ? -4.f : 4.f;
-        text.width -= arrow.width;
-        if (rtl) text.x += arrow.width;
-        textTruncated = chrome::buttonText(p, c, text, accessibleName, color, centered);
+    const bool rtl = resolvedDirection() == LayoutDirection::Rtl;
+    auto* icon = mask();
+    if (!showLabel && icon && !showChevron) {
+        const float side = std::min({iconSize, bounds.width, bounds.height});
+        icon->draw(p, c, {bounds.x + (bounds.width - side) * 0.5f,
+                          bounds.y + (bounds.height - side) * 0.5f, side, side}, color);
+        textTruncated = false;
+        return;
     }
-    chrome::chevronDown(p, c, arrow, color);
+    RectF arrow = bounds;
+    if (showLabel) {
+        textTruncated = paintLabeledMenu(p, c, *this, icon, color, rtl, arrow);
+    } else if (icon && showChevron) {
+        const auto parts = splitChevron(inset(bounds, 3, 0), rtl, false);
+        icon->draw(p, c, parts.first, color);
+        arrow = parts.second;
+    }
+    if (showChevron) chrome::chevronDown(p, c, arrow, color);
 }
 
 void MenuButton::bindPopup(PopupMenu& popup) {

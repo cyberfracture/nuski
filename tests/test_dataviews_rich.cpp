@@ -4,6 +4,7 @@
 #include <nuski/ui/dsl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -609,6 +610,118 @@ void treeSeparators(UiContext& ctx) {
     check(tree.selectedId() == "first");
 }
 
+gfx::MaskImage solidMask(unsigned px) {
+    return {px, px, std::vector<std::uint8_t>(px * px, 255)};
+}
+
+void verifyTablePrims(const gfx::DrawList& list, const ThemeTokens& theme) {
+    auto prims = list.prims();
+    check(std::any_of(prims.begin(), prims.end(), [](const auto& prim) {
+        return (prim.flags & gfx::VerticalGradient) != 0;
+    }));
+    auto icon = std::find_if(prims.begin(), prims.end(), [](const auto& prim) {
+        return prim.kind == std::uint8_t(gfx::PrimKind::GlyphMask) &&
+               std::abs((prim.x1 - prim.x0) - 14.f) < 0.1f &&
+               std::abs((prim.y1 - prim.y0) - 14.f) < 0.1f;
+    });
+    check(icon != prims.end());
+    check(std::abs(icon->x0 - 5.f) < 0.1f && std::abs(icon->y0 - 10.f) < 0.1f);
+    check(std::any_of(prims.begin(), prims.end(), [&](const auto& prim) {
+        return prim.fill_rgba == theme.border.rgba8() && std::abs(prim.y0 - 33.f) < 0.1f &&
+               std::abs(prim.y1 - 34.f) < 0.1f;
+    }));
+    check(std::any_of(prims.begin(), prims.end(), [&](const auto& prim) {
+        return prim.fill_rgba == theme.alternateBase.rgba8() && std::abs(prim.y0 - 66.f) < 0.1f;
+    }));
+}
+
+void tableHeaderAndScroll(UiContext& ctx) {
+    TableView table;
+    table.setColumns({
+        {"icon", "", 24.f, 22.f, true, true, true, "status", false},
+        {"name", "Name", 110.f, 60.f, true, true, true, "", true},
+    });
+    check(table.columns()[0].minWidth == 22.f);
+    check(table.columns()[0].width == 24.f);
+    std::vector<std::vector<std::string>> rows;
+    for (int i = 0; i < 10; ++i)
+        rows.push_back({"*", "Row " + std::to_string(i)});
+    table.setRows(std::move(rows));
+    unsigned iconCalls = 0;
+    table.setHeaderIconProvider([&](std::string_view key, unsigned px) {
+        check(key == "status");
+        ++iconCalls;
+        return solidMask(px);
+    });
+    table.setGradientHeader(true);
+    check(table.gradientHeader());
+    gfx::DrawList list;
+    ctx.RenderFrame(table, list, 150, 120);
+    ctx.RenderFrame(table, list, 150, 120);
+    check(iconCalls == 1);
+    verifyTablePrims(list, ctx.theme);
+
+    const auto handle = table.resizeHandleBounds(0);
+    check(handle.width >= 8.f && handle.width < 9.f);
+    check(table.onPointer({5, 17, MouseButton::Left, true}, ctx));
+    check(table.sortColumn() == 0 && table.sortOrder() == SortOrder::Ascending);
+
+    check(table.maxScrollY() > 0.f);
+    check(table.onPointer({144, 110, MouseButton::Left, true}, ctx));
+    check(table.scrollY() == table.maxScrollY());
+    check(table.onMove({144, 60}, ctx));
+    check(table.scrollY() < table.maxScrollY() && table.scrollY() > 0.f);
+    check(table.onPointer({144, 60, MouseButton::Left, false}, ctx));
+}
+
+void treeCompactAndScroll(UiContext& ctx) {
+    TreeView tree;
+    tree.setRowHeight(24.f);
+    check(tree.rowHeight() == 24.f);
+    std::vector<TreeView::Node> roots;
+    roots.push_back({"root", "Root", "", {}, false, "folder", "9", true});
+    TreeView::Node divider{};
+    divider.separator = true;
+    roots.push_back(std::move(divider));
+    for (int i = 1; i < 10; ++i)
+        roots.push_back({"n" + std::to_string(i), "Node " + std::to_string(i), "", {}, false});
+    tree.setRoots(std::move(roots));
+    unsigned iconCalls = 0;
+    tree.setNodeIconProvider([&](std::string_view key, unsigned px) {
+        check(key == "folder");
+        ++iconCalls;
+        return solidMask(px);
+    });
+    tree.arrange({0, 0, 160, 100});
+    check(tree.rowBounds(1).y == 24.f && tree.rowBounds(1).height == 24.f);
+    check(tree.chevronBounds(0).height <= 24.f);
+    gfx::DrawList list;
+    ctx.RenderFrame(tree, list, 160, 100);
+    ctx.RenderFrame(tree, list, 160, 100);
+    check(iconCalls == 1);
+    auto prims = list.prims();
+    auto icon = std::find_if(prims.begin(), prims.end(), [](const auto& prim) {
+        return prim.kind == std::uint8_t(gfx::PrimKind::GlyphMask) &&
+               std::abs((prim.x1 - prim.x0) - 16.f) < 0.1f &&
+               std::abs((prim.y1 - prim.y0) - 16.f) < 0.1f;
+    });
+    check(icon != prims.end());
+    check(std::abs(icon->y0 - 4.f) < 0.1f);
+    auto pill = std::find_if(prims.begin(), prims.end(), [&](const auto& prim) {
+        return prim.kind == std::uint8_t(gfx::PrimKind::RoundedRect) &&
+               prim.fill_rgba == ctx.theme.accent.rgba8();
+    });
+    check(pill != prims.end());
+    check(std::abs(pill->y0 - 3.f) < 0.1f && std::abs((pill->y1 - pill->y0) - 18.f) < 0.1f);
+
+    check(tree.maxScrollY() > 0.f);
+    check(tree.onPointer({155, 95, MouseButton::Left, true}, ctx));
+    check(tree.scrollY() == tree.maxScrollY());
+    check(tree.onMove({155, 40}, ctx));
+    check(tree.scrollY() < tree.maxScrollY() && tree.scrollY() > 0.f);
+    check(tree.onPointer({155, 40, MouseButton::Left, false}, ctx));
+}
+
 void flowEdges() {
     auto box = dsl::flowBox(dsl::spacer(0, 10), dsl::spacer(40, 20)).gap(3, 5).build();
     check(box->measure(44, 50).height == 33);
@@ -666,6 +779,8 @@ int main() {
         treePaint(ctx);
         treeKeyEvents(ctx);
         treeSeparators(ctx);
+        tableHeaderAndScroll(ctx);
+        treeCompactAndScroll(ctx);
         flowEdges();
         flow();
     } catch (const std::exception& ex) {

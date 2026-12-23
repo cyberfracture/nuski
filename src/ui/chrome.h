@@ -19,7 +19,7 @@ struct ControlSurface {
 ControlSurface desktopFace(const Widget&, const ThemeTokens&);
 void desktopCombo(Painter&, UiContext&, ComboBox&);
 void desktopCheck(Painter&, UiContext&, ToggleSwitch&);
-ControlSurface tonal(const Widget&, const ThemeTokens&);
+ControlSurface tonal(const Widget&, const ThemeTokens&, ThemeStyle = {});
 bool isPushButton(const Button&);
 ThemeStyle buttonStyle(const Button&, ThemeStyle);
 float buttonPadding(const Button&, ThemeStyle);

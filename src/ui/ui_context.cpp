@@ -364,7 +364,8 @@ std::optional<RetainedKind> classifyRetainedWidget(const Widget& w) noexcept {
     if (ti == typeid(FlexBox)) return RetainedKind::FlexBox;
     if (ti == typeid(Label)) return RetainedKind::Label;
     // The indeterminate indicator depends on the event loop clock.
-    if (ti == typeid(Button) && !static_cast<const Button&>(w).loading()) return RetainedKind::Button;
+    if (ti == typeid(Button) && !static_cast<const Button&>(w).loading() &&
+        !static_cast<const Button&>(w).hasMask()) return RetainedKind::Button;
     return std::nullopt;
 }
 
@@ -827,6 +828,18 @@ void UiContext::setThemeStyle(const ThemeStyle& next) {
 void UiContext::setButtonStyle(ButtonStylePreset preset) {
     auto next = style;
     next.buttonStyle = preset;
+    setThemeStyle(next);
+}
+
+void UiContext::setInterfaceStyle(InterfaceStyle nextStyle) {
+    auto next = style;
+    next.interfaceStyle = nextStyle;
+    setThemeStyle(next);
+}
+
+void UiContext::setUiDensity(UiDensity density) {
+    auto next = style;
+    next.density = density;
     setThemeStyle(next);
 }
 

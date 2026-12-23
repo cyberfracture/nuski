@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 add_executable(test_ui tests/test_ui.cpp)
 target_link_libraries(test_ui PRIVATE nuski_ui nuski_gfx nuski_core nuski_warnings)
 target_compile_definitions(test_ui PRIVATE
@@ -50,3 +52,9 @@ target_link_libraries(test_dataviews_rich PRIVATE Nuski::ui nuski_warnings)
 target_compile_definitions(test_dataviews_rich PRIVATE
   NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_dataviews_rich COMMAND test_dataviews_rich)
+
+add_executable(test_dnd tests/test_dnd.cpp)
+target_link_libraries(test_dnd PRIVATE Nuski::ui nuski_warnings)
+target_compile_definitions(test_dnd PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_dnd COMMAND test_dnd)

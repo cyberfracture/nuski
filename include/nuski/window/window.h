@@ -81,6 +81,11 @@ struct SystemThemeInfo {
     nuski::Color accent{23, 103, 197, 255};
     std::string uiFontFamily;
     float uiFontSizePt = 10.0f;
+    std::optional<nuski::Color> windowText{};
+    std::optional<nuski::Color> button{};
+    std::optional<nuski::Color> buttonText{};
+    std::optional<nuski::Color> alternateBase{};
+    std::optional<nuski::Color> linkVisited{};
 };
 
 class Window {

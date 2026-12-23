@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <type_traits>
 
@@ -94,6 +95,11 @@ struct SystemPalette {
     Color text;
     Color muted;
     Color accent;
+    std::optional<Color> windowText{};
+    std::optional<Color> button{};
+    std::optional<Color> buttonText{};
+    std::optional<Color> alternateBase{};
+    std::optional<Color> linkVisited{};
 };
 
 enum class Theme { System, Midnight, Graphite, Nord, SolarizedDark, Daylight, Paper, Sage, Amber };

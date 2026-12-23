@@ -159,6 +159,16 @@ public:
     virtual bool onText(const window::TextInputEvent&, UiContext&) { return false; }
     virtual bool onPreedit(const window::ImePreeditEvent&, UiContext&) { return false; }
     virtual bool onFileDrop(const window::FileDropEvent&, UiContext&) { return false; }
+    virtual window::DragAction onDragEnter(const window::DragEnterEvent&, UiContext&) {
+        return window::DragAction::None;
+    }
+    virtual window::DragAction onDragMove(const window::DragMoveEvent&, UiContext&) {
+        return window::DragAction::None;
+    }
+    virtual window::DragAction onDragLeave(UiContext&) { return window::DragAction::None; }
+    virtual window::DragAction onDragDrop(const window::DragDropEvent&, UiContext&) {
+        return window::DragAction::None;
+    }
     virtual void onCancel() { states.pressed = false; }
     virtual void onFocus(bool) {}
     virtual void onDismiss(UiContext&) {}

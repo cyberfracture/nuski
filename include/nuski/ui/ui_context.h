@@ -4,6 +4,7 @@
 
 #include <nuski/ui/a11y_observer.h>
 #include <nuski/ui/animation.h>
+#include <nuski/ui/dnd.h>
 #include <nuski/ui/theme_style.h>
 #include <nuski/ui/widget.h>
 #include <nuski/core/theme.h>
@@ -266,6 +267,9 @@ public:
     void flushDeferred();
     bool dispatch(Widget& root, const window::InputEvent&);
     bool dispatch(Widget& root, const window::PlatformEvent&);
+    bool beginDrag(Widget& source, DragPayload payload);
+    bool isDragging() const { return drag_.active(); }
+    void cancelDrag();
     void focus(Widget*);
     void focus(Widget*, FocusReason);
     InputModality inputModality() const noexcept { return modality_; }
@@ -311,6 +315,9 @@ public:
     static gfx::Rgba8 rgba(Color c) { return gfx::Rgba8::unpack(c.rgba8()); }
 
 private:
+    friend class DragManager;
+    friend class TreeView;
+    DragManager drag_{*this};
     friend struct detail::ScopedFlexScratch;
     struct RetainedFrame;
     detail::FlexScratchFrame& acquireFlexScratch();
@@ -365,12 +372,18 @@ private:
     bool handle(Widget&, const window::TextInputEvent&);
     bool handle(Widget&, const window::ImePreeditEvent&);
     bool handle(Widget&, const window::FocusEvent&);
+    bool handle(Widget&, const window::CloseEvent&);
+    bool handleDragButton(Widget&, const PointerButtonEvent&);
+    bool handleCapturedMove(Widget&, Widget&, const PointerMoveEvent&);
     template <class T> bool handle(Widget&, const T&) { return false; }
     bool handlePlatform(Widget&, const window::PointerLeaveEvent&);
     bool handlePlatform(Widget&, const window::ThemeChangedEvent&);
     bool handlePlatform(Widget&, const window::WindowStateEvent&);
     bool handlePlatform(Widget&, const window::FileDropEvent&);
-    template <class T> bool handlePlatform(Widget&, const T&) { return false; }
+    bool handlePlatform(Widget&, const window::DragEnterEvent&);
+    bool handlePlatform(Widget&, const window::DragMoveEvent&);
+    bool handlePlatform(Widget&, const window::DragLeaveEvent&);
+    bool handlePlatform(Widget&, const window::DragDropEvent&);
     void hover(Widget*);
     void syncCursor();
     std::shared_ptr<UiContext*> contextCell_{std::make_shared<UiContext*>(this)};

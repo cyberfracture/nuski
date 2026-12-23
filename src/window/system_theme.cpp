@@ -75,7 +75,26 @@ bool parseColor(Color& target, std::string_view value) {
     return true;
 }
 
-bool setting(SystemThemeInfo& info, std::string_view group, std::string_view line) {
+bool optionalRole(SystemThemeInfo& info, std::string_view group, std::string_view key,
+                  std::string_view value) {
+    struct Role { std::string_view group, key; std::optional<Color> SystemThemeInfo::*member; };
+    static constexpr Role roles[] = {
+        {"[Colors:Window]", "ForegroundNormal", &SystemThemeInfo::windowText},
+        {"[Colors:Button]", "BackgroundNormal", &SystemThemeInfo::button},
+        {"[Colors:Button]", "ForegroundNormal", &SystemThemeInfo::buttonText},
+        {"[Colors:View]", "BackgroundAlternate", &SystemThemeInfo::alternateBase},
+        {"[Colors:View]", "ForegroundVisited", &SystemThemeInfo::linkVisited}};
+    for (const auto& role : roles) {
+        if (role.group != group || role.key != key) continue;
+        Color color;
+        if (!parseColor(color, value)) return false;
+        info.*role.member = color;
+        return true;
+    }
+    return false;
+}
+
+bool setting(SystemThemeInfo& info, std::string_view group, std::string_view line, bool& viewText) {
     auto split = line.find('=');
     if (split == line.npos) return false;
     auto key = trim(line.substr(0, split));
@@ -88,7 +107,6 @@ bool setting(SystemThemeInfo& info, std::string_view group, std::string_view lin
     static constexpr Entry entries[] = {
         {"[Colors:Window]", "BackgroundNormal", &SystemThemeInfo::windowBg},
         {"[Colors:View]", "BackgroundNormal", &SystemThemeInfo::surfaceBg},
-        {"[Colors:Window]", "ForegroundNormal", &SystemThemeInfo::text},
         {"[Colors:View]", "ForegroundNormal", &SystemThemeInfo::text},
         {"[Colors:Window]", "ForegroundInactive", &SystemThemeInfo::muted},
         {"[Colors:View]", "ForegroundInactive", &SystemThemeInfo::muted},
@@ -97,9 +115,12 @@ bool setting(SystemThemeInfo& info, std::string_view group, std::string_view lin
         {"[Colors:View]", "DecorationFocus", &SystemThemeInfo::accent},
         {"[General]", "AccentColor", &SystemThemeInfo::accent}};
     for (auto& entry : entries) {
-        if (entry.group == group && entry.key == key) return parseColor(info.*entry.member, value);
+        if (entry.group != group || entry.key != key) continue;
+        if (!parseColor(info.*entry.member, value)) return false;
+        if (entry.member == &SystemThemeInfo::text) viewText = true;
+        return true;
     }
-    return false;
+    return optionalRole(info, group, key, value);
 }
 
 std::string defaultConfigDir() {
@@ -113,18 +134,26 @@ std::string defaultConfigDir() {
 bool readKdeFrom(const std::string& root, SystemThemeInfo& info) {
     if (root.empty()) return false;
     std::ifstream file(root + "/kdeglobals");
-    if (!file.is_open()) return false;
+    return file && detail::readKdePalette(file, info);
+}
+
+} // namespace
+
+bool detail::readKdePalette(std::istream& file, SystemThemeInfo& info) {
+    bool viewText = false;
     std::string line, group;
     bool hasColor = false;
     while (std::getline(file, line)) {
         auto s = trim(line);
         if (s.starts_with('[')) group = s;
-        else if (setting(info, group, s)) hasColor = true;
+        else if (setting(info, group, s, viewText)) hasColor = true;
     }
+    if (!viewText && info.windowText) info.text = *info.windowText;
     if (hasColor) info.dark = relativeLuminance(info.windowBg) < 0.18;
     return hasColor;
 }
 
+namespace {
 void applyThemePalette(SystemThemeInfo& info, Theme theme, bool dark) {
     const auto tokens = themeTokens(theme);
     info.dark = dark;
@@ -133,6 +162,11 @@ void applyThemePalette(SystemThemeInfo& info, Theme theme, bool dark) {
     info.text = tokens.text;
     info.muted = tokens.textMuted;
     info.accent = tokens.accent;
+    info.windowText.reset();
+    info.button.reset();
+    info.buttonText.reset();
+    info.alternateBase.reset();
+    info.linkVisited.reset();
 }
 
 bool isKdeDesktop() {
@@ -245,7 +279,9 @@ constexpr std::uint32_t kDconfWatchMask =
 
 bool sameThemeColors(const SystemThemeInfo& a, const SystemThemeInfo& b) noexcept {
     return a.windowBg == b.windowBg && a.surfaceBg == b.surfaceBg &&
-           a.text == b.text && a.muted == b.muted && a.accent == b.accent;
+           a.text == b.text && a.muted == b.muted && a.accent == b.accent &&
+           a.windowText == b.windowText && a.button == b.button && a.buttonText == b.buttonText &&
+           a.alternateBase == b.alternateBase && a.linkVisited == b.linkVisited;
 }
 
 bool sameThemeInfo(const SystemThemeInfo& a, const SystemThemeInfo& b) noexcept {

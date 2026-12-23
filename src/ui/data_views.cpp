@@ -193,7 +193,28 @@ void restoreExpansion(std::vector<TreeView::Node>& nodes, const ExpansionMap& st
 
 } // namespace
 
+bool detail::DragPress::reached(const PointerMoveEvent& event) const {
+    return std::hypot(event.x - x, event.y - y) >= 6.f;
+}
+
 // --- TableView ---
+
+void TableView::setRowDragProvider(RowDragProvider provider) {
+    dragPress_.reset();
+    dragProvider_ = std::move(provider);
+}
+
+void TableView::startRowDrag(UiContext& ctx) {
+    const auto row = dragPress_->row;
+    dragPress_.reset();
+    auto provider = dragProvider_;
+    const auto revision = modelRevision_;
+    WeakRef<TableView> self(*this);
+    auto payload = provider(row);
+    if (!payload || !self.alive() || revision != modelRevision_) return;
+    if (ctx.captured() != this) return;
+    ctx.beginDrag(*this, std::move(*payload));
+}
 
 TableView::TableView() : Widget(SemanticRole::Table) {
     states.focusable = true;
@@ -399,6 +420,7 @@ void TableView::reconcileIndices() {
 }
 
 void TableView::modelChanged() {
+    dragPress_.reset();
     hoveredRow_ = kNone;
     updateRegionHover({});
     selectionHint_ = kNone;
@@ -931,11 +953,13 @@ bool TableView::handleBodyClick(const PointerButtonEvent& e) {
         cellRegionClicked.emit(row, hit.col, std::move(hit.region.id));
         return true;
     }
+    if (dragProvider_) dragPress_ = detail::DragPress{row, e.x, e.y};
     selectBodyRow(row, e);
     return true;
 }
 
 bool TableView::onPointer(const PointerButtonEvent& e, UiContext&) {
+    dragPress_.reset();
     if (e.button == MouseButton::Right && e.pressed) {
         auto row = rowAt(e.x, e.y);
         if (row == kNone) return false;
@@ -963,7 +987,12 @@ bool TableView::onPointer(const PointerButtonEvent& e, UiContext&) {
     return handleBodyClick(e);
 }
 
-bool TableView::onMove(const PointerMoveEvent& e, UiContext&) {
+bool TableView::onMove(const PointerMoveEvent& e, UiContext& ctx) {
+    if (ctx.captured() != this) dragPress_.reset();
+    if (dragPress_ && dragPress_->reached(e)) {
+        startRowDrag(ctx);
+        return true;
+    }
     if (resizingCol_ != kNone && resizingCol_ < columns_.size()) {
         float nextW = std::max(columns_[resizingCol_].minWidth,
                                resizeStartWidth_ + (e.x - resizeStartX_));
@@ -974,6 +1003,10 @@ bool TableView::onMove(const PointerMoveEvent& e, UiContext&) {
         }
         return true;
     }
+    return updateHover(e);
+}
+
+bool TableView::updateHover(const PointerMoveEvent& e) {
     auto prevResize = std::exchange(hoverResizeCol_, resizeHandleAt(e.x, e.y));
     auto prevHdr = std::exchange(hoveredHeader_, hoverResizeCol_ == kNone ? headerColumnAt(e.x, e.y) : kNone);
     auto prevRow = std::exchange(hoveredRow_, rowAt(e.x, e.y));
@@ -1062,6 +1095,7 @@ bool TableView::onKey(const KeyEvent& e, UiContext&) {
 }
 
 void TableView::onCancel() {
+    dragPress_.reset();
     updateRegionHover({});
     resizingCol_ = kNone;
     hoverResizeCol_ = kNone;
@@ -1093,6 +1127,8 @@ void TreeView::flattenNodes(const std::vector<Node>& nodes, std::size_t depth, s
 }
 
 void TreeView::rebuildFlat() {
+    dragPress_.reset();
+    clearDrop();
     hoveredRow_ = kNone;
     flat_.clear();
     flattenNodes(roots_, 0, kNone);
@@ -1314,6 +1350,7 @@ void TreeView::paint(Painter& p, UiContext& c) {
                c.theme.scrollbar, 3.f);
     }
     c.outline(p, bounds, c.theme.border, 6.f);
+    paintDropIndicator(p, c);
 }
 
 void TreeView::activateRow(const std::string& id, bool hasChildren) {
@@ -1324,6 +1361,7 @@ void TreeView::activateRow(const std::string& id, bool hasChildren) {
 }
 
 bool TreeView::onPointer(const PointerButtonEvent& e, UiContext&) {
+    dragPress_.reset();
     if (!e.pressed) return false;
     std::size_t idx = rowAt(e.x, e.y);
     if (idx == kNone) return false;
@@ -1332,6 +1370,10 @@ bool TreeView::onPointer(const PointerButtonEvent& e, UiContext&) {
         return true;
     }
     if (e.button != MouseButton::Left) return false;
+    return pressNode(idx, e);
+}
+
+bool TreeView::pressNode(std::size_t idx, const PointerButtonEvent& e) {
     std::string id = flat_[idx].id;
     bool hasChildren = flat_[idx].hasChildren;
     WeakRef<TreeView> self(*this);
@@ -1340,6 +1382,7 @@ bool TreeView::onPointer(const PointerButtonEvent& e, UiContext&) {
         selectId(id);
         return true;
     }
+    if (dragProvider_ && flat_[idx].draggable) dragPress_ = detail::DragPress{idx, e.x, e.y};
     const auto revision = modelRevision_;
     selectFlatIndex(idx);
     if (!self.alive() || revision != modelRevision_) return true;
@@ -1347,7 +1390,29 @@ bool TreeView::onPointer(const PointerButtonEvent& e, UiContext&) {
     return true;
 }
 
-bool TreeView::onMove(const PointerMoveEvent& e, UiContext&) {
+void TreeView::setNodeDragProvider(NodeDragProvider provider) {
+    dragPress_.reset();
+    dragProvider_ = std::move(provider);
+}
+
+void TreeView::startNodeDrag(UiContext& ctx) {
+    const auto id = flat_[dragPress_->row].id;
+    dragPress_.reset();
+    auto provider = dragProvider_;
+    const auto revision = modelRevision_;
+    WeakRef<TreeView> self(*this);
+    auto payload = provider(id);
+    if (!payload || !self.alive() || revision != modelRevision_) return;
+    if (ctx.captured() != this) return;
+    ctx.beginDrag(*this, std::move(*payload));
+}
+
+bool TreeView::onMove(const PointerMoveEvent& e, UiContext& ctx) {
+    if (ctx.captured() != this) dragPress_.reset();
+    if (dragPress_ && dragPress_->reached(e)) {
+        startNodeDrag(ctx);
+        return true;
+    }
     auto prev = std::exchange(hoveredRow_, rowAt(e.x, e.y));
     return prev != hoveredRow_;
 }
@@ -1356,10 +1421,12 @@ bool TreeView::canConsumeScroll(float, float dy) const {
     return axisRoom(dy, scrollY_, maxScrollY());
 }
 
-bool TreeView::onScroll(const ScrollEvent& e, UiContext&) {
+bool TreeView::onScroll(const ScrollEvent& e, UiContext& ctx) {
     float prev = scrollY_;
     scrollTo(scrollY_ + e.deltaY);
-    return scrollY_ != prev;
+    if (scrollY_ == prev) return false;
+    ctx.drag_.refresh(*this);
+    return true;
 }
 
 bool TreeView::selectFirstChild(std::size_t parent) {
@@ -1417,8 +1484,195 @@ bool TreeView::onKey(const KeyEvent& e, UiContext&) {
 }
 
 void TreeView::onCancel() {
+    dragPress_.reset();
+    clearDrop();
     hoveredRow_ = kNone;
     Widget::onCancel();
+}
+
+TreeView::~TreeView() {
+    detachLifetime();
+    clearDrop();
+}
+
+void TreeView::setDropValidator(DropValidator validator) {
+    clearDrop();
+    validator_ = std::move(validator);
+}
+
+void TreeView::setDropHandler(DropHandler handler) {
+    clearDrop();
+    dropHandler_ = std::move(handler);
+}
+
+void TreeView::stopTimer(EventLoop::TimerId& timer) {
+    if (timer) dragLoop_->cancelTimer(std::exchange(timer, 0));
+}
+
+void TreeView::clearDrop() {
+    ++dropRevision_;
+    dropTarget_.reset();
+    dropAction_ = window::DragAction::None;
+    springId_.clear();
+    auto* loop = std::exchange(dragLoop_, nullptr);
+    const auto spring = std::exchange(springTimer_, 0);
+    const auto scroll = std::exchange(scrollTimer_, 0);
+    if (spring) loop->cancelTimer(spring);
+    if (scroll) loop->cancelTimer(scroll);
+}
+
+float TreeView::scrollDirection() const {
+    const float top = dragY_ - bounds.y;
+    const float bottom = bounds.bottom() - dragY_;
+    if (std::min(top, bottom) >= 24.f) return 0.f;
+    const float dir = top < bottom ? -1.f : 1.f;
+    return canConsumeScroll(0, dir) ? dir : 0.f;
+}
+
+void TreeView::startTimer(UiContext& ctx, bool scroll) {
+    WeakRef<TreeView> self(*this);
+    WeakRef<UiContext> context(ctx);
+    auto* loop = ctx.loop;
+    const auto revision = dropRevision_;
+    auto id = loop->addTimer(scroll ? 50 : 450, scroll, [self, context, scroll] {
+        self.invoke([&](TreeView& tree) {
+            context.invoke([&](UiContext& c) { tree.timerTick(c, scroll); });
+        });
+    });
+    // Registering a deadline can synchronously notify the host.
+    if (!self.alive() || revision != dropRevision_) loop->cancelTimer(id);
+    else (scroll ? scrollTimer_ : springTimer_) = id;
+}
+
+namespace {
+bool collapsedFolder(const TreeView::FlatRow* item) {
+    return item && item->hasChildren && !item->expanded;
+}
+} // namespace
+
+void TreeView::updateTimers(UiContext& ctx, std::size_t row) {
+    const auto revision = dropRevision_;
+    const auto current = [self = WeakRef<TreeView>(*this), this, revision] {
+        return self.alive() && dropRevision_ == revision;
+    };
+    const auto* item = row == kNone ? nullptr : &flat_[row];
+    if (collapsedFolder(item)) {
+        if (springId_ != item->id) stopTimer(springTimer_);
+        if (!current()) return;
+        springId_ = item->id;
+        if (!springTimer_) startTimer(ctx, false);
+    } else stopTimer(springTimer_);
+    if (!current()) return;
+    if (!scrollDirection()) stopTimer(scrollTimer_);
+    else if (!scrollTimer_) startTimer(ctx, true);
+}
+
+void TreeView::timerTick(UiContext& ctx, bool scroll) {
+    if (!ctx.isDragging()) ctx.cancelDrag();
+    if (!ctx.drag_.hovering(*this) || ctx.loop != dragLoop_) return clearDrop();
+    if (scroll) {
+        scrollTo(scrollY_ + scrollDirection() * kRowHeight * 0.5f);
+    } else {
+        springTimer_ = 0;
+        const auto row = rowAt(dragX_, dragY_);
+        if (row != kNone && flat_[row].id == springId_) setExpanded(springId_, true);
+    }
+    ctx.drag_.refresh(*this);
+}
+
+namespace {
+using window::DragAction;
+
+DropPosition dropPosition(float offset) {
+    if (offset < TreeView::kRowHeight * .25f) return DropPosition::AboveItem;
+    if (offset >= TreeView::kRowHeight * .75f) return DropPosition::BelowItem;
+    return DropPosition::OnItem;
+}
+
+DragAction preferredAction(DragAction mask) {
+    for (const auto action : {DragAction::Move, DragAction::Copy, DragAction::Link})
+        if (window::hasAction(mask, action)) return action;
+    return DragAction::None;
+}
+
+bool validDropMime(const window::DragMoveEvent& e) {
+    return !e.chosenMime || (!e.chosenMime->empty() &&
+           std::ranges::find(e.mimeTypes, *e.chosenMime) != e.mimeTypes.end());
+}
+} // namespace
+
+DragAction TreeView::validateDrop(TreeDropTarget target, const window::DragMoveEvent& e) {
+    WeakRef<TreeView> self(*this);
+    const auto revision = dropRevision_;
+    auto validator = validator_;
+    auto choice = validator ? validator(target, e) : preferredAction(e.allowedActions);
+    if (!self.alive() || revision != dropRevision_) return DragAction::None;
+    if (!validDropMime(e)) return DragAction::None;
+    if (choice == DragAction::None && target.position != DropPosition::OnItem && validator) {
+        target.position = DropPosition::OnItem;
+        return validateDrop(std::move(target), e);
+    }
+    if (!window::hasAction(e.allowedActions, choice) || preferredAction(choice) != choice)
+        return DragAction::None;
+    dropTarget_ = std::move(target);
+    dropAction_ = choice;
+    return choice;
+}
+
+DragAction TreeView::onDragEnter(const window::DragEnterEvent& e, UiContext& ctx) {
+    return onDragMove({e.x, e.y, e.mimeTypes, e.allowedActions, e.chosenAction, e.chosenMime}, ctx);
+}
+
+DragAction TreeView::onDragMove(const window::DragMoveEvent& e, UiContext& ctx) {
+    if (dragLoop_ != ctx.loop) clearDrop();
+    const auto revision = ++dropRevision_;
+    dropTarget_.reset();
+    dropAction_ = DragAction::None;
+    if (!dropHandler_) return DragAction::None;
+    dragX_ = e.x;
+    dragY_ = e.y;
+    const auto row = rowAt(e.x, e.y);
+    dragLoop_ = ctx.loop;
+    WeakRef<TreeView> self(*this);
+    if (ctx.loop && ctx.isDragging()) updateTimers(ctx, row);
+    if (!self.alive() || revision != dropRevision_) return DragAction::None;
+    if (row == kNone || !flat_[row].droppable) return DragAction::None;
+    return validateDrop({flat_[row].id, dropPosition(e.y - rowBounds(row).y)}, e);
+}
+
+DragAction TreeView::onDragLeave(UiContext&) {
+    clearDrop();
+    return DragAction::None;
+}
+
+DragAction TreeView::onDragDrop(const window::DragDropEvent& e, UiContext&) {
+    auto target = std::move(dropTarget_);
+    auto action = dropAction_;
+    auto handler = dropHandler_;
+    clearDrop();
+    const auto row = rowAt(e.x, e.y);
+    if (!handler || !target || row == kNone || flat_[row].id != target->targetId ||
+        !window::hasAction(e.allowedActions, action)) return DragAction::None;
+    handler(*target, e);
+    return action;
+}
+
+void TreeView::paintDropIndicator(Painter& p, UiContext& c) const {
+    if (!dropTarget_) return;
+    const auto row = rowAt(dragX_, dragY_);
+    if (row == kNone || flat_[row].id != dropTarget_->targetId) return;
+    const auto box = rowBounds(row);
+    const auto accent = c.theme.accent;
+    if (dropTarget_->position == DropPosition::OnItem) {
+        Color tint = accent;
+        tint.a = 44;
+        c.surface(p, inset(box, 2.f, 1.f), tint, 5.f, accent, 2.f);
+        return;
+    }
+    const float edge = dropTarget_->position == DropPosition::AboveItem ? box.y : box.bottom();
+    const float y = std::clamp(edge, bounds.y + 1.f, std::max(bounds.y + 1.f, bounds.bottom() - 1.f));
+    c.fill(p, {box.x + 6.f, y - 1.f, std::max(0.f, box.width - 12.f), 2.f}, accent);
+    c.fill(p, {box.x + 3.f, y - 3.f, 6.f, 6.f}, accent, 3.f);
 }
 
 } // namespace nuski::ui

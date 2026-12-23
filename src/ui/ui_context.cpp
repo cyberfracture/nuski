@@ -835,6 +835,8 @@ UiContext::~UiContext() {
     snapshotObservers_.clear();
     if (contextCell_) *contextCell_ = nullptr;
     window = nullptr;
+    blurring_ = true;
+    cancelDrag();
     animator_.reset();
     animatorLoop_ = nullptr;
     cancelTooltip();
@@ -1204,7 +1206,8 @@ void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h,
     h = sanitizeDimension(h);
     const float nextScale = sanitizeScale(factor);
     const auto replayStart = std::chrono::steady_clock::now();
-    const bool reuseLayout = canReuseLayout(root, w, h, nextScale);
+    drag_.validate(root);
+    const bool reuseLayout = !isDragging() && canReuseLayout(root, w, h, nextScale);
     scale = nextScale;
     lastMeasureArrangeUs = 0.0;
     // A token change invalidates the drawing, but verified geometry is still usable.
@@ -1231,10 +1234,11 @@ void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h,
     const auto paintStart = std::chrono::steady_clock::now();
     fill(p, root.bounds, theme.window);
     root.paintTree(p, *this);
-    paintTooltip(p, w, h);
+    if (isDragging()) drag_.paint(p, w, h);
+    else paintTooltip(p, w, h);
     lastPaintTreeUs = elapsedMicroseconds(paintStart);
-    if (shouldInvalidateRetained(focusCleared || pointerCleared, allocFailuresBefore, evictionsBefore,
-                                 epochsBefore, glyphs, sprites)) {
+    if (isDragging() || shouldInvalidateRetained(focusCleared || pointerCleared, allocFailuresBefore,
+                                               evictionsBefore, epochsBefore, glyphs, sprites)) {
         invalidateRetained();
     } else {
         captureRetained(root, list, w, h, nextScale, glyphs.missingGlyphs - missingBefore);
@@ -1290,6 +1294,7 @@ void UiContext::destroyLater(Widget& w) {
     if (!w.parent()) return;
     w.visible = false;
     deferred_.emplace_back(w);
+    drag_.remove(w);
     if (focused() && focused()->within(w)) focus(nullptr);
     if (captured() && captured()->within(w)) cancelCapture();
     if (hovered() && hovered()->within(w)) hover(nullptr);
@@ -1299,6 +1304,7 @@ void UiContext::destroyLater(Widget& w) {
 void UiContext::retireLater(std::unique_ptr<Widget> w) {
     if (!w) return;
     w->visible = false;
+    drag_.remove(*w);
     if (focused() && focused()->within(*w)) focus(nullptr);
     if (captured() && captured()->within(*w)) cancelCapture();
     if (hovered() && hovered()->within(*w)) hover(nullptr);
@@ -1423,6 +1429,7 @@ void UiContext::syncCursor() {
     auto* grab = captured();
     if (grab && grab->cursorShape() == window::CursorShape::Grabbing) target = grab;
     auto shape = target && target->interactive() ? target->cursorShape() : window::CursorShape::Default;
+    if (drag_.local()) shape = drag_.cursor();
     if (shape == lastCursor_) return;
     lastCursor_ = shape;
     window->setCursor(shape);
@@ -1458,6 +1465,7 @@ std::string UiContext::paste() const {
 }
 
 bool UiContext::dispatch(Widget& root, const window::InputEvent& event) {
+    drag_.validate(root);
     bool used = std::visit([&](const auto& e) { return handle(root, e); }, event);
     syncCursor();
     if (used && window) window->requestFrame();
@@ -1465,13 +1473,48 @@ bool UiContext::dispatch(Widget& root, const window::InputEvent& event) {
 }
 
 bool UiContext::dispatch(Widget& root, const window::PlatformEvent& event) {
+    drag_.validate(root);
     bool used = std::visit([&](const auto& e) { return handlePlatform(root, e); }, event);
     syncCursor();
     if (used && window) window->requestFrame();
     return used;
 }
 
+bool UiContext::beginDrag(Widget& source, DragPayload payload) {
+    return drag_.begin(source, std::move(payload));
+}
+
+void UiContext::cancelDrag() {
+    drag_.cancel();
+}
+
+bool UiContext::handlePlatform(Widget& root, const window::DragEnterEvent& e) {
+    return drag_.offer(root, e);
+}
+
+bool UiContext::handlePlatform(Widget& root, const window::DragMoveEvent& e) {
+    return drag_.offer(root, e);
+}
+
+bool UiContext::handlePlatform(Widget&, const window::DragLeaveEvent&) {
+    if (drag_.local() || !isDragging()) return false;
+    cancelDrag();
+    return true;
+}
+
+bool UiContext::handlePlatform(Widget& root, const window::DragDropEvent& e) {
+    if (drag_.local()) {
+        if (e.chosenAction) *e.chosenAction = window::DragAction::None;
+        return false;
+    }
+    return drag_.drop(root, e);
+}
+
 bool UiContext::handlePlatform(Widget&, const window::PointerLeaveEvent&) {
+    if (drag_.local()) {
+        drag_.leave(true);
+        return true;
+    }
     bool changed = hovered() != nullptr || tooltipReady_ || tooltipTimer_ != 0;
     hover(nullptr);
     cancelTooltip();
@@ -1488,8 +1531,10 @@ bool UiContext::handlePlatform(Widget&, const window::ThemeChangedEvent& e) {
 
 bool UiContext::handlePlatform(Widget&, const window::WindowStateEvent& e) {
     if (!e.minimized) return false;
-    bool changed = captured() != nullptr || focused() != nullptr || hovered() != nullptr ||
+    ScopedFlag guard(blurring_);
+    bool changed = isDragging() || captured() != nullptr || focused() != nullptr || hovered() != nullptr ||
                    tooltipReady_ || tooltipTimer_ != 0;
+    cancelDrag();
     cancelCapture();
     hover(nullptr);
     cancelTooltip();
@@ -1527,11 +1572,15 @@ bool UiContext::handlePressedButton(Widget& root, const PointerButtonEvent& e) {
     }
     const auto ev = normalizeClickEvent(e, hit);
     auto* used = bubble(hit, [&](Widget& w) { return w.onPointer(ev, *this); });
+    if (!used) return false;
+    if (drag_.session_) return true;
     if (validTargetInScope(used, *root.focusScope())) {
         capture_ = weak(used);
         captureButton_ = ev.button;
+    } else {
+        used->onCancel();
     }
-    return used != nullptr;
+    return true;
 }
 
 bool UiContext::handleReleasedButton(Widget& root, const PointerButtonEvent& e) {
@@ -1548,7 +1597,14 @@ bool UiContext::handleReleasedButton(Widget& root, const PointerButtonEvent& e) 
     return bubble(hit, [&](Widget& w) { return w.onPointer(e, *this); }) != nullptr;
 }
 
+bool UiContext::handleDragButton(Widget& root, const PointerButtonEvent& e) {
+    if (e.pressed && e.button == MouseButton::Right) cancelDrag();
+    else if (!e.pressed && e.button == MouseButton::Left) drag_.release(root, e.x, e.y);
+    return true;
+}
+
 bool UiContext::handle(Widget& root, const PointerButtonEvent& e) {
+    if (drag_.session_) return handleDragButton(root, e);
     cancelTooltip();
     if (auto* cap = captured(); cap && !validTargetInScope(cap, *root.focusScope())) {
         cancelCapture();
@@ -1556,21 +1612,30 @@ bool UiContext::handle(Widget& root, const PointerButtonEvent& e) {
     return e.pressed ? handlePressedButton(root, e) : handleReleasedButton(root, e);
 }
 
+bool UiContext::handleCapturedMove(Widget& root, Widget& cap, const PointerMoveEvent& e) {
+    if (hovered() && hovered() != &cap) hover(nullptr);
+    cancelTooltip();
+    const bool used = bubble(&cap, [&](Widget& w) { return w.onMove(e, *this); }) != nullptr;
+    // Route the threshold-crossing motion even if the pointer is already over another view.
+    if (drag_.local()) drag_.move(root, e.x, e.y);
+    return used || isDragging();
+}
+
 bool UiContext::handle(Widget& root, const PointerMoveEvent& e) {
     // A native leave is not a drag motion or a text selection endpoint.
     if (e.x == -1e9f && e.y == -1e9f) {
         hover(nullptr);
         cancelCapture();
+        cancelDrag();
+        return true;
+    }
+    if (drag_.session_) {
+        if (drag_.local()) drag_.move(root, e.x, e.y);
         return true;
     }
     if (auto* cap = captured()) {
-        if (!validTargetInScope(cap, *root.focusScope())) {
-            cancelCapture();
-        } else {
-            if (hovered() && hovered() != cap) hover(nullptr);
-            cancelTooltip();
-            return bubble(cap, [&](Widget& w) { return w.onMove(e, *this); }) != nullptr;
-        }
+        if (validTargetInScope(cap, *root.focusScope())) return handleCapturedMove(root, *cap, e);
+        cancelCapture();
     }
     auto* hit = root.hitTest(e.x, e.y);
     bool changed = hit != hovered();
@@ -1586,6 +1651,10 @@ bool UiContext::handle(Widget& root, const ScrollEvent& e) {
 bool UiContext::handle(Widget& root, const KeyEvent& e) {
     cancelTooltip();
     if (!e.pressed) return false;
+    if (e.key == Key::Escape && drag_.session_) {
+        cancelDrag();
+        return true;
+    }
     auto* scope = root.focusScope();
     if (isTraversal(e)) {
         if (consumeTab(*this, *scope, e)) return true;
@@ -1622,9 +1691,18 @@ bool UiContext::handle(Widget& root, const window::ImePreeditEvent& e) {
     return w && w->within(*root.focusScope()) && w->interactive() && w->onPreedit(e, *this);
 }
 
+bool UiContext::handle(Widget&, const window::CloseEvent&) {
+    ScopedFlag guard(blurring_);
+    cancelDrag();
+    cancelCapture();
+    cancelTooltip();
+    return false;
+}
+
 bool UiContext::handle(Widget& root, const window::FocusEvent& e) {
     if (e.focused) return false;
     ScopedFlag guard(blurring_);
+    cancelDrag();
     cancelCapture();
     hover(nullptr);
     cancelTooltip();

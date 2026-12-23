@@ -15,6 +15,8 @@ class AtspiBridge final : public ui::SemanticSnapshotObserver {
     bool start(int sessionFd, int accessibilityFd);
     void stop();
     bool active() const;
+    // TableCell positions are zero-based. Text requests use Unicode code points
+    // on the wire and UTF-8 byte offsets in snapshots and dispatched selections.
     void onSnapshot(const Snapshot&, const ui::SemanticDelta*) override;
 
   private:

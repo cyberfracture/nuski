@@ -90,7 +90,7 @@ void setError(core::ParseError* err, std::string msg) {
 }
 
 size_t formatBraceToken(std::string_view tmpl, size_t pos, std::span<const FormatArg> args,
-                        std::string& out) {
+                        std::optional<int64_t> pluralCount, std::string& out) {
     if (pos + 1 < tmpl.size() && tmpl[pos + 1] == '{') {
         out.push_back('{');
         return pos + 2;
@@ -103,10 +103,171 @@ size_t formatBraceToken(std::string_view tmpl, size_t pos, std::span<const Forma
     const auto name = tmpl.substr(pos + 1, close - pos - 1);
     if (const auto* arg = findArg(args, name)) {
         out.append(arg->toString());
+    } else if (pluralCount && (name == "count" || name == "n")) {
+        out.append(std::to_string(*pluralCount));
     } else {
         out.append(tmpl.substr(pos, close - pos + 1));
     }
     return close + 1;
+}
+
+bool appendPluralNumber(std::span<const FormatArg> args, std::optional<int64_t> pluralCount,
+                        std::string& out) {
+    if (pluralCount) {
+        out.append(std::to_string(*pluralCount));
+        return true;
+    }
+    if (const auto* byN = findArg(args, "n")) {
+        out.append(byN->toString());
+        return true;
+    }
+    if (const auto* byCount = findArg(args, "count")) {
+        out.append(byCount->toString());
+        return true;
+    }
+    return false;
+}
+
+size_t parsePercentIndex(std::string_view tmpl, size_t pos, size_t& index) noexcept {
+    size_t end = pos + 2;
+    index = static_cast<size_t>(tmpl[pos + 1] - '0');
+    if (end < tmpl.size() && detail::isDigit(tmpl[end])) {
+        index = index * 10u + static_cast<size_t>(tmpl[end++] - '0');
+    }
+    return end;
+}
+
+void appendPercentArg(std::string_view token, std::string_view key, size_t index,
+                      std::span<const FormatArg> args, std::string& out) {
+    if (const auto* byName = findArg(args, key)) {
+        out.append(byName->toString());
+    } else if (index >= 1 && index <= args.size()) {
+        out.append(args[index - 1].toString());
+    } else {
+        out.append(token);
+    }
+}
+
+bool isPluralPercent(std::string_view tmpl, size_t pos, size_t& len) noexcept {
+    if (pos + 1 >= tmpl.size()) return false;
+    if (tmpl[pos + 1] == 'n') {
+        len = 2;
+        return true;
+    }
+    if (tmpl[pos + 1] == 'L' && pos + 2 < tmpl.size() && tmpl[pos + 2] == 'n') {
+        len = 3;
+        return true;
+    }
+    return false;
+}
+
+size_t formatPercentToken(std::string_view tmpl, size_t pos, std::span<const FormatArg> args,
+                          std::optional<int64_t> pluralCount, std::string& out) {
+    size_t len = 0;
+    if (isPluralPercent(tmpl, pos, len)) {
+        if (!appendPluralNumber(args, pluralCount, out)) out.append(tmpl.substr(pos, len));
+        return pos + len;
+    }
+    if (pos + 1 >= tmpl.size() || tmpl[pos + 1] < '1' || tmpl[pos + 1] > '9') {
+        out.push_back('%');
+        return pos + 1;
+    }
+    size_t index = 0;
+    const size_t end = parsePercentIndex(tmpl, pos, index);
+    appendPercentArg(tmpl.substr(pos, end - pos), tmpl.substr(pos + 1, end - (pos + 1)),
+                     index, args, out);
+    return end;
+}
+
+std::string formatCatalogTemplate(std::string_view tmpl, std::span<const FormatArg> args,
+                                  std::optional<int64_t> pluralCount, bool qt = true) {
+    std::string out;
+    out.reserve(tmpl.size());
+    for (size_t pos = 0; pos < tmpl.size();) {
+        if (tmpl[pos] == '{') {
+            pos = formatBraceToken(tmpl, pos, args, pluralCount, out);
+        } else if (tmpl[pos] == '}' && pos + 1 < tmpl.size() && tmpl[pos + 1] == '}') {
+            out.push_back('}');
+            pos += 2;
+        } else if (qt && tmpl[pos] == '%') {
+            pos = formatPercentToken(tmpl, pos, args, pluralCount, out);
+        } else {
+            out.push_back(tmpl[pos++]);
+        }
+    }
+    return out;
+}
+
+std::string makeMessageKey(std::string_view context, std::string_view source,
+                           std::string_view disambiguation) {
+    std::string key;
+    key.reserve(context.size() + 1 + source.size() +
+                (disambiguation.empty() ? 0 : 1 + disambiguation.size()));
+    key.append(context);
+    key.push_back('\x1f');
+    key.append(source);
+    if (!disambiguation.empty()) {
+        key.push_back('\x1f');
+        key.append(disambiguation);
+    }
+    return key;
+}
+
+std::array<PluralCategory, 6> threeFormOrder(std::string_view locale) {
+    using enum PluralCategory;
+    if (pluralCardinal(locale, 0) == Zero) return {Zero, One, Other};
+    if (pluralCardinal(locale, 2) == Two) return {One, Two, Other};
+    if (pluralCardinal(locale, 5) == Many) return {One, Few, Many};
+    if (pluralCardinal(locale, 1000000) == Many) return {One, Many, Other};
+    return {One, Few, Other};
+}
+
+// Ordered numerus forms omit categories that the locale never uses. A
+// three-form Slavic array ends in Many, which also supplies the fallback.
+std::array<PluralCategory, 6> pluralOrderForLocale(std::string_view locale, size_t count) {
+    using enum PluralCategory;
+    if (count == 1) return {Other};
+    if (count == 2) return {One, Other};
+    if (count == 6) return {Zero, One, Two, Few, Many, Other};
+    if (count == 5) return {One, Two, Few, Many, Other};
+    if (count == 4) {
+        if (pluralCardinal(locale, 2) == Few) return {One, Few, Many, Other};
+        return {One, Two, Few, Other};
+    }
+    return threeFormOrder(locale);
+}
+
+template<class T>
+const T* catalogField(const core::JsonValue::Object& obj, const char* key) {
+    const auto it = obj.find(key);
+    return it != obj.end() ? it->second.getIf<T>() : nullptr;
+}
+
+bool validMessageKey(std::string_view key) {
+    const auto first = key.find('\x1f');
+    if (first == key.npos) return false;
+    const auto second = key.find('\x1f', first + 1);
+    return second == key.npos || key.find('\x1f', second + 1) == key.npos;
+}
+
+bool parsePluralArray(std::string_view normLocale, const core::JsonValue::Array& arr,
+                      std::array<std::optional<std::string>, 6>& forms, core::ParseError* error) {
+    if (arr.empty() || arr.size() > forms.size()) {
+        setError(error, "Plural array must contain 1 to 6 string entries");
+        return false;
+    }
+    const auto order = pluralOrderForLocale(normLocale, arr.size());
+    for (size_t idx = 0; idx < arr.size(); ++idx) {
+        const auto* str = arr[idx].getIf<std::string>();
+        if (!str) {
+            setError(error, "Plural catalog array entries must be strings");
+            return false;
+        }
+        forms[static_cast<size_t>(order[idx])] = *str;
+    }
+    auto& other = forms[static_cast<size_t>(PluralCategory::Other)];
+    if (!other) other = *arr.back().getIf<std::string>();
+    return true;
 }
 
 bool parsePluralObject(const core::JsonValue::Object& obj,
@@ -216,21 +377,7 @@ std::optional<DecimalOperand> FormatArg::toDecimal() const {
 }
 
 std::string formatTemplate(std::string_view tmpl, std::span<const FormatArg> args) {
-    std::string out;
-    out.reserve(tmpl.size());
-    for (size_t pos = 0; pos < tmpl.size();) {
-        if (tmpl[pos] == '{') {
-            pos = formatBraceToken(tmpl, pos, args, out);
-            continue;
-        }
-        if (tmpl[pos] == '}' && pos + 1 < tmpl.size() && tmpl[pos + 1] == '}') {
-            out.push_back('}');
-            pos += 2;
-            continue;
-        }
-        out.push_back(tmpl[pos++]);
-    }
-    return out;
+    return formatCatalogTemplate(tmpl, args, std::nullopt, false);
 }
 
 std::string formatTemplate(std::string_view tmpl, std::initializer_list<FormatArg> args) {
@@ -247,7 +394,7 @@ void MessageCatalog::clear() noexcept {
 
 bool MessageCatalog::loadLocaleObject(const std::string& normLocale,
                                       const core::JsonValue::Object& obj,
-                                      core::ParseError* error) {
+                                      core::ParseError* error, bool compiled) {
     if (normLocale.empty()) {
         setError(error, "Locale tag must not be empty");
         return false;
@@ -257,6 +404,14 @@ bool MessageCatalog::loadLocaleObject(const std::string& normLocale,
         MessageEntry entry;
         if (const auto* str = val.getIf<std::string>()) {
             entry.simple = *str;
+        } else if (compiled) {
+            const auto* array = val.getIf<core::JsonValue::Array>();
+            if (!array) {
+                setError(error, "Compiled catalog values must be strings or plural arrays");
+                return false;
+            }
+            entry.isPlural = true;
+            if (!parsePluralArray(normLocale, *array, entry.pluralForms, error)) return false;
         } else if (const auto* pluralObj = val.getIf<core::JsonValue::Object>()) {
             entry.isPlural = true;
             if (!parsePluralObject(*pluralObj, entry.pluralForms, entry.isOrdinal, error)) {
@@ -271,6 +426,28 @@ bool MessageCatalog::loadLocaleObject(const std::string& normLocale,
     auto& target = catalogs_[normLocale];
     for (auto& [key, entry] : parsed) target.insert_or_assign(key, std::move(entry));
     return true;
+}
+
+bool MessageCatalog::loadCompiledCatalogJson(std::string_view jsonText, core::ParseError* error) {
+    auto root = core::JsonValue::parse(jsonText, error);
+    const auto* obj = root ? root->getIf<core::JsonValue::Object>() : nullptr;
+    if (!obj) {
+        if (root) setError(error, "Compiled catalog JSON root must be an object");
+        return false;
+    }
+    const auto* locStr = catalogField<std::string>(*obj, "locale");
+    const auto* msgObj = catalogField<core::JsonValue::Object>(*obj, "messages");
+    if (!locStr || !msgObj) {
+        setError(error, "Compiled catalog JSON requires string 'locale' and object 'messages'");
+        return false;
+    }
+    for (const auto& [key, value] : *msgObj) {
+        if (!validMessageKey(key)) {
+            setError(error, "Compiled message key must contain context and source");
+            return false;
+        }
+    }
+    return loadLocaleObject(normalizeLocale(*locStr), *msgObj, error, true);
 }
 
 bool MessageCatalog::loadLocaleJson(std::string_view locale, std::string_view jsonText,
@@ -343,6 +520,47 @@ std::string_view MessageCatalog::selectPluralTemplate(const ResolvedEntry& resol
         if (form) return *form;
     }
     return {};
+}
+
+std::string MessageCatalog::translate(std::string_view locale, std::string_view context,
+                                      std::string_view source, std::string_view disambiguation,
+                                      std::span<const FormatArg> args) const {
+    const std::string key = makeMessageKey(context, source, disambiguation);
+    const auto found = resolve(locale, key);
+    if (!found) return formatCatalogTemplate(source, args, std::nullopt);
+    if (!found->entry->isPlural) {
+        return formatCatalogTemplate(found->entry->simple, args, std::nullopt);
+    }
+    const auto count = inferPluralCount(args).value_or(DecimalOperand::fromInt(0));
+    const auto tmpl = selectPluralTemplate(*found, count, found->entry->isOrdinal);
+    return formatCatalogTemplate(tmpl, args, std::nullopt);
+}
+
+std::string MessageCatalog::translate(std::string_view locale, std::string_view context,
+                                      std::string_view source, std::string_view disambiguation,
+                                      std::initializer_list<FormatArg> args) const {
+    return translate(locale, context, source, disambiguation,
+                     std::span<const FormatArg>(args.begin(), args.size()));
+}
+
+std::string MessageCatalog::translatePlural(std::string_view locale, std::string_view context,
+                                            std::string_view source, int64_t count,
+                                            std::string_view disambiguation,
+                                            std::span<const FormatArg> args) const {
+    const std::string key = makeMessageKey(context, source, disambiguation);
+    const auto found = resolve(locale, key);
+    if (!found) return formatCatalogTemplate(source, args, count);
+    const auto tmpl =
+        selectPluralTemplate(*found, DecimalOperand::fromInt(count), found->entry->isOrdinal);
+    return formatCatalogTemplate(tmpl, args, count);
+}
+
+std::string MessageCatalog::translatePlural(std::string_view locale, std::string_view context,
+                                            std::string_view source, int64_t count,
+                                            std::string_view disambiguation,
+                                            std::initializer_list<FormatArg> args) const {
+    return translatePlural(locale, context, source, count, disambiguation,
+                           std::span<const FormatArg>(args.begin(), args.size()));
 }
 
 std::string MessageCatalog::format(std::string_view locale, std::string_view key,

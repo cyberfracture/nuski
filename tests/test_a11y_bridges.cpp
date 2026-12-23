@@ -596,6 +596,120 @@ void portal() {
     service.join();
     close(pair.client);
 }
+void checkAttrMap(const V& dict, std::string_view key, std::string_view expected) {
+    bool found = false;
+    for (const auto& entry : dict.items) {
+        if (entry.items.size() == 2 && entry.items[0].string == key) {
+            CHECK(entry.items[1].string == expected);
+            found = true;
+        }
+    }
+    CHECK(found);
+}
+bool hasAttrKey(const V& dict, std::string_view key) {
+    for (const auto& entry : dict.items) {
+        if (entry.items.size() == 2 && entry.items[0].string == key) return true;
+    }
+    return false;
+}
+void tableAndRichTextAtspi(Fixture& f) {
+    auto snap = sample();
+    ui::A11yNode table;
+    table.id = 10;
+    table.parentId = 1;
+    table.role = ui::SemanticRole::Table;
+    table.children = {11};
+    ui::A11yNode row;
+    row.id = 11;
+    row.parentId = 10;
+    row.role = ui::SemanticRole::TableRow;
+    row.states.selected = true;
+    row.children = {12};
+    ui::A11yNode cell;
+    cell.id = 12;
+    cell.parentId = 11;
+    cell.role = ui::SemanticRole::TableCell;
+    cell.name = "Subject";
+    cell.value = "Résumé";
+    cell.rowKey = "msg-42";
+    cell.tableCell = ui::A11yTableCellInfo{2, 1, 1, 1, "Subject", true};
+    ui::A11yNode doc;
+    doc.id = 13;
+    doc.parentId = 1;
+    doc.role = ui::SemanticRole::RichText;
+    doc.value = "Hi 😀!\nLine two";
+    doc.text = ui::A11yTextInfo{0, 0, doc.value.size(), false, true, true};
+    doc.actions = actionBit(Action::SetTextSelection);
+    snap->nodes[0].children.push_back(10);
+    snap->nodes[0].children.push_back(13);
+    snap->nodes.push_back(table);
+    snap->nodes.push_back(row);
+    snap->nodes.push_back(cell);
+    snap->nodes.push_back(doc);
+    f.bridge.onSnapshot(snap, nullptr);
+
+    CHECK(f.get(10, "Table", "NRows").asInt() == 1);
+    CHECK(f.get(10, "Table", "NColumns").asInt() == 2);
+    CHECK(f.get(10, "Table", "NSelectedRows").asInt() == 1);
+    auto span = f.call(12, "TableCell", "GetRowColumnSpan");
+    CHECK(span.signature() == "biiii");
+    CHECK(span.body[0].bits && span.body[1].asInt() == 2 && span.body[2].asInt() == 1);
+    CHECK(f.get(12, "TableCell", "Table").items[1].string == path(10));
+    CHECK(f.get(12, "Accessible", "Name").string == "Résumé");
+    CHECK(f.call(12, "Text", "GetText", {i(1), i(2)}).body[0].string == "é");
+    CHECK(f.call(12, "Text", "GetNSelections").body[0].asInt() == 0);
+    auto attributes = f.call(12, "Accessible", "GetAttributes");
+    CHECK(attributes.signature() == "a{ss}");
+    const auto& cellAttrs = attributes.body[0];
+    checkAttrMap(cellAttrs, "row-index", "2");
+    checkAttrMap(cellAttrs, "column-index", "1");
+    checkAttrMap(cellAttrs, "column-header", "Subject");
+    checkAttrMap(cellAttrs, "multi-selected", "true");
+    checkAttrMap(cellAttrs, "row-key", "msg-42");
+
+    auto docChar = f.call(13, "Text", "GetTextAtOffset", {i(3), u(0)});
+    CHECK(docChar.signature() == "sii");
+    CHECK(docChar.body[0].string == "😀");
+    CHECK(docChar.body[1].asInt() == 3);
+    CHECK(docChar.body[2].asInt() == 4);
+    auto docLine = f.call(13, "Text", "GetTextAtOffset", {i(6), i(5)});
+    CHECK(docLine.body[0].string == "Line two");
+    CHECK(docLine.body[1].asInt() == 6);
+    CHECK(docLine.body[2].asInt() == 14);
+    CHECK(f.call(13, "Text", "SetSelection", {i(0), i(3), i(4)}).body[0].bits);
+    f.loop.run();
+    CHECK(f.calls.back().selAnchor == 3);
+    CHECK(f.calls.back().selCaret == 7);
+    auto sel = f.call(3, "Text", "GetSelection", {i(0)});
+    CHECK(sel.signature() == "ii");
+    CHECK(sel.body[0].asInt() == 1);
+    CHECK(sel.body[1].asInt() == 2);
+
+    CHECK(f.call(13, "Text", "GetText", {i(3), i(5)}).body[0].string == "😀!");
+    CHECK(f.call(13, "Text", "GetTextAtOffset", {i(14), u(0)}).body[0].string.empty());
+    CHECK(f.call(13, "Text", "GetTextAtOffset", {i(1), u(7)}).type == Type::Error);
+    CHECK(!f.call(13, "Text", "SetSelection", {i(0), i(-1), i(2)}).body[0].bits);
+    CHECK(!f.call(13, "Text", "SetSelection", {i(0), i(0), i(15)}).body[0].bits);
+    CHECK(f.call(13, "Text", "GetSelection", {i(1)}).type == Type::Error);
+
+    snap = std::make_shared<ui::SemanticSnapshot>(*snap);
+    snap->nodes[7].sensitive = true;
+    snap->nodes.back().sensitive = true;
+    f.bridge.onSnapshot(snap, nullptr);
+    auto redactedAttrs = f.call(12, "Accessible", "GetAttributes").body[0];
+    CHECK(!hasAttrKey(redactedAttrs, "row-key"));
+    CHECK(!hasAttrKey(redactedAttrs, "column-header"));
+    CHECK(f.get(12, "Accessible", "Name").string.empty());
+    CHECK(f.call(12, "Text", "GetText", {i(0), i(-1)}).body[0].string.empty());
+    CHECK(f.get(13, "Text", "CharacterCount").asInt() == 0);
+    CHECK(!f.call(13, "Text", "SetSelection", {i(0), i(0), i(0)}).body[0].bits);
+    snap = std::make_shared<ui::SemanticSnapshot>(*snap);
+    snap->nodes.back().sensitive = false;
+    snap->nodes.back().text.reset();
+    f.bridge.onSnapshot(snap, nullptr);
+    CHECK(f.call(13, "Text", "GetNSelections").body[0].asInt() == 0);
+    f.bridge.onSnapshot(f.snap, nullptr);
+}
 #endif
 } // namespace
 int main(int argc, char** argv) {
@@ -616,6 +730,7 @@ int main(int argc, char** argv) {
     malformedStrings(f);
     oversizedMessages(f);
     actions(f);
+    tableAndRichTextAtspi(f);
     events(f);
     resync(f);
     performance();

@@ -602,6 +602,154 @@ void retainedScales(gfx::FontFace font) {
     check(a.retainedHits == 2);
 }
 
+void tableCellSemantics(gfx::FontFace font) {
+    Scene s(font);
+    auto& table = s.root.emplace<TableView>();
+    table.semanticId = "mail/list";
+    table.setColumns({{"from", "From", 120.f}, {"subject", "Subject", 180.f}});
+    table.setRows({{"alice@example.com", "Hello"}, {"bob@example.com", "Re: Hello"}});
+    table.setRowKeyProvider([](std::size_t row) { return "msg-" + std::to_string(row); });
+    s.render();
+    auto snap = s.ctx.semanticSnapshot();
+    const auto row0 = makeVirtualNodeId(table.virtualOwnerSlot(), 0);
+    const auto cell00 = makeVirtualCellNodeId(table.virtualOwnerSlot(), 0, 0);
+    const auto cell01 = makeVirtualCellNodeId(table.virtualOwnerSlot(), 0, 1);
+    const auto* rNode = snap->find(row0);
+    const auto* c0 = snap->find(cell00);
+    const auto* c1 = snap->find(cell01);
+    check(rNode != nullptr);
+    check(c0 != nullptr);
+    check(c1 != nullptr);
+    check(rNode->children == std::vector<NodeId>{cell00, cell01});
+    check(c0->role == SemanticRole::TableCell);
+    check(c0->parentId == row0);
+    check(c0->rowKey == "msg-0");
+    check(c0->value == "alice@example.com");
+    check(c1->value == "Hello");
+    check(c0->tableCell.has_value());
+    check(c0->tableCell->rowIndex == 0);
+    check(c0->tableCell->colIndex == 0);
+    check(c0->tableCell->headerText == "From");
+    check(!c0->tableCell->multiSelected);
+    check(c1->tableCell->colIndex == 1);
+    check(c1->tableCell->headerText == "Subject");
+    check(s.perform(s.request(cell01, SemanticAction::Select)));
+    check(table.selectedRow() == 0);
+
+    table.sensitiveData = true;
+    s.render();
+    const auto* secRow = s.ctx.semanticSnapshot()->find(row0);
+    const auto* secCell = s.ctx.semanticSnapshot()->find(cell00);
+    check(secRow != nullptr);
+    check(secRow->sensitive);
+    check(secRow->name == "Row 1");
+    check(secCell != nullptr);
+    check(secCell->sensitive);
+    check(secCell->value.empty());
+    check(secCell->rowKey.empty());
+    check(secRow->rowKey.empty());
+    check(secCell->name.empty());
+    check(secCell->tableCell->headerText.empty());
+}
+
+void virtualTableCells(gfx::FontFace font) {
+    Scene s(font);
+    Observer observer;
+    auto& table = s.root.emplace<TableView>();
+    table.setColumns({{"a", "A", 320.f}, {"b", "B", 320.f}});
+    unsigned calls = 0;
+    table.setVirtualModel(1, [&](std::size_t, std::size_t col) {
+        ++calls;
+        return "value " + std::to_string(col);
+    });
+    s.render();
+    check(calls == 1);
+    s.ctx.addSemanticSnapshotObserver(&observer);
+    table.scrollTo(320.f, 0.f);
+    s.render();
+    const auto first = makeVirtualCellNodeId(table.virtualOwnerSlot(), 0, 0);
+    const auto second = makeVirtualCellNodeId(table.virtualOwnerSlot(), 0, 1);
+    check(!observer.latest->find(first));
+    const auto* cell = observer.latest->find(second);
+    check(cell && cell->value == "value 1");
+    check(cell->clippedBounds.x == table.bounds.x);
+    const auto stale = s.request(second, SemanticAction::Select);
+    calls = 0;
+    table.setVirtualModel(1, [&](std::size_t, std::size_t) {
+        if (++calls == 2) table.setColumns({});
+        return "old";
+    });
+    check(!s.perform(stale));
+    s.render();
+    check(calls == 2);
+    check(!observer.latest->find(second));
+    check(observer.latest->find(table.nodeId())->children.empty());
+}
+
+void documentSelection(gfx::FontFace font) {
+    Scene s(font);
+    Observer observer;
+    s.ctx.addSemanticSnapshotObserver(&observer);
+    auto& rich = s.root.emplace<RichText>();
+    rich.setSpans({{"é😀!", false, false, false, false, std::nullopt, {}}});
+    s.render();
+    auto request = s.request(rich.nodeId(), SemanticAction::SetTextSelection);
+    request.selAnchor = 2;
+    request.selCaret = 3;
+    check(!s.perform(request));
+    request.selCaret = 8;
+    check(!s.perform(request));
+    request.selCaret = 6;
+    auto old = observer.latest;
+    check(s.perform(request));
+    check(!s.perform(request));
+    check(old->find(rich.nodeId())->text->caretByte == 0);
+    check(observer.latest->find(rich.nodeId())->text->caretByte == 6);
+    check(observer.latest->find(rich.nodeId())->text->anchorByte == 2);
+    check(observer.changes && observer.changes->upserts.size() == 1);
+    s.render();
+    check(s.ctx.semanticSnapshot()->find(rich.nodeId())->text->caretByte == 6);
+    auto stale = s.request(rich.nodeId(), SemanticAction::SetTextSelection);
+    rich.setSpans({{"changed", false, false, false, false, std::nullopt, {}}});
+    check(!s.perform(stale));
+    s.render();
+    check(observer.latest->find(rich.nodeId())->text->caretByte == 0);
+}
+
+void richTextSemantics(gfx::FontFace font) {
+    Scene s(font);
+    auto& rich = s.root.emplace<RichText>();
+    rich.semanticId = "mail/body";
+    rich.setSpans({
+        {"Hello ", false, false, false, false, std::nullopt, {}},
+        {"world", true, true, false, false, std::nullopt, [] {}},
+    });
+    s.render();
+    const auto* node = s.ctx.semanticSnapshot()->find(rich.nodeId());
+    check(node != nullptr);
+    check(node->text.has_value());
+    check(node->value == "Hello world");
+    check(node->text->readOnly);
+    check(node->text->ranges.size() == 2);
+    check(node->text->ranges[0].startByte == 0);
+    check(node->text->ranges[0].endByte == 6);
+    check(node->text->ranges[1].bold);
+    check(node->text->ranges[1].italic);
+    check(node->text->ranges[1].link);
+
+    rich.sensitiveData = true;
+    s.render();
+    const auto* sec = s.ctx.semanticSnapshot()->find(rich.nodeId());
+    check(sec != nullptr);
+    check(sec->sensitive);
+    check(sec->value.empty());
+    check(sec->name.empty());
+    check(!(sec->actions & actionBit(SemanticAction::SetTextSelection)));
+    check(sec->text.has_value());
+    check(sec->text->ranges.empty());
+    check(sec->text->lengthBytes == 0);
+}
+
 } // namespace
 
 int main() {
@@ -625,6 +773,10 @@ int main() {
         staleModels(*font);
         caches(*font);
         retainedScales(*font);
+        tableCellSemantics(*font);
+        virtualTableCells(*font);
+        documentSelection(*font);
+        richTextSemantics(*font);
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;

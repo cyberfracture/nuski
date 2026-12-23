@@ -881,6 +881,121 @@ void testCldrRegressionPluralsAndDoubles() {
     check(cat.format("fr", "items", {{"count", 1000000.0}}) == "1000000 d'elements");
 }
 
+void testCompiledCatalogSimpleAndDisambig() {
+    constexpr std::string_view kCompiledEn = R"json({
+        "locale": "en_US",
+        "messages": {
+            "Mail\u001fOpen": "Open message",
+            "Mail\u001fOpen\u001fstatus": "Open (unread)",
+            "Mail\u001fFrom %1 to %2": "From %1 to %2",
+            "Mail\u001fGreeting": "Hello, {name}! Item %1",
+            "Mail\u001fPercent": "100% done %n"
+        }
+    })json";
+
+    MessageCatalog cat;
+    core::ParseError err;
+    check(cat.loadCompiledCatalogJson(kCompiledEn, &err));
+    check(cat.translate("en-US", "Mail", "Open") == "Open message");
+    check(cat.translate("en_US", "Mail", "Open", "status") == "Open (unread)");
+    check(cat.translate("en-US", "Mail", "Open", "missing") == "Open");
+    check(cat.translate("en-US", "Mail", "From %1 to %2", {}, {{"1", "Ana"}, {"2", "Bob"}}) ==
+          "From Ana to Bob");
+    check(cat.translate("en-US", "Mail", "From %1 to %2", {}, {{"a", "Ada"}, {"b", "Lin"}}) ==
+          "From Ada to Lin");
+    check(cat.translate("en-US", "Mail", "Greeting", {}, {{"name", "Nuski"}}) ==
+          "Hello, Nuski! Item Nuski");
+    check(cat.translate("en-US", "Mail", "Missing %1", {}, {{"1", "value"}}) == "Missing value");
+    check(cat.translate("en-US", "Mail", "Percent", {}, {{"n", 3}}) == "100% done 3");
+    check(!cat.loadCompiledCatalogJson("{\"locale\": \"en\"}", &err));
+    check(!err.message.empty());
+    check(!cat.loadCompiledCatalogJson("{\"locale\": \"en\", \"messages\": {\"a\": []}}", &err));
+}
+
+void testCompiledCatalogValidationAndFallback() {
+    MessageCatalog cat;
+    cat.setFallbackLocale("en_US");
+    check(cat.loadCompiledCatalogJson(R"({
+        "locale":"en-US","messages":{
+            "C\u001fTitle":"Inbox",
+            "C\u001f%n mail\u001funread":["%n new for %1","{count} new for {user}"]
+        }
+    })"));
+    check(cat.translatePlural("ja", "C", "%n mail", 1, "unread", {{"user", "%2"}}) ==
+          "1 new for %2");
+    check(cat.translatePlural("ja", "C", "%n mail", 2, "unread", {{"user", "{count}"}}) ==
+          "2 new for {count}");
+    check(cat.translatePlural("ja", "C", "%n mail", -2) == "-2 mail");
+    core::ParseError error;
+    for (auto messages : {R"({"C\u001fTitle":"changed","C\u001fZ":[1]})",
+                          R"({"C\u001fZ":[]})", R"({"C\u001fZ":["a","b","c","d","e","f","g"]})",
+                          R"({"C\u001fZ":{}})", R"({"C\u001fZ\u001fx\u001fy":"bad"})"}) {
+        const auto json = std::string(R"({"locale":"en_US","messages":)") + messages + "}";
+        check(!cat.loadCompiledCatalogJson(json, &error));
+        check(!error.message.empty());
+        check(cat.translate("ja", "C", "Title") == "Inbox");
+    }
+}
+
+void testCompiledCatalogPluralsAndPseudoLocale() {
+    constexpr std::string_view kCompiledRu = R"json({
+        "locale": "ru",
+        "messages": {
+            "Mail\u001f%n msg": ["%n \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0435",
+                                 "%n \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u044f",
+                                 "%n \u0441\u043e\u043e\u0431\u0449\u0435\u043d\u0438\u0439"]
+        }
+    })json";
+    constexpr std::string_view kCompiledEn = R"json({
+        "locale": "en",
+        "messages": {
+            "Mail\u001f%n msg": ["%n message from %1", "%n messages from %1"],
+            "Mail\u001fInbox": "Inbox"
+        }
+    })json";
+    constexpr std::string_view kCompiledPseudo = R"json({
+        "locale": "qps-ploc",
+        "messages": {
+            "Mail\u001fInbox": "[~~Inbox~~]",
+            "Mail\u001f%n msg": ["[%n msg]", "[%n msgs]"]
+        }
+    })json";
+    constexpr std::string_view kCompiledAr = R"json({
+        "locale": "ar",
+        "messages": {
+            "Mail\u001f%n msg": ["zero %n", "one %n", "two %n", "few %n", "many %n", "other %n"]
+        }
+    })json";
+
+    MessageCatalog cat;
+    core::ParseError err;
+    check(cat.loadCompiledCatalogJson(kCompiledEn, &err));
+    check(cat.loadCompiledCatalogJson(kCompiledRu, &err));
+    check(cat.loadCompiledCatalogJson(kCompiledPseudo, &err));
+    check(cat.loadCompiledCatalogJson(kCompiledAr, &err));
+
+    check(cat.translatePlural("en-GB", "Mail", "%n msg", 1, {}, {{"sender", "Ana"}}) ==
+          "1 message from Ana");
+    check(cat.translatePlural("en-GB", "Mail", "%n msg", 4, {}, {{"sender", "Ana"}}) ==
+          "4 messages from Ana");
+    check(cat.translatePlural("en-GB", "Mail", "%n missing", 2) == "2 missing");
+    check(cat.translatePlural("ru", "Mail", "%n msg", 1) ==
+          "1 \xd1\x81\xd0\xbe\xd0\xbe\xd0\xb1\xd1\x89\xd0\xb5\xd0\xbd\xd0\xb8\xd0\xb5");
+    check(cat.translatePlural("ru", "Mail", "%n msg", 2) ==
+          "2 \xd1\x81\xd0\xbe\xd0\xbe\xd0\xb1\xd1\x89\xd0\xb5\xd0\xbd\xd0\xb8\xd1\x8f");
+    check(cat.translatePlural("ru", "Mail", "%n msg", 5) ==
+          "5 \xd1\x81\xd0\xbe\xd0\xbe\xd0\xb1\xd1\x89\xd0\xb5\xd0\xbd\xd0\xb8\xd0\xb9");
+    check(cat.translatePlural("ar", "Mail", "%n msg", 0) == "zero 0");
+    check(cat.translatePlural("ar", "Mail", "%n msg", 2) == "two 2");
+    check(cat.translatePlural("ar", "Mail", "%n msg", 3) == "few 3");
+    check(cat.translatePlural("ar", "Mail", "%n msg", 11) == "many 11");
+    check(cat.translatePlural("ar", "Mail", "%n msg", 100) == "other 100");
+    check(cat.translate("qps-ploc", "Mail", "Inbox") == "[~~Inbox~~]");
+    check(cat.translatePlural("qps-ploc", "Mail", "%n msg", 1) == "[1 msg]");
+    check(cat.translatePlural("qps-ploc", "Mail", "%n msg", 3) == "[3 msgs]");
+    check(cat.translate("de-DE", "Mail", "Inbox") == "Inbox");
+}
+
 } // namespace
 
 int main() {
@@ -899,5 +1014,8 @@ int main() {
     testFallbackChainsAndRtlLocales();
     testJsonCatalogFormattingAndPlurals();
     testCldrRegressionPluralsAndDoubles();
+    testCompiledCatalogSimpleAndDisambig();
+    testCompiledCatalogValidationAndFallback();
+    testCompiledCatalogPluralsAndPseudoLocale();
     return 0;
 }

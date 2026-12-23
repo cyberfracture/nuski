@@ -17,14 +17,27 @@ namespace nuski::ui {
 using NodeId = std::uint64_t;
 inline constexpr NodeId kInvalidNodeId = 0;
 inline constexpr NodeId kVirtualNodeBit = std::uint64_t{1} << 63;
+inline constexpr NodeId kVirtualCellBit = std::uint64_t{1} << 62;
 
 constexpr NodeId makeVirtualNodeId(std::uint32_t ownerSlot, std::uint32_t row) noexcept {
     return kVirtualNodeBit | (static_cast<NodeId>(ownerSlot & 0x7FFFFFFFu) << 32) |
            static_cast<NodeId>(row);
 }
 
+constexpr NodeId makeVirtualCellNodeId(std::uint32_t ownerSlot, std::uint32_t row,
+                                       std::uint32_t col) noexcept {
+    return kVirtualNodeBit | kVirtualCellBit |
+           (static_cast<NodeId>(ownerSlot & 0x3FFFFFFFu) << 32) |
+           ((static_cast<NodeId>(col & 0xFFFu)) << 20) |
+           static_cast<NodeId>(row & 0xFFFFFu);
+}
+
 constexpr bool isVirtualNodeId(NodeId id) noexcept {
     return (id & kVirtualNodeBit) != 0;
+}
+
+constexpr bool isVirtualCellNodeId(NodeId id) noexcept {
+    return (id & (kVirtualNodeBit | kVirtualCellBit)) == (kVirtualNodeBit | kVirtualCellBit);
 }
 
 enum class SemanticAction : std::uint32_t {
@@ -55,6 +68,18 @@ struct A11yRangeValue {
     bool operator==(const A11yRangeValue&) const = default;
 };
 
+struct A11yTextRange {
+    std::size_t startByte{};
+    std::size_t endByte{};
+    bool bold{false};
+    bool italic{false};
+    bool underline{false};
+    bool code{false};
+    bool link{false};
+
+    bool operator==(const A11yTextRange&) const = default;
+};
+
 struct A11yTextInfo {
     std::size_t caretByte{};
     std::size_t anchorByte{};
@@ -62,8 +87,20 @@ struct A11yTextInfo {
     bool password{false};
     bool readOnly{false};
     bool multiline{false};
+    std::vector<A11yTextRange> ranges{}; // Half-open UTF-8 byte ranges in A11yNode::value.
 
     bool operator==(const A11yTextInfo&) const = default;
+};
+
+struct A11yTableCellInfo {
+    std::uint32_t rowIndex{};
+    std::uint32_t colIndex{};
+    std::uint32_t rowSpan{1};
+    std::uint32_t colSpan{1};
+    std::string headerText;
+    bool multiSelected{false};
+
+    bool operator==(const A11yTableCellInfo&) const = default;
 };
 
 struct A11yAnnouncement {
@@ -94,6 +131,7 @@ struct A11yNode {
     std::string rowKey;
     bool textTruncated{false};
     bool sensitive{false};
+    std::optional<A11yTableCellInfo> tableCell{};
 };
 
 struct SemanticSnapshot {

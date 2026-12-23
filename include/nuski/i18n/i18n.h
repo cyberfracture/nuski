@@ -648,6 +648,8 @@ public:
     bool loadLocaleJson(std::string_view locale, std::string_view jsonText,
                         core::ParseError* error = nullptr);
     bool loadMultiLocaleJson(std::string_view jsonText, core::ParseError* error = nullptr);
+    // Loads compiled Qt .ts JSON: {"locale": "en_US", "messages": {"Ctx\u001fSrc[\u001fDisambig]": "..." | [...]}}.
+    bool loadCompiledCatalogJson(std::string_view jsonText, core::ParseError* error = nullptr);
 
     void setFallbackLocale(std::string locale);
     const std::string& fallbackLocale() const noexcept { return fallbackLocale_; }
@@ -655,6 +657,22 @@ public:
 
     bool hasKey(std::string_view locale, std::string_view key) const;
     std::optional<std::string_view> lookupRaw(std::string_view locale, std::string_view key) const;
+
+    std::string translate(std::string_view locale, std::string_view context,
+                          std::string_view source, std::string_view disambiguation = {},
+                          std::span<const FormatArg> args = {}) const;
+    std::string translate(std::string_view locale, std::string_view context,
+                          std::string_view source, std::string_view disambiguation,
+                          std::initializer_list<FormatArg> args) const;
+
+    std::string translatePlural(std::string_view locale, std::string_view context,
+                                std::string_view source, int64_t count,
+                                std::string_view disambiguation = {},
+                                std::span<const FormatArg> args = {}) const;
+    std::string translatePlural(std::string_view locale, std::string_view context,
+                                std::string_view source, int64_t count,
+                                std::string_view disambiguation,
+                                std::initializer_list<FormatArg> args) const;
 
     std::string format(std::string_view locale, std::string_view key,
                        std::span<const FormatArg> args = {}) const;
@@ -689,7 +707,7 @@ private:
     };
 
     bool loadLocaleObject(const std::string& normLocale, const core::JsonValue::Object& obj,
-                          core::ParseError* error);
+                          core::ParseError* error, bool compiled = false);
     std::optional<ResolvedEntry> resolve(std::string_view locale, std::string_view key) const;
     std::string_view selectPluralTemplate(const ResolvedEntry& resolved, DecimalOperand count,
                                           bool ordinal) const noexcept;

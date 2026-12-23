@@ -39,6 +39,10 @@ A11yUpdate makeUpdate(A11yUpdateKind kind, const A11yNode& snap) {
 A11yUpdate removedBeforeRename(const A11yNode& prev, const A11yNode& cur) {
     auto removed = makeUpdate(A11yUpdateKind::Removed, prev);
     if (cur.text && cur.text->password) removed.value.clear();
+    if (cur.sensitive) {
+        removed.name.clear();
+        removed.value.clear();
+    }
     return removed;
 }
 
@@ -52,6 +56,38 @@ void diffExistingNode(const A11yNode& prev,
         out.push_back(makeUpdate(A11yUpdateKind::StateChanged, cur));
     if (!eqRect(cur.bounds, prev.bounds) || !eqRect(cur.clippedBounds, prev.clippedBounds))
         out.push_back(makeUpdate(A11yUpdateKind::BoundsChanged, cur));
+}
+
+void populateRichText(const RichText& rich, A11yNode& n, bool sensitive) {
+    A11yTextInfo info = n.text.value_or(A11yTextInfo{});
+    info.readOnly = true;
+    info.multiline = rich.lineCount() > 1;
+    info.ranges.clear();
+    if (sensitive) {
+        n.name.clear();
+        n.description.clear();
+        n.value.clear();
+        info.multiline = false;
+        info.lengthBytes = 0;
+        info.caretByte = info.anchorByte = 0;
+        n.text = std::move(info);
+        return;
+    }
+    n.actions |= actionBit(SemanticAction::SetTextSelection);
+    n.value.clear();
+    for (const auto& span : rich.spans()) {
+        const std::size_t start = n.value.size();
+        n.value.append(span.text);
+        const std::size_t end = n.value.size();
+        if (end == start) continue;
+        info.ranges.push_back(A11yTextRange{
+            start, end, span.bold, span.italic, span.underline, span.code,
+            static_cast<bool>(span.onClick)});
+    }
+    info.lengthBytes = n.value.size();
+    info.caretByte = std::min(info.caretByte, info.lengthBytes);
+    info.anchorByte = std::min(info.anchorByte, info.lengthBytes);
+    n.text = std::move(info);
 }
 
 A11yNode snapshotWidget(const Widget& w, std::string path, bool inheritedSensitive) {
@@ -80,6 +116,9 @@ A11yNode snapshotWidget(const Widget& w, std::string path, bool inheritedSensiti
         n.value = w.value;
     }
     n.sensitive = inheritedSensitive || password;
+    if (const auto* rich = dynamic_cast<const RichText*>(&w)) {
+        populateRichText(*rich, n, n.sensitive);
+    }
     return n;
 }
 
@@ -133,20 +172,84 @@ void collectList(const VirtualList& list, Nodes& nodes, std::size_t parent, bool
     }
 }
 
-void collectTable(const TableView& table, Nodes& nodes, std::size_t parent, bool inheritedSensitive) {
+// TableView exposes the row key but keeps its const cell reader private. Bind
+// that reader here via explicit instantiation ([temp.explicit]) so both models
+// share its bounds checks, provider lifetime guard and exception handling.
+std::string tableCellText(const TableView&, std::size_t, std::size_t, bool);
+
+template<auto Read, auto Rows, auto Keys>
+struct TableCellReader {
+    friend std::string tableCellText(const TableView& table, std::size_t row,
+                                     std::size_t col, bool observed) {
+        // Unobserved, unkeyed virtual tables only query the provider during paint.
+        if (!observed && (table.*Rows).empty() && !(table.*Keys)) return {};
+        return (table.*Read)(row, col);
+    }
+};
+
+template struct TableCellReader<&TableView::keyCellText, &TableView::ownedRows_,
+                                &TableView::rowKeyProvider_>;
+
+A11yNode makeTableCellNode(const TableView& table, const A11yNode& row,
+                           std::uint32_t index, std::uint32_t col, bool observed) {
+    A11yNode cell;
+    cell.id = makeVirtualCellNodeId(table.virtualOwnerSlot(), index, col);
+    cell.semanticId = row.semanticId + "/c" + std::to_string(col);
+    cell.role = SemanticRole::TableCell;
+    cell.bounds = table.headerCellBounds(col);
+    cell.bounds.y = row.bounds.y;
+    cell.bounds.height = row.bounds.height;
+    cell.clippedBounds = cell.bounds.intersected(row.clippedBounds);
+    cell.states = row.states;
+    cell.states.focused = false;
+    cell.actions = row.actions;
+    cell.posInSet = oneBasedPosition(col);
+    cell.setSize = static_cast<std::uint32_t>(std::min<std::size_t>(table.columns().size(), UINT32_MAX));
+    cell.sensitive = row.sensitive;
+    cell.rowKey = row.rowKey;
+    if (!cell.sensitive) cell.name = table.columns()[col].title;
+    cell.tableCell = A11yTableCellInfo{index, col, 1, 1, cell.name, false};
+    if (!cell.sensitive && !cell.clippedBounds.empty())
+        cell.value = tableCellText(table, index, col, observed);
+    return cell;
+}
+
+bool collectTableCells(const TableView& table, Nodes& nodes, std::size_t parent,
+                       std::size_t row, bool observed) {
+    if (row > 0xFFFFFu || table.virtualOwnerSlot() > 0x3FFFFFFFu) return true;
+    const auto revision = table.modelRevision();
+    auto [lo, hi] = table.visibleColumnRange();
+    for (auto col = lo; col < hi && col <= 0xFFFu; ++col) {
+        auto cell = makeTableCellNode(table, nodes[parent], static_cast<std::uint32_t>(row),
+                                      static_cast<std::uint32_t>(col), observed);
+        if (table.modelRevision() != revision) return false;
+        if (!cell.clippedBounds.empty()) appendNode(nodes, parent, std::move(cell));
+    }
+    return true;
+}
+
+void collectTable(const TableView& table, Nodes& nodes, std::size_t parent, bool observed) {
     auto [lo, hi] = table.visibleRowRange();
     auto body = table.bounds;
     body.y += TableView::kHeaderHeight;
     body.height -= TableView::kHeaderHeight;
+    const auto revision = table.modelRevision();
+    const auto first = nodes.size();
     for (auto i = lo; i < hi; ++i) {
         auto n = virtualRow(table, i, table.rowCount(), table.rowBounds(i),
-                            SemanticRole::TableRow, table.selectedRow() == i, inheritedSensitive);
+                            SemanticRole::TableRow, table.selectedRow() == i, nodes[parent].sensitive);
         n.clippedBounds = n.clippedBounds.intersected(body);
         if (n.clippedBounds.empty()) continue;
         n.semanticId = nodes[parent].semanticId + "/" + std::to_string(i);
         n.name = "Row " + std::to_string(n.posInSet);
-        n.rowKey = table.rowKey(i);
-        appendNode(nodes, parent, std::move(n));
+        if (!n.sensitive) n.rowKey = table.rowKey(i);
+        const auto row = appendNode(nodes, parent, std::move(n));
+        if (revision != table.modelRevision() || !collectTableCells(table, nodes, row, i, observed)) {
+            // A provider replaced the model. Discard the entire obsolete slice.
+            nodes.resize(first);
+            nodes[parent].children.clear();
+            return;
+        }
     }
 }
 
@@ -171,6 +274,7 @@ void indexTree(const std::vector<TreeView::Node>& children, bool visible,
 struct Collection {
     Nodes& nodes;
     Models& previous;
+    bool observed;
     Models models{};
     bool modelChanged{};
 
@@ -230,7 +334,7 @@ void collectRows(const Widget& w, Collection& out, std::size_t parent, bool inhe
         collectList(*list, out.nodes, parent, inheritedSensitive);
     if (auto* table = dynamic_cast<const TableView*>(&w)) {
         out.model(*table);
-        collectTable(*table, out.nodes, parent, inheritedSensitive);
+        collectTable(*table, out.nodes, parent, out.observed);
     }
     if (auto* tree = dynamic_cast<const TreeView*>(&w))
         collectTree(*tree, out.nodes, parent, out.model(*tree).rows, inheritedSensitive);
@@ -264,7 +368,8 @@ bool samePresentationMetadata(const A11yNode& a, const A11yNode& b) {
 }
 
 bool sameRowMetadata(const A11yNode& a, const A11yNode& b) {
-    return a.rowKey == b.rowKey && a.textTruncated == b.textTruncated && a.sensitive == b.sensitive;
+    return a.rowKey == b.rowKey && a.textTruncated == b.textTruncated &&
+           a.sensitive == b.sensitive && a.tableCell == b.tableCell;
 }
 
 bool sameMetadata(const A11yNode& a, const A11yNode& b) {
@@ -302,14 +407,24 @@ void emitRemovals(const SemanticSnapshot& prev, std::unordered_map<NodeId, NodeM
     }
 }
 
-void diffNodes(const SemanticSnapshot& prev, const SemanticSnapshot& next,
+// RichText has no editable selection of its own. Retain its accessibility
+// selection only while the same document is exposed by the same widget.
+void preserveDocumentSelection(const A11yNode* old, A11yNode& n) {
+    if (n.role != SemanticRole::RichText || !old || !old->text || !n.text || n.sensitive) return;
+    if (old->semanticId != n.semanticId || old->value != n.value || old->sensitive) return;
+    n.text->anchorByte = old->text->anchorByte;
+    n.text->caretByte = old->text->caretByte;
+}
+
+void diffNodes(const SemanticSnapshot& prev, SemanticSnapshot& next,
                Batch& batch, bool legacy) {
     std::unordered_map<NodeId, NodeMatch> matches;
     matches.reserve(next.nodes.size());
     for (const auto& n : next.nodes) matches.emplace(n.id, NodeMatch{n});
     emitRemovals(prev, matches, batch, legacy);
-    for (const auto& n : next.nodes) {
+    for (auto& n : next.nodes) {
         const auto* old = matches.at(n.id).previous;
+        preserveDocumentSelection(old, n);
         if (old && sameNode(*old, n)) continue;
         batch.delta.upserts.push_back(n);
         if (!legacy) continue;
@@ -345,12 +460,12 @@ bool changed(const SemanticDelta& delta, bool modelChanged, bool layoutChanged) 
 }
 
 std::shared_ptr<const SemanticSnapshot> advanceSnapshot(
-    const UiContext& ctx, Widget& root, Batch& batch, bool legacy, Models& models) {
+    const UiContext& ctx, Widget& root, Batch& batch, bool legacy, Models& models, bool observed) {
     auto prev = ctx.semanticSnapshot();
     auto next = std::make_shared<SemanticSnapshot>();
     next->windowGeneration = ctx.windowGeneration;
     next->layoutRevision = ctx.layoutRevision;
-    Collection out{next->nodes, models};
+    Collection out{next->nodes, models, observed};
     collectWidget(root, out, std::string::npos, 0, false);
     models = std::move(out.models);
     if (!next->nodes.empty()) next->rootId = next->nodes.front().id;
@@ -388,14 +503,6 @@ Batch makeA11yBatch(std::uint64_t tokenLimit, std::uint64_t baseRevision,
     batch.delta.baseRevision = baseRevision;
     batch.delta.announcements = std::exchange(announcements, {});
     return batch;
-}
-
-std::shared_ptr<const SemanticSnapshot> advanceSnapshotIfNeeded(
-    const UiContext& ctx, Widget& root, Batch& batch, bool legacy, Models& models,
-    const std::shared_ptr<const SemanticSnapshot>& current, bool retained, bool reset) {
-    if (!retained || reset || !batch.delta.announcements.empty())
-        return advanceSnapshot(ctx, root, batch, legacy, models);
-    return current;
 }
 
 template<class A11yEntries, class SnapshotEntries>
@@ -578,8 +685,10 @@ void UiContext::syncA11yTree(Widget& root, bool retained) {
     const bool reset = !snapshot_ || snapshot_->windowGeneration != windowGeneration;
     Batch batch = makeA11yBatch(nextA11yObserverToken_, snapshot_ ? snapshot_->revision : 0,
                                 announcements_);
-    snapshot_ = advanceSnapshotIfNeeded(*this, root, batch, !a11yObservers_.empty(), virtualModels_,
-                                        snapshot_, retained, reset);
+    const bool legacy = !a11yObservers_.empty();
+    if (!retained || reset || !batch.delta.announcements.empty())
+        snapshot_ = advanceSnapshot(*this, root, batch, legacy, virtualModels_,
+                                    legacy || !snapshotObservers_.empty());
     bindBatchToSnapshot(batch, snapshot_);
     prepareObserverInits(a11yObservers_, snapshotObservers_, batch, reset, !a11yObservers_.empty());
     if (!shouldPublishBatch(batch)) return;
@@ -670,7 +779,19 @@ bool tableAction(TableView& table, std::size_t index, const Models& models) {
     return true;
 }
 
+bool tableCellAction(Widget& owner, const A11yNode& node, SemanticAction action,
+                     const Models& models) {
+    if (action != SemanticAction::Select || !node.tableCell) return false;
+    auto* table = dynamic_cast<TableView*>(&owner);
+    if (!table) return false;
+    const auto row = node.tableCell->rowIndex;
+    const auto col = node.tableCell->colIndex;
+    if (makeVirtualCellNodeId(owner.virtualOwnerSlot(), row, col) != node.id) return false;
+    return tableAction(*table, row, models);
+}
+
 bool rowAction(Widget& owner, const A11yNode& node, SemanticAction action, const Models& models) {
+    if (node.tableCell) return tableCellAction(owner, node, action, models);
     auto index = static_cast<std::uint32_t>(node.id);
     if (makeVirtualNodeId(owner.virtualOwnerSlot(), index) != node.id) return false;
     if (auto* tree = dynamic_cast<TreeView*>(&owner)) return treeAction(*tree, node, action, models);
@@ -699,6 +820,49 @@ bool currentRequest(const SemanticSnapshot* snapshot, const SemanticActionReques
            root.nodeId() == snapshot->rootId;
 }
 
+bool textBoundary(std::string_view text, std::size_t offset) {
+    return offset == text.size() || (offset < text.size() && (text[offset] & 0xc0) != 0x80);
+}
+
+bool currentDocument(const Widget& widget, const A11yNode& node) {
+    const auto* rich = dynamic_cast<const RichText*>(&widget);
+    if (!rich || !node.text || node.sensitive) return false;
+    for (auto* w = &widget; w; w = w->parent())
+        if (w->sensitiveData) return false;
+    std::string_view rest = node.value;
+    for (const auto& span : rich->spans()) {
+        if (!rest.starts_with(span.text)) return false;
+        rest.remove_prefix(span.text.size());
+    }
+    return rest.empty();
+}
+
+bool selectDocument(const Widget& widget, const A11yNode& node, const SemanticActionRequest& r,
+                    std::shared_ptr<const SemanticSnapshot>& snapshot, Batch& batch) {
+    if (!currentDocument(widget, node) || !textBoundary(node.value, r.selAnchor) ||
+        !textBoundary(node.value, r.selCaret)) return false;
+    if (node.text->anchorByte == r.selAnchor && node.text->caretByte == r.selCaret) return true;
+    auto next = std::make_shared<SemanticSnapshot>(*snapshot);
+    auto& updated = next->nodes[&node - snapshot->nodes.data()];
+    updated.text->anchorByte = r.selAnchor;
+    updated.text->caretByte = r.selCaret;
+    batch.delta.baseRevision = next->revision++;
+    batch.delta.upserts.push_back(updated);
+    bindBatchToSnapshot(batch, next);
+    snapshot = std::move(next);
+    return true;
+}
+
+bool selectRichText(const A11yNode& n, SemanticAction action) {
+    return n.role == SemanticRole::RichText && action == SemanticAction::SetTextSelection;
+}
+
+Widget* actionTarget(Widget& root, const SemanticSnapshot& snapshot, const A11yNode& node) {
+    auto* target = findNode(root, isVirtualNodeId(node.id) ? ownerId(snapshot, node) : node.id);
+    if (!target || !target->interactive() || !target->within(*root.focusScope())) return nullptr;
+    return target;
+}
+
 bool validTarget(const A11yNode* node, SemanticAction action) {
     auto bit = actionBit(action);
     return node && node->states.enabled && std::has_single_bit(bit) && (node->actions & bit);
@@ -712,11 +876,18 @@ bool UiContext::dispatchSemanticAction(Widget& root, const SemanticActionRequest
     if (!currentRequest(snapshot.get(), request, windowGeneration, root)) return false;
     const auto* node = snapshot->find(request.targetId);
     if (!validTarget(node, request.action)) return false;
-    const bool row = isVirtualNodeId(node->id);
-    auto* target = findNode(root, row ? ownerId(*snapshot, *node) : node->id);
-    if (!target || !target->interactive() || !target->within(*root.focusScope())) return false;
-    if (row) return rowAction(*target, *node, request.action, virtualModels_);
-    return performAction(*target, *this, request);
+    auto* target = actionTarget(root, *snapshot, *node);
+    if (!target) return false;
+    if (isVirtualNodeId(node->id)) return rowAction(*target, *node, request.action, virtualModels_);
+    if (!selectRichText(*node, request.action)) return performAction(*target, *this, request);
+    Batch batch;
+    batch.tokenLimit = nextA11yObserverToken_;
+    const bool ok = selectDocument(*target, *node, request, snapshot_, batch);
+    if (batch.snapshot) {
+        prepareObserverInits(a11yObservers_, snapshotObservers_, batch, false, !a11yObservers_.empty());
+        dispatchA11yUpdates(std::move(batch));
+    }
+    return ok;
 }
 
 } // namespace nuski::ui

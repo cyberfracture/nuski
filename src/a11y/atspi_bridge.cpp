@@ -44,6 +44,8 @@ constexpr auto action = "org.a11y.atspi.Action";
 constexpr auto value = "org.a11y.atspi.Value";
 constexpr auto text = "org.a11y.atspi.Text";
 constexpr auto selection = "org.a11y.atspi.Selection";
+constexpr auto tableIface = "org.a11y.atspi.Table";
+constexpr auto tableCellIface = "org.a11y.atspi.TableCell";
 constexpr auto cache = "org.a11y.atspi.Cache";
 constexpr auto cacheItem = "((so)(so)(so)iiassusau)";
 V u(unsigned n) {
@@ -67,6 +69,17 @@ V str(View s) {
     }
     result.append(s.substr(start));
     return V::text(std::move(result));
+}
+View exposedValue(const Node& n) {
+    return n.sensitive ? View{} : visibleValue(n);
+}
+View exposedName(const Node& n) {
+    if (n.sensitive) return {};
+    if (n.tableCell && !n.value.empty()) return n.value;
+    return n.name;
+}
+View exposedDescription(const Node& n) {
+    return n.sensitive ? View{} : View{n.description};
 }
 V ref(const std::string& name, const std::string& path) {
     return V::structure({str(name), V::text(path, 'o')});
@@ -136,21 +149,32 @@ constexpr State states[] = {
     {10, "expanded", &ui::SemanticStates::expanded}, {11, "focusable", &ui::SemanticStates::focusable},
     {12, "focused", &ui::SemanticStates::focused},   {20, "pressed", &ui::SemanticStates::pressed},
     {23, "selected", &ui::SemanticStates::selected}};
+unsigned extraStateBits(const Node& n) noexcept {
+    unsigned bits = 0;
+    if (n.tableCell && n.tableCell->multiSelected) bits |= 1u << 23;
+    if (n.states.enabled) bits |= 1u << 24;
+    if (!n.clippedBounds.empty()) bits |= 1u << 25;
+    if (n.actions & ui::actionBit(Action::Select)) bits |= 1u << 22;
+    if (n.text && !n.text->readOnly) bits |= 1u << 7;
+    return bits;
+}
 V stateSet(const Node& n) {
-    unsigned low = 1u << 30;
+    unsigned low = (1u << 30) | extraStateBits(n);
     for (auto st : states)
         if (n.states.*st.flag)
             low |= 1u << st.bit;
-    if (n.states.enabled)
-        low |= 1u << 24;
-    if (!n.clippedBounds.empty())
-        low |= 1u << 25;
-    if (n.actions & ui::actionBit(Action::Select))
-        low |= 1u << 22;
-    if (n.text && !n.text->readOnly)
-        low |= 1u << 7;
     unsigned high = (n.actions & ui::actionBit(Action::Toggle)) ? 1u << 9 : 0;
     return V::array("u", {u(low), u(high)});
+}
+void addRoleInterfaces(const Node& n, std::vector<std::string>& names) {
+    if (n.role == ui::SemanticRole::Table)
+        names.emplace_back(tableIface);
+    if (n.role == ui::SemanticRole::TableCell || n.tableCell.has_value())
+        names.emplace_back(tableCellIface);
+    if (n.text || n.role == ui::SemanticRole::RichText || n.tableCell)
+        names.emplace_back(text);
+    if (!n.children.empty())
+        names.emplace_back(selection);
 }
 std::vector<std::string> interfaces(const Node& n) {
     std::vector<std::string> names{accessible, component};
@@ -158,13 +182,174 @@ std::vector<std::string> interfaces(const Node& n) {
         names.emplace_back(application);
     if (!operations(n).empty())
         names.emplace_back(action);
-    if (n.range && !password(n))
+    if (n.range && !password(n) && !n.sensitive)
         names.emplace_back(value);
-    if (n.text)
-        names.emplace_back(text);
-    if (!n.children.empty())
-        names.emplace_back(selection);
+    addRoleInterfaces(n, names);
     return names;
+}
+std::vector<char32_t> decodeCodepoints(View s) {
+    std::vector<char32_t> cps;
+    for (std::size_t pos = 0; pos < s.size();) {
+        auto [cp, next] = gfx::decodeUtf8(s, pos);
+        cps.push_back(cp);
+        pos = next;
+    }
+    return cps;
+}
+bool isAsciiAlnumOrUnder(char32_t cp) noexcept {
+    return (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') ||
+           cp == '_';
+}
+bool isWordChar(char32_t cp) noexcept {
+    if (isAsciiAlnumOrUnder(cp)) return true;
+    return cp >= 0x80 && cp != 0x00A0 && cp != 0xFFFD;
+}
+bool isHorizontalSpace(char32_t cp) noexcept {
+    return cp == ' ' || cp == '\t';
+}
+std::size_t skipSpaceForward(const std::vector<char32_t>& cps, std::size_t pos,
+                             std::size_t limit) noexcept {
+    while (pos < limit && isHorizontalSpace(cps[pos])) ++pos;
+    return pos;
+}
+bool isSentenceEnd(char32_t cp) noexcept {
+    return cp == '.' || cp == '!' || cp == '?' || cp == '\n';
+}
+std::size_t skipBackWhile(const std::vector<char32_t>& cps, std::size_t pos, bool word) noexcept {
+    while (pos > 0 && isWordChar(cps[pos - 1]) == word) --pos;
+    return pos;
+}
+std::size_t skipForwardWhile(const std::vector<char32_t>& cps, std::size_t pos, bool word) noexcept {
+    while (pos < cps.size() && isWordChar(cps[pos]) == word) ++pos;
+    return pos;
+}
+std::pair<std::size_t, std::size_t> wordStartSpan(const std::vector<char32_t>& cps,
+                                                  std::size_t pos) noexcept {
+    std::size_t start = pos;
+    if (!isWordChar(cps[start])) start = skipBackWhile(cps, start, false);
+    start = skipBackWhile(cps, start, true);
+    std::size_t end = skipForwardWhile(cps, start, true);
+    end = skipForwardWhile(cps, end, false);
+    return {start, end};
+}
+std::pair<std::size_t, std::size_t> wordEndSpan(const std::vector<char32_t>& cps,
+                                                std::size_t pos) noexcept {
+    std::size_t start = pos;
+    if (isWordChar(cps[start])) start = skipBackWhile(cps, start, true);
+    start = skipBackWhile(cps, start, false);
+    std::size_t end = skipForwardWhile(cps, pos, false);
+    end = skipForwardWhile(cps, end, true);
+    return {start, end};
+}
+std::pair<std::size_t, std::size_t> sentenceStartSpan(const std::vector<char32_t>& cps,
+                                                      std::size_t pos) noexcept {
+    std::size_t start = pos;
+    while (start > 0 && !isSentenceEnd(cps[start - 1])) --start;
+    start = skipSpaceForward(cps, start, pos);
+    std::size_t end = pos;
+    while (end < cps.size() && !isSentenceEnd(cps[end])) ++end;
+    if (end < cps.size()) ++end;
+    end = skipSpaceForward(cps, end, cps.size());
+    return {start, end};
+}
+std::pair<std::size_t, std::size_t> sentenceEndSpan(const std::vector<char32_t>& cps,
+                                                    std::size_t pos) noexcept {
+    std::size_t start = pos;
+    while (start > 0 && !isSentenceEnd(cps[start - 1])) --start;
+    if (start > 0 && cps[start - 1] != '\n') --start;
+    std::size_t end = pos;
+    while (end < cps.size() && !isSentenceEnd(cps[end])) ++end;
+    if (end < cps.size() && cps[end] != '\n') ++end;
+    return {start, end};
+}
+std::pair<std::size_t, std::size_t> lineStartSpan(const std::vector<char32_t>& cps,
+                                                  std::size_t pos) noexcept {
+    std::size_t start = pos;
+    while (start > 0 && cps[start - 1] != '\n') --start;
+    std::size_t end = pos;
+    while (end < cps.size() && cps[end] != '\n') ++end;
+    if (end < cps.size()) ++end;
+    return {start, end};
+}
+std::pair<std::size_t, std::size_t> lineEndSpan(const std::vector<char32_t>& cps,
+                                                std::size_t pos) noexcept {
+    std::size_t start = pos;
+    while (start > 0 && cps[start - 1] != '\n') --start;
+    if (start > 0) --start;
+    std::size_t end = pos;
+    while (end < cps.size() && cps[end] != '\n') ++end;
+    return {start, end};
+}
+std::pair<std::size_t, std::size_t> textBoundarySpan(const std::vector<char32_t>& cps,
+                                                     std::size_t pos, int boundary) noexcept {
+    switch (boundary) {
+    case 0: return {pos, std::min(pos + 1, cps.size())};
+    case 1: return wordStartSpan(cps, pos);
+    case 2: return wordEndSpan(cps, pos);
+    case 3: return sentenceStartSpan(cps, pos);
+    case 4: return sentenceEndSpan(cps, pos);
+    case 5: return lineStartSpan(cps, pos);
+    case 6: return lineEndSpan(cps, pos);
+    default: return {pos, pos};
+    }
+}
+Id tableOwnerId(const ui::SemanticSnapshot& snapshot, const Node& node) {
+    Id cur = node.parentId;
+    for (std::size_t depth = 0; cur && depth < snapshot.nodes.size(); ++depth) {
+        const auto* p = snapshot.find(cur);
+        if (!p) return 0;
+        if (p->role == ui::SemanticRole::Table) return p->id;
+        cur = p->parentId;
+    }
+    return 0;
+}
+struct TableDims {
+    int rows{};
+    int cols{};
+    int selectedRows{};
+};
+TableDims tableDimensions(const ui::SemanticSnapshot& snapshot, const Node& table) {
+    TableDims dims{static_cast<int>(table.children.size())};
+    for (auto rowId : table.children) {
+        const auto* row = snapshot.find(rowId);
+        if (!row) continue;
+        dims.rows = std::max(dims.rows, static_cast<int>(row->setSize));
+        if (row->states.selected) ++dims.selectedRows;
+        for (auto cellId : row->children) {
+            const auto* cell = snapshot.find(cellId);
+            if (cell && cell->tableCell) {
+                const int endCol = static_cast<int>(cell->tableCell->colIndex + cell->tableCell->colSpan);
+                dims.cols = std::max({dims.cols, endCol, static_cast<int>(cell->setSize)});
+            }
+        }
+    }
+    return dims;
+}
+V attribute(View key, View value) {
+    // Accessible.GetAttributes returns a{ss}. Value::entry builds a variant for a{sv}.
+    return {"{ss}", 0, {}, {str(key), str(value)}};
+}
+void addTableCellAttributes(const Node& n, Args& attrs) {
+    if (!n.tableCell) return;
+    const auto& c = *n.tableCell;
+    attrs.push_back(attribute("row-index", std::to_string(c.rowIndex)));
+    attrs.push_back(attribute("column-index", std::to_string(c.colIndex)));
+    if (!n.sensitive) attrs.push_back(attribute("column-header", c.headerText));
+    attrs.push_back(attribute("multi-selected", c.multiSelected ? "true" : "false"));
+    if (!n.rowKey.empty() && !n.sensitive) {
+        attrs.push_back(attribute("row-key", n.rowKey));
+    }
+}
+V nodeAttributes(const Node& n) {
+    Args attrs;
+    addTableCellAttributes(n, attrs);
+    if (n.text && n.text->multiline)
+        attrs.push_back(attribute("multiline", "true"));
+    if (n.text && n.text->readOnly)
+        attrs.push_back(attribute("readonly", "true"));
+    if (n.role == ui::SemanticRole::RichText)
+        attrs.push_back(attribute("rich-text", "true"));
+    return V::array("{ss}", std::move(attrs));
 }
 V interfaceList(const Node& n) {
     Args a;
@@ -173,10 +358,10 @@ V interfaceList(const Node& n) {
     return V::array("s", std::move(a));
 }
 int caret(const Node& n) {
-    return n.text ? static_cast<int>(codepointOffset(visibleValue(n), n.text->caretByte)) : 0;
+    return n.text ? static_cast<int>(codepointOffset(exposedValue(n), n.text->caretByte)) : 0;
 }
 int anchor(const Node& n) {
-    return static_cast<int>(codepointOffset(visibleValue(n), n.text->anchorByte));
+    return n.text ? static_cast<int>(codepointOffset(exposedValue(n), n.text->anchorByte)) : 0;
 }
 int pixels(double d) {
     if (!std::isfinite(d))
@@ -218,8 +403,8 @@ struct Tree {
                 indices[id] = j++;
             rows.push_back(
                 V::structure({reference(n.id), reference(snapshot->rootId), parent(n),
-                              i(n.parentId ? indices[n.id] : -1), i(j), interfaceList(n), str(n.name),
-                              u(role(n).code), str(n.description), stateSet(n)}));
+                              i(n.parentId ? indices[n.id] : -1), i(j), interfaceList(n), str(exposedName(n)),
+                              u(role(n).code), str(exposedDescription(n)), stateSet(n)}));
         }
         return V::array(cacheItem, std::move(rows));
     }
@@ -277,7 +462,7 @@ struct Query {
         if (m == "GetApplication")
             return {tree.reference(tree.snapshot->rootId)};
         if (m == "GetAttributes")
-            return {V::array("{ss}")};
+            return {nodeAttributes(node)};
         if (m == "GetRelationSet")
             return {V::array("(ua(so))")};
         return {str(role(node).name)};
@@ -357,7 +542,7 @@ struct Query {
         return {V::structure({x, y, w, h})};
     }
     Args setSelection() const {
-        auto s = visibleValue(node);
+        auto s = exposedValue(node);
         int start = arg(), end = start;
         if (args.size() == 3) {
             if (arg() != 0)
@@ -366,7 +551,7 @@ struct Query {
             end = arg(2);
         }
         auto count = static_cast<int>(codepointOffset(s, s.size()));
-        if (start < 0 || end < 0 || std::max(start, end) > count || password(node))
+        if (start < 0 || end < 0 || std::max(start, end) > count || password(node) || node.sensitive)
             return {V::boolean(false)};
         ui::SemanticActionRequest r;
         r.targetId = node.id;
@@ -375,9 +560,29 @@ struct Query {
         r.selCaret = byteOffset(s, end);
         return {V::boolean(model.perform(r))};
     }
+    Args textAtOffset() const {
+        const int boundary = arg(1);
+        if (boundary < 0 || boundary > 6) throw InvalidArgs{};
+        const auto s = exposedValue(node);
+        const auto cps = decodeCodepoints(s);
+        const int count = static_cast<int>(cps.size());
+        const int rawOffset = arg();
+        if (count == 0 || rawOffset >= count) {
+            const int end = std::max(0, count);
+            return {str(""), i(end), i(end)};
+        }
+        const std::size_t pos = static_cast<std::size_t>(std::max(rawOffset, 0));
+        const auto [start, end] = textBoundarySpan(cps, pos, boundary);
+        const auto startByte = byteOffset(s, start);
+        const auto endByte = byteOffset(s, end);
+        return {str(s.substr(startByte, std::max(startByte, endByte) - startByte)),
+                i(static_cast<int>(start)), i(static_cast<int>(end))};
+    }
     Args readText() const {
-        auto s = visibleValue(node);
+        auto s = exposedValue(node);
         auto& m = request.member;
+        if (m == "GetTextAtOffset")
+            return textAtOffset();
         if (m == "GetNSelections")
             return {i(caret(node) != anchor(node))};
         if (m == "GetSelection") {
@@ -389,6 +594,15 @@ struct Query {
         auto begin = byteOffset(s, std::max(arg(), 0));
         auto end = arg(1) < 0 ? s.size() : byteOffset(s, arg(1));
         return {str(s.substr(begin, std::max(begin, end) - begin))};
+    }
+    Args tableCellCall() const {
+        if (request.member == "GetRowColumnSpan") {
+            if (!node.tableCell) return {V::boolean(false), i(-1), i(-1), i(0), i(0)};
+            const auto& c = *node.tableCell;
+            return {V::boolean(true), i(static_cast<int>(c.rowIndex)), i(static_cast<int>(c.colIndex)),
+                    i(static_cast<int>(c.rowSpan)), i(static_cast<int>(c.colSpan))};
+        }
+        return {V::array("(so)")};
     }
     Args range() const {
         if (request.member == "SetCurrentValue")
@@ -436,10 +650,14 @@ constexpr Method methods[] = {{accessible, "GetChildren", "", "a(so)", &Query::g
                               {component, "GetMDIZOrder", "", "n", &Query::geometry},
                               {component, "GrabFocus", "", "b", &Query::geometry},
                               {text, "GetText", "ii", "s", &Query::readText},
+                              {text, "GetTextAtOffset", "iu", "sii", &Query::readText},
                               {text, "GetNSelections", "", "i", &Query::readText},
                               {text, "GetSelection", "i", "ii", &Query::readText},
                               {text, "SetCaretOffset", "i", "b", &Query::setSelection},
                               {text, "SetSelection", "iii", "b", &Query::setSelection},
+                              {tableCellIface, "GetRowColumnSpan", "", "biiii", &Query::tableCellCall},
+                              {tableCellIface, "GetRowHeaderCells", "", "a(so)", &Query::tableCellCall},
+                              {tableCellIface, "GetColumnHeaderCells", "", "a(so)", &Query::tableCellCall},
                               {value, "SetCurrentValue", "d", "b", &Query::range},
                               {value, "GetCurrentValue", "", "d", &Query::range},
                               {cache, "GetItems", "", "a((so)(so)(so)iiassusau)", &Query::cacheItems},
@@ -448,10 +666,28 @@ constexpr Method methods[] = {{accessible, "GetChildren", "", "a(so)", &Query::g
                               {props, "Set", "ssv", "", &Query::properties},
                               {introspect, "Introspect", "", "s", &Query::describe}};
 using Properties = std::vector<std::pair<std::string, V>>;
+Properties tableCellProperties(const Query& q) {
+    const auto& n = q.node;
+    const auto row = n.tableCell ? static_cast<int>(n.tableCell->rowIndex) : -1;
+    const auto col = n.tableCell ? static_cast<int>(n.tableCell->colIndex) : -1;
+    const auto rowSpan = n.tableCell ? static_cast<int>(n.tableCell->rowSpan) : 1;
+    const auto colSpan = n.tableCell ? static_cast<int>(n.tableCell->colSpan) : 1;
+    return {{"RowSpan", i(rowSpan)},
+            {"ColumnSpan", i(colSpan)},
+            {"Position", V::structure({i(row), i(col)})},
+            {"Table", q.tree.reference(tableOwnerId(*q.tree.snapshot, n))}};
+}
+Properties tableProperties(const Query& q) {
+    const auto dims = tableDimensions(*q.tree.snapshot, q.node);
+    return {{"NRows", i(dims.rows)},
+            {"NColumns", i(dims.cols)},
+            {"NSelectedRows", i(dims.selectedRows)},
+            {"NSelectedColumns", i(0)}};
+}
 Properties propertyList(const Query& q, View iface) {
     auto& n = q.node;
     if (iface == accessible)
-        return {{"Name", str(n.name)},        {"Description", str(n.description)},
+        return {{"Name", str(exposedName(n))},        {"Description", str(exposedDescription(n))},
                 {"Parent", q.tree.parent(n)}, {"ChildCount", i(n.children.size())},
                 {"Locale", str("C")},         {"AccessibleId", str(n.semanticId)}};
     if (iface == application)
@@ -465,14 +701,18 @@ Properties propertyList(const Query& q, View iface) {
                 {"MinimumValue", V::real(n.range->min)},
                 {"MaximumValue", V::real(n.range->max)},
                 {"MinimumIncrement", V::real(n.range->step)},
-                {"Text", str(visibleValue(n))}};
+                {"Text", str(exposedValue(n))}};
     if (iface == text)
         return {{"CaretOffset", i(caret(n))},
-                {"CharacterCount", i(codepointOffset(visibleValue(n), n.value.size()))}};
+                {"CharacterCount", i(codepointOffset(exposedValue(n), exposedValue(n).size()))}};
     if (iface == action)
         return {{"NActions", i(operations(n).size())}};
     if (iface == selection)
         return {{"NSelectedChildren", i(q.selected().size())}};
+    if (iface == tableIface)
+        return tableProperties(q);
+    if (iface == tableCellIface)
+        return tableCellProperties(q);
     return {};
 }
 std::vector<std::string> exposed(const Query& q) {
@@ -561,7 +801,9 @@ const Method* findMethod(const Message& m) {
     return nullptr;
 }
 Message invokeMethod(Query& q, const Method& method, const Message& m) {
-    if (method.in != m.signature())
+    // Older callers send the boundary enum as a signed int.
+    const bool signedBoundary = method.name == "GetTextAtOffset" && m.signature() == "ii";
+    if (method.in != m.signature() && !signedBoundary)
         throw InvalidArgs{};
     return m.reply((q.*method.handle)());
 }
@@ -833,13 +1075,13 @@ struct Events {
                 emit(n.id, "StateChanged", st.name, n.states.*st.flag, i(0));
     }
     void propertyChanges(const Node& old, const Node& n) {
-        if (old.name != n.name)
-            emit(n.id, "PropertyChange", "accessible-name", 0, str(n.name));
-        if (old.description != n.description)
-            emit(n.id, "PropertyChange", "accessible-description", 0, str(n.description));
-        if (visibleValue(old) != visibleValue(n) || old.range != n.range)
+        if (exposedName(old) != exposedName(n))
+            emit(n.id, "PropertyChange", "accessible-name", 0, str(exposedName(n)));
+        if (exposedDescription(old) != exposedDescription(n))
+            emit(n.id, "PropertyChange", "accessible-description", 0, str(exposedDescription(n)));
+        if (exposedValue(old) != exposedValue(n) || old.range != n.range)
             emit(n.id, "PropertyChange", "accessible-value", 0,
-                 n.range && !password(n) ? V::real(n.range->value) : str(visibleValue(n)));
+                 n.range && !password(n) && !n.sensitive ? V::real(n.range->value) : str(exposedValue(n)));
     }
     void changes(const Node& old, const Node& n) {
         stateChanges(old, n);

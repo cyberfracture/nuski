@@ -104,6 +104,7 @@ set(NUSKI_CANVAS_SOURCES "")
 set(NUSKI_PDF_SOURCES "")
 set(NUSKI_DEVTOOLS_SOURCES "")
 set(NUSKI_STORE_SOURCES "")
+set(NUSKI_DIALOGS_SOURCES "")
 set(NUSKI_NET_SOURCES "")
 
 foreach(frag
@@ -125,6 +126,7 @@ foreach(frag
   src/pdf/pdf.cmake
   src/devtools/devtools.cmake
   src/store/store.cmake
+  src/dialogs/dialogs.cmake
   src/net/net.cmake)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${frag}")
     include("${CMAKE_CURRENT_SOURCE_DIR}/${frag}")
@@ -258,6 +260,7 @@ nuski_add_optional_module(nuski_canvas canvas NUSKI_CANVAS_SOURCES nuski_ui nusk
 nuski_add_optional_module(nuski_pdf pdf NUSKI_PDF_SOURCES nuski_gfx nuski_core)
 nuski_add_optional_module(nuski_devtools devtools NUSKI_DEVTOOLS_SOURCES nuski_agent nuski_ui)
 nuski_add_optional_module(nuski_store store NUSKI_STORE_SOURCES nuski_core)
+nuski_add_optional_module(nuski_dialogs dialogs NUSKI_DIALOGS_SOURCES nuski_ui)
 nuski_add_optional_module(nuski_net net NUSKI_NET_SOURCES nuski_core)
 
 if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)

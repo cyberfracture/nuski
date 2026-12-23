@@ -1,0 +1,1700 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/richtext/editor.h>
+#include <nuski/core/json.h>
+#include <nuski/core/unicode_norm.h>
+#include <nuski/richtext/document_view.h>
+#include <nuski/ui/ui_context.h>
+
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <iterator>
+#include <limits>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
+
+namespace nuski::richtext {
+namespace {
+using window::Key;
+using Blocks = std::vector<Block>;
+constexpr std::size_t maxRows = 100, maxCols = 20, maxPaste = 256 * 1024;
+constexpr std::size_t maxParts = 16384;
+
+bool protectedTable(const TableData& data) {
+    if (data.rows.size() > maxRows) return true;
+    for (const auto& row : data.rows) {
+        if (row.cells.size() > maxCols) return true;
+        for (const auto& cell : row.cells)
+            if (cell.colSpan != 1 || cell.rowSpan != 1) return true;
+    }
+    return false;
+}
+
+struct Cell {
+    TableData* table{};
+    std::size_t row{}, col{};
+    bool locked{};
+};
+
+struct Location {
+    Blocks* parent;
+    std::size_t index;
+    Cell cell;
+    std::size_t structuralFills{};
+
+    const Block& read() const {
+        if (parent->empty()) return cell.table->rows[cell.row].cells[cell.col].content().front();
+        return (*parent)[index];
+    }
+
+    Block& write() const {
+        if (parent->empty()) parent->emplace_back();
+        return (*parent)[index];
+    }
+};
+
+// Mirror RichDocument::textBlocks without materializing empty cells on read.
+// Locations are rebuilt after every structural change, never stored in history.
+struct Index {
+    std::vector<Location> entries;
+    // Layout emits block backgrounds, cell backgrounds and rules in tree
+    // order. Inline backgrounds are counted separately once runs exist.
+    std::size_t fills{};
+
+    void visit(Blocks& blocks, Cell cell = {}) {
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            auto& b = blocks[i];
+            if (b.style.background) ++fills;
+            if (b.kind == BlockKind::Table) {
+                table(b.table, cell.locked);
+                continue;
+            }
+            if (!b.text.empty() || b.children.empty()) entries.push_back({&blocks, i, cell, fills});
+            if (b.kind == BlockKind::Hr) ++fills;
+            visit(b.children, cell);
+        }
+    }
+
+    void table(TableData& data, bool locked) {
+        locked = locked || protectedTable(data);
+        for (std::size_t r = 0; r < data.rows.size(); ++r) {
+            auto& row = data.rows[r];
+            for (std::size_t c = 0; c < row.cells.size(); ++c) {
+                ++fills;
+                auto& blocks = row.cells[c].blocks;
+                Cell cell{&data, r, c, locked};
+                if (blocks.empty())
+                    entries.push_back({&blocks, 0, cell});
+                else
+                    visit(blocks, cell);
+            }
+        }
+    }
+};
+
+auto properties(const InlineStyle& s) {
+    return std::tie(s.bold, s.italic, s.underline, s.strike, s.monospace, s.fontSizePx, s.foreground,
+                    s.background, s.href, s.fontFamily, s.verticalAlign);
+}
+
+void appendSpan(Block& b, InlineSpan span) {
+    if (!span.length) return;
+    if (!span.isImage && properties(span.style) == properties(InlineStyle{})) return;
+    if (!b.spans.empty() && !span.isImage) {
+        auto& last = b.spans.back();
+        if (!last.isImage && last.start + last.length == span.start &&
+            properties(last.style) == properties(span.style)) {
+            last.length += span.length;
+            return;
+        }
+    }
+    b.spans.push_back(std::move(span));
+}
+
+const InlineSpan* spanAt(const Block& b, std::size_t byte) {
+    for (const auto& span : b.spans)
+        if (span.start <= byte && byte < span.start + span.length) return &span;
+    return nullptr;
+}
+
+InlineStyle styleAt(const Block& b, std::size_t byte) {
+    auto span = spanAt(b, byte);
+    return span ? span->style : InlineStyle{};
+}
+
+using Change = std::function<void(InlineStyle&)>;
+
+// Copy both styled runs and implicit unstyled gaps, keeping image metadata.
+void appendSlice(Block& dst, const Block& src, std::size_t from, std::size_t to, const Change& change = {}) {
+    auto append = [&](InlineSpan part, std::size_t end) {
+        part.start = dst.text.size();
+        part.length = end - from;
+        dst.text.append(src.text, from, part.length);
+        if (change) change(part.style);
+        appendSpan(dst, std::move(part));
+        from = end;
+    };
+    for (const auto& span : src.spans) {
+        if (span.start >= to) break;
+        if (span.start + span.length <= from) continue;
+        if (from < span.start) append({}, span.start);
+        append(span, std::min(to, span.start + span.length));
+    }
+    if (from < to) append({}, to);
+}
+
+Block slice(const Block& b, std::size_t start, std::size_t end) {
+    Block part;
+    part.kind = b.kind;
+    part.style = b.style;
+    appendSlice(part, b, start, end);
+    return part;
+}
+
+Block styled(std::string text, InlineStyle style) {
+    Block b;
+    b.text = std::move(text);
+    InlineSpan span{};
+    span.length = b.text.size();
+    span.style = std::move(style);
+    appendSpan(b, std::move(span));
+    return b;
+}
+
+RichDocument paragraphs(std::string_view text, const InlineStyle& style = {}) {
+    RichDocument doc;
+    std::size_t start = 0;
+    for (;;) {
+        auto end = text.find('\n', start);
+        doc.blocks.push_back(styled(std::string(text.substr(start, end - start)), style));
+        if (end == text.npos) return doc;
+        start = end + 1;
+    }
+}
+
+bool allowedScalar(char32_t cp, std::size_t length) {
+    if (cp == 0xfffd && length == 1) return false;
+    return cp == '\n' || cp == '\t' || (cp >= 32 && (cp < 127 || cp >= 160));
+}
+
+std::string clean(std::string_view text, std::vector<std::size_t>* offsets = nullptr) {
+    std::string out;
+    if (offsets) offsets->assign(text.size() + 1, std::string::npos);
+    for (std::size_t i = 0; i < text.size();) {
+        if (offsets) (*offsets)[i] = out.size();
+        auto [cp, next] = gfx::decodeUtf8(text, i);
+        if (cp == '\r') {
+            if (next == text.size() || text[next] != '\n') out += '\n';
+        } else if (allowedScalar(cp, next - i))
+            out.append(text.substr(i, next - i));
+        i = next;
+    }
+    if (offsets) offsets->back() = out.size();
+    return out;
+}
+
+float dimension(float n) { return std::isfinite(n) ? std::clamp(n, 0.f, 4096.f) : 0; }
+
+struct PasteBudget {
+    std::size_t bytes = maxPaste, parts = maxParts;
+
+    void charge(std::size_t size) {
+        if (size > bytes || !parts) throw std::invalid_argument("Paste limit");
+        bytes -= size;
+        --parts;
+    }
+
+    void metadata(std::string& field) {
+        if (field.empty()) return;
+        charge(field.size());
+        field = clean(field);
+        std::erase_if(field, [](char ch) { return ch == '\n' || ch == '\t'; });
+    }
+
+    void span(InlineSpan& s, const std::vector<std::size_t>& map) {
+        charge(0);
+        if (s.start >= map.size() || s.length >= map.size() - s.start)
+            throw std::invalid_argument("Invalid clipboard range");
+        auto end = map[s.start + s.length];
+        s.start = map[s.start];
+        if (end == std::string::npos || s.start == std::string::npos)
+            throw std::invalid_argument("Invalid clipboard boundary");
+        s.length = end - s.start;
+        metadata(s.style.href);
+        metadata(s.style.fontFamily);
+        metadata(s.imageKey);
+        metadata(s.altText);
+        s.style.fontSizePx = dimension(s.style.fontSizePx);
+        s.imgWidth = dimension(s.imgWidth);
+        s.imgHeight = dimension(s.imgHeight);
+    }
+
+    void sanitize(Blocks& blocks, std::size_t depth = 1) {
+        for (auto& b : blocks) {
+            if (depth > RichDocument::maxDepth) throw std::invalid_argument("Paste depth");
+            charge(b.text.size());
+            std::vector<std::size_t> map;
+            b.text = clean(b.text, &map);
+            for (auto& s : b.spans) span(s, map);
+            std::erase_if(b.spans, [](const auto& s) { return !s.length; });
+            sanitize(b.children, depth + 1);
+            for (auto& row : b.table.rows) {
+                charge(0);
+                for (auto& cell : row.cells) {
+                    charge(0);
+                    sanitize(cell.blocks, depth + 1);
+                }
+            }
+        }
+    }
+};
+
+std::vector<std::size_t> stops(const Block& b) {
+    auto offsets = gfx::graphemeBreakOffsets(b.text);
+    if (offsets.empty()) offsets.push_back(0);
+    if (!b.spans.empty()) {
+        auto span = b.spans.begin();
+        std::erase_if(offsets, [&](auto pos) {
+            while (span != b.spans.end() && span->start + span->length <= pos) ++span;
+            return span != b.spans.end() && span->isImage && pos > span->start;
+        });
+    }
+    return offsets;
+}
+
+bool word(std::string_view text, std::size_t offset) {
+    auto cp = gfx::decodeUtf8(text, offset).codepoint;
+    return cp == '_' || core::isLetterOrNumber(cp);
+}
+
+std::size_t wordJump(const Block& b, std::size_t at, bool forward) {
+    auto offsets = stops(b);
+    auto it = std::lower_bound(offsets.begin(), offsets.end(), at);
+    if (forward) {
+        while (*it < b.text.size() && word(b.text, *it)) ++it;
+        while (*it < b.text.size() && !word(b.text, *it)) ++it;
+    } else {
+        while (*it && !word(b.text, *std::prev(it))) --it;
+        while (*it && word(b.text, *std::prev(it))) --it;
+    }
+    return *it;
+}
+
+std::size_t jump(const Block& b, std::size_t at, bool forward, bool byWord) {
+    if (byWord) return wordJump(b, at, forward);
+    auto offsets = stops(b);
+    auto it = std::lower_bound(offsets.begin(), offsets.end(), at);
+    return forward ? *std::next(it) : *std::prev(it);
+}
+
+struct EditTransaction {
+    RichDocument doc;
+    DocPos anchor{}, caret{};
+    InlineStyle style;
+    bool plain{};
+};
+
+struct SpellCache {
+    std::string text;
+    std::vector<SpellRange> ranges;
+};
+
+TableCell emptyCell() {
+    TableCell cell;
+    Border edge{1, {145, 145, 145}, BorderStyle::Solid};
+    cell.style.borders = {edge, edge, edge, edge};
+    cell.style.padding = {4, 2, 4, 2};
+    return cell;
+}
+
+bool simple(const Block& b) {
+    return b.kind != BlockKind::Table && b.kind != BlockKind::Hr && b.children.empty();
+}
+
+void listStyle(Block& b, ListMarker marker) {
+    b.kind = marker == ListMarker::None ? BlockKind::Paragraph : BlockKind::ListItem;
+    b.style.quoteDepth = 0;
+    b.style.listMarker = marker;
+    if (marker == ListMarker::None) b.style.listDepth = 0;
+}
+
+bool containsProtectedTable(const Blocks&);
+
+bool canFormatBlock(const Block& b) {
+    return simple(b) && b.kind != BlockKind::Container;
+}
+
+// Compare only the fields edited by block formatting commands.
+auto blockFormat(const Block& b) {
+    const auto& s = b.style;
+    return std::tie(b.kind, s.align, s.headingLevel, s.listMarker, s.listDepth, s.listIndex,
+                    s.quoteDepth, s.margins.left);
+}
+
+} // namespace
+
+struct RichTextEditor::Impl {
+    RichTextEditor& owner;
+    DocumentView view;
+    EditTransaction state;
+    std::deque<EditTransaction> past, future;
+    std::optional<EditTransaction> groupStart;
+    std::vector<Location> locations;
+    std::set<std::string> keys;
+    std::size_t grouping{}, revision{};
+    bool grouped{}, typing{}, reveal{}, multiClick{}, checking{};
+    gfx::PointF restoreScroll{};
+    std::string preedit, pressedLink;
+    PasteSanitizer sanitizer;
+    SpellChecker* checker{};
+    std::vector<std::optional<SpellCache>> cache;
+
+    explicit Impl(RichTextEditor& editor, gfx::DocumentImageCache* images)
+        : owner(editor), view({}, images) {}
+
+    DocPos first() const { return std::min(state.anchor, state.caret); }
+
+    DocPos last() const { return std::max(state.anchor, state.caret); }
+
+    const Block& block(std::size_t i) const { return locations[i].read(); }
+
+    DocPos end(std::size_t i) const { return {i, block(i).text.size()}; }
+
+    DocPos end() const { return end(locations.size() - 1); }
+
+    DocPos clamp(DocPos p) const {
+        if (p.blockIndex >= locations.size()) return end();
+        auto offsets = stops(block(p.blockIndex));
+        p.utf8Offset = *std::prev(std::upper_bound(offsets.begin(), offsets.end(), p.utf8Offset));
+        return p;
+    }
+
+    void refreshStyle() {
+        auto p = first();
+        if (state.anchor == state.caret && p.utf8Offset) --p.utf8Offset;
+        while (p.blockIndex < last().blockIndex && p == end(p.blockIndex))
+            p = {p.blockIndex + 1, 0};
+        state.style = styleAt(block(p.blockIndex), p.utf8Offset);
+    }
+
+    void index() {
+        Index index;
+        index.visit(state.doc.blocks);
+        if (index.entries.empty()) {
+            state.doc.blocks.emplace_back();
+            index.entries.push_back({&state.doc.blocks, state.doc.blocks.size() - 1, {}});
+        }
+        locations = std::move(index.entries);
+        state.anchor = clamp(state.anchor);
+        state.caret = clamp(state.caret);
+    }
+
+    void reset(RichDocument doc, bool plain) {
+        (void)doc.textBlocks();
+        state = {};
+        state.doc = std::move(doc);
+        state.plain = plain;
+        past.clear();
+        future.clear();
+        grouping = 0;
+        groupStart.reset();
+        typing = grouped = false;
+        cache.clear();
+        index();
+        refreshStyle();
+        sync();
+    }
+
+    void repaint() const {
+        auto ctx = owner.contextPtr();
+        if (ctx && ctx->window) ctx->window->requestFrame();
+    }
+
+    void notify(bool edited) {
+        auto id = ++revision;
+        reveal = true;
+        preedit.clear();
+        repaint();
+        if (grouping) return;
+        WeakRef<RichTextEditor> alive(owner);
+        if (edited) owner.documentChanged.emit();
+        if (!alive.alive() || id != revision) return;
+        owner.selectionChanged.emit();
+        if (alive.alive() && id == revision) owner.formattingChanged.emit();
+    }
+
+    void sync() {
+        owner.onCancel();
+        keys.clear();
+        cache.resize(locations.size());
+        for (std::size_t i = 0; i < locations.size(); ++i) {
+            if (cache[i] && cache[i]->text != block(i).text) cache[i].reset();
+            for (const auto& span : block(i).spans)
+                if (span.isImage && !span.imageKey.empty()) keys.insert(span.imageKey);
+        }
+        if (!view.layout().runs().empty()) restoreScroll = view.scrollOffset();
+        view.setDocument(state.doc);
+        owner.value = view.value;
+        notify(true);
+    }
+
+    void commit(EditTransaction before, bool run = false) {
+        if (!grouped && !(typing && run)) {
+            past.push_back(groupStart ? std::move(*groupStart) : std::move(before));
+            groupStart.reset();
+            if (past.size() > 256) past.pop_front();
+        }
+        grouped = grouping != 0;
+        typing = run && !grouping;
+        future.clear();
+        index();
+        sync();
+    }
+
+    bool restore(std::deque<EditTransaction>& src, std::deque<EditTransaction>& dst) {
+        if (src.empty() || grouping) return false;
+        dst.push_back(std::move(state));
+        state = std::move(src.back());
+        src.pop_back();
+        typing = false;
+        index();
+        sync();
+        return true;
+    }
+
+    bool locked() const {
+        for (auto i = first().blockIndex; i <= last().blockIndex; ++i)
+            if (locations[i].cell.locked) return true;
+        return false;
+    }
+
+    bool consecutiveLeaf(std::size_t a, std::size_t i) const {
+        const auto& start = locations[a];
+        const auto& entry = locations[i];
+        return entry.parent == start.parent && entry.index == start.index + (i - a) &&
+               block(i).children.empty();
+    }
+
+    bool replaceable() const {
+        auto a = first().blockIndex, b = last().blockIndex;
+        // A table can contribute zero or many positions to the flattened index.
+        for (auto i = a; i <= b; ++i)
+            if (locations[i].cell.locked || !consecutiveLeaf(a, i)) return false;
+        return true;
+    }
+
+    bool canReplaceSelection() const {
+        if (!owner.hasSelection()) return false;
+        if (first() == DocPos{} && last() == end() && !containsProtectedTable(state.doc.blocks))
+            return true;
+        return replaceable();
+    }
+
+    // Splice a sequence of blocks. Only the two open paragraph ends merge.
+    // Whole tables, rules and wrappers keep their own structural boundaries.
+    DocPos splice(Blocks parts, bool inherit) {
+        auto a = first(), b = last();
+        auto start = locations[a.blockIndex], finish = locations[b.blockIndex];
+        auto& left = start.write();
+        auto& right = finish.write();
+        Block prefix = slice(left, 0, a.utf8Offset);
+        Block suffix = slice(right, b.utf8Offset, right.text.size());
+        if (!simple(prefix)) prefix = {};
+        if (!simple(suffix)) suffix = {};
+        if (inherit) {
+            for (auto& part : parts) {
+                part.style = prefix.style;
+                part.kind = prefix.kind;
+            }
+        }
+        if (simple(parts.front())) {
+            if (!prefix.text.empty() || inherit) {
+                parts.front().kind = prefix.kind;
+                parts.front().style = prefix.style;
+            }
+            Block head = std::move(parts.front());
+            parts.front() = {};
+            parts.front().kind = head.kind;
+            parts.front().style = head.style;
+            appendSlice(parts.front(), prefix, 0, prefix.text.size());
+            appendSlice(parts.front(), head, 0, head.text.size());
+        } else if (!prefix.text.empty())
+            parts.insert(parts.begin(), std::move(prefix));
+        if (!simple(parts.back())) parts.push_back({});
+        Index inserted;
+        inserted.visit(parts);
+        DocPos target{a.blockIndex + inserted.entries.size() - 1, parts.back().text.size()};
+        appendSlice(parts.back(), suffix, 0, suffix.text.size());
+        auto& siblings = *start.parent;
+        auto it = siblings.erase(siblings.begin() + start.index, siblings.begin() + finish.index + 1);
+        siblings.insert(it, std::make_move_iterator(parts.begin()), std::make_move_iterator(parts.end()));
+        return target;
+    }
+
+    // Whole-document replacement also covers selections spanning editable cells.
+    bool prepareReplacement(std::optional<DocPos> deletion) {
+        if (deletion) state.anchor = *deletion;
+        if (replaceable()) return true;
+        if (deletion || !canReplaceSelection()) return false;
+        state.doc.blocks = {Block{}};
+        index();
+        return true;
+    }
+
+    struct Replacement {
+        bool inherit = true, run = false, enterTable = false;
+        std::optional<DocPos> deletion{};
+    };
+
+    bool replace(Blocks parts, Replacement options) {
+        EditTransaction before = state;
+        if (parts.empty() || !prepareReplacement(options.deletion)) {
+            state.anchor = before.anchor;
+            return false;
+        }
+        auto target = first();
+        if (target.utf8Offset) ++target.blockIndex;
+        target.utf8Offset = 0;
+        auto after = splice(std::move(parts), options.inherit);
+        state.anchor = state.caret = options.enterTable ? target : after;
+        try {
+            (void)state.doc.textBlocks();
+        } catch (const std::invalid_argument&) {
+            state = std::move(before);
+            index();
+            return false;
+        }
+        commit(std::move(before), options.run);
+        return true;
+    }
+
+    bool replace(Blocks parts) { return replace(std::move(parts), {}); }
+
+    bool insert(std::string text, bool run) {
+        if (text.empty()) return false;
+        return replace({styled(std::move(text), state.style)}, {.run = run && !owner.hasSelection()});
+    }
+
+    DocPos step(bool forward, bool byWord) const {
+        auto pos = state.caret;
+        if (forward && pos == end(pos.blockIndex)) return pos == end() ? pos : DocPos{pos.blockIndex + 1, 0};
+        if (!forward && !pos.utf8Offset) return pos.blockIndex ? end(pos.blockIndex - 1) : pos;
+        pos.utf8Offset = jump(block(pos.blockIndex), pos.utf8Offset, forward, byWord);
+        return pos;
+    }
+
+    bool erase(bool forward, bool byWord) {
+        if (owner.hasSelection()) return replace({Block{}});
+        auto next = step(forward, byWord);
+        if (next == state.caret) return false;
+        return replace({Block{}}, {.deletion = next});
+    }
+
+    void enter(bool soft) {
+        if (soft) {
+            insert("\n", false);
+            return;
+        }
+        const auto& b = block(first().blockIndex);
+        if (b.kind == BlockKind::ListItem && b.text.empty() && !owner.hasSelection()) {
+            owner.toggleList(ListMarker::None);
+            return;
+        }
+        Blocks parts(2);
+        if (b.kind == BlockKind::Hr) {
+            if (!owner.hasSelection()) parts.front() = b;
+            replace(std::move(parts), {.inherit = false});
+            return;
+        }
+        parts[0].kind = parts[1].kind = b.kind;
+        parts[0].style = parts[1].style = b.style;
+        if (b.kind == BlockKind::ListItem && b.style.listIndex < std::numeric_limits<int>::max())
+            ++parts[1].style.listIndex;
+        replace(std::move(parts), {.inherit = false});
+    }
+
+    void formatRange(std::size_t i, const Change& change, bool clear) {
+        auto& b = locations[i].write();
+        auto from = i == first().blockIndex ? first().utf8Offset : 0;
+        auto to = i == last().blockIndex ? last().utf8Offset : b.text.size();
+        auto part = slice(b, 0, from);
+        appendSlice(part, b, from, to, change);
+        appendSlice(part, b, to, b.text.size());
+        b.spans = std::move(part.spans);
+        if (clear && !from && to == b.text.size() && simple(b)) {
+            b.kind = BlockKind::Paragraph;
+            b.style = {};
+        }
+    }
+
+    void format(const Change& change, bool clear = false) {
+        if (state.plain || locked()) return;
+        typing = false;
+        if (!owner.hasSelection()) {
+            change(state.style);
+            if (!grouping) owner.formattingChanged.emit();
+            return;
+        }
+        EditTransaction before = state;
+        for (auto i = first().blockIndex; i <= last().blockIndex; ++i) formatRange(i, change, clear);
+        change(state.style);
+        commit(std::move(before));
+    }
+
+    void blocks(const std::function<void(Block&)>& op) {
+        if (state.plain || locked()) return;
+        std::optional<EditTransaction> before;
+        auto stop = last().blockIndex;
+        if (!last().utf8Offset && stop > first().blockIndex) --stop;
+        for (auto i = first().blockIndex; i <= stop; ++i) {
+            const auto& original = block(i);
+            if (!canFormatBlock(original)) continue;
+            Block updated;
+            updated.kind = original.kind;
+            updated.style = original.style;
+            op(updated);
+            if (blockFormat(original) == blockFormat(updated)) continue;
+            if (!before) before = state;
+            auto& b = locations[i].write();
+            b.kind = updated.kind;
+            b.style = updated.style;
+        }
+        if (before) commit(std::move(*before));
+    }
+
+    bool tab(std::uint8_t mods);
+
+    void selectCell(Cell cell) {
+        for (std::size_t i = 0; i < locations.size(); ++i) {
+            auto target = locations[i].cell;
+            if (target.table == cell.table && target.row == cell.row && target.col == cell.col) {
+                state.anchor = state.caret = {i, 0};
+                break;
+            }
+        }
+        refreshStyle();
+    }
+
+    bool resizeTable(bool rows, bool insert, bool after);
+    bool paste(RichDocument doc, bool plain);
+    static void filterErrors(std::vector<SpellRange>&, const std::vector<std::size_t>&);
+    std::vector<SpellRange> errors(std::size_t i);
+    std::vector<std::size_t> visibleBlocks() const;
+    bool paintErrors(gfx::Painter&, ui::UiContext&);
+    void underline(gfx::Painter&, ui::UiContext&, gfx::RectF) const;
+    void prepare(ui::UiContext&);
+    gfx::RectF cursor(const LineBox** active = nullptr) const;
+    gfx::RectF structuralCursor() const;
+    const LineBox* adjacentLine(gfx::RectF band, float x, bool forward) const;
+    gfx::RectF screen(gfx::RectF r) const;
+    gfx::PointF local(float x, float y) const;
+    DocPos lineMove(Key key, bool forward, ui::UiContext& ctx);
+
+    static bool movesForward(Key key) { return key == Key::Right || key == Key::End || key == Key::Down; }
+
+    void navigate(Key, bool control, bool extend, ui::UiContext&);
+    void selectWord(DocPos);
+
+    void click(DocPos pos, const window::PointerButtonEvent& e) {
+        if (multiClick || (e.mods & window::ModShift)) pressedLink.clear();
+        if (e.clickCount >= 3)
+            owner.setSelection({pos.blockIndex, 0}, end(pos.blockIndex));
+        else if (multiClick)
+            selectWord(pos);
+        else
+            owner.setCaret(pos, e.mods & window::ModShift);
+    }
+
+    bool shortcut(Key, ui::UiContext&);
+};
+
+RichTextEditor::RichTextEditor(RichDocument doc, gfx::DocumentImageCache* images)
+    : Widget(ui::SemanticRole::TextArea), impl_(std::make_unique<Impl>(*this, images)) {
+    states.focusable = true;
+    preferred = {480, 320};
+    setDocument(std::move(doc));
+}
+
+RichTextEditor::~RichTextEditor() { detachLifetime(); }
+
+void RichTextEditor::setDocument(RichDocument doc) { impl_->reset(std::move(doc), false); }
+
+void RichTextEditor::setPlainText(std::string_view text) {
+    impl_->reset(paragraphs(clean(text)), plainTextMode());
+}
+
+const RichDocument& RichTextEditor::document() const { return impl_->state.doc; }
+
+std::string RichTextEditor::plainText() const { return document().plainText(); }
+
+bool RichTextEditor::plainTextMode() const { return impl_->state.plain; }
+
+DocPos RichTextEditor::caret() const { return impl_->state.caret; }
+
+DocPos RichTextEditor::anchor() const { return impl_->state.anchor; }
+
+bool RichTextEditor::hasSelection() const { return caret() != anchor(); }
+
+const InlineStyle& RichTextEditor::typingStyle() const { return impl_->state.style; }
+
+const std::set<std::string>& RichTextEditor::referencedImageKeys() const { return impl_->keys; }
+
+void RichTextEditor::setImageCache(gfx::DocumentImageCache* cache) {
+    impl_->view.setImageCache(cache);
+    impl_->repaint();
+}
+
+void RichTextEditor::setSelection(DocPos a, DocPos b) {
+    auto& d = *impl_;
+    d.typing = false;
+    d.state.anchor = d.clamp(a);
+    d.state.caret = d.clamp(b);
+    d.refreshStyle();
+    d.notify(false);
+}
+
+void RichTextEditor::setCaret(DocPos p, bool extend) { setSelection(extend ? anchor() : p, p); }
+
+void RichTextEditor::selectAll() { setSelection({}, impl_->end()); }
+
+std::string RichTextEditor::selectedPlainText() const {
+    auto a = impl_->first(), b = impl_->last();
+    auto entries = document().textBlocks();
+    std::string result;
+    for (auto i = a.blockIndex; i <= b.blockIndex; ++i) {
+        if (i != a.blockIndex) result += entries[i].separator;
+        auto& text = entries[i].block->text;
+        auto start = i == a.blockIndex ? a.utf8Offset : 0;
+        auto end = i == b.blockIndex ? b.utf8Offset : text.size();
+        result.append(text, start, end - start);
+    }
+    return result;
+}
+
+void RichTextEditor::beginTransaction() {
+    impl_->typing = false;
+    if (!impl_->grouping) impl_->groupStart = impl_->state;
+    ++impl_->grouping;
+}
+
+void RichTextEditor::endTransaction() {
+    auto& d = *impl_;
+    if (!d.grouping || --d.grouping) return;
+    d.groupStart.reset();
+    d.notify(std::exchange(d.grouped, false));
+}
+
+bool RichTextEditor::canUndo() const { return !impl_->grouping && !impl_->past.empty(); }
+
+bool RichTextEditor::canRedo() const { return !impl_->grouping && !impl_->future.empty(); }
+
+bool RichTextEditor::undo() { return impl_->restore(impl_->past, impl_->future); }
+
+bool RichTextEditor::redo() { return impl_->restore(impl_->future, impl_->past); }
+
+void RichTextEditor::setPlainTextMode(bool plain) {
+    auto& d = *impl_;
+    if (plain == plainTextMode()) return;
+    EditTransaction before = d.state;
+    if (plain) {
+        auto doc = paragraphs(plainText());
+        doc.generation = document().generation;
+        d.state.doc = std::move(doc);
+    }
+    d.state.plain = plain;
+    d.state.style = {};
+    d.commit(std::move(before));
+}
+
+void RichTextEditor::toggleBold() {
+    bool enable = !typingStyle().bold;
+    impl_->format([=](InlineStyle& s) { s.bold = enable; });
+}
+
+void RichTextEditor::toggleItalic() {
+    bool enable = !typingStyle().italic;
+    impl_->format([=](InlineStyle& s) { s.italic = enable; });
+}
+
+void RichTextEditor::toggleUnderline() {
+    bool enable = !typingStyle().underline;
+    impl_->format([=](InlineStyle& s) { s.underline = enable; });
+}
+
+void RichTextEditor::toggleStrike() {
+    bool enable = !typingStyle().strike;
+    impl_->format([=](InlineStyle& s) { s.strike = enable; });
+}
+
+void RichTextEditor::setTextColor(std::optional<Color> color) {
+    impl_->format([=](InlineStyle& s) { s.foreground = color; });
+}
+
+void RichTextEditor::setBackgroundColor(std::optional<Color> color) {
+    impl_->format([=](InlineStyle& s) { s.background = color; });
+}
+
+void RichTextEditor::setFontSize(float size) {
+    impl_->format([=](InlineStyle& s) { s.fontSizePx = dimension(size); });
+}
+
+void RichTextEditor::setFontFamily(std::string family) {
+    family = clean(family);
+    impl_->format([&](InlineStyle& s) { s.fontFamily = family; });
+}
+
+void RichTextEditor::clearFormatting() {
+    impl_->format([](InlineStyle& s) { s = {}; }, true);
+}
+
+void RichTextEditor::setAlignment(TextAlign align) {
+    impl_->blocks([=](Block& b) { b.style.align = align; });
+}
+
+void RichTextEditor::setHeadingLevel(int level) {
+    impl_->blocks([=](Block& b) {
+        listStyle(b, ListMarker::None);
+        b.style.headingLevel = std::clamp(level, 0, 6);
+        if (b.style.headingLevel) b.kind = BlockKind::Heading;
+    });
+}
+
+void RichTextEditor::toggleList(ListMarker marker) {
+    if (impl_->block(impl_->first().blockIndex).style.listMarker == marker) marker = ListMarker::None;
+    int number = 1;
+    impl_->blocks([&](Block& b) {
+        if (marker == ListMarker::None && b.kind != BlockKind::ListItem) return;
+        listStyle(b, marker);
+        b.style.listIndex = number++;
+    });
+}
+
+void RichTextEditor::indent() {
+    impl_->blocks([](Block& b) {
+        if (b.kind == BlockKind::ListItem)
+            b.style.listDepth = std::clamp(b.style.listDepth, 0, 31) + 1;
+        else
+            b.style.margins.left = dimension(b.style.margins.left + 21);
+    });
+}
+
+void RichTextEditor::outdent() {
+    impl_->blocks([](Block& b) {
+        if (b.kind == BlockKind::ListItem)
+            b.style.listDepth = std::clamp(b.style.listDepth, 1, 32) - 1;
+        else
+            b.style.margins.left = dimension(b.style.margins.left - 21);
+    });
+}
+
+void RichTextEditor::toggleBlockquote() {
+    impl_->blocks([](Block& b) {
+        bool enable = b.kind != BlockKind::Blockquote;
+        listStyle(b, ListMarker::None);
+        if (enable) b.kind = BlockKind::Blockquote;
+        b.style.quoteDepth = enable ? 1 : 0;
+    });
+}
+
+void RichTextEditor::insertHorizontalRule() {
+    if (plainTextMode()) return;
+    Block rule;
+    rule.kind = BlockKind::Hr;
+    impl_->replace({rule}, {.inherit = false});
+}
+
+void RichTextEditor::insertLink(std::string href, std::optional<std::string> label) {
+    if (plainTextMode()) return;
+    href = clean(href);
+    if (!label && hasSelection()) {
+        impl_->format([&](InlineStyle& s) { s.href = href; });
+        return;
+    }
+    auto style = typingStyle();
+    style.href = href;
+    auto text = label ? clean(*label) : href;
+    if (!text.empty()) impl_->replace({styled(std::move(text), std::move(style))});
+}
+
+namespace {
+void unlink(Block& b, std::size_t i) {
+    auto href = b.spans[i].style.href;
+    while (i && b.spans[i - 1].style.href == href &&
+           b.spans[i - 1].start + b.spans[i - 1].length == b.spans[i].start)
+        --i;
+    auto next = b.spans[i].start;
+    for (; i < b.spans.size(); ++i) {
+        auto& s = b.spans[i];
+        if (s.start != next || s.style.href != href) break;
+        s.style.href.clear();
+        next += s.length;
+    }
+    auto spans = std::exchange(b.spans, {});
+    for (auto& span : spans) appendSpan(b, std::move(span));
+}
+} // namespace
+
+void RichTextEditor::removeLink() {
+    auto& d = *impl_;
+    if (plainTextMode() || d.locked()) return;
+    auto pos = caret();
+    const auto& current = d.block(pos.blockIndex);
+    auto span = spanAt(current, pos.utf8Offset);
+    if ((!span || span->style.href.empty()) && pos.utf8Offset)
+        span = spanAt(current, pos.utf8Offset - 1);
+    if (hasSelection() || !span || span->style.href.empty()) {
+        d.format([](InlineStyle& s) { s.href.clear(); });
+        return;
+    }
+    EditTransaction before = d.state;
+    auto& b = d.locations[pos.blockIndex].write();
+    unlink(b, std::size_t(span - b.spans.data()));
+    d.state.style.href.clear();
+    d.commit(std::move(before));
+}
+
+void RichTextEditor::insertImage(std::string key, std::string alt, float w, float h) {
+    key = clean(key);
+    if (key.empty() || plainTextMode()) return;
+    Block image;
+    image.text = "\xef\xbf\xbc";
+    image.spans.push_back(
+        {0, image.text.size(), typingStyle(), true, std::move(key), clean(alt), dimension(w), dimension(h)});
+    impl_->replace({image});
+}
+
+bool RichTextEditor::insertTable(std::size_t rows, std::size_t cols) {
+    if (plainTextMode() || !rows || !cols || rows > maxRows || cols > maxCols) return false;
+    Block table;
+    table.kind = BlockKind::Table;
+    table.table.fixedLayout = true;
+    table.table.borderCollapse = true;
+    table.table.rows.resize(rows);
+    for (auto& row : table.table.rows) row.cells.resize(cols, emptyCell());
+    return impl_->replace({std::move(table)}, {.inherit = false, .enterTable = true});
+}
+
+bool RichTextEditor::isProtectedTableAt(DocPos p) const {
+    return p.blockIndex < impl_->locations.size() && impl_->locations[p.blockIndex].cell.locked;
+}
+
+bool RichTextEditor::Impl::tab(std::uint8_t mods) {
+    if (mods != window::ModNone && mods != window::ModShift) return false;
+    bool backwards = mods == window::ModShift;
+    auto i = state.caret.blockIndex;
+    auto here = locations[i].cell;
+    if (!here.table) return false;
+    while (backwards ? i > 0 : i + 1 < locations.size()) {
+        i = backwards ? i - 1 : i + 1;
+        auto cell = locations[i].cell;
+        if (cell.table == here.table && cell.row == here.row && cell.col == here.col) continue;
+        owner.setCaret({i, 0});
+        return true;
+    }
+    return false;
+}
+
+namespace {
+bool containsProtectedTable(const Blocks& blocks) {
+    for (const auto& b : blocks) {
+        if (protectedTable(b.table) || containsProtectedTable(b.children)) return true;
+        for (const auto& row : b.table.rows)
+            for (const auto& cell : row.cells)
+                if (containsProtectedTable(cell.blocks)) return true;
+    }
+    return false;
+}
+
+bool resizeRows(Cell& c, bool insert, bool after) {
+    auto& rows = c.table->rows;
+    if (insert) {
+        if (rows.size() >= maxRows) return false;
+        TableRow row;
+        row.cells.resize(rows[c.row].cells.size(), emptyCell());
+        c.row += after;
+        rows.insert(rows.begin() + c.row, std::move(row));
+    } else {
+        if (rows.size() == 1) return false;
+        for (const auto& cell : rows[c.row].cells)
+            if (containsProtectedTable(cell.blocks)) return false;
+        rows.erase(rows.begin() + c.row);
+        c.row = std::min(c.row, rows.size() - 1);
+    }
+    return true;
+}
+
+bool resizeColumns(Cell& c, bool insert, bool after) {
+    auto& rows = c.table->rows;
+    auto size = rows[c.row].cells.size();
+    if (insert ? size >= maxCols : size == 1) return false;
+    for (const auto& row : rows) {
+        if (row.cells.size() != size) return false;
+        if (!insert && containsProtectedTable(row.cells[c.col].blocks)) return false;
+    }
+    if (insert) c.col += after;
+    for (auto& row : rows) {
+        auto it = row.cells.begin() + c.col;
+        if (insert)
+            row.cells.insert(it, emptyCell());
+        else
+            row.cells.erase(it);
+    }
+    c.col = std::min(c.col, rows.front().cells.size() - 1);
+    return true;
+}
+} // namespace
+
+bool RichTextEditor::Impl::resizeTable(bool rows, bool insert, bool after) {
+    auto cell = locations[state.caret.blockIndex].cell;
+    if (!cell.table || cell.locked || locked()) return false;
+    EditTransaction before = state;
+    bool ok = rows ? resizeRows(cell, insert, after) : resizeColumns(cell, insert, after);
+    if (!ok) return false;
+    try {
+        (void)state.doc.textBlocks();
+    } catch (const std::invalid_argument&) {
+        state = std::move(before);
+        index();
+        return false;
+    }
+    index();
+    selectCell(cell);
+    commit(std::move(before));
+    return true;
+}
+
+bool RichTextEditor::insertTableRow(bool after) { return impl_->resizeTable(true, true, after); }
+
+bool RichTextEditor::deleteTableRow() { return impl_->resizeTable(true, false, false); }
+
+bool RichTextEditor::insertTableColumn(bool after) { return impl_->resizeTable(false, true, after); }
+
+bool RichTextEditor::deleteTableColumn() { return impl_->resizeTable(false, false, false); }
+
+namespace {
+// The clipboard representation is a sequence of selected text blocks, with
+// UTF-8 byte ranges. Table cells contribute their text in document order.
+constexpr std::string_view fragmentMime = "application/x-nuski-richtext+json";
+using Json = core::JsonValue;
+using Array = Json::Array;
+using Integer = std::int64_t;
+
+Json packColor(std::optional<Color> color) { return color ? Json(Integer(color->rgba8())) : Json{}; }
+
+Json packSpan(const InlineSpan& s) {
+    const auto& f = s.style;
+    return Array{Integer(s.start),
+                 Integer(s.length),
+                 f.bold,
+                 f.italic,
+                 f.underline,
+                 f.strike,
+                 f.monospace,
+                 f.fontSizePx,
+                 packColor(f.foreground),
+                 packColor(f.background),
+                 f.href,
+                 f.fontFamily,
+                 int(f.verticalAlign),
+                 s.isImage,
+                 s.imageKey,
+                 s.altText,
+                 s.imgWidth,
+                 s.imgHeight};
+}
+
+Json packBlock(const Block& b) {
+    Array spans;
+    for (const auto& s : b.spans) spans.push_back(packSpan(s));
+    return Array{b.text,
+                 int(b.kind),
+                 int(b.style.align),
+                 int(b.style.listMarker),
+                 b.style.listIndex,
+                 b.style.listDepth,
+                 b.style.headingLevel,
+                 b.style.quoteDepth,
+                 std::move(spans),
+                 b.style.margins.left};
+}
+
+template <class T> const T& field(const Json& j) {
+    if (auto p = j.getIf<T>()) return *p;
+    throw std::invalid_argument("Clipboard type");
+}
+
+int number(const Json& j, int max) {
+    auto n = field<Integer>(j);
+    if (n < 0 || n > max) throw std::invalid_argument("Clipboard value");
+    return int(n);
+}
+
+float pixels(const Json& j) {
+    if (auto n = j.getIf<double>()) return float(std::clamp(*n, 0., 4096.));
+    return float(number(j, 4096));
+}
+
+std::optional<Color> color(const Json& j) {
+    if (j.type() == Json::Type::Null) return {};
+    return Color::fromRgba8(std::uint32_t(field<Integer>(j)));
+}
+
+InlineSpan unpackSpan(const Array& a) {
+    if (a.size() != 18) throw std::invalid_argument("Clipboard span");
+    InlineStyle f{field<bool>(a[2]),
+                  field<bool>(a[3]),
+                  field<bool>(a[4]),
+                  field<bool>(a[5]),
+                  field<bool>(a[6]),
+                  pixels(a[7]),
+                  color(a[8]),
+                  color(a[9]),
+                  field<std::string>(a[10]),
+                  field<std::string>(a[11]),
+                  VerticalAlign(number(a[12], 2))};
+    return {std::size_t(number(a[0], maxPaste)),
+            std::size_t(number(a[1], maxPaste)),
+            std::move(f),
+            field<bool>(a[13]),
+            field<std::string>(a[14]),
+            field<std::string>(a[15]),
+            pixels(a[16]),
+            pixels(a[17])};
+}
+
+Block unpackBlock(const Array& a) {
+    if (a.size() != 9 && a.size() != 10) throw std::invalid_argument("Clipboard block");
+    Block b;
+    b.text = field<std::string>(a[0]);
+    b.kind = BlockKind(number(a[1], int(BlockKind::Container)));
+    if (b.kind == BlockKind::Table) throw std::invalid_argument("Expected text block");
+    b.style.align = TextAlign(number(a[2], 3));
+    b.style.listMarker = ListMarker(number(a[3], 4));
+    b.style.listIndex = number(a[4], std::numeric_limits<int>::max());
+    b.style.listDepth = number(a[5], 32);
+    b.style.headingLevel = number(a[6], 6);
+    b.style.quoteDepth = number(a[7], 32);
+    if (a.size() == 10) b.style.margins.left = pixels(a[9]);
+    for (auto& span : field<Array>(a[8])) b.spans.push_back(unpackSpan(field<Array>(span)));
+    return b;
+}
+
+RichDocument unpack(const std::vector<std::uint8_t>& bytes) {
+    RichDocument doc;
+    if (bytes.empty() || bytes.size() > maxPaste * 4) return {};
+    auto json = Json::parse(std::string(bytes.begin(), bytes.end()), core::JsonParseOptions{true, 6});
+    if (!json) return {};
+    try {
+        for (auto& item : field<Array>(*json)) {
+            if (doc.blocks.size() >= maxParts) return {};
+            doc.blocks.push_back(unpackBlock(field<Array>(item)));
+        }
+    } catch (const std::invalid_argument&) {
+        return {};
+    }
+    return doc;
+}
+} // namespace
+
+void RichTextEditor::setPasteSanitizer(PasteSanitizer fn) { impl_->sanitizer = std::move(fn); }
+
+namespace {
+bool sanitizePaste(RichDocument& doc, bool plain, const InlineStyle& style) {
+    try {
+        PasteBudget{}.sanitize(doc.blocks);
+        auto entries = doc.textBlocks();
+        if (entries.empty()) return false;
+        if (entries.size() == 1 && entries.front().block->text.empty() && simple(doc.blocks.front()))
+            return false;
+        if (plain) {
+            auto text = doc.plainText();
+            if (text.empty() || std::count(text.begin(), text.end(), '\n') >= int(maxParts)) return false;
+            doc = paragraphs(text, style);
+        }
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+bool RichTextEditor::Impl::paste(RichDocument doc, bool plain) {
+    auto fn = sanitizer;
+    auto id = revision;
+    WeakRef<RichTextEditor> alive(owner);
+    if (fn) fn(doc);
+    if (!alive.alive() || id != revision || doc.blocks.empty()) return false;
+    if (!sanitizePaste(doc, plain || state.plain, state.style)) return false;
+    return replace(std::move(doc.blocks), {.inherit = plain || state.plain});
+}
+
+bool RichTextEditor::pastePlain(std::string_view text) {
+    if (text.empty() || text.size() > maxPaste) return false;
+    return impl_->paste({{styled(std::string(text), {})}}, true);
+}
+
+bool RichTextEditor::pasteRich(RichDocument doc) { return impl_->paste(std::move(doc), false); }
+
+void RichTextEditor::copy(ui::UiContext& ctx) const {
+    if (!hasSelection()) return;
+    auto plain = selectedPlainText();
+    if (ctx.window && !plainTextMode() && plain.size() <= maxPaste) {
+        Array items;
+        auto a = impl_->first(), b = impl_->last();
+        for (auto i = a.blockIndex; i <= b.blockIndex; ++i) {
+            auto& part = impl_->block(i);
+            items.push_back(packBlock(slice(part, i == a.blockIndex ? a.utf8Offset : 0,
+                                            i == b.blockIndex ? b.utf8Offset : part.text.size())));
+        }
+        try {
+            auto rich = Json(std::move(items)).serialize();
+            window::ClipboardMimeData data;
+            data.entries.push_back({"text/plain", {plain.begin(), plain.end()}});
+            data.entries.push_back({std::string(fragmentMime), {rich.begin(), rich.end()}});
+            if (ctx.window->setClipboardData(std::move(data))) return;
+        } catch (const std::invalid_argument&) {
+            // Plain UTF-8 remains available for unsupported rich metadata.
+        }
+    }
+    ctx.copy(std::move(plain));
+}
+
+void RichTextEditor::cut(ui::UiContext& ctx) {
+    if (!impl_->canReplaceSelection()) return;
+    WeakRef<RichTextEditor> alive(*this);
+    auto id = impl_->revision;
+    copy(ctx);
+    if (alive.alive() && id == impl_->revision) impl_->replace({Block{}});
+}
+
+void RichTextEditor::paste(ui::UiContext& ctx) {
+    if (ctx.window && !plainTextMode()) {
+        auto data = ctx.window->clipboardData({&fragmentMime, 1});
+        if (!data.entries.empty() && data.entries.front().mimeType == fragmentMime) {
+            auto doc = unpack(data.entries.front().bytes);
+            if (!doc.blocks.empty()) {
+                pasteRich(std::move(doc));
+                return;
+            }
+        }
+    }
+    pastePlain(ctx.paste());
+}
+
+void RichTextEditor::setSpellChecker(SpellChecker* checker) {
+    impl_->checker = checker;
+    recheckSpell();
+}
+
+void RichTextEditor::recheckSpell() {
+    impl_->cache.assign(impl_->locations.size(), std::nullopt);
+    ++impl_->revision;
+    impl_->repaint();
+}
+
+std::vector<SpellRange> RichTextEditor::Impl::errors(std::size_t i) {
+    if (!checker || checking || i >= cache.size()) return {};
+    if (cache[i]) return cache[i]->ranges;
+    auto id = revision;
+    SpellCache result{block(i).text, {}};
+    auto offsets = stops(block(i));
+    WeakRef<RichTextEditor> alive(owner);
+    checking = true;
+    try {
+        result.ranges = checker->checkBlock(result.text);
+    } catch (...) {
+        if (alive.alive()) checking = false;
+        throw;
+    }
+    if (!alive.alive()) return {};
+    checking = false;
+    if (id != revision) return {};
+    filterErrors(result.ranges, offsets);
+    cache[i] = std::move(result);
+    return cache[i]->ranges;
+}
+
+void RichTextEditor::Impl::filterErrors(std::vector<SpellRange>& ranges,
+                                        const std::vector<std::size_t>& offsets) {
+    auto boundary = [&](auto n) { return std::binary_search(offsets.begin(), offsets.end(), n); };
+    std::erase_if(ranges, [&](SpellRange s) {
+        return !s.length || !boundary(s.start) || s.length > offsets.back() - s.start ||
+               !boundary(s.start + s.length);
+    });
+}
+
+std::optional<SpellRange> RichTextEditor::spellErrorAt(DocPos p) const {
+    for (auto range : impl_->errors(p.blockIndex))
+        if (p.utf8Offset >= range.start && p.utf8Offset - range.start < range.length) return range;
+    return {};
+}
+
+std::vector<std::string> RichTextEditor::spellSuggestionsAt(DocPos p) const {
+    auto error = spellErrorAt(p);
+    if (!error) return {};
+    auto text = impl_->block(p.blockIndex).text.substr(error->start, error->length);
+    return impl_->checker->suggestions(text);
+}
+
+bool RichTextEditor::replaceSpellRange(std::size_t i, SpellRange range, std::string_view replacement) {
+    auto& d = *impl_;
+    DocPos start{i, range.start};
+    if (isProtectedTableAt(start) || spellErrorAt(start) != range) return false;
+    auto& b = d.block(i);
+    if (!simple(b)) return false;
+    auto text = clean(replacement);
+    EditTransaction before = d.state;
+    auto style = styleAt(b, range.start);
+    d.state.anchor = start;
+    d.state.caret = {i, range.start + range.length};
+    auto target = d.splice({styled(std::move(text), style)}, true);
+    d.state.anchor = d.state.caret = target;
+    d.state.style = std::move(style);
+    d.commit(std::move(before));
+    return true;
+}
+
+const RichLayout& RichTextEditor::layout() const { return impl_->view.layout(); }
+
+gfx::PointF RichTextEditor::scrollOffset() const { return impl_->view.scrollOffset(); }
+
+gfx::RectF RichTextEditor::Impl::structuralCursor() const {
+    const auto index = state.caret.blockIndex;
+    const auto& layout = view.layout();
+    // A rule owns a fill but no run. Identify its slot independently of color.
+    if (block(index).kind == BlockKind::Hr) {
+        auto slot = locations[index].structuralFills;
+        for (const auto& run : layout.runs()) {
+            if (run.start.blockIndex >= index) break;
+            if (run.style.background) ++slot;
+        }
+        if (slot < layout.fills().size()) {
+            auto rect = layout.fills()[slot].rect;
+            return {rect.x, rect.y, 1, rect.height};
+        }
+    }
+    for (const auto& r : layout.runs())
+        if (r.start.blockIndex > index) return {r.rect.x, r.rect.y - 1, 1, 1};
+    return {0, std::max(0.f, layout.height() - 1), 1, 1};
+}
+
+namespace {
+// adjacentLine has already chosen the cell. Other cells can share its entire y range.
+DocPos hitLine(const RichLayout& layout, const LineBox& line, float x) {
+    const auto& runs = layout.runs();
+    auto first = runs.begin() + line.firstRun;
+    auto distance = [x](const InlineRun& r) {
+        return std::max({0.f, r.rect.x - x, x - r.rect.right()});
+    };
+    auto match = std::ranges::min_element(first, first + line.runCount, {}, distance);
+    if (match->marker) return match->start;
+    float local = x - match->rect.x;
+    if (match->image) return local < match->rect.width / 2 ? match->start : match->end;
+    auto pos = match->start;
+    pos.utf8Offset += match->shaped.hitTest(local * layout.scale());
+    return pos;
+}
+
+const InlineRun* caretRun(const RichLayout& layout, DocPos p, const LineBox** active) {
+    const InlineRun* match = nullptr;
+    for (const auto& line : layout.lines()) {
+        for (std::size_t i = 0; i < line.runCount; ++i) {
+            const auto& r = layout.runs()[line.firstRun + i];
+            if (r.marker || p < r.start || p > r.end) continue;
+            match = &r;
+            if (active) *active = &line;
+            if (p < r.end) return match;
+        }
+    }
+    return match;
+}
+} // namespace
+
+gfx::RectF RichTextEditor::Impl::cursor(const LineBox** active) const {
+    const auto& layout = view.layout();
+    auto p = state.caret;
+    auto match = caretRun(layout, p, active);
+    if (!match) return structuralCursor();
+    const auto& r = *match;
+    float dx = float(r.shaped.caretX26_6(p.utf8Offset - r.start.utf8Offset)) / (64 * layout.scale());
+    if (r.image) dx = p == r.end ? r.rect.width : 0;
+    return {std::min(r.rect.x + dx, std::max(0.f, layout.width() - 1)), r.rect.y, 1, r.rect.height};
+}
+
+gfx::RectF RichTextEditor::Impl::screen(gfx::RectF r) const {
+    auto offset = view.scrollOffset();
+    r.x += owner.bounds.x - offset.x;
+    r.y += owner.bounds.y - offset.y;
+    return r;
+}
+
+gfx::PointF RichTextEditor::Impl::local(float x, float y) const {
+    return view.scrollOffset() + gfx::PointF{x - owner.bounds.x, y - owner.bounds.y};
+}
+
+void RichTextEditor::Impl::prepare(ui::UiContext& ctx) {
+    if (view.bounds.width != owner.bounds.width || view.bounds.height != owner.bounds.height) reveal = true;
+    view.bounds = owner.bounds;
+    view.clippedBounds = owner.clippedBounds;
+    // Synchronize lazy layout and restore the previous viewport after an edit.
+    view.onScroll({0, 0, restoreScroll.x, restoreScroll.y}, ctx);
+    restoreScroll = {};
+    if (!std::exchange(reveal, false)) return;
+    auto c = screen(cursor());
+    auto box = owner.bounds;
+    float dx = std::min(0.f, c.x - box.x) + std::max(0.f, c.right() - box.right());
+    float dy = std::min(0.f, c.y - box.y) + std::max(0.f, c.bottom() - box.bottom());
+    view.onScroll({0, 0, dx, dy}, ctx);
+}
+
+void RichTextEditor::Impl::underline(gfx::Painter& p, ui::UiContext& ctx, gfx::RectF r) const {
+    auto box = ctx.physical(screen(r));
+    float w = std::max(1.f, ctx.scale);
+    box.y = box.bottom() - w;
+    box.height = w;
+    box = box.intersected(ctx.physical(owner.clippedBounds));
+    if (box.empty()) return;
+    p.pushClip(box);
+    box.height = 3 * w;
+    p.strokeDashedRect(box, Color{220, 30, 30}, w, 2 * w, 2 * w);
+    p.popClip();
+}
+
+std::vector<std::size_t> RichTextEditor::Impl::visibleBlocks() const {
+    std::vector<std::size_t> blocks;
+    for (const auto& run : view.layout().runs()) {
+        auto i = run.start.blockIndex;
+        if (run.marker || (!blocks.empty() && blocks.back() == i)) continue;
+        if (!screen(run.rect).intersected(owner.clippedBounds).empty()) blocks.push_back(i);
+    }
+    return blocks;
+}
+
+bool RichTextEditor::Impl::paintErrors(gfx::Painter& p, ui::UiContext& ctx) {
+    if (!checker) return true;
+    WeakRef<RichTextEditor> alive(owner);
+    auto id = revision;
+    // A checker may trigger a new layout. Never retain run iterators across it.
+    for (auto i : visibleBlocks()) {
+        auto ranges = errors(i);
+        if (!alive.alive() || id != revision) return false;
+        for (auto range : ranges) {
+            DocPos a{i, range.start}, b{i, range.start + range.length};
+            for (auto r : view.layout().selectionRects(a, b)) underline(p, ctx, r);
+        }
+    }
+    return true;
+}
+
+void RichTextEditor::paint(gfx::Painter& p, ui::UiContext& ctx) {
+    auto& d = *impl_;
+    d.prepare(ctx);
+    d.view.paint(p, ctx);
+    p.pushClip(ctx.physical(clippedBounds));
+    auto color = ctx.theme.selection;
+    color.a = std::min<std::uint8_t>(color.a, 110);
+    for (auto r : layout().selectionRects(anchor(), caret())) ctx.fill(p, d.screen(r), color);
+    if (d.paintErrors(p, ctx) && states.focused) {
+        auto c = d.screen(d.cursor());
+        if (ctx.window) ctx.window->setImeCursorRect(c);
+        ctx.fill(p, c, ctx.theme.text);
+        if (!d.preedit.empty()) {
+            c.width = ctx.width(d.preedit) + 2;
+            ctx.fill(p, c, ctx.theme.surface);
+            ctx.text(p, c, d.preedit, ctx.theme.text);
+            ctx.fill(p, {c.x, c.bottom() - 1, c.width, 1}, ctx.theme.text);
+        }
+    }
+    p.popClip();
+}
+
+bool RichTextEditor::onPreedit(const window::ImePreeditEvent& e, ui::UiContext&) {
+    impl_->typing = false;
+    impl_->preedit = clean(e.text);
+    impl_->reveal = true;
+    impl_->repaint();
+    return true;
+}
+
+bool RichTextEditor::onText(const window::TextInputEvent& e, ui::UiContext&) {
+    impl_->preedit.clear();
+    auto text = clean(e.text);
+    if (text.find('\n') != text.npos) return pastePlain(text);
+    return impl_->insert(std::move(text), true);
+}
+
+void RichTextEditor::Impl::navigate(Key key, bool control, bool extend, ui::UiContext& ctx) {
+    bool forward = movesForward(key);
+    if (key == Key::Left || key == Key::Right) {
+        auto pos = step(forward, control);
+        if (!extend && owner.hasSelection()) pos = forward ? last() : first();
+        owner.setCaret(pos, extend);
+        return;
+    }
+    if (control && (key == Key::Home || key == Key::End)) {
+        owner.setCaret(forward ? end() : DocPos{}, extend);
+        return;
+    }
+    owner.setCaret(lineMove(key, forward, ctx), extend);
+}
+
+// Cell contents are laid out in source order, so adjacent entries in lines()
+// can share a row or belong to different vertical bands in the same row.
+const LineBox* RichTextEditor::Impl::adjacentLine(gfx::RectF band, float x, bool forward) const {
+    const auto& layout = view.layout();
+    auto here = locations[state.caret.blockIndex].cell;
+    const LineBox* target = nullptr;
+    auto best = std::pair{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
+    for (const auto& line : layout.lines()) {
+        auto box = line.rect;
+        float gap = forward ? box.y - band.bottom() : band.y - box.bottom();
+        if (gap < 0 || !line.runCount) continue;
+        auto cell = locations[layout.runs()[line.firstRun].start.blockIndex].cell;
+        if (here.table && cell.table == here.table && cell.col != here.col && !here.locked) continue;
+        auto distance = std::pair{gap, std::max({0.f, box.x - x, x - box.right()})};
+        if (distance < best) {
+            best = distance;
+            target = &line;
+        }
+    }
+    return target;
+}
+
+DocPos RichTextEditor::Impl::lineMove(Key key, bool forward, ui::UiContext& ctx) {
+    prepare(ctx);
+    const auto& layout = view.layout();
+    const LineBox* active = nullptr;
+    auto c = cursor(&active);
+    if (key == Key::Home || key == Key::End) {
+        if (!active) return state.caret;
+        DocPos start = state.caret, finish = state.caret;
+        for (std::size_t i = 0; i < active->runCount; ++i) {
+            const auto& r = layout.runs()[active->firstRun + i];
+            if (r.marker) continue;
+            start = std::min(start, r.start);
+            finish = std::max(finish, r.end);
+        }
+        return forward ? finish : start;
+    }
+    auto target = adjacentLine(active ? active->rect : c, c.x, forward);
+    if (!target) return state.caret;
+    return hitLine(layout, *target, c.x);
+}
+
+bool RichTextEditor::Impl::shortcut(Key key, ui::UiContext& ctx) {
+    switch (key) {
+    case Key::A: owner.selectAll(); break;
+    case Key::C: owner.copy(ctx); break;
+    case Key::X: owner.cut(ctx); break;
+    case Key::V: owner.paste(ctx); break;
+    case Key::Z: owner.undo(); break;
+    case Key::Y: owner.redo(); break;
+    case Key::B: owner.toggleBold(); break;
+    case Key::I: owner.toggleItalic(); break;
+    case Key::U: owner.toggleUnderline(); break;
+    default: return false;
+    }
+    return true;
+}
+
+namespace {
+Key shiftedKey(Key key, bool shift) { return shift && key == Key::Z ? Key::Y : key; }
+} // namespace
+
+bool RichTextEditor::onKey(const window::KeyEvent& e, ui::UiContext& ctx) {
+    if (!e.pressed) return false;
+    bool control = !(e.mods & window::ModAlt) && (e.mods & (window::ModCtrl | window::ModSuper));
+    bool shift = e.mods & window::ModShift;
+    if (e.key >= Key::Left && e.key <= Key::End) {
+        impl_->navigate(e.key, control, shift, ctx);
+        return true;
+    }
+    if (e.key == Key::Tab) return impl_->tab(e.mods);
+    if (e.key == Key::Backspace || e.key == Key::Delete) {
+        impl_->erase(e.key == Key::Delete, control);
+        return true;
+    }
+    if (e.key == Key::Return) {
+        impl_->enter(shift);
+        return true;
+    }
+    return control && impl_->shortcut(shiftedKey(e.key, shift), ctx);
+}
+
+void RichTextEditor::Impl::selectWord(DocPos pos) {
+    auto& b = block(pos.blockIndex);
+    if (b.text.empty()) return owner.setCaret(pos);
+    auto offsets = stops(b);
+    auto it = std::lower_bound(offsets.begin(), offsets.end(), pos.utf8Offset);
+    if (*it == b.text.size()) --it;
+    if (*it && !word(b.text, *it)) --it;
+    auto finish = std::next(it);
+    if (word(b.text, *it)) {
+        while (*it && word(b.text, *std::prev(it))) --it;
+        while (*finish < b.text.size() && word(b.text, *finish)) ++finish;
+    }
+    owner.setSelection({pos.blockIndex, *it}, {pos.blockIndex, *finish});
+}
+
+window::CursorShape RichTextEditor::cursorShape() const { return window::CursorShape::Text; }
+
+bool RichTextEditor::onPointer(const window::PointerButtonEvent& e, ui::UiContext& ctx) {
+    auto& d = *impl_;
+    d.prepare(ctx);
+    auto local = d.local(e.x, e.y);
+    auto pos = layout().hitTest(local);
+    if (e.button == window::MouseButton::Right && e.pressed) {
+        contextMenuRequested.emit({e.x, e.y}, pos);
+        return true;
+    }
+    if (e.button != window::MouseButton::Left) return false;
+    auto link = ui::contains(clippedBounds, e.x, e.y) ? layout().linkAt(local) : std::string{};
+    if (e.pressed) {
+        states.pressed = true;
+        d.pressedLink = link;
+        d.multiClick = e.clickCount >= 2;
+        d.click(pos, e);
+        return true;
+    }
+    if (!states.pressed) return false;
+    bool activate = !link.empty() && link == d.pressedLink;
+    onCancel();
+    if (activate) linkActivated.emit(std::move(link));
+    return true;
+}
+
+bool RichTextEditor::onMove(const window::PointerMoveEvent& e, ui::UiContext& ctx) {
+    if (!states.pressed || impl_->multiClick) return false;
+    impl_->prepare(ctx);
+    impl_->pressedLink.clear();
+    setCaret(layout().hitTest(impl_->local(e.x, e.y)), true);
+    return true;
+}
+
+bool RichTextEditor::canConsumeScroll(float dx, float dy) const {
+    return impl_->view.canConsumeScroll(dx, dy);
+}
+
+bool RichTextEditor::onScroll(const window::ScrollEvent& e, ui::UiContext& ctx) {
+    if (e.mods & window::ModCtrl) return false;
+    impl_->prepare(ctx);
+    return impl_->view.onScroll(e, ctx);
+}
+
+void RichTextEditor::onCancel() {
+    Widget::onCancel();
+    impl_->multiClick = false;
+    impl_->pressedLink.clear();
+    impl_->preedit.clear();
+}
+
+void RichTextEditor::onFocus(bool focused) {
+    impl_->typing = false;
+    if (!focused) onCancel();
+    impl_->reveal = focused;
+    impl_->repaint();
+}
+
+} // namespace nuski::richtext

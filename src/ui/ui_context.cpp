@@ -83,6 +83,11 @@ bool isTraversal(const KeyEvent& e) {
     return e.key == Key::Tab && !isShortcut(e);
 }
 
+bool consumeTab(UiContext& ctx, Widget& scope, const KeyEvent& e) {
+    auto* w = ctx.focused();
+    return w && w->within(scope) && w->interactive() && w->onKey(e, ctx);
+}
+
 bool isNavigation(const KeyEvent& e) {
     constexpr std::array keys{Key::Left, Key::Right, Key::Up, Key::Down,
                               Key::Home, Key::End, Key::PageUp, Key::PageDown};
@@ -1582,7 +1587,11 @@ bool UiContext::handle(Widget& root, const KeyEvent& e) {
     cancelTooltip();
     if (!e.pressed) return false;
     auto* scope = root.focusScope();
-    if (isTraversal(e)) return traverse(*scope, e.mods & window::ModShift);
+    if (isTraversal(e)) {
+        if (consumeTab(*this, *scope, e)) return true;
+        // A key handler may have dismissed the previous focus scope.
+        return traverse(*root.focusScope(), e.mods & window::ModShift);
+    }
     if (dispatchKey(*scope, e)) return true;
     auto it = shortcuts_.find({e.key, e.mods});
     if (scope != &root || it == shortcuts_.end() || !it->second) return false;

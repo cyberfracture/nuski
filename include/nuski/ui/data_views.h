@@ -49,6 +49,14 @@ struct TreeRowMeta {
     bool expanded{};
 };
 
+namespace detail {
+struct DragPress {
+    std::size_t row;
+    float x, y;
+    bool reached(const PointerMoveEvent& event) const;
+};
+} // namespace detail
+
 class TableView : public Widget {
 public:
     struct Column {
@@ -71,6 +79,8 @@ public:
                                                                    std::size_t col, RectF bounds)>;
     using RowMetaProvider = std::function<TreeRowMeta(std::size_t row)>;
     using CellProvider = std::function<std::string(std::size_t row, std::size_t col)>;
+    using RowDragProvider = std::function<std::optional<DragPayload>(std::size_t row)>;
+    void setRowDragProvider(RowDragProvider provider);
     using RowKeyProvider = std::function<std::string(std::size_t row)>;
 
     static constexpr float kHeaderHeight = 34.f;
@@ -152,6 +162,8 @@ protected:
     void paintForeground(Painter& p, UiContext& c) override;
 
 private:
+    void startRowDrag(UiContext& ctx);
+    bool updateHover(const PointerMoveEvent& e);
     void rebuildOffsets();
     void clampScroll();
     void revealRow(std::size_t row);
@@ -213,6 +225,8 @@ private:
     std::size_t treeColumn_{};
     mutable std::optional<CellHitRegion> hoveredRegion_;
     IconMask chevronRightMask_, chevronDownMask_;
+    RowDragProvider dragProvider_;
+    std::optional<detail::DragPress> dragPress_;
     CellProvider provider_;
     RowKeyProvider rowKeyProvider_;
     std::size_t rowCount_{0};
@@ -230,6 +244,11 @@ private:
     float scrollY_{0.f};
     IconMask sortAscMask_;
     IconMask sortDescMask_;
+};
+
+struct TreeDropTarget {
+    std::string targetId;
+    DropPosition position{DropPosition::OnItem};
 };
 
 class TreeView : public Widget {
@@ -271,6 +290,16 @@ public:
     static constexpr std::size_t kNone = std::string::npos;
 
     TreeView();
+    ~TreeView() override;
+
+    using NodeDragProvider = std::function<std::optional<DragPayload>(const std::string& id)>;
+    // Return one offered action or None. A validator can select an offered MIME via chosenMime.
+    using DropValidator = std::function<window::DragAction(const TreeDropTarget&,
+                                                           const window::DragMoveEvent&)>;
+    using DropHandler = std::function<void(const TreeDropTarget&, const window::DragDropEvent&)>;
+    void setNodeDragProvider(NodeDragProvider provider);
+    void setDropValidator(DropValidator validator);
+    void setDropHandler(DropHandler handler);
 
     using NodeIconProvider = std::function<gfx::MaskImage(std::string_view iconKey, unsigned px)>;
     void setNodeIconProvider(NodeIconProvider provider);
@@ -310,8 +339,23 @@ public:
     bool onKey(const KeyEvent& e, UiContext& c) override;
     void onCancel() override;
 
+    window::DragAction onDragEnter(const window::DragEnterEvent&, UiContext&) override;
+    window::DragAction onDragMove(const window::DragMoveEvent&, UiContext&) override;
+    window::DragAction onDragLeave(UiContext&) override;
+    window::DragAction onDragDrop(const window::DragDropEvent&, UiContext&) override;
+
 private:
+    void startNodeDrag(UiContext& ctx);
     void rebuildFlat();
+    bool pressNode(std::size_t idx, const PointerButtonEvent& e);
+    void paintDropIndicator(Painter& p, UiContext& c) const;
+    window::DragAction validateDrop(TreeDropTarget target, const window::DragMoveEvent& e);
+    void clearDrop();
+    void updateTimers(UiContext& ctx, std::size_t row);
+    void startTimer(UiContext& ctx, bool scroll);
+    void timerTick(UiContext& ctx, bool scroll);
+    float scrollDirection() const;
+    void stopTimer(EventLoop::TimerId& timer);
     void paintIcon(Painter& p, UiContext& c, std::string key, RectF box, Color fg);
     void flattenNodes(const std::vector<Node>& nodes, std::size_t depth, std::size_t parentIdx);
     void clampScroll();
@@ -325,6 +369,18 @@ private:
     bool selectFirstChild(std::size_t parent);
     bool handleHorizontalKey(Key key, std::size_t cur);
     bool handleVerticalKey(Key key, std::size_t cur);
+
+    NodeDragProvider dragProvider_;
+    std::optional<detail::DragPress> dragPress_;
+    DropValidator validator_;
+    DropHandler dropHandler_;
+    std::optional<TreeDropTarget> dropTarget_;
+    window::DragAction dropAction_{};
+    std::uint64_t dropRevision_{};
+    float dragX_{}, dragY_{};
+    EventLoop* dragLoop_{};
+    EventLoop::TimerId springTimer_{}, scrollTimer_{};
+    std::string springId_;
 
     NodeIconProvider iconProvider_;
     std::unordered_map<std::string, std::shared_ptr<IconMask>> icons_;

@@ -211,7 +211,7 @@ void setSemanticRoles(ThemeTokens& tokens, std::span<const Color> surfaces) noex
     tokens.windowText = ensureContrast(tokens.text, tokens.window);
     tokens.button = tokens.surfaceRaised;
     tokens.buttonText = ensureContrast(tokens.text, tokens.button);
-    tokens.alternateBase = blend(withAlpha(tokens.text, 8), tokens.surface);
+    tokens.alternateBase = ensureContrast(blend(withAlpha(tokens.text, 8), tokens.surface), tokens.text);
     const auto visited = blend(withAlpha(rgb(0x8954C4), 160), tokens.link);
     tokens.linkVisited = ensureContrastOnAll(visited, surfaces);
 }
@@ -323,6 +323,17 @@ ThemeTokens themeTokensFromPalette(const SystemPalette& palette) noexcept {
     setPaletteTextAndControls(tokens, text, muted, accent, surfaces);
     setStatusAndOverlays(tokens, surfaces);
     setSemanticRoles(tokens, surfaces);
+    const auto over = [](std::optional<Color> role, Color base, Color background) {
+        return role ? blend(*role, background) : base;
+    };
+    tokens.windowText = ensureContrast(over(palette.windowText, tokens.windowText, tokens.window),
+                                       tokens.window);
+    tokens.button = over(palette.button, tokens.button, tokens.window);
+    tokens.buttonText = ensureContrast(over(palette.buttonText, tokens.text, tokens.button), tokens.button);
+    if (palette.alternateBase)
+        tokens.alternateBase = ensureContrast(blend(*palette.alternateBase, tokens.surface), tokens.text);
+    if (palette.linkVisited)
+        tokens.linkVisited = ensureContrastOnAll(blend(*palette.linkVisited, tokens.surface), surfaces);
     return tokens;
 }
 

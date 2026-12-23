@@ -1,5 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 list(APPEND NUSKI_UI_SOURCES
   src/ui/ui_context.cpp
+  src/ui/dnd.cpp
   src/ui/chrome.cpp
   src/ui/button_style.cpp
   src/ui/a11y_observer.cpp

@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -38,6 +39,10 @@ inline constexpr std::size_t kMaxUriListBytes = 4u * 1024u * 1024u;
 inline constexpr std::size_t kMaxUriListPaths = 4096u;
 inline constexpr std::size_t kMaxTransferBytes = 4u * 1024u * 1024u;
 
+#if !defined(_WIN32) && !defined(__APPLE__)
+bool readKdePalette(std::istream& input, SystemThemeInfo& info);
+#endif
+
 inline nuski::SystemPalette paletteFromThemeInfo(const SystemThemeInfo& info) noexcept {
     return nuski::SystemPalette{
         info.dark,
@@ -46,6 +51,11 @@ inline nuski::SystemPalette paletteFromThemeInfo(const SystemThemeInfo& info) no
         info.text,
         info.muted,
         info.accent,
+        info.windowText,
+        info.button,
+        info.buttonText,
+        info.alternateBase,
+        info.linkVisited,
     };
 }
 

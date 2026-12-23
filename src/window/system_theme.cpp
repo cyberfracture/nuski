@@ -11,7 +11,9 @@
 #include "../core/float_chars.h"
 #include <nuski/core/process.h>
 
+#include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -139,11 +141,14 @@ bool isKdeDesktop() {
     return std::string_view(desktop).find("KDE") != std::string_view::npos;
 }
 
-std::optional<bool> queryGnomeDarkPreference() {
+std::optional<bool> queryGnomeDarkPreference(std::chrono::steady_clock::time_point deadline) {
+    using namespace std::chrono;
+    const auto remaining = duration_cast<milliseconds>(deadline - steady_clock::now());
+    if (remaining <= milliseconds::zero()) return {};
     nuski::core::ProcessSpec spec;
     spec.executable = "gsettings";
     spec.arguments = {"get", "org.gnome.desktop.interface", "color-scheme"};
-    spec.timeoutMs = 300;
+    spec.timeoutMs = static_cast<int>(std::min(remaining, milliseconds(300)).count());
     auto output = nuski::core::Process::exec(spec);
     if (!output || output->timedOut || output->exitCode != 0) return std::nullopt;
     if (output->stdoutData.find("prefer-dark") != std::string::npos) return true;
@@ -155,8 +160,17 @@ SystemThemeInfo queryLinuxTheme(const std::string& root, bool allowGnome) {
     SystemThemeInfo info;
     applyThemePalette(info, Theme::Daylight, false);
     const bool hasKde = readKdeFrom(root, info);
-    if (!allowGnome || (hasKde && isKdeDesktop())) return info;
-    if (const auto gnomeDark = queryGnomeDarkPreference()) {
+    if (!allowGnome) return info;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(375);
+#if defined(__linux__)
+    if (auto dark = detail::portalDarkPreference()) {
+        if (*dark != info.dark)
+            applyThemePalette(info, *dark ? Theme::Midnight : Theme::Daylight, *dark);
+        return info;
+    }
+#endif
+    if (hasKde && isKdeDesktop()) return info;
+    if (const auto gnomeDark = queryGnomeDarkPreference(deadline)) {
         applyThemePalette(info, *gnomeDark ? Theme::Midnight : Theme::Daylight, *gnomeDark);
     }
     return info;

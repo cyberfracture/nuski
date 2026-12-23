@@ -161,6 +161,10 @@ constexpr Message textOps[] = {destroy, {"enable","",emptyTypes}, {"disable","",
     {"set_surrounding_text","sii",emptyTypes}, {"set_text_change_cause","u",emptyTypes},
     {"set_content_type","uu",emptyTypes}, {"set_cursor_rectangle","iiii",emptyTypes},
     {"commit","",emptyTypes}};
+constexpr Message exporterOps[] = {destroy, {"export_toplevel","no",emptyTypes}};
+constexpr Interface exporterType{"zxdg_exporter_v2",1,2,exporterOps,0,nullptr};
+constexpr Message exportedHandle{"handle","s",emptyTypes};
+constexpr Interface exportedType{"zxdg_exported_v2",1,1,&destroy,1,&exportedHandle};
 constexpr Message cursorManagerOps[] = {destroy, {"get_pointer","no",emptyTypes}};
 constexpr Interface cursorManager{"wp_cursor_shape_manager_v1",1,2,cursorManagerOps,0,nullptr};
 constexpr Message cursorOps[] = {destroy, {"set_shape","uu",emptyTypes}};
@@ -335,7 +339,6 @@ int pollUntil(int fd, std::chrono::steady_clock::time_point end, short events = 
 }
 
 ClipReadStep readSelectionChunk(int fd, std::string& result) {
-    constexpr std::size_t kMaxClipBytes = 16u * 1024u * 1024u;
     char bytes[8192];
     const ssize_t n = ::read(fd, bytes, sizeof bytes);
     if (n == 0) return ClipReadStep::Done;
@@ -343,14 +346,18 @@ ClipReadStep readSelectionChunk(int fd, std::string& result) {
         return (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
             ? ClipReadStep::More : ClipReadStep::Abort;
     }
-    if (std::size_t(n) > kMaxClipBytes - result.size()) return ClipReadStep::Abort;
+    std::span chunk(bytes, std::size_t(n));
+    detail::ClipboardWipe wipe{chunk};
+    if (chunk.size() > ClipboardMimeData::kMaxBytes - result.size()) return ClipReadStep::Abort;
     result.append(bytes, std::size_t(n));
     return ClipReadStep::More;
 }
 
-std::string readSelection(int fd) {
+} // namespace
+
+std::optional<std::string> detail::readSelection(int fd, std::chrono::steady_clock::time_point end) {
     std::string result;
-    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    ClipboardWipe wipe{result};
     while (std::chrono::steady_clock::now() < end) {
         const int ready = pollUntil(fd, end);
         if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
@@ -362,6 +369,7 @@ std::string readSelection(int fd) {
     return {};
 }
 
+namespace {
 template<class Owner>
 using WaylandHandler = void (Owner::*)(Proxy*, Arg*);
 
@@ -376,8 +384,8 @@ int dispatchWaylandEvent(const void* data, void* target, U op, const Message*, A
     return 0;
 }
 
-struct WaylandTarget : detail::WindowBase {
-    using WindowBase::WindowBase;
+struct WaylandTarget : detail::MimeWindow {
+    using MimeWindow::MimeWindow;
     MultiClickTracker clicks;
     void restoreCursor() { setCursor(cursor_); }
     void restoreIme() { setImeCursorRect(ime_); }
@@ -387,9 +395,11 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     EventLoop* loop_;
     std::map<Proxy*, WaylandTarget*> windows;
     WaylandTarget *pointerFocus{}, *keyboardFocus{}, *textFocus{}, *dragFocus{};
-    std::string clipboard_;
+    ClipboardMimeData clipboard_, dragData_;
+    Proxy *dragSource_{}, *dragOrigin_{}, *exporter{};
+    detail::DragChoice choice_;
+    U pointerPress_{};
     std::uint64_t clipboardToken_{};
-    bool clipboardIsPng_{};
     U grabSerial{};
     Api api;
     // libwayland checks incoming object arguments against the loaded core
@@ -404,22 +414,21 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     Proxy *fractionMgr{}, *views{}, *activationMgr{}, *decorMgr{}, *kdeDecorMgr{};
     Proxy *seat{}, *pointer{}, *keyboard{}, *inputMgr{}, *input{}, *cursorMgr{}, *cursor{};
     Proxy *dataMgr{}, *device{}, *source{}, *selection{}, *dragOffer_{};
-    struct OfferInfo {
-        std::string textMime;
-        bool hasPng{};
-        bool hasUriList{false};
-    };
-    std::map<Proxy*, OfferInfo> offers;
+    std::map<Proxy*, detail::WaylandOffer> offers;
     struct Transfer {
         EventLoop::FdWatchId watch;
         std::string bytes;
         std::size_t offset{};
+        Proxy* owner{};
+        EventLoop::TimerId timeout{};
     };
     struct DropRead {
         EventLoop::FdWatchId watch{};
         EventLoop::TimerId timeout{};
         WeakRef<WaylandTarget> target;
         Proxy* offer{};
+        detail::DragChoice choice;
+        DragAction allowed{};
         float x{};
         float y{};
         std::string bytes;
@@ -457,6 +466,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         const Binding bindings[] = {
             {api.compositor,&compositor,4}, {api.shm,&shm}, {&shell,&wm,6},
             {&fractionalManager,&fractionMgr}, {&viewporter,&views}, {&activation,&activationMgr},
+            {&exporterType,&exporter},
             {&decoManager,&decorMgr}, {&kdeDecorManager,&kdeDecorMgr},
             {api.seat,&seat,5}, {&inputManager,&inputMgr},
             {api.dataManager,&dataMgr,3}, {&cursorManager,&cursorMgr}};
@@ -483,6 +493,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     void releaseDataDevice() {
         while (!dropReads_.empty()) finishDropRead(dropReads_.begin()->first, false);
         dndLeave(nullptr, nullptr);
+        releaseDrag();
         releaseClipboard();
         discard(std::exchange(selection, nullptr));
         while (!offers.empty()) discard(offers.begin()->first);
@@ -552,6 +563,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         auto* target = find(surface);
         if (!target) return;
         if (target == keyboardFocus) {
+            keys.resetCompose();
             stopKeyRepeat();
             keyboardFocus = nullptr;
             grabSerial = 0;
@@ -559,11 +571,35 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (target == pointerFocus) {
             pointerFocus = nullptr;
             enterSerial = 0;
+            pointerPress_ = 0;
             grabSerial = 0;
         }
-        if (target == dragFocus) dragFocus = nullptr;
+        forgetDrag(target, surface);
         if (target == textFocus) textLeave(nullptr, nullptr);
         windows.erase(surface);
+    }
+
+    bool forgetDrag(WaylandTarget* target, Proxy* surface) {
+        bool notify = target == dragFocus;
+        if (target == pointerFocus) pointerPress_ = 0;
+        if (dragOrigin_ == surface) releaseDrag();
+        if (notify) {
+            dragFocus = nullptr;
+            dndLeave(nullptr, nullptr);
+        }
+        for (auto it = dropReads_.begin(); it != dropReads_.end();) {
+            auto& [fd, read] = *it++;
+            bool cancel = !read.target.alive();
+            read.target.invoke([&](WaylandTarget& w) {
+                cancel = &w == target;
+                if (cancel) notify = true;
+            });
+            if (cancel) {
+                read.target = {};
+                finishDropRead(fd, false);
+            }
+        }
+        return notify;
     }
 
     void capabilities(Proxy*, Arg* args) {
@@ -601,6 +637,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     }
     void leave(Proxy*, Arg*) {
         enterSerial = 0;
+        pointerPress_ = 0;
         grabSerial = 0;
         auto* prev = std::exchange(pointerFocus, nullptr);
         if (prev) {
@@ -620,6 +657,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         U index = args[2].u - 0x110;
         if (index >= std::size(buttons)) return;
         const bool down = args[3].u != 0;
+        pointerPress_ = down ? serial : 0;
         const auto bit = static_cast<std::uint8_t>(1u << index);
         if (down) {
             pressedButtons_ |= bit;
@@ -745,64 +783,84 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         preedit.reset();
     }
 
-    static constexpr const char* mime = "text/plain;charset=utf-8";
-    static constexpr const char* pngMime = "image/png";
     void offer(Proxy*, Arg* args) {
-        offers.emplace(args[0].object, OfferInfo{});
-        listen<&WaylandDisplay::format, nullptr, nullptr>(args[0].object);
+        if (!args[0].object || !offers.try_emplace(args[0].object).second) return;
+        listen<&WaylandDisplay::format, &WaylandDisplay::sourceActions,
+               &WaylandDisplay::offerAction>(args[0].object);
     }
     void format(Proxy* object, Arg* args) {
-        if (!args[0].s) return;
-        std::string_view type(args[0].s);
-        auto& info = offers[object];
-        if (type == mime || (info.textMime.empty() && type == "text/plain")) info.textMime = type;
-        if (type == "text/uri-list") info.hasUriList = true;
-        if (type == pngMime) info.hasPng = true;
+        if (!args[0].s || !detail::validMime(args[0].s)) return;
+        auto it = offers.find(object);
+        if (it == offers.end()) return;
+        auto& types = it->second.types;
+        if (types.size() < ClipboardMimeData::kMaxFormats &&
+            std::ranges::find(types, args[0].s) == types.end()) types.emplace_back(args[0].s);
+    }
+    void sourceActions(Proxy* object, Arg* args) {
+        if (detail::updateWaylandActions(offers, object, dragOffer_, DragAction(args[0].u)))
+            negotiate<DragMoveEvent>();
+    }
+    void offerAction(Proxy* object, Arg* args) {
+        if (auto it = offers.find(object); it != offers.end())
+            it->second.selected = detail::waylandActions(DragAction(args[0].u));
     }
     void discard(Proxy* object) {
         if (object && offers.erase(object)) api.release(object, 2);
     }
-    bool offerAcceptsUriList(Proxy* object) const {
-        auto it = offers.find(object);
-        return it != offers.end() && it->second.hasUriList;
-    }
-    void updateDragOfferAcceptance(bool accept) {
-        if (!dragOffer_) return;
-        const char* chosen = accept ? "text/uri-list" : nullptr;
-        api.send(dragOffer_, 0, dragSerial_, chosen);
-        if (api.version(dragOffer_) >= 3) {
-            const U action = accept ? 1u : 0u;
-            api.send(dragOffer_, 4, action, action);
-        }
+    template<class Event>
+    void negotiate() {
+        auto* offerProxy = dragOffer_;
+        const auto it = offers.find(offerProxy);
+        if (it == offers.end() || !dragFocus) return;
+        const auto& info = it->second;
+        const auto serialAtDispatch = dragSerial_;
+        const auto allowed = info.allowed;
+        auto choice = detail::negotiateDrag<Event>(*dragFocus, dragX_, dragY_, info.types,
+                                                    info.allowed, choice_);
+        if (dragOffer_ != offerProxy || !dragFocus || dragSerial_ != serialAtDispatch) return;
+        const auto current = offers.find(offerProxy);
+        if (current == offers.end() || current->second.allowed != allowed) return;
+        choice_ = std::move(choice);
+        const U action = U(choice_.action);
+        api.send(offerProxy, 0, dragSerial_, action ? choice_.mime.c_str() : nullptr);
+        if (api.version(offerProxy) >= 3) api.send(offerProxy, 4, action, action);
         flush();
     }
     void dndEnter(Proxy*, Arg* args) {
-        discard(std::exchange(dragOffer_, nullptr));
-        dragSerial_ = args[0].u;
+        dndLeave(nullptr, nullptr);
+        const auto it = offers.find(args[4].object);
+        if (it == offers.end()) return;
         dragFocus = find(args[1].object);
+        if (!dragFocus || !dragFocus->isVisible()) {
+            dragFocus = nullptr;
+            return discard(args[4].object);
+        }
+        dragSerial_ = args[0].u;
         dragX_ = args[2].i / 256.f;
         dragY_ = args[3].i / 256.f;
         dragOffer_ = args[4].object;
-        if (!dragOffer_) return;
-        const bool accept = dragFocus && offerAcceptsUriList(dragOffer_);
-        updateDragOfferAcceptance(accept);
+        const auto& info = it->second;
+        choice_ = detail::initialChoice(info.types, info.allowed);
+        negotiate<DragEnterEvent>();
     }
     void dndLeave(Proxy*, Arg*) {
         discard(std::exchange(dragOffer_, nullptr));
-        dragFocus = nullptr;
         dragSerial_ = 0;
+        choice_ = {};
+        if (auto* target = std::exchange(dragFocus, nullptr))
+            target->injectPlatformEvent(DragLeaveEvent{});
     }
     void dndMotion(Proxy*, Arg* args) {
         dragX_ = args[1].i / 256.f;
         dragY_ = args[2].i / 256.f;
-        if (dragOffer_) updateDragOfferAcceptance(dragFocus && offerAcceptsUriList(dragOffer_));
+        negotiate<DragMoveEvent>();
     }
     static constexpr std::size_t kDropReadBudgetBytes = 64u * 1024u;
     static constexpr int kDropInactivityTimeoutMs = 5000;
     enum class DropStep { More, Yield, Complete, Abort };
 
     static bool appendDropChunk(DropRead& dr, const char* buf, std::size_t n) {
-        if (n > detail::kMaxUriListBytes - dr.bytes.size()) return false;
+        if (n > ClipboardMimeData::kMaxBytes - dr.bytes.size()) return false;
         dr.bytes.append(buf, n);
         return true;
     }
@@ -817,6 +875,8 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         auto selfRef = WeakRef<WaylandDisplay>(*this, *this);
         dr.timeout = loop_->addTimer(kDropInactivityTimeoutMs, false, [selfRef, fd] {
             selfRef.invoke([fd](WaylandDisplay& self) {
+                auto pin = self.weak_from_this().lock();
+                if (!pin) return;
                 auto it = self.dropReads_.find(fd);
                 if (it != self.dropReads_.end()) it->second.timeout = 0;
                 self.finishDropRead(fd, false);
@@ -827,20 +887,23 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         auto node = dropReads_.extract(fd);
         if (node.empty()) return;
         auto& dr = node.mapped();
+        detail::ClipboardWipe wipe{dr.bytes};
         if (dr.timeout) loop_->cancelTimer(dr.timeout);
         if (dr.watch) loop_->removeFdWatch(dr.watch);
         ::close(fd);
-        auto paths = ok ? detail::parseUriList(dr.bytes) : std::vector<std::string>{};
-        const bool accepted = ok && !paths.empty();
-        releaseDropOffer(dr.offer, accepted);
-        if (accepted) dr.target.invoke([&](WaylandTarget& target) {
-            target.injectPlatformEvent(FileDropEvent{dr.x, dr.y, std::move(paths)});
+        bool accepted = false;
+        dr.target.invoke([&](WaylandTarget& target) {
+            if (ok) accepted = detail::deliverDrop(target, dr.x, dr.y, dr.allowed, dr.choice, dr.bytes);
+            else target.injectPlatformEvent(DragLeaveEvent{});
         });
+        if (offers.contains(dr.offer)) releaseDropOffer(dr.offer, accepted);
     }
     static DropStep readDropOnce(DropRead& dr, int fd, std::size_t& budget, bool& progress) {
         char buf[4096];
         const ssize_t n = ::read(fd, buf, std::min(sizeof buf, budget));
         if (n > 0) {
+            std::span chunk(buf, std::size_t(n));
+            detail::ClipboardWipe wipe{chunk};
             progress = true;
             budget -= std::size_t(n);
             return appendDropChunk(dr, buf, std::size_t(n)) ? DropStep::More : DropStep::Abort;
@@ -863,46 +926,65 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (progress) resetDropTimeout(fd, it->second);
     }
     void dndDrop(Proxy*, Arg*) {
-        Proxy* offerProxy = std::exchange(dragOffer_, nullptr);
-        if (!offerProxy) return;
-        if (!dragFocus || !offerAcceptsUriList(offerProxy)) return discard(offerProxy);
+        if (!dragFocus || choice_.action == DragAction::None || dropReads_.size() >= 8)
+            return dndLeave(nullptr, nullptr);
+        const auto it = offers.find(dragOffer_);
+        if (it == offers.end()) return dndLeave(nullptr, nullptr);
+        const auto& info = it->second;
+        if (info.selected && *info.selected != choice_.action) return dndLeave(nullptr, nullptr);
         int fds[2]{-1, -1};
-        if (!detail::createNonBlockingReadPipe(fds)) return discard(offerProxy);
-        api.send(offerProxy, 1, "text/uri-list", fds[1]);
+        if (!detail::createNonBlockingReadPipe(fds)) return dndLeave(nullptr, nullptr);
+        auto* offerProxy = std::exchange(dragOffer_, nullptr);
+        auto* target = std::exchange(dragFocus, nullptr);
+        api.send(offerProxy, 1, choice_.mime.c_str(), fds[1]);
         ::close(fds[1]);
         flush();
         const int readFd = fds[0];
-        auto watchId = loop_->addFdWatch(readFd, true, [this, readFd] { readDrop(readFd); });
+        auto watchId = loop_->addFdWatch(readFd, true, [this, readFd] {
+            if (auto pin = weak_from_this().lock()) readDrop(readFd);
+        });
         auto& dr = dropReads_[readFd];
-        dr = DropRead{watchId, 0, WeakRef<WaylandTarget>(*dragFocus), offerProxy, dragX_, dragY_, {}};
+        dr = DropRead{watchId, 0, WeakRef<WaylandTarget>(*target), offerProxy, std::move(choice_),
+                      info.allowed, dragX_, dragY_, {}};
         if (!watchId) return finishDropRead(readFd, false);
         resetDropTimeout(readFd, dr);
     }
+    void cancelTransfers(Proxy* owner) {
+        for (auto it = transfers.begin(); it != transfers.end();) {
+            auto& [fd, transfer] = *it++;
+            if (transfer.owner == owner) finishTransfer(fd);
+        }
+    }
+    void releaseDrag() {
+        cancelTransfers(dragSource_);
+        detail::wipeData(dragData_);
+        api.release(dragSource_, 1);
+        dragOrigin_ = nullptr;
+    }
     void releaseClipboard() {
-        detail::wipeString(clipboard_);
-        clipboardIsPng_ = false;
+        cancelTransfers(source);
+        detail::wipeData(clipboard_);
         api.release(source, 1);
-        while (!transfers.empty()) finishTransfer(transfers.begin()->first);
     }
     void selected(Proxy*, Arg* args) {
         discard(selection);
         selection = args[0].object;
-        if (!selection && !source) {
-            detail::wipeString(clipboard_);
-            clipboardIsPng_ = false;
-        }
     }
     void cancelled(Proxy* object, Arg*) {
         if (source == object) releaseClipboard();
+        if (dragSource_ == object) releaseDrag();
     }
     void finishTransfer(int fd) {
+        if (!transfers.contains(fd)) return;
         auto& transfer = transfers.at(fd);
+        if (transfer.timeout) loop_->cancelTimer(transfer.timeout);
         loop_->removeFdWatch(transfer.watch);
         detail::wipeString(transfer.bytes);
         transfers.erase(fd);
         ::close(fd);
     }
     void writeTransfer(int fd) {
+        if (!transfers.contains(fd)) return;
         auto& t = transfers.at(fd);
         auto n = pipeWrite(fd, std::string_view(t.bytes).substr(t.offset));
         if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
@@ -911,15 +993,19 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     }
     void sendSelection(Proxy* object, Arg* args) {
         const int fd = args[1].fd;
-        if (object != source || !args[0].s) return void(::close(fd));
-        const std::string_view type(args[0].s);
-        if (clipboardIsPng_ ? type != pngMime : (type != mime && type != "text/plain"))
-            return void(::close(fd));
+        if (object != source && object != dragSource_) return void(::close(fd));
+        if (!args[0].s || transfers.size() >= 8) return void(::close(fd));
+        auto* entry = detail::findMime(object == source ? clipboard_ : dragData_, args[0].s);
+        if (!entry || entry->bytes.empty()) return void(::close(fd));
+        startTransfer(object, fd, *entry);
+    }
+    void startTransfer(Proxy* object, int fd, const ClipboardMimeData::Entry& entry) {
         const int flags = fcntl(fd, F_GETFL, 0);
         if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return void(::close(fd));
         const auto id = loop_->addFdWatch(fd, false, [this, fd] { writeTransfer(fd); });
         if (!id) return void(::close(fd));
-        transfers.try_emplace(fd, id, clipboard_);
+        const auto timer = loop_->addTimer(10000, false, [this, fd] { finishTransfer(fd); });
+        transfers.emplace(fd, Transfer{id, std::string(detail::byteView(entry)), 0, object, timer});
         writeTransfer(fd);
     }
 
@@ -1028,20 +1114,52 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     bool canSetClipboard() const noexcept {
         return device && dataMgr && serial && !keyboardIdle();
     }
-    void setClipboard(std::string_view bytes, bool png) {
-        if (!canSetClipboard()) return;
+    Proxy* makeSource(const ClipboardMimeData& data) {
         auto* next = api.make(dataMgr, 0, api.source);
-        if (!next) return;
+        if (!next) return nullptr;
+        listen<nullptr, &WaylandDisplay::sendSelection, &WaylandDisplay::cancelled,
+               nullptr, &WaylandDisplay::cancelled, nullptr>(next);
+        for (const auto& entry : data.entries) {
+            api.send(next, 0, entry.mimeType.c_str());
+            if (entry.mimeType == detail::plainMime) api.send(next, 0, detail::utf8Mime.data());
+            if (entry.mimeType == detail::utf8Mime) api.send(next, 0, detail::plainMime.data());
+        }
+        return next;
+    }
+    bool canStartDrag(const WaylandTarget& origin) const {
+        return device && dataMgr && !dragSource_ && pointerFocus == &origin && pointerPress_ &&
+               api.version(dataMgr) >= 3;
+    }
+    bool startDrag(WaylandTarget& origin, Proxy* surface, ClipboardMimeData data, DragAction allowed) {
+        if (!canStartDrag(origin)) return false;
+        if (!data.valid() || !detail::validActions(allowed)) return false;
+        allowed = detail::waylandActions(allowed);
+        if (allowed == DragAction::None) return false;
+        dragSource_ = makeSource(data);
+        if (!dragSource_) return false;
+        dragData_ = std::move(data);
+        dragOrigin_ = surface;
+        api.send(dragSource_, 2, U(allowed));
+        api.send(device, 0, dragSource_, surface, static_cast<Proxy*>(nullptr),
+                 std::exchange(pointerPress_, 0));
+        if (flush()) return true;
+        releaseDrag();
+        return false;
+    }
+    bool setClipboard(ClipboardMimeData data) {
+        if (!canSetClipboard() || !data.valid()) return false;
+        auto* next = makeSource(data);
+        if (!next) return false;
         releaseClipboard();
         source = next;
-        clipboard_ = bytes;
-        clipboardIsPng_ = png;
-        listen<nullptr, &WaylandDisplay::sendSelection, &WaylandDisplay::cancelled>(source);
-        api.send(source, 0, png ? pngMime : mime);
-        if (!png) api.send(source, 0, "text/plain");
+        clipboard_ = std::move(data);
         api.send(device, 1, source, serial);
-        if (!flush()) return releaseClipboard();
+        if (!flush()) {
+            releaseClipboard();
+            return false;
+        }
         detail::advanceClipboardToken(clipboardToken_);
+        return true;
     }
     bool ownsClipboard(std::uint64_t expectedToken) const {
         return expectedToken != 0 && source && expectedToken == clipboardToken_;
@@ -1055,20 +1173,21 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         detail::advanceClipboardToken(clipboardToken_);
         return true;
     }
-    std::string clipboardData(bool png) const {
-        if (source || !selection) return png == clipboardIsPng_ ? clipboard_ : std::string{};
+    ClipboardMimeData clipboardData(std::span<const std::string_view> preferred) const {
+        if (source) return detail::preferredData(clipboard_, preferred);
         auto it = offers.find(selection);
         if (it == offers.end()) return {};
-        if (png ? !it->second.hasPng : it->second.textMime.empty()) return {};
-        return receiveClipboard(png ? pngMime : it->second.textMime.c_str());
+        return detail::receivePreferred(preferred, it->second.types,
+            [this](const char* type) { return receiveClipboard(type); });
     }
-    std::string receiveClipboard(const char* type) const {
+    std::optional<std::string> receiveClipboard(const char* type) const {
         int fds[2];
-        if (pipe2(fds, O_CLOEXEC) != 0) return {};
+        if (!detail::createNonBlockingReadPipe(fds)) return {};
         api.marshal(selection, 1, nullptr, api.version(selection), 0, type, fds[1]);
         ::close(fds[1]);
-        std::string result;
-        if (flushSelectionRequest()) result = readSelection(fds[0]);
+        std::optional<std::string> result;
+        if (flushSelectionRequest())
+            result = detail::readSelection(fds[0], std::chrono::steady_clock::now() + std::chrono::seconds(1));
         ::close(fds[0]);
         return result;
     }
@@ -1098,7 +1217,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         removeDisplayWatches();
         if (!display) return;
         releaseSeat();
-        for (auto p : {cursorMgr, inputMgr, decorMgr, kdeDecorMgr, activationMgr, fractionMgr,
+        for (auto p : {exporter, cursorMgr, inputMgr, decorMgr, kdeDecorMgr, activationMgr, fractionMgr,
                        views, wm, dataMgr, shm, compositor, registry})
             if (p) api.drop(p);
         api.disconnect(display);
@@ -1340,11 +1459,17 @@ class WaylandWindow final : public WaylandTarget {
         listen<&WaylandWindow::decorationConfigure>(decor);
     }
 
+    Proxy* exported_{};
+    std::string parentHandle_;
+    void handleExport(Proxy*, Arg* args) { parentHandle_ = detail::waylandParent(args[0].s); }
+
     bool setupTop() {
         top = api.make(xdg, 1, &toplevel);
         if (!top) return false;
         listen<&WaylandWindow::sizeHint, &WaylandWindow::closing,
                &WaylandWindow::configureBounds, nullptr>(top);
+        exported_ = api.make(session->exporter, 1, &exportedType, surface);
+        listen<&WaylandWindow::handleExport>(exported_);
         setupDecoration();
         setupRemap();
         return true;
@@ -1387,6 +1512,7 @@ public:
             api.release(proxy, 4);
         }
         for (auto& buf : buffers) buf.reset(api);
+        api.release(exported_);
         api.release(decor);
         api.release(fraction);
         api.release(view);
@@ -1415,12 +1541,8 @@ public:
     // surface or creates a swapchain. A slow compositor must not stall window creation.
     bool negotiateSystemDecoration() {
         if (!decor) return false;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-        while (session->pumpEvents() && !ready_ && !isClosed()) {
-            const short events = session->writable ? POLLIN | POLLOUT : POLLIN;
-            const int rc = pollUntil(api.fd(session->display), deadline, events);
-            if (rc == 0 || (rc < 0 && errno != EINTR)) break;
-        }
+        detail::waitWayland(*session, [this] { return !ready_ && !isClosed(); },
+            [this](auto deadline, short events) { return pollUntil(api.fd(session->display), deadline, events); });
         return decorationMode_ == WindowDecorationMode::System;
     }
 
@@ -1443,6 +1565,12 @@ public:
     }
     void hide() override {
         WindowBase::hide();
+        const bool leave = session->forgetDrag(this, surface);
+        unmap();
+        // Finish teardown first. The leave callback may destroy or re-show us.
+        if (leave) injectPlatformEvent(DragLeaveEvent{});
+    }
+    void unmap() {
         pending.clear();
         for (auto& b : buffers) {
             b.fullDamage = true;
@@ -1487,7 +1615,7 @@ public:
     }
     void setCursor(CursorShape shape) override {
         cursor_ = shape;
-        constexpr U shapes[]{1, 4, 9, 16, 17, 26, 27};
+        const auto& shapes = detail::waylandShapes;
         if (session->pointerFocus != this || !session->cursor || !session->enterSerial) return;
         if (U(shape) >= std::size(shapes)) return;
         api.send(session->cursor, 1, session->enterSerial, shapes[U(shape)]);
@@ -1525,17 +1653,28 @@ public:
     bool clearClipboard(std::uint64_t expectedToken) override {
         return session->clearClipboard(expectedToken);
     }
-    void setClipboardText(std::string_view text) override { session->setClipboard(text, false); }
-    std::string clipboardText() const override { return session->clipboardData(false); }
-    void setClipboardImage(const gfx::Image& image) override {
-        auto png = gfx::encodePng(image);
-        detail::ClipboardWipe wipePng{png};
-        if (!png.empty()) session->setClipboard({reinterpret_cast<const char*>(png.data()), png.size()}, true);
+    void exportPortalParentHandle(std::function<void(std::string)> cb) const override {
+        if (!cb) return;
+        // Usually cached by the first configure. Bound the wait for early dialogs.
+        const auto pin = session;
+        const WeakRef<const WaylandWindow> self(*this);
+        const auto pending = [&] {
+            return self.alive() && exported_ && parentHandle_.empty() && !isClosed();
+        };
+        const auto poll = [&](auto deadline, short events) {
+            return pollUntil(pin->api.fd(pin->display), deadline, events);
+        };
+        if (!detail::waitWayland(*pin, pending, poll) || !self.alive()) return cb({});
+        cb(isClosed() ? std::string{} : parentHandle_);
     }
-    std::optional<gfx::Image> clipboardImage() const override {
-        auto png = session->clipboardData(true);
-        detail::ClipboardWipe wipePng{png};
-        return gfx::decodePng({reinterpret_cast<const std::uint8_t*>(png.data()), png.size()});
+    bool setClipboardData(ClipboardMimeData data) override {
+        return !isClosed() && session->setClipboard(std::move(data));
+    }
+    ClipboardMimeData clipboardData(std::span<const std::string_view> types) const override {
+        return session->clipboardData(types);
+    }
+    bool startDrag(ClipboardMimeData data, DragAction allowed) override {
+        return isVisible() && session->startDrag(*this, surface, std::move(data), allowed);
     }
 
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, U w, U h) override {

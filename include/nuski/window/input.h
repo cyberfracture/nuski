@@ -4,6 +4,7 @@
 
 #include <nuski/core/theme.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -58,6 +59,13 @@ enum class CursorShape : std::uint8_t {
     Grabbing,
     ResizeEW,
     ResizeNS,
+    NoDrop,
+    Copy,
+    Move,
+    Wait,
+    Crosshair,
+    ResizeNESW,
+    ResizeNWSE,
 };
 
 struct PointerMoveEvent {
@@ -151,11 +159,70 @@ struct FileDropEvent {
     std::vector<std::string> paths;
 };
 
+enum class DragAction : std::uint8_t { None = 0, Copy = 1, Move = 2, Link = 4 };
+
+constexpr DragAction operator|(DragAction a, DragAction b) noexcept {
+    return DragAction(std::uint8_t(a) | std::uint8_t(b));
+}
+constexpr DragAction operator&(DragAction a, DragAction b) noexcept {
+    return DragAction(std::uint8_t(a) & std::uint8_t(b));
+}
+constexpr DragAction& operator|=(DragAction& a, DragAction b) noexcept {
+    return a = a | b;
+}
+constexpr bool hasAction(DragAction mask, DragAction action) noexcept {
+    return action != DragAction::None && (mask & action) == action;
+}
+
+struct ClipboardMimeData {
+    struct Entry {
+        std::string mimeType;
+        std::vector<std::uint8_t> bytes;
+        bool operator==(const Entry&) const = default;
+    };
+    static constexpr std::size_t kMaxBytes = 16u * 1024u * 1024u;
+    static constexpr std::size_t kMaxFormats = 64;
+    std::vector<Entry> entries;
+    bool valid() const noexcept;
+    bool operator==(const ClipboardMimeData&) const = default;
+};
+
+// Drag feedback is synchronous. Pointers are borrowed only during dispatch.
+// Select one offered action and MIME type, or choose None to reject.
+struct DragEnterEvent {
+    float x{}, y{};
+    std::vector<std::string> mimeTypes;
+    DragAction allowedActions{};
+    DragAction* chosenAction{};
+    std::string* chosenMime{};
+};
+
+struct DragMoveEvent {
+    float x{}, y{};
+    std::vector<std::string> mimeTypes;
+    DragAction allowedActions{};
+    DragAction* chosenAction{};
+    std::string* chosenMime{};
+};
+
+struct DragLeaveEvent {};
+
+struct DragDropEvent {
+    float x{}, y{};
+    ClipboardMimeData payload;
+    DragAction allowedActions{};
+    DragAction* chosenAction{};
+};
+
 using PlatformEvent = std::variant<
     PointerLeaveEvent,
     WindowStateEvent,
     ThemeChangedEvent,
-    FileDropEvent>;
+    FileDropEvent,
+    DragEnterEvent,
+    DragMoveEvent,
+    DragLeaveEvent,
+    DragDropEvent>;
 
 struct MultiClickTracker {
     static constexpr std::int64_t kMaxIntervalMs = 400;

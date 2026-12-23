@@ -3,13 +3,14 @@
 #include "portal_dialog.h"
 
 #if defined(__linux__)
+#include "platform_logic.h"
 #include <nuski/core/dbus_wire.h>
 #include <nuski/core/url.h>
 #include <nuski/window/window.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -38,7 +39,7 @@ constexpr auto responseMatchRule =
     "interface='org.freedesktop.portal.Request',member='Response'";
 enum class Dialog { Open, Save, Folder };
 
-int connectSocket(const UnixAddress& address) {
+int connectSocket(const UnixAddress& address, Deadline until) {
     sockaddr_un dest{};
     if (address.name.size() >= sizeof dest.sun_path) return -1;
     dest.sun_family = AF_UNIX;
@@ -49,20 +50,21 @@ int connectSocket(const UnixAddress& address) {
     int result;
     do {
         result = connect(fd, reinterpret_cast<sockaddr*>(&dest), len);
-    } while (result < 0 && errno == EINTR);
+    } while (result < 0 && errno == EINTR && Clock::now() < until);
     if (result == 0 || errno == EINPROGRESS) return fd;
     close(fd);
     return -1;
 }
 
-int connectBus(std::string_view address) {
+int connectBus(std::string_view address, Deadline until) {
     if (address.empty()) {
         const char* env = std::getenv("DBUS_SESSION_BUS_ADDRESS");
         if (!env || !*env) return -1;
         address = env;
     }
     for (const auto& candidate : parseUnixAddresses(address)) {
-        int fd = connectSocket(candidate);
+        if (Clock::now() >= until) break;
+        int fd = connectSocket(candidate, until);
         if (fd >= 0) return fd;
     }
     return -1;
@@ -109,8 +111,7 @@ std::size_t receive(int fd, void* data, std::size_t size, Deadline until) {
     return 0;
 }
 
-bool authenticate(int fd) {
-    auto until = Clock::now() + timeout;
+bool authenticate(int fd, Deadline until) {
     if (!sendAll(fd, externalAuth(geteuid()), until)) return false;
     std::string line;
     while (line.size() < 256 && !line.ends_with("\r\n")) {
@@ -129,7 +130,8 @@ bool isResponseSignal(const Message& m) {
 // calls because a method reply and the Response can share a single socket read.
 class Session {
 public:
-    explicit Session(std::string_view address) : fd_(connectBus(address)) {}
+    explicit Session(std::string_view address, Deadline until = Deadline::max())
+        : fd_(connectBus(address, until)), deadline_(until) {}
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
     ~Session() {
@@ -137,7 +139,7 @@ public:
     }
 
     bool hello() {
-        if (fd_ < 0 || !authenticate(fd_)) return false;
+        if (fd_ < 0 || !authenticate(fd_, callDeadline())) return false;
         auto reply = call(Message::call(bus, busPath, bus, "Hello"));
         if (!reply || reply->signature() != "s") return false;
         const auto& name = reply->body.front().string;
@@ -151,7 +153,7 @@ public:
 
     std::optional<Message> call(Message request) {
         request.serial = ++serial_;
-        auto until = Clock::now() + timeout;
+        const auto until = callDeadline();
         if (!sendAll(fd_, encode(request), until)) return {};
         while (auto m = next(until)) {
             if (isResponseSignal(*m)) early_.push_back(std::move(*m));
@@ -171,6 +173,8 @@ public:
     }
 
 private:
+    Deadline callDeadline() const { return std::min(deadline_, Clock::now() + timeout); }
+
     std::optional<Message> nextCandidate() {
         if (!early_.empty()) {
             auto m = std::move(early_.front());
@@ -192,6 +196,7 @@ private:
     }
 
     int fd_;
+    Deadline deadline_;
     std::uint32_t serial_{};
     StreamParser parser_;
     std::vector<Message> messages_;
@@ -200,12 +205,9 @@ private:
 };
 
 std::string parentWindow(const Window* parent) {
-    if (!parent) return {};
-    auto surface = parent->surfaceHandle();
-    if (surface.kind != SurfaceKind::Xcb || !surface.windowId) return {};
-    char hex[16];
-    auto end = std::to_chars(hex, hex + sizeof hex, surface.windowId, 16).ptr;
-    return "x11:" + std::string(hex, end);
+    std::string handle;
+    if (parent) parent->exportPortalParentHandle([&](std::string value) { handle = std::move(value); });
+    return handle;
 }
 
 std::string formatPortalGlob(std::string_view ext) {
@@ -303,6 +305,19 @@ PortalResult choose(Dialog dialog, const Window* parent, const FileDialogOptions
     return response ? parseResponse(*response) : PortalResult{};
 }
 } // namespace
+
+std::optional<bool> portalDarkPreference() {
+    Session session({}, Clock::now() + std::chrono::milliseconds(250));
+    if (!session.hello()) return {};
+    auto reply = session.call(Message::call(portalBus, desktopPath,
+        "org.freedesktop.portal.Settings", "Read",
+        {Value::text("org.freedesktop.appearance"), Value::text("color-scheme")}));
+    if (!reply || reply->signature() != "v") return {};
+    const auto* scheme = &reply->body.front().items.front();
+    if (scheme->signature == "v") scheme = &scheme->items.front();
+    if (scheme->signature != "u" || scheme->bits == 0 || scheme->bits > 2) return {};
+    return scheme->bits == 1;
+}
 
 PortalResult portalOpenFileDialog(const Window* parent, const FileDialogOptions& opts,
                                   std::string_view address) {

@@ -43,6 +43,14 @@ struct Screen {
 };
 struct Iterator { Screen* screen; int remaining, index; };
 struct Cookie { unsigned sequence; };
+struct AtomNameReply {
+    Byte response, pad;
+    Word sequence;
+    Id length;
+    Word size;
+    Byte reserved[22];
+};
+static_assert(sizeof(AtomNameReply) == 32);
 struct AtomReply { Byte response, pad; Word sequence; Id length, atom; };
 struct WindowAttributesReply { Byte prefix[32]; Id allEventMasks; };
 struct GetPropertyReply {
@@ -159,6 +167,8 @@ struct Api {
     Cookie (*translateCoords)(Connection*, Id, Id, Coord, Coord){};
     TranslateCoordsReply* (*translateCoordsReply)(Connection*, Cookie, void**){};
     Cookie (*intern)(Connection*, Byte, Word, const char*){};
+    Cookie (*atomName)(Connection*, Id){};
+    AtomNameReply* (*atomNameReply)(Connection*, Cookie, void**){};
     AtomReply* (*reply)(Connection*, Cookie, void**){};
     Cookie (*put)(Connection*, Byte, Id, Id, Word, Word, Coord, Coord, Byte, Byte, Id, const Byte*){};
     void* (*poll)(Connection*){};
@@ -194,6 +204,7 @@ struct Api {
                 {"xcb_create_glyph_cursor", &createGlyphCursor}, {"xcb_free_cursor", &freeCursor},
                 {"xcb_translate_coordinates", &translateCoords},
                 {"xcb_translate_coordinates_reply", &translateCoordsReply},
+                {"xcb_get_atom_name", &atomName}, {"xcb_get_atom_name_reply", &atomNameReply},
                 {"xcb_intern_atom", &intern}, {"xcb_intern_atom_reply", &reply},
                 {"xcb_put_image", &put}, {"xcb_poll_for_event", &poll},
                 {"xcb_request_check", &check}, {"xcb_flush", &flush},
@@ -209,7 +220,7 @@ struct Api {
 
 struct Atoms {
     Id protocols{}, deletion{}, titleAtom{}, icon{}, utf8{};
-    Id netWmPid{};
+    Id netWmPid{}, activeWindow{}, plain{}, utf8Plain{}, html{};
     Id xkbRulesNames{}, resourceManager{};
     Id clipboard{}, targets{}, incr{}, timestampProp{}, png{};
     Id workArea{}, currentDesktop{}, supportingWm{}, motifHints{};
@@ -217,7 +228,7 @@ struct Atoms {
     Id netWmMaxVert{}, netWmMaxHorz{}, netWmFullscreen{}, netWmHidden{};
     Id xdndAware{}, xdndEnter{}, xdndPosition{}, xdndStatus{};
     Id xdndLeave{}, xdndDrop{}, xdndFinished{}, xdndTypeList{};
-    Id xdndSelection{}, xdndActionCopy{}, uriList{};
+    Id xdndSelection{}, xdndActionCopy{}, uriList{}, actionMove{}, actionLink{}, actionList{};
     std::array<Id, 8> xdndProps{};
 };
 
@@ -341,36 +352,32 @@ struct XcbDisplay : WeakAnchor, std::enable_shared_from_this<XcbDisplay> {
 // Borrow the owner's buffer so there is only one persistent copy to wipe.
 // Readers copy under the lock, and the owner erases before modifying the buffer.
 class LocalSelections {
-    struct Entry {
-        std::string_view bytes;
-        bool png;
-    };
     std::mutex mutex_;
-    std::map<detail::LocalClipboardRegistry::Key, Entry> entries_;
+    std::map<detail::LocalClipboardRegistry::Key, const ClipboardMimeData*> entries_;
 
 public:
     static std::shared_ptr<LocalSelections> shared() {
         static auto registry = std::make_shared<LocalSelections>();
         return registry;
     }
-    void set(const std::string& server, Id id, const std::string& bytes, bool png) {
+    void set(const std::string& server, Id id, const ClipboardMimeData& data) {
         std::lock_guard lock(mutex_);
-        entries_[{server, id}] = {bytes, png};
+        entries_[{server, id}] = &data;
     }
     void erase(const std::string& server, Id id) {
         std::lock_guard lock(mutex_);
         entries_.erase({server, id});
     }
-    std::optional<std::string> find(const std::string& server, Id id, bool png) {
+    std::optional<ClipboardMimeData> find(const std::string& server, Id id,
+                                          std::span<const std::string_view> types) {
         std::lock_guard lock(mutex_);
         const auto it = entries_.find({server, id});
         if (it == entries_.end()) return std::nullopt;
-        if (it->second.png != png) return std::string{};
-        return std::string(it->second.bytes);
+        return detail::preferredData(*it->second, types);
     }
 };
 
-class XcbWindow final : public detail::WindowBase {
+class XcbWindow final : public detail::MimeWindow {
     friend struct XcbDisplay;
     std::shared_ptr<XcbDisplay> session;
     Api& api;
@@ -380,18 +387,30 @@ class XcbWindow final : public detail::WindowBase {
     MultiClickTracker clicks_;
     detail::XkbHelper xkb_;
     detail::XdndStateMachine xdnd_;
-    detail::IncrBuffer xdndIncr_;
-    static constexpr std::size_t maxPngBytes = 16u * 1024u * 1024u;
-    mutable detail::OutgoingIncrManager outgoingIncr_{maxPngBytes};
+    detail::IncrBuffer xdndIncr_{ClipboardMimeData::kMaxBytes};
+    mutable detail::OutgoingIncrManager outgoingIncr_{ClipboardMimeData::kMaxBytes};
     mutable detail::ClipPropertyPool clipPool_;
     std::shared_ptr<LocalSelections> clipboardRegistry_{LocalSelections::shared()};
     Atoms atoms_{};
     Id id{}, gc{}, root_{}, cursorFont_{};
     std::string serverKey_;
-    std::array<Id, 7> cursors_{};
+    std::array<Id, detail::xcbGlyphs.size()> cursors_{};
     Byte depth{};
     bool clipboardOwnerTimeUnknown_{false};
-    bool clipboardIsPng_{};
+    ClipboardMimeData selection_, dragData_;
+    using Formats = std::map<Id, std::string>;
+    Formats clipFormats_, dragFormats_;
+    detail::XdndOffer incoming_;
+    detail::DragChoice choice_;
+    EventLoop::TimerId dropTimer_{}, dragTimer_{};
+    Event pointerEvent_{};
+    Byte pressedButton_{};
+    Id lastInputTime_{};
+    struct Outbound {
+        Id target{}, time{};
+        DragAction allowed{}, accepted{};
+        bool pending{}, dirty{}, released{}, dropped{};
+    } drag_;
     bool mapped_{}, obscured_{};
     gfx::RectF workAreaPx_{};
     bool icccmIconic_{false}, ewmhHidden_{false};
@@ -426,6 +445,13 @@ class XcbWindow final : public detail::WindowBase {
             {"UTF8_STRING", &Atoms::utf8},
             {"_XKB_RULES_NAMES", &Atoms::xkbRulesNames},
             {"RESOURCE_MANAGER", &Atoms::resourceManager},
+            {"_NET_ACTIVE_WINDOW", &Atoms::activeWindow},
+            {"text/plain", &Atoms::plain},
+            {"text/plain;charset=utf-8", &Atoms::utf8Plain},
+            {"text/html", &Atoms::html},
+            {"XdndActionMove", &Atoms::actionMove},
+            {"XdndActionLink", &Atoms::actionLink},
+            {"XdndActionList", &Atoms::actionList},
             {"CLIPBOARD", &Atoms::clipboard},
             {"image/png", &Atoms::png},
             {"_NET_WORKAREA", &Atoms::workArea},
@@ -525,13 +551,15 @@ class XcbWindow final : public detail::WindowBase {
         if (!r) return std::nullopt;
         actualType = r->type;
         auto out = extractPropertyBytes(*r, win, prop, del, limit);
+        if (del && r->length <= maxWords) detail::wipeBytes(r + 1, std::size_t(r->length) * 4);
         std::free(r);
         return out;
     }
-    std::vector<Id> readPropertyAtoms(Id win, Id prop, Id reqType) const {
+    std::vector<Id> readPropertyAtoms(Id win, Id prop, Id reqType,
+                                      std::size_t limit = detail::kMaxTransferBytes) const {
         Id actualType{};
-        const auto bytes = readProperty(win, prop, reqType, false, actualType);
-        if (!bytes) return {};
+        const auto bytes = readProperty(win, prop, reqType, false, actualType, limit);
+        if (!bytes || (reqType && actualType != reqType) || bytes->size() % sizeof(Id)) return {};
         std::vector<Id> values(bytes->size() / sizeof(Id));
         if (!values.empty()) std::memcpy(values.data(), bytes->data(), values.size() * sizeof(Id));
         return values;
@@ -698,6 +726,7 @@ class XcbWindow final : public detail::WindowBase {
         injectEvent(ScrollEvent{x, y, detail >= 6 ? delta : 0, detail < 6 ? delta : 0, mods});
     }
     void pointer(const Event& e, int type) {
+        trackDrag(e, type);
         const float x = e.x / scale(), y = e.y / scale();
         const auto mods = modifiers(e.state);
         if (type == 6) return injectEvent(PointerMoveEvent{x, y, mods});
@@ -712,6 +741,7 @@ class XcbWindow final : public detail::WindowBase {
         if (type == 4) pointerScroll(x, y, e.detail, mods);
     }
     void handleKey(const Event& e, bool down, bool repeat = false) {
+        lastInputTime_ = e.time;
         const Id locked = e.state & 0x12u;
         const Id depressed = (e.state & 0xffu) & ~locked;
         const Id group = (e.state >> 13) & 0x3u;
@@ -719,6 +749,7 @@ class XcbWindow final : public detail::WindowBase {
         if (!xkb_.hasState()) xkb_.mods = modifiers(e.state);
         const Id code = e.detail >= 8 ? Id(e.detail - 8) : 0u;
         auto ev = xkb_.key(code, down);
+        if (down && ev.key == Key::Escape) endDrag();
         ev.repeat = repeat;
         injectEvent(std::move(ev));
     }
@@ -749,17 +780,21 @@ class XcbWindow final : public detail::WindowBase {
     }
     void handleXdndIncrChunk(Id propAtom) {
         Id type{};
-        const auto chunk = readProperty(id, propAtom, 0u, true, type);
-        if (!chunk) {
+        auto chunk = readProperty(id, propAtom, 0u, true, type, ClipboardMimeData::kMaxBytes);
+        detail::ReceivedBytesWipe wipe{chunk};
+        if (!chunk || (type && type != xdnd_.target())) {
             xdnd_.markIncrQuarantined(propAtom);
             xdndIncr_.reset();
             abortXdndDrop();
             return;
         }
         if (type == 0u) return;
+        armDropTimeout();
         const auto status = xdndIncr_.append(*chunk);
         if (status == detail::IncrBuffer::ChunkStatus::Complete) {
-            completeXdndDrop(xdndIncr_.take());
+            auto payload = xdndIncr_.take();
+            detail::ClipboardWipe wipePayload{payload};
+            completeXdndDrop(payload);
         } else if (status == detail::IncrBuffer::ChunkStatus::Overflow) {
             xdnd_.markIncrQuarantined(propAtom);
             xdndIncr_.reset();
@@ -813,7 +848,7 @@ class XcbWindow final : public detail::WindowBase {
         });
     }
     bool handleOutgoingIncrDelete(Id win, Id prop) const {
-        if (!ownsClipboard_) return false;
+        if (!outgoingIncr_.activeCount()) return false;
         const std::int64_t now = nowMs();
         pruneOutgoingIncr(now);
         auto chunk = outgoingIncr_.nextChunk(win, prop, now);
@@ -871,22 +906,21 @@ class XcbWindow final : public detail::WindowBase {
         if (e.window == id) windowPropertyNotify(e);
     }
     void selectionClear(const SelectionClear& e) {
+        if (e.selection == atoms_.xdndSelection && selectionOwner(e.selection) != id) endDrag();
         if (e.selection != atoms_.clipboard) return;
         if (detail::isTimestampBefore(e.time, clipboardOwnerTime_)) return;
         if (selectionOwner(atoms_.clipboard) == id) return;
         forgetClipboard();
     }
-    void cancelAllOutgoingIncr() const {
-        const auto requestors = outgoingIncr_.cancelAll();
-        for (Id req : requestors) setRequestorEventMask(req, 0u);
-        if (!requestors.empty() && conn) api.flush(conn);
-        cancelOutgoingIncrPrune();
+    void cancelTransfers(Id selection) const {
+        for (Id req : outgoingIncr_.cancelSelection(selection)) setRequestorEventMask(req, 0u);
+        if (outgoingIncr_.activeCount() == 0) cancelOutgoingIncrPrune();
     }
     void forgetClipboard() {
-        cancelAllOutgoingIncr();
+        cancelTransfers(atoms_.clipboard);
         clipboardRegistry_->erase(serverKey_, id);
-        detail::wipeString(clipboard_);
-        clipboardIsPng_ = false;
+        detail::wipeData(selection_);
+        clipFormats_.clear();
         ownsClipboard_ = false;
         clipboardOwnerTime_ = 0u;
         clipboardOwnerTimeUnknown_ = false;
@@ -897,7 +931,7 @@ class XcbWindow final : public detail::WindowBase {
         pruneOutgoingIncr(now);
         const bool alreadySubscribed = outgoingIncr_.requestorActiveCount(e.requestor) > 0;
         if (!atoms_.incr ||
-            !outgoingIncr_.begin(e.requestor, prop, e.target, payload, chunkBytes, now)) {
+            !outgoingIncr_.begin(e.requestor, prop, e.target, payload, chunkBytes, now, e.selection)) {
             return;
         }
         if (!alreadySubscribed) subscribeRequestor(e.requestor);
@@ -906,20 +940,39 @@ class XcbWindow final : public detail::WindowBase {
         api.property(conn, 0, e.requestor, prop, atoms_.incr, 32, 1, &totalSize);
         reply.property = prop;
     }
-    std::size_t transferLimit(Id target) const noexcept {
-        return target == atoms_.png ? maxPngBytes : detail::kMaxTransferBytes;
+    Id mimeAtom(std::string_view name) const {
+        if (name == detail::plainMime) return atoms_.plain;
+        if (name == detail::utf8Mime) return atoms_.utf8Plain;
+        if (name == detail::uriMime) return atoms_.uriList;
+        if (name == "image/png") return atoms_.png;
+        if (name == "text/html") return atoms_.html;
+        return detail::validMime(name) ? atom(std::string(name).c_str()) : 0;
     }
-    void fulfillClipboardData(const SelectionRequest& e, Id prop, SelectionNotify& reply) const {
-        if (e.target != 31u) return sendClipboardPayload(e, prop, reply, clipboard_);
-        if (clipboard_.size() > detail::kMaxTransferBytes * 2u) return;
-        auto latin1 = detail::utf8ToLatin1(clipboard_);
-        if (!latin1) return;
-        detail::ClipboardWipe wipeLatin1{*latin1};
-        sendClipboardPayload(e, prop, reply, *latin1);
+    Formats formats(const ClipboardMimeData& data) const {
+        Formats result;
+        for (const auto& entry : data.entries) {
+            const auto type = mimeAtom(entry.mimeType);
+            if (!type) return {};
+            result[type] = entry.mimeType;
+        }
+        if (auto* plain = detail::findMime(data, detail::plainMime)) {
+            for (Id type : {atoms_.utf8, atoms_.plain, atoms_.utf8Plain})
+                if (type) result[type] = plain->mimeType;
+            if (auto latin = detail::utf8ToLatin1(detail::byteView(*plain))) {
+                result[31] = plain->mimeType;
+                detail::wipeString(*latin);
+            }
+        }
+        return result;
+    }
+    static std::vector<Id> formatIds(const Formats& formats) {
+        std::vector<Id> result;
+        for (const auto& item : formats) result.push_back(item.first);
+        return result;
     }
     void sendClipboardPayload(const SelectionRequest& e, Id prop, SelectionNotify& reply,
                               std::string_view payload) const {
-        if (payload.size() > transferLimit(e.target)) return;
+        if (payload.size() > ClipboardMimeData::kMaxBytes) return;
         const std::size_t chunkBytes = outgoingChunkSize();
         if (payload.size() <= chunkBytes) {
             const char empty = 0;
@@ -931,34 +984,24 @@ class XcbWindow final : public detail::WindowBase {
         }
         startOutgoingIncr(e, prop, payload, chunkBytes, reply);
     }
-    bool canServeLatin1Clipboard() const {
-        if (clipboard_.size() > 2u * detail::kMaxTransferBytes) return false;
-        auto latin1 = detail::utf8ToLatin1(clipboard_);
-        if (!latin1) return false;
-        detail::ClipboardWipe wipeLatin1{*latin1};
-        return latin1->size() <= detail::kMaxTransferBytes;
-    }
-    void fulfillClipboardTargets(Id requestor, Id prop, SelectionNotify& reply) const {
-        std::array<Id, 3> supported{};
-        Id count = 0u;
-        supported[count++] = atoms_.targets;
-        if (clipboardIsPng_) {
-            supported[count++] = atoms_.png;
-        } else {
-            if (atoms_.utf8 && clipboard_.size() <= detail::kMaxTransferBytes)
-                supported[count++] = atoms_.utf8;
-            if (canServeLatin1Clipboard()) supported[count++] = 31u;
+    void fulfillClipboardRequest(const SelectionRequest& e, Id prop, SelectionNotify& reply,
+                                 const Formats& offered, const ClipboardMimeData& data) const {
+        if (e.target == atoms_.targets) {
+            auto supported = formatIds(offered);
+            supported.push_back(atoms_.targets);
+            api.property(conn, 0, e.requestor, prop, 4u, 32, Id(supported.size()), supported.data());
+            reply.property = prop;
+            return;
         }
-        api.property(conn, 0, requestor, prop, 4u, 32, count, supported.data());
-        reply.property = prop;
-    }
-    void fulfillClipboardRequest(const SelectionRequest& e, Id prop,
-                                 SelectionNotify& reply) const {
-        if (atoms_.targets && e.target == atoms_.targets) {
-            fulfillClipboardTargets(e.requestor, prop, reply);
-        } else if (clipboardIsPng_ ? e.target == atoms_.png :
-                   ((atoms_.utf8 && e.target == atoms_.utf8) || e.target == 31u)) {
-            fulfillClipboardData(e, prop, reply);
+        const auto it = offered.find(e.target);
+        if (it == offered.end()) return;
+        const auto* entry = detail::findMime(data, it->second);
+        if (!entry) return;
+        auto bytes = detail::byteView(*entry);
+        if (e.target != 31u) return sendClipboardPayload(e, prop, reply, bytes);
+        if (auto latin = detail::utf8ToLatin1(bytes)) {
+            detail::ClipboardWipe wipe{*latin};
+            sendClipboardPayload(e, prop, reply, *latin);
         }
     }
     void selectionRequest(const SelectionRequest& e) const {
@@ -970,18 +1013,22 @@ class XcbWindow final : public detail::WindowBase {
         reply.target = e.target;
         const Id prop = e.property ? e.property : e.target;
         if (prop) {
-            cancelOutgoingIncr(e.requestor, prop);
             if (e.selection == atoms_.clipboard && ownsClipboard_ &&
                 detail::isClipboardRequestTimeValid(e.time, clipboardOwnerTime_,
                                                     clipboardOwnerTimeUnknown_)) {
-                fulfillClipboardRequest(e, prop, reply);
+                cancelOutgoingIncr(e.requestor, prop);
+                fulfillClipboardRequest(e, prop, reply, clipFormats_, selection_);
+            } else if (e.selection == atoms_.xdndSelection && drag_.target &&
+                       !detail::isTimestampBefore(e.time, drag_.time)) {
+                cancelOutgoingIncr(e.requestor, prop);
+                fulfillClipboardRequest(e, prop, reply, dragFormats_, dragData_);
             }
         }
         api.sendEvent(conn, 0, e.requestor, 0, reinterpret_cast<const char*>(&reply));
         api.flush(conn);
     }
     void sendXdndStatus(const detail::XdndStatusReply& rep) {
-        const Id flags = rep.accepted ? 3u : 0u;
+        const Id flags = rep.accepted ? 3u : 2u;
         sendClientMessage(rep.sourceWindow, rep.sourceWindow, atoms_.xdndStatus, 0,
                           {id, flags, 0u, 0u, rep.action});
     }
@@ -997,22 +1044,45 @@ class XcbWindow final : public detail::WindowBase {
         dropY_ = r->dstY / scale();
         std::free(r);
     }
+    void cancelTimer(EventLoop::TimerId& timer) {
+        if (timer) loop_->cancelTimer(std::exchange(timer, 0));
+    }
+    void armDropTimeout() {
+        cancelTimer(dropTimer_);
+        dropTimer_ = loop_->addTimer(5000, false, [self = WeakRef<XcbWindow>(*this)] {
+            self.invoke([](XcbWindow& window) {
+                window.dropTimer_ = 0;
+                window.cancelIncoming();
+            });
+        });
+    }
+    void cancelIncoming() {
+        cancelTimer(dropTimer_);
+        xdndIncr_.reset();
+        if (!xdnd_.active()) return;
+        if (xdnd_.awaitingSelection()) {
+            auto fin = xdnd_.abortActiveSession(xdnd_.sourceWindow());
+            if (fin) sendXdndFinished(*fin);
+        } else xdnd_.reset();
+        if (!isClosed()) injectPlatformEvent(DragLeaveEvent{});
+    }
     void abortXdndDrop() {
+        cancelTimer(dropTimer_);
         if (const auto fin = xdnd_.onSelectionComplete(false)) sendXdndFinished(*fin);
+        injectPlatformEvent(DragLeaveEvent{});
     }
     void completeXdndDrop(std::string_view payload) {
         if (!xdnd_.awaitingSelection()) return;
-        auto paths = detail::parseUriList(payload);
-        const bool ok = !paths.empty();
-        const auto fin = xdnd_.onSelectionComplete(ok);
-        if (!fin) return;
+        cancelTimer(dropTimer_);
+        auto fin = xdnd_.onSelectionComplete(true);
+        WeakRef<XcbWindow> self(*this);
+        const bool ok = detail::deliverDrop(*this, dropX_, dropY_, incoming_.allowed, choice_, payload);
+        if (!self.alive() || !fin) return;
+        if (!ok) *fin = {fin->sourceWindow, false, 0};
         sendXdndFinished(*fin);
-        if (ok) injectPlatformEvent(FileDropEvent{dropX_, dropY_, std::move(paths)});
     }
     bool isXdndSelectionNotify(const SelectionNotify& e) const noexcept {
-        return e.requestor == id && atoms_.xdndSelection != 0u &&
-               e.selection == atoms_.xdndSelection &&
-               atoms_.uriList != 0u && e.target == atoms_.uriList;
+        return e.requestor == id && atoms_.xdndSelection != 0u && e.selection == atoms_.xdndSelection;
     }
     void resolveQuarantinedXdndNotify(const SelectionNotify& e) {
         if (!isXdndSelectionNotify(e)) return;
@@ -1044,13 +1114,17 @@ class XcbWindow final : public detail::WindowBase {
     void selectionNotify(const SelectionNotify& e) {
         if (consumeStaleClipboardNotify(e)) return;
         if (!isXdndSelectionNotify(e)) return;
-        if (!xdnd_.matchesSelectionNotify(e.property, e.time)) {
+        if (e.target != xdnd_.target() || !xdnd_.matchesSelectionNotify(e.property, e.time)) {
             handleStaleXdndNotify(e);
             return;
         }
         if (e.property == 0) return abortXdndDrop();
+        receiveDropProperty(e);
+    }
+    void receiveDropProperty(const SelectionNotify& e) {
         Id type{};
-        const auto bytes = readProperty(id, e.property, 0u, true, type);
+        auto bytes = readProperty(id, e.property, 0u, true, type, ClipboardMimeData::kMaxBytes);
+        detail::ReceivedBytesWipe wipe{bytes};
         if (!bytes || type == 0u) {
             if (isIncrType(type)) xdnd_.markIncrQuarantined(e.property);
             return abortXdndDrop();
@@ -1060,16 +1134,90 @@ class XcbWindow final : public detail::WindowBase {
             xdndIncr_.begin();
             return;
         }
+        if (type != e.target) return abortXdndDrop();
         completeXdndDrop(*bytes);
     }
-    void handleXdndEnter(const std::array<Id, 5>& data) {
-        xdndIncr_.reset();
-        const auto res = xdnd_.onEnter(data);
-        if (res.supersededFinished) sendXdndFinished(*res.supersededFinished);
-        if (res.needTypeList) {
-            const auto types = readPropertyAtoms(res.sourceWindow, atoms_.xdndTypeList, 4u);
-            xdnd_.setTypeList(types);
+    Id actionAtom(DragAction action) const {
+        if (action == DragAction::Copy) return atoms_.xdndActionCopy;
+        if (action == DragAction::Move) return atoms_.actionMove;
+        if (action == DragAction::Link) return atoms_.actionLink;
+        return 0;
+    }
+    DragAction dragAction(Id value) const {
+        if (!value) return DragAction::None;
+        for (auto action : {DragAction::Copy, DragAction::Move, DragAction::Link})
+            if (actionAtom(action) == value) return action;
+        return DragAction::None;
+    }
+    std::string mimeName(Id type) const {
+        if (!type || type == 31u) return {};
+        if (type == atoms_.utf8) return std::string(detail::utf8Mime);
+        auto* r = api.atomNameReply(conn, api.atomName(conn, type), nullptr);
+        if (!r) return {};
+        std::string name;
+        if (r->size <= 255 && r->size <= std::size_t(r->length) * 4)
+            name.assign(reinterpret_cast<const char*>(r + 1), r->size);
+        std::free(r);
+        return name;
+    }
+    // Read a bounded prefix even when bytesAfter is nonzero. An empty ATOM
+    // property explicitly advertises no supported actions.
+    std::optional<std::vector<Id>> offerAtoms(Id source, Id property) const {
+        if (!property) return {};
+        constexpr Id maxAtoms = 1024;
+        auto* r = api.getPropertyReply(
+            conn, api.getProperty(conn, 0, source, property, 4u, 0, maxAtoms), nullptr);
+        if (!r) return {};
+        std::optional<std::vector<Id>> atoms;
+        if (r->type == 4u && r->format == 32 && r->valueLen <= std::min(maxAtoms, r->length)) {
+            atoms.emplace(r->valueLen);
+            if (!atoms->empty())
+                std::memcpy(atoms->data(), api.getPropertyValue(r), atoms->size() * sizeof(Id));
         }
+        std::free(r);
+        return atoms;
+    }
+    void readOffer(const std::array<Id, 5>& data, bool more) {
+        incoming_ = {};
+        choice_ = {};
+        auto resolve = [this](Id type) { return mimeName(type); };
+        if (more) {
+            if (auto types = offerAtoms(data[0], atoms_.xdndTypeList))
+                incoming_.readTypes(*types, resolve);
+        } else {
+            incoming_.readTypes(std::span(data).subspan(2), resolve);
+        }
+        if (auto actions = offerAtoms(data[0], atoms_.actionList)) {
+            incoming_.listedActions = DragAction::None;
+            for (auto action : *actions) *incoming_.listedActions |= dragAction(action);
+        }
+        incoming_.updateActions(DragAction::None, choice_, atoms_.uriList);
+    }
+    template<class EventType>
+    bool negotiateIncoming() {
+        std::vector<std::string> types;
+        for (const auto& item : incoming_.formats) types.push_back(item.second);
+        WeakRef<XcbWindow> self(*this);
+        const Id src = xdnd_.sourceWindow();
+        auto next = detail::negotiateDrag<EventType>(*this, dropX_, dropY_, std::move(types),
+                                                     incoming_.allowed, choice_);
+        if (!self.alive() || src != xdnd_.sourceWindow()) return false;
+        choice_ = std::move(next);
+        Id target = 0;
+        for (const auto& item : incoming_.formats)
+            if (item.second == choice_.mime) target = item.first;
+        xdnd_.choose(target, actionAtom(choice_.action));
+        return true;
+    }
+    void handleXdndEnter(const std::array<Id, 5>& data) {
+        WeakRef<XcbWindow> self(*this);
+        cancelIncoming();
+        if (!self.alive() || !isVisible()) return;
+        const auto res = xdnd_.onEnter(data);
+        if (!xdnd_.active()) return;
+        readOffer(data, res.needTypeList);
+        dropX_ = dropY_ = 0;
+        negotiateIncoming<DragEnterEvent>();
     }
     bool acquireXdndDropTimestamp(const std::array<Id, 5>& data, Id& outTs) {
         outTs = 0u;
@@ -1077,21 +1225,26 @@ class XcbWindow final : public detail::WindowBase {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         outTs = fetchServerTimestamp(deadline);
-        if (outTs != 0u) return true;
-        xdndIncr_.reset();
-        if (const auto fin = xdnd_.abortActiveSession(data[0])) sendXdndFinished(*fin);
-        return false;
+        return outTs != 0u;
     }
     void handleXdndDrop(const std::array<Id, 5>& data) {
         if (xdnd_.awaitingSelection()) return;
         Id fallbackTs = 0u;
-        if (!acquireXdndDropTimestamp(data, fallbackTs)) return;
+        if (!acquireXdndDropTimestamp(data, fallbackTs)) {
+            if (auto fin = xdnd_.abortActiveSession(data[0])) sendXdndFinished(*fin);
+            xdndIncr_.reset();
+            return injectPlatformEvent(DragLeaveEvent{});
+        }
         const auto action = xdnd_.onDrop(data, fallbackTs);
         if (!action) return;
-        if (action->immediateFinished) return sendXdndFinished(*action->immediateFinished);
+        if (action->immediateFinished) {
+            sendXdndFinished(*action->immediateFinished);
+            return injectPlatformEvent(DragLeaveEvent{});
+        }
         if (!action->convertSelection) return;
-        if (!action->propertyAtom) return abortXdndDrop();
-        updateDropCoords();
+        if (!action->propertyAtom || selectionOwner(atoms_.xdndSelection) != data[0])
+            return abortXdndDrop();
+        armDropTimeout();
         xdndIncr_.reset();
         api.deleteProperty(conn, id, action->propertyAtom);
         api.convertSelection(conn, id, atoms_.xdndSelection, action->targetAtom,
@@ -1099,11 +1252,141 @@ class XcbWindow final : public detail::WindowBase {
         api.flush(conn);
     }
     void handleXdndPosition(const std::array<Id, 5>& data) {
-        if (const auto rep = xdnd_.onPosition(data)) sendXdndStatus(*rep);
+        if (xdnd_.awaitingSelection() || !xdnd_.onPosition(data)) return;
+        updateDropCoords();
+        incoming_.updateActions(dragAction(data[4]), choice_, atoms_.uriList);
+        if (!negotiateIncoming<DragMoveEvent>()) return;
+        sendXdndStatus({data[0], xdnd_.accepted(), actionAtom(choice_.action)});
     }
     void handleXdndLeave(Id sourceWindow) {
         if (!xdnd_.onLeave(sourceWindow)) return;
+        cancelTimer(dropTimer_);
         xdndIncr_.reset();
+        injectPlatformEvent(DragLeaveEvent{});
+    }
+    // During the implicit X button grab motion stays routed to the source.
+    // Walk through window-manager frames to find the XDND-aware client.
+    std::pair<Id, Id> dragTarget() const {
+        Id window = root_;
+        for (int depth = 0; depth < 16; ++depth) {
+            auto cookie = api.translateCoords(conn, root_, window, pointerEvent_.rootX, pointerEvent_.rootY);
+            auto* reply = api.translateCoordsReply(conn, cookie, nullptr);
+            if (!reply) break;
+            window = reply->child;
+            std::free(reply);
+            if (!window) break;
+            auto version = readPropertyAtoms(window, atoms_.xdndAware, 4u, 256);
+            if (!version.empty() && version.front() >= 3) return {window, std::min(5u, version.front())};
+        }
+        return {};
+    }
+    void leaveTarget() {
+        if (drag_.target && !drag_.dropped)
+            sendClientMessage(drag_.target, drag_.target, atoms_.xdndLeave, 0, {id});
+        cancelTimer(dragTimer_);
+        drag_.pending = drag_.dirty = false;
+        drag_.accepted = DragAction::None;
+        drag_.target = 0;
+    }
+    void endDrag() {
+        if (dragData_.entries.empty()) return;
+        leaveTarget();
+        cancelTransfers(atoms_.xdndSelection);
+        if (selectionOwner(atoms_.xdndSelection) == id)
+            api.setSelectionOwner(conn, 0, atoms_.xdndSelection, drag_.time);
+        deleteProperty(id, atoms_.xdndTypeList);
+        deleteProperty(id, atoms_.actionList);
+        detail::wipeData(dragData_);
+        dragFormats_.clear();
+        drag_ = {};
+    }
+    void enterTarget(Id target, Id version) {
+        leaveTarget();
+        if (!target) return;
+        drag_.target = target;
+        const auto types = formatIds(dragFormats_);
+        std::array<Id, 5> data{id, (version << 24) | Id(types.size() > 3)};
+        std::copy_n(types.begin(), std::min<std::size_t>(3, types.size()), data.begin() + 2);
+        sendClientMessage(target, target, atoms_.xdndEnter, 0, data);
+    }
+    void armDragTimeout() {
+        cancelTimer(dragTimer_);
+        dragTimer_ = loop_->addTimer(10000, false, [self = WeakRef<XcbWindow>(*this)] {
+            self.invoke([](XcbWindow& window) {
+                window.dragTimer_ = 0;
+                window.endDrag();
+            });
+        });
+    }
+    void sendPosition() {
+        const auto& e = pointerEvent_;
+        const Id coords = (Id(Word(e.rootX)) << 16) | Word(e.rootY);
+        auto action = detail::firstAction(drag_.allowed);
+        if ((e.state & 1) && hasAction(drag_.allowed, DragAction::Move)) action = DragAction::Move;
+        drag_.dirty = false;
+        drag_.pending = true;
+        sendClientMessage(drag_.target, drag_.target, atoms_.xdndPosition, 0,
+                          {id, 0, coords, e.time, actionAtom(action)});
+        armDragTimeout();
+    }
+    void updateDrag() {
+        auto [target, version] = dragTarget();
+        if (target != drag_.target) enterTarget(target, version);
+        if (!target) {
+            if (drag_.released) endDrag();
+            return;
+        }
+        if (drag_.pending) drag_.dirty = true;
+        else sendPosition();
+    }
+    void dragStatus(const std::array<Id, 5>& data) {
+        if (!drag_.pending || data[0] != drag_.target) return;
+        drag_.pending = false;
+        cancelTimer(dragTimer_);
+        if (drag_.dirty) return sendPosition();
+        drag_.accepted = (data[1] & 1) ? dragAction(data[4]) : DragAction::None;
+        if (!drag_.released) return;
+        if (!hasAction(drag_.allowed, drag_.accepted)) return endDrag();
+        drag_.dropped = true;
+        sendClientMessage(drag_.target, drag_.target, atoms_.xdndDrop, 0, {id, 0, pointerEvent_.time});
+        armDragTimeout();
+    }
+    void trackDrag(const Event& e, int type) {
+        lastInputTime_ = e.time;
+        if (drag_.released) return;
+        pointerEvent_ = e;
+        if (type == 4 && e.detail <= 3 && !pressedButton_) pressedButton_ = e.detail;
+        const bool release = type == 5 && e.detail == pressedButton_;
+        if (release) pressedButton_ = 0;
+        if (dragData_.entries.empty() || (type != 6 && !release)) return;
+        drag_.released = release;
+        updateDrag();
+    }
+    void publishDragFormats() {
+        auto types = formatIds(dragFormats_);
+        if (types.size() > 3) writePropertyChunks<Id>(atoms_.xdndTypeList, 4u, types);
+        std::vector<Id> actions;
+        for (auto action : {DragAction::Copy, DragAction::Move, DragAction::Link})
+            if (hasAction(drag_.allowed, action)) actions.push_back(actionAtom(action));
+        writePropertyChunks<Id>(atoms_.actionList, 4u, actions);
+    }
+    bool startDrag(ClipboardMimeData data, DragAction allowed) override {
+        if (!isVisible() || !pressedButton_ || !dragData_.entries.empty() || !atoms_.xdndSelection)
+            return false;
+        if (!data.valid() || !detail::validActions(allowed)) return false;
+        DrainGuard guard{this};
+        auto offered = formats(data);
+        if (offered.empty()) return false;
+        api.setSelectionOwner(conn, id, atoms_.xdndSelection, pointerEvent_.time);
+        if (selectionOwner(atoms_.xdndSelection) != id) return false;
+        dragData_ = std::move(data);
+        dragFormats_ = std::move(offered);
+        drag_.allowed = allowed;
+        drag_.time = pointerEvent_.time;
+        publishDragFormats();
+        updateDrag();
+        api.flush(conn);
+        return true;
     }
     void client(const ClientMessage& e) {
         if (e.format != 32) return;
@@ -1112,7 +1395,12 @@ class XcbWindow final : public detail::WindowBase {
         if (e.atom == atoms_.xdndEnter) return handleXdndEnter(data);
         if (e.atom == atoms_.xdndPosition) return handleXdndPosition(data);
         if (e.atom == atoms_.xdndLeave) return handleXdndLeave(data[0]);
-        if (e.atom == atoms_.xdndDrop) handleXdndDrop(data);
+        if (e.atom == atoms_.xdndDrop) return handleXdndDrop(data);
+        sourceMessage(e.atom, data);
+    }
+    void sourceMessage(Id message, const std::array<Id, 5>& data) {
+        if (message == atoms_.xdndStatus) return dragStatus(data);
+        if (message == atoms_.xdndFinished && drag_.dropped && data[0] == drag_.target) endDrag();
     }
     void handleLeave(const Event& e) {
         if (e.mode == 1 || e.mode == 2 || e.detail == 2) return;
@@ -1125,6 +1413,8 @@ class XcbWindow final : public detail::WindowBase {
     void handleFocus(const FocusEventX11& e, bool focused) {
         if (e.mode == 1 || e.mode == 2 || e.detail == 2 || e.detail == 5) return;
         if (!focused) {
+            pressedButton_ = 0;
+            if (!drag_.released) endDrag();
             xkb_.resetCompose();
             xkb_.mods = 0;
             clicks_.reset();
@@ -1358,7 +1648,7 @@ class XcbWindow final : public detail::WindowBase {
     }
     std::string readClipboardIncr(Id prop, Id target, bool& completed) const {
         completed = false;
-        detail::IncrBuffer incr(transferLimit(target));
+        detail::IncrBuffer incr(ClipboardMimeData::kMaxBytes);
         incr.begin();
         const auto start = std::chrono::steady_clock::now();
         const auto totalDeadline = start + std::chrono::seconds(10);
@@ -1372,9 +1662,11 @@ class XcbWindow final : public detail::WindowBase {
             }
             std::free(raw);
             Id actualType{};
-            const auto chunk = readProperty(id, prop, 0u, true, actualType, transferLimit(target));
+            auto chunk = readProperty(id, prop, 0u, true, actualType, ClipboardMimeData::kMaxBytes);
+            detail::ReceivedBytesWipe wipe{chunk};
             if (!chunk) return {};
             if (actualType == 0u) continue;
+            if (actualType != target) return {};
             inactivityDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
             const auto status = incr.append(*chunk);
             if (status == detail::IncrBuffer::ChunkStatus::Complete) {
@@ -1391,23 +1683,26 @@ class XcbWindow final : public detail::WindowBase {
             clipPool_.markFree(reqProp);
             return {};
         }
-        converted = true;
         Id actualType{};
-        const auto bytes = readProperty(id, ev.property, 0u, true, actualType, transferLimit(target));
+        auto bytes = readProperty(id, ev.property, 0u, true, actualType, ClipboardMimeData::kMaxBytes);
+        detail::ReceivedBytesWipe wipe{bytes};
         std::string payload;
         bool releaseSlot = true;
         if (bytes && isIncrType(actualType)) {
             bool incrCompleted = false;
             payload = readClipboardIncr(ev.property, target, incrCompleted);
-            releaseSlot = incrCompleted;
+            releaseSlot = converted = incrCompleted;
         } else if (isIncrType(actualType)) {
             releaseSlot = false;
-        } else if (bytes) {
+        } else if (bytes && actualType == target) {
             payload = *bytes;
+            converted = true;
         }
         if (releaseSlot) clipPool_.markFree(reqProp);
         else clipPool_.markIncrQuarantined(reqProp);
-        return target == 31u ? detail::latin1ToUtf8(payload) : payload;
+        if (target != 31u) return payload;
+        detail::ClipboardWipe wipeLatin{payload};
+        return detail::latin1ToUtf8(payload);
     }
     std::string requestClipboardTarget(Id target, std::chrono::steady_clock::time_point deadline,
                                        bool& converted) const {
@@ -1435,7 +1730,7 @@ class XcbWindow final : public detail::WindowBase {
     }
 public:
     XcbWindow(const WindowConfig& c, EventLoop& loop, std::shared_ptr<XcbDisplay> display)
-        : WindowBase(c, &loop), session(std::move(display)), api(session->api),
+        : MimeWindow(c, &loop), session(std::move(display)), api(session->api),
           conn(session->conn), serverKey_(session->serverKey_) {}
     std::unique_ptr<WindowBase> makePopup(const WindowConfig& c, const PopupConfig& config,
                                               EventLoop& loop) const override {
@@ -1447,6 +1742,8 @@ public:
     ~XcbWindow() override {
         dismissChildren();
         detachLifetime();
+        cancelTimer(dropTimer_);
+        endDrag();
         forgetClipboard();
         session->windows.erase(id);
         freeCursors();
@@ -1542,7 +1839,7 @@ public:
     }
     void setCursor(CursorShape shape) override {
         WindowBase::setCursor(shape);
-        constexpr Word glyphs[7]{68, 60, 152, 58, 52, 108, 116};
+        const auto& glyphs = detail::xcbGlyphs;
         const auto index = std::size_t(shape);
         if (!conn || !cursorFont_ || index >= cursors_.size()) return;
         if (!cursors_[index]) {
@@ -1575,23 +1872,32 @@ public:
         sendClientMessage(root_, id, atoms_.netWmState, (1u << 20) | (1u << 19),
                           {fullscreen ? 1u : 0u, atoms_.netWmFullscreen, 0u, 1u, 0u});
     }
-    void setClipboard(std::string_view bytes, bool png) {
-        if (!conn || !atoms_.clipboard) return;
+    void activate(std::string_view) override {
+        if (isClosed()) return;
+        if (!isVisible()) show();
+        sendClientMessage(root_, id, atoms_.activeWindow, (1u << 20) | (1u << 19),
+                          {1u, lastInputTime_, 0u, 0u, 0u});
+    }
+    bool setClipboardData(ClipboardMimeData data) override {
+        if (!conn || !atoms_.clipboard || isClosed() || !data.valid()) return false;
         DrainGuard guard{this};
+        auto offered = formats(data);
+        if (offered.empty()) return false;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         const Id ts = fetchServerTimestamp(deadline);
         api.setSelectionOwner(conn, id, atoms_.clipboard, ts);
         api.flush(conn);
         const Id currentOwner = selectionOwner(atoms_.clipboard);
         forgetClipboard();
-        if (currentOwner != id) return;
-        clipboard_ = bytes;
-        clipboardIsPng_ = png;
+        if (currentOwner != id) return false;
+        selection_ = std::move(data);
+        clipFormats_ = std::move(offered);
         ownsClipboard_ = true;
         detail::advanceClipboardToken(clipboardToken_);
         clipboardOwnerTime_ = ts;
         clipboardOwnerTimeUnknown_ = (ts == 0u);
-        clipboardRegistry_->set(serverKey_, id, clipboard_, png);
+        clipboardRegistry_->set(serverKey_, id, selection_);
+        return true;
     }
     bool ownsClipboard(std::uint64_t expectedToken) const override {
         return WindowBase::ownsClipboard(expectedToken) && selectionOwner(atoms_.clipboard) == id;
@@ -1611,39 +1917,33 @@ public:
         detail::advanceClipboardToken(clipboardToken_);
         return selectionOwner(atoms_.clipboard) != id;
     }
-    std::string clipboardData(bool png) const {
+    ClipboardMimeData requestMime(std::string_view type,
+                                  std::chrono::steady_clock::time_point deadline) const {
+        std::array<Id, 4> targets{mimeAtom(type)};
+        if (detail::sameMime(type, detail::plainMime))
+            targets = {atoms_.utf8, atoms_.utf8Plain, atoms_.plain, 31u};
+        for (auto target : targets) {
+            if (!target || std::chrono::steady_clock::now() >= deadline) continue;
+            bool converted = false;
+            auto bytes = requestClipboardTarget(target, deadline, converted);
+            detail::ClipboardWipe wipe{bytes};
+            if (converted) return detail::singleMime(type, bytes);
+        }
+        return {};
+    }
+    ClipboardMimeData clipboardData(std::span<const std::string_view> types) const override {
         if (!conn || !atoms_.clipboard) return {};
         DrainGuard guard{this};
-        const Id owner = selectionOwner(atoms_.clipboard);
-        if (owner == 0) return {};
-        if (owner == id) return png == clipboardIsPng_ ? clipboard_ : std::string{};
-        if (auto local = clipboardRegistry_->find(serverKey_, owner, png)) return std::move(*local);
+        const Id current = selectionOwner(atoms_.clipboard);
+        if (!current) return {};
+        if (auto local = clipboardRegistry_->find(serverKey_, current, types)) return std::move(*local);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-        bool converted = false;
-        if (png) return requestClipboardTarget(atoms_.png, deadline, converted);
-        return requestClipboardText(deadline);
-    }
-    std::string requestClipboardText(std::chrono::steady_clock::time_point deadline) const {
-        bool converted = false;
-        auto text = requestClipboardTarget(atoms_.utf8, deadline, converted);
-        if (!converted && std::chrono::steady_clock::now() < deadline) {
-            text = requestClipboardTarget(31u, deadline, converted);
+        for (auto type : types) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            auto result = requestMime(type, deadline);
+            if (!result.entries.empty()) return result;
         }
-        return text;
-    }
-    void setClipboardText(std::string_view text) override { setClipboard(text, false); }
-    std::string clipboardText() const override { return clipboardData(false); }
-    void setClipboardImage(const gfx::Image& image) override {
-        auto png = gfx::encodePng(image);
-        detail::ClipboardWipe wipePng{png};
-        if (!atoms_.png || png.empty() || png.size() > maxPngBytes) return;
-        setClipboard({reinterpret_cast<const char*>(png.data()), png.size()}, true);
-    }
-    std::optional<gfx::Image> clipboardImage() const override {
-        if (!atoms_.png) return {};
-        auto png = clipboardData(true);
-        detail::ClipboardWipe wipePng{png};
-        return gfx::decodePng({reinterpret_cast<const Byte*>(png.data()), png.size()});
+        return {};
     }
     void show() override {
         if (isClosed()) return;
@@ -1653,8 +1953,12 @@ public:
     }
     void hide() override {
         WindowBase::hide();
+        pressedButton_ = 0;
+        xkb_.resetCompose();
+        endDrag();
         api.unmap(conn, id);
         api.flush(conn);
+        cancelIncoming();
     }
     void putBand(std::span<const Byte> bytes, unsigned w, unsigned y0, unsigned y1) {
         // Leave room for the PutImage header within the core request limit.

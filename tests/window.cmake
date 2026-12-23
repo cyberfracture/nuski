@@ -5,6 +5,10 @@ add_executable(test_window tests/test_window.cpp)
 target_link_libraries(test_window PRIVATE nuski_window nuski_warnings)
 add_test(NAME window COMMAND test_window)
 
+add_executable(test_window_dnd_clip tests/test_window_dnd_clip.cpp)
+target_link_libraries(test_window_dnd_clip PRIVATE Nuski::window nuski_warnings)
+add_test(NAME test_window_dnd_clip COMMAND test_window_dnd_clip)
+
 add_executable(test_window_close_clipboard tests/test_window_close_clipboard.cpp)
 target_link_libraries(test_window_close_clipboard PRIVATE Nuski::window nuski_warnings)
 add_test(NAME test_window_close_clipboard COMMAND test_window_close_clipboard)

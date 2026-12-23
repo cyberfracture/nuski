@@ -18,6 +18,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -128,6 +129,19 @@ public:
     // Requests a fresh activation token for a child app about to be launched.
     virtual void requestActivationToken(std::string_view appId,
                                         std::function<void(std::string)> callback) = 0;
+
+    // Calls back before returning, with an empty handle if export is unavailable.
+    virtual void exportPortalParentHandle(std::function<void(std::string)> cb) const;
+
+    // Invalid or oversized writes leave the previous selection intact.
+    virtual bool setClipboardData(ClipboardMimeData) { return false; }
+    // Returns the first available representation in preference order.
+    virtual ClipboardMimeData clipboardData(std::span<const std::string_view> preferredMimes) const {
+        (void)preferredMimes;
+        return {};
+    }
+    // Native backends require an active pointer press. Success means initiated.
+    virtual bool startDrag(ClipboardMimeData, DragAction) { return false; }
 
     virtual void setClipboardText(std::string_view utf8) = 0;
     virtual std::string clipboardText() const = 0;

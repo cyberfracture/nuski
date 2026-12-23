@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
-#include "window_base.h"
+#include "platform_logic.h"
 
 #include <algorithm>
 #include <cmath>
@@ -220,9 +220,28 @@ void WindowBase::injectEvent(const InputEvent& event) {
     deliver(event, &WindowBase::callback_);
 }
 
+static void deliverDrag(const Window::PlatformEventCallback& callback, const PlatformEvent& event) {
+    try {
+        callback(event);
+    } catch (...) {
+        // A failed client callback must not unwind through a native dispatcher.
+        std::visit([](const auto& value) {
+            if constexpr (requires { value.chosenAction; })
+                if (value.chosenAction) *value.chosenAction = DragAction::None;
+        }, event);
+    }
+}
+
 void WindowBase::injectPlatformEvent(const PlatformEvent& event) {
     if (closed_) return;
     if (auto* state = std::get_if<WindowStateEvent>(&event)) state_ = *state;
+    // Drag decisions are needed before the native protocol reply. Never
+    // enqueue a copy carrying pointers into the caller's stack.
+    if (std::holds_alternative<DragEnterEvent>(event) || std::holds_alternative<DragMoveEvent>(event) ||
+        std::holds_alternative<DragLeaveEvent>(event) || std::holds_alternative<DragDropEvent>(event)) {
+        if (auto callback = platformCallback_) deliverDrag(*callback, event);
+        return;
+    }
     deliver(event, &WindowBase::platformCallback_);
 }
 
@@ -244,10 +263,97 @@ bool WindowBase::commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsig
     return true;
 }
 
+class HeadlessWindow final : public MimeWindow {
+    ClipboardMimeData selection_;
+    struct Drag {
+        ClipboardMimeData data;
+        std::vector<std::string> types;
+        DragAction allowed{};
+        DragChoice choice;
+        ~Drag() { wipeData(data); }
+    };
+    std::shared_ptr<Drag> drag_;
+    float x_{}, y_{};
+
+    template<class Event>
+    void negotiate() {
+        auto drag = drag_;
+        drag->choice = negotiateDrag<Event>(*this, x_, y_, drag->types, drag->allowed, drag->choice);
+    }
+    void endDrag(bool drop) {
+        auto drag = std::exchange(drag_, {});
+        if (!drag || isClosed()) return;
+        auto* entry = findMime(drag->data, drag->choice.mime);
+        if (!drop || !entry || drag->choice.action == DragAction::None)
+            return injectPlatformEvent(DragLeaveEvent{});
+        deliverDrop(*this, x_, y_, drag->allowed, drag->choice, byteView(*entry));
+    }
+    void trackDrag(const InputEvent& event) {
+        if (auto* move = std::get_if<PointerMoveEvent>(&event)) {
+            x_ = move->x;
+            y_ = move->y;
+            if (drag_) negotiate<DragMoveEvent>();
+        } else if (auto* button = std::get_if<PointerButtonEvent>(&event)) {
+            x_ = button->x;
+            y_ = button->y;
+            if (!button->pressed) endDrag(true);
+        } else if (auto* focus = std::get_if<FocusEvent>(&event)) {
+            if (!focus->focused) endDrag(false);
+        } else if (auto* key = std::get_if<KeyEvent>(&event)) {
+            if (key->pressed && key->key == Key::Escape) endDrag(false);
+        }
+    }
+
+public:
+    using MimeWindow::MimeWindow;
+    ~HeadlessWindow() override { wipeData(selection_); }
+    bool setClipboardData(ClipboardMimeData data) override {
+        if (isClosed() || !data.valid()) return false;
+        wipeData(selection_);
+        selection_ = std::move(data);
+        ownsClipboard_ = true;
+        advanceClipboardToken(clipboardToken_);
+        return true;
+    }
+    ClipboardMimeData clipboardData(std::span<const std::string_view> types) const override {
+        return preferredData(selection_, types);
+    }
+    bool clearClipboard(std::uint64_t token) override {
+        if (!WindowBase::clearClipboard(token)) return false;
+        wipeData(selection_);
+        return true;
+    }
+    bool startDrag(ClipboardMimeData data, DragAction allowed) override {
+        if (!isVisible() || drag_ || !data.valid() || !validActions(allowed)) return false;
+        drag_ = std::make_shared<Drag>();
+        drag_->data = std::move(data);
+        drag_->allowed = allowed;
+        for (const auto& entry : drag_->data.entries) drag_->types.push_back(entry.mimeType);
+        drag_->choice.action = firstAction(allowed);
+        negotiate<DragEnterEvent>();
+        return true;
+    }
+    void injectEvent(const InputEvent& event) override {
+        if (isClosed()) return;
+        WeakRef<HeadlessWindow> self(*this);
+        trackDrag(event);
+        if (self.alive()) WindowBase::injectEvent(event);
+    }
+    void injectPlatformEvent(const PlatformEvent& event) override {
+        if (std::holds_alternative<DragLeaveEvent>(event) || std::holds_alternative<DragDropEvent>(event))
+            drag_.reset();
+        WindowBase::injectPlatformEvent(event);
+    }
+    void hide() override {
+        WindowBase::hide();
+        endDrag(false);
+    }
+};
+
 std::unique_ptr<WindowBase> WindowBase::makePopup(const WindowConfig& c,
                                                   const PopupConfig& config,
                                                   EventLoop& loop) const {
-    auto child = std::make_unique<WindowBase>(c, &loop);
+    auto child = std::make_unique<HeadlessWindow>(c, &loop);
     child->popupRect_ = placePopup(config, {0, 0, float(logicalWidth()), float(logicalHeight())});
     return child;
 }
@@ -340,6 +446,28 @@ void WindowBase::requestClose() {
 } // namespace nuski::window::detail
 
 namespace nuski::window {
+bool ClipboardMimeData::valid() const noexcept {
+    if (entries.empty() || entries.size() > kMaxFormats) return false;
+    std::size_t left = kMaxBytes;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        if (!detail::validMime(entry.mimeType) || entry.bytes.size() > left) return false;
+        for (std::size_t j = 0; j < i; ++j)
+            if (detail::sameMime(entries[j].mimeType, entry.mimeType)) return false;
+        left -= entry.bytes.size();
+    }
+    return true;
+}
+
+void Window::exportPortalParentHandle(std::function<void(std::string)> cb) const {
+    if (!cb) return;
+    const auto handle = surfaceHandle();
+    if (isClosed() || handle.kind != SurfaceKind::Xcb || !handle.windowId) return cb({});
+    char hex[8];
+    auto end = std::to_chars(hex, hex + sizeof hex, handle.windowId, 16).ptr;
+    cb("x11:" + std::string(hex, end));
+}
+
 namespace {
 float finiteOr(float value, float fallback) noexcept {
     return std::isfinite(value) ? value : fallback;
@@ -396,9 +524,9 @@ std::unique_ptr<Window> Window::createHeadlessPopup(const Window& parent, const 
     return createPopup(parent, config, loop);
 }
 std::unique_ptr<Window> Window::createHeadless(const WindowConfig& config) {
-    return std::make_unique<detail::WindowBase>(config);
+    return std::make_unique<detail::HeadlessWindow>(config);
 }
 std::unique_ptr<Window> Window::createHeadless(const WindowConfig& config, EventLoop& loop) {
-    return std::make_unique<detail::WindowBase>(config, &loop);
+    return std::make_unique<detail::HeadlessWindow>(config, &loop);
 }
 } // namespace nuski::window

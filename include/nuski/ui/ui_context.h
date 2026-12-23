@@ -370,6 +370,7 @@ private:
     bool handlePlatform(Widget&, const window::ThemeChangedEvent&);
     bool handlePlatform(Widget&, const window::WindowStateEvent&);
     bool handlePlatform(Widget&, const window::FileDropEvent&);
+    template <class T> bool handlePlatform(Widget&, const T&) { return false; }
     void hover(Widget*);
     void syncCursor();
     std::shared_ptr<UiContext*> contextCell_{std::make_shared<UiContext*>(this)};

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "../src/window/portal_dialog.h"
+#include "../src/window/platform_logic.h"
 #include <nuski/core/dbus_wire.h>
 #include <nuski/window/window.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -30,7 +32,7 @@ void check(bool ok, int line) {
 }
 #define CHECK(condition) check(static_cast<bool>(condition), __LINE__)
 
-struct XcbParent final : Window {
+struct XcbParent : Window {
     NativeSurfaceHandle surfaceHandle() const noexcept override {
         NativeSurfaceHandle handle;
         handle.kind = SurfaceKind::Xcb;
@@ -58,6 +60,12 @@ struct XcbParent final : Window {
     void injectEvent(const InputEvent&) override {}
     bool commitSoftwarePixels(std::span<const std::uint8_t>, unsigned, unsigned) override {
         return false;
+    }
+};
+
+struct WaylandParent final : XcbParent {
+    void exportPortalParentHandle(std::function<void(std::string)> cb) const override {
+        cb("wayland:test-handle");
     }
 };
 
@@ -144,7 +152,10 @@ std::string checkChooser(const Message& m, Scenario scenario) {
     CHECK(m.interface == "org.freedesktop.portal.FileChooser");
     CHECK(m.member == (scenario == Scenario::Save ? "SaveFile" : "OpenFile"));
     CHECK(m.signature() == "ssa{sv}");
-    CHECK(m.body[0].string == (scenario == Scenario::Open ? "x11:1abc" : ""));
+    std::string parent;
+    if (scenario == Scenario::Open) parent = "x11:1abc";
+    if (scenario == Scenario::Save) parent = "wayland:test-handle";
+    CHECK(m.body[0].string == parent);
     CHECK(m.body[1].string == "Choose");
     checkOptions(m.body[2], scenario);
     const auto& token = option(m.body[2], "handle_token", "s").string;
@@ -230,12 +241,38 @@ struct Broker {
         "type='signal',sender='org.freedesktop.portal.Desktop',"
         "interface='org.freedesktop.portal.Request',member='Response'";
 
-    Message handshake() {
+    Bytes helloReply() {
         expectLine(externalAuth(geteuid()));
         writeAll(std::string_view("OK 0123456789abcdef0123456789abcdef\r\n"));
         expectLine(beginSession);
         auto hello = busCall("Hello");
-        writeAll(frame(hello.reply({V::text(":1.42")})));
+        return frame(hello.reply({V::text(":1.42")}));
+    }
+
+    void hello() { writeAll(helloReply()); }
+
+    void theme(unsigned scheme) {
+        auto reply = helloReply();
+        auto signal = Message::call("", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                    "NameAcquired", {V::text(":1.42")});
+        signal.type = Type::Signal;
+        auto bytes = frame(std::move(signal), "org.freedesktop.DBus");
+        auto split = bytes.begin() + bytes.size() / 2;
+        reply.insert(reply.end(), bytes.begin(), split);
+        writeAll(reply);
+        auto read = readCall();
+        CHECK(read.serial == 2 && read.destination == "org.freedesktop.portal.Desktop");
+        CHECK(read.interface == "org.freedesktop.portal.Settings" && read.member == "Read");
+        CHECK(read.signature() == "ss" && read.body[0].string == "org.freedesktop.appearance");
+        CHECK(read.body[1].string == "color-scheme");
+        writeAll(Bytes(split, bytes.end()));
+        auto value = V::variant(V::number('u', scheme));
+        if (scheme == 1) value = V::variant(std::move(value));
+        writeAll(frame(read.reply({std::move(value)})));
+    }
+
+    Message handshake() {
+        hello();
         CHECK(match() == expectedRule);
         return readCall();
     }
@@ -307,7 +344,8 @@ PortalResult invoke(Scenario scenario, const std::string& address) {
         opts.filters = {{"Text", {"txt", "*.md"}}};
         opts.initialDir = "/tmp/notes";
         opts.defaultName = "notes.txt";
-        return portalSaveFileDialog(nullptr, opts, address);
+        WaylandParent parent;
+        return portalSaveFileDialog(&parent, opts, address);
     }
     if (scenario == Scenario::Cancel) {
         opts.filters = {{"Empty", {}}, {"Blank", {""}}};
@@ -433,6 +471,36 @@ void noZenityFallbackOnCancel() {
     CHECK(rmdir(dir) == 0);
 }
 
+void portalTheme() {
+    char dir[] = "/tmp/nuski-theme-XXXXXX";
+    CHECK(mkdtemp(dir));
+    const auto name = std::string(dir) + "/bus";
+    int listener = bindTestSocket(name, false);
+    EnvGuard bus("DBUS_SESSION_BUS_ADDRESS", "unix:path=" + name);
+    std::thread server([&] {
+        for (unsigned scheme : {1u, 2u, 1u, 0u, 3u}) {
+            int peer = accept(listener, nullptr, nullptr);
+            CHECK(peer >= 0);
+            Broker broker{peer};
+            broker.theme(scheme);
+            close(peer);
+        }
+    });
+    CHECK(querySystemTheme().dark);
+    CHECK(!querySystemTheme().dark);
+    CHECK(portalDarkPreference() == true);
+    CHECK(!portalDarkPreference().has_value());
+    CHECK(!portalDarkPreference().has_value());
+    server.join();
+    // Keep listening without answering authentication.
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(!portalDarkPreference().has_value());
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(400));
+    close(listener);
+    CHECK(unlink(name.c_str()) == 0);
+    CHECK(rmdir(dir) == 0);
+}
+
 void selections() {
     auto open = run(Scenario::Open);
     CHECK(open.status == PortalStatus::Selected);
@@ -461,6 +529,7 @@ void failures() {
 } // namespace
 
 int main() {
+    portalTheme();
     selections();
     failures();
     noZenityFallbackOnCancel();

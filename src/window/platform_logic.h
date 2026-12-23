@@ -5,12 +5,13 @@
 #include <nuski/core/event_loop.h>
 #include <nuski/core/theme.h>
 #include <nuski/core/url.h>
-#include <nuski/window/window.h>
+#include "window_base.h"
 #include "../core/float_chars.h"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,7 +26,9 @@
 #include <utility>
 #include <vector>
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+#include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -107,6 +110,198 @@ inline std::vector<std::string> parseUriList(std::string_view payload) {
     return paths;
 }
 
+// wp_cursor_shape_device_v1 values and core X cursor font source glyphs.
+inline constexpr std::array<std::uint32_t, 14> waylandShapes{
+    1, 4, 9, 16, 17, 26, 27, 14, 12, 13, 6, 8, 28, 29};
+inline constexpr std::array<std::uint16_t, 14> xcbGlyphs{
+    68, 60, 152, 58, 52, 108, 116, 88, 90, 52, 150, 34, 136, 134};
+static_assert(waylandShapes.size() == std::size_t(CursorShape::ResizeNWSE) + 1);
+static_assert(xcbGlyphs.size() == waylandShapes.size());
+
+inline constexpr std::string_view utf8Mime = "text/plain;charset=utf-8";
+inline constexpr std::string_view plainMime = "text/plain";
+inline constexpr std::string_view uriMime = "text/uri-list";
+
+inline bool validMime(std::string_view type) noexcept {
+    const auto slash = type.find('/');
+    return type.size() <= 255 && slash != std::string_view::npos && slash > 0 &&
+           slash + 1 < type.size() && std::ranges::all_of(type, [](unsigned char c) {
+               return c >= 32 && c < 127;
+           });
+}
+
+inline bool sameMime(std::string_view a, std::string_view b) noexcept {
+    return (a == utf8Mime ? plainMime : a) == (b == utf8Mime ? plainMime : b);
+}
+
+inline std::string_view byteView(const ClipboardMimeData::Entry& entry) {
+    if (entry.bytes.empty()) return {};
+    return {reinterpret_cast<const char*>(entry.bytes.data()), entry.bytes.size()};
+}
+
+inline ClipboardMimeData singleMime(std::string_view type, std::string_view bytes) {
+    ClipboardMimeData result;
+    if (bytes.size() <= ClipboardMimeData::kMaxBytes)
+        result.entries.push_back({std::string(type), {bytes.begin(), bytes.end()}});
+    return result;
+}
+
+inline const ClipboardMimeData::Entry* findMime(const ClipboardMimeData& data, std::string_view type) {
+    for (const auto& entry : data.entries)
+        if (sameMime(type, entry.mimeType)) return &entry;
+    return nullptr;
+}
+
+inline ClipboardMimeData preferredData(const ClipboardMimeData& data,
+                                       std::span<const std::string_view> types) {
+    for (auto type : types)
+        if (auto* entry = findMime(data, type)) return {{*entry}};
+    return {};
+}
+
+inline void wipeData(ClipboardMimeData& data) noexcept {
+    for (auto& entry : data.entries) wipeBytes(entry.bytes.data(), entry.bytes.size());
+    data.entries.clear();
+}
+
+template<class Receive>
+ClipboardMimeData receivePreferred(std::span<const std::string_view> preferred,
+                                   const std::vector<std::string>& types, Receive receive) {
+    for (auto type : preferred) {
+        for (const auto& offered : types) {
+            if (!sameMime(type, offered)) continue;
+            auto bytes = receive(offered.c_str());
+            if (!bytes) continue;
+            ClipboardWipe wipe{*bytes};
+            return singleMime(offered, *bytes);
+        }
+    }
+    return {};
+}
+
+struct ReceivedBytesWipe {
+    std::optional<std::string>& bytes;
+    ~ReceivedBytesWipe() {
+        if (bytes) wipeString(*bytes);
+    }
+};
+
+struct PayloadWipe {
+    ClipboardMimeData& data;
+    ~PayloadWipe() { wipeData(data); }
+};
+
+class MimeWindow : public WindowBase {
+public:
+    using WindowBase::WindowBase;
+    void setClipboardText(std::string_view text) override {
+        setClipboardData(singleMime(plainMime, text));
+    }
+    std::string clipboardText() const override {
+        auto data = clipboardData({&plainMime, 1});
+        if (data.entries.empty()) return {};
+        std::string result(byteView(data.entries.front()));
+        wipeData(data);
+        return result;
+    }
+    void setClipboardImage(const gfx::Image& image) override {
+        auto png = gfx::encodePng(image);
+        if (png.empty()) return;
+        ClipboardMimeData data;
+        data.entries.push_back({"image/png", std::move(png)});
+        setClipboardData(std::move(data));
+    }
+    std::optional<gfx::Image> clipboardImage() const override {
+        constexpr std::string_view png = "image/png";
+        auto data = clipboardData({&png, 1});
+        if (data.entries.empty()) return {};
+        auto& bytes = data.entries.front().bytes;
+        ClipboardWipe wipe{bytes};
+        return gfx::decodePng(bytes);
+    }
+};
+
+inline bool validActions(DragAction allowed) noexcept {
+    constexpr auto all = DragAction::Copy | DragAction::Move | DragAction::Link;
+    return hasAction(all, allowed);
+}
+
+inline DragAction firstAction(DragAction allowed) noexcept {
+    for (auto action : {DragAction::Copy, DragAction::Move, DragAction::Link})
+        if (hasAction(allowed, action)) return action;
+    return DragAction::None;
+}
+
+// Wayland bit 4 means ASK, not Link.
+inline DragAction waylandActions(DragAction allowed) noexcept {
+    return allowed & (DragAction::Copy | DragAction::Move);
+}
+
+struct DragChoice {
+    DragAction action{};
+    std::string mime;
+};
+
+template<class Event>
+DragChoice negotiateDrag(Window& target, float x, float y, std::vector<std::string> types,
+                         DragAction allowed, DragChoice choice) {
+    if (types.empty()) return {};
+    choice.mime = choice.mime.empty() ? types.front() : choice.mime;
+    target.injectPlatformEvent(Event{x, y, types, allowed, &choice.action, &choice.mime});
+    if (!hasAction(allowed, choice.action) || firstAction(choice.action) != choice.action ||
+        std::ranges::find(types, choice.mime) == types.end()) choice.action = DragAction::None;
+    return choice;
+}
+
+struct WaylandOffer {
+    std::vector<std::string> types;
+    DragAction allowed{DragAction::Copy};
+    std::optional<DragAction> selected;
+};
+
+template<class Key>
+bool updateWaylandActions(std::map<Key, WaylandOffer>& offers, Key object, Key active,
+                          DragAction actions) {
+    auto it = offers.find(object);
+    if (it == offers.end()) return false;
+    it->second.allowed = waylandActions(actions);
+    return object == active;
+}
+
+// Preserve the legacy file path callback for local URI lists. Other formats
+// require explicit acceptance to avoid acknowledging an unhandled move.
+inline DragChoice initialChoice(const std::vector<std::string>& types, DragAction allowed) {
+    if (hasAction(allowed, DragAction::Copy) && std::ranges::find(types, uriMime) != types.end())
+        return {DragAction::Copy, std::string(uriMime)};
+    return {};
+}
+
+inline bool deliverDrop(WindowBase& target, float x, float y, DragAction allowed,
+                        DragChoice choice, std::string_view bytes) {
+    if (target.isClosed() || !hasAction(allowed, choice.action)) return false;
+    WeakRef<WindowBase> self(target);
+    auto action = choice.action;
+    auto paths = choice.mime == uriMime ? parseUriList(bytes) : std::vector<std::string>{};
+    if (choice.mime == uriMime && paths.empty()) action = DragAction::None;
+    {
+        PlatformEvent event = DragDropEvent{x, y, singleMime(choice.mime, bytes), allowed, &action};
+        PayloadWipe wipe{std::get<DragDropEvent>(event).payload};
+        target.injectPlatformEvent(event);
+    }
+    if (action != choice.action || !self.alive() || target.isClosed()) return false;
+    if (!paths.empty()) target.injectPlatformEvent(FileDropEvent{x, y, std::move(paths)});
+    return true;
+}
+
+#if defined(__linux__)
+std::optional<bool> portalDarkPreference();
+#endif
+
+inline std::string waylandParent(const char* handle) {
+    return handle && *handle ? std::string("wayland:") + handle : std::string{};
+}
+
+
 inline std::optional<float> parsePositiveFloat(std::string_view text) noexcept {
     if (text.empty()) return std::nullopt;
     float value = 0.0f;
@@ -144,16 +339,17 @@ public:
 
     explicit IncrBuffer(std::size_t limit = kMaxTransferBytes) noexcept : limit_(limit) {}
 
+    ~IncrBuffer() { reset(); }
+
     void reset() noexcept {
-        data_.clear();
+        wipeString(data_);
         active_ = false;
         overflowed_ = false;
     }
 
     void begin() noexcept {
-        data_.clear();
+        reset();
         active_ = true;
-        overflowed_ = false;
     }
 
     bool active() const noexcept { return active_; }
@@ -169,7 +365,7 @@ public:
         }
         if (overflowed_ || chunk.size() > limit_ - data_.size()) {
             overflowed_ = true;
-            data_.clear();
+            wipeString(data_);
             return ChunkStatus::Overflow;
         }
         data_.append(chunk);
@@ -267,6 +463,22 @@ inline std::string wmClassPayload(std::string_view appId) {
 }
 
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+std::optional<std::string> readSelection(int fd, std::chrono::steady_clock::time_point end);
+
+// Dispatch already queued events before waiting for any more socket traffic.
+template<class Display, class Pending, class Poll>
+bool waitWayland(Display& display, Pending pending, Poll poll) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (pending()) {
+        if (!display.pumpEvents()) return false;
+        if (!pending()) break;
+        const short events = display.writable ? POLLIN | POLLOUT : POLLIN;
+        const int rc = poll(deadline, events);
+        if (rc == 0 || (rc < 0 && errno != EINTR)) return false;
+    }
+    return true;
+}
+
 inline bool createNonBlockingReadPipe(int fds[2]) noexcept {
     if (pipe2(fds, O_CLOEXEC) != 0) return false;
     const int flags = fcntl(fds[0], F_GETFL, 0);
@@ -456,6 +668,18 @@ public:
         return requestors;
     }
 
+    std::vector<std::uint32_t> cancelSelection(std::uint32_t selection) {
+        std::vector<std::uint32_t> removed;
+        std::erase_if(transfers_, [&](Transfer& transfer) {
+            if (transfer.selection != selection) return false;
+            removed.push_back(transfer.requestor);
+            wipePayload(transfer.payload);
+            return true;
+        });
+        std::erase_if(removed, [&](auto id) { return requestorActiveCount(id) != 0; });
+        return removed;
+    }
+
     bool cancel(std::uint32_t requestor, std::uint32_t property) noexcept {
         const auto it = findTransfer(requestor, property);
         if (it == transfers_.end()) return false;
@@ -483,11 +707,12 @@ public:
     }
 
     bool begin(std::uint32_t requestor, std::uint32_t property, std::uint32_t target,
-               std::string_view payload, std::size_t chunkSize, std::int64_t nowMs) {
+               std::string_view payload, std::size_t chunkSize, std::int64_t nowMs,
+               std::uint32_t selection = 0) {
         if (!validBegin(requestor, property, payload, chunkSize)) return false;
         const auto it = findTransfer(requestor, property);
         if (it == transfers_.end() && transfers_.size() >= kMaxConcurrent) return false;
-        Transfer next{requestor, property, target, std::string(payload), 0u, chunkSize, nowMs};
+        Transfer next{requestor, property, target, std::string(payload), 0u, chunkSize, nowMs, selection};
         if (it != transfers_.end()) {
             wipePayload(it->payload);
             *it = std::move(next);
@@ -523,6 +748,7 @@ private:
         std::size_t offset{};
         std::size_t chunkSize{};
         std::int64_t lastActivityMs{};
+        std::uint32_t selection{};
     };
 
     void wipePayload(std::string& payload) noexcept {
@@ -734,6 +960,33 @@ private:
     std::size_t count_{0};
 };
 
+struct XdndOffer {
+    std::map<std::uint32_t, std::string> formats;
+    std::optional<DragAction> listedActions;
+    DragAction allowed{};
+
+    template<class Resolve>
+    void readTypes(std::span<const std::uint32_t> types, Resolve resolve) {
+        for (auto type : types) {
+            if (formats.size() == ClipboardMimeData::kMaxFormats) break;
+            if (!type || formats.contains(type)) continue;
+            auto name = resolve(type);
+            if (!validMime(name)) continue;
+            if (std::ranges::find(formats, name, &decltype(formats)::value_type::second) == formats.end())
+                formats.emplace(type, std::move(name));
+        }
+    }
+
+    void updateActions(DragAction proposed, DragChoice& choice, std::uint32_t uriList) {
+        const auto next = listedActions.value_or(proposed);
+        if (allowed == next) return;
+        allowed = next;
+        choice = {};
+        if (formats.contains(uriList) && hasAction(allowed, DragAction::Copy))
+            choice = {DragAction::Copy, std::string(uriMime)};
+    }
+};
+
 struct XdndAtoms {
     std::uint32_t uriList{};
     std::uint32_t actionCopy{};
@@ -793,6 +1046,7 @@ public:
         rootY_ = 0;
         active_ = false;
         hasUriList_ = false;
+        target_ = action_ = 0;
         accepted_ = false;
         awaitingSelection_ = false;
         activeIncr_ = false;
@@ -898,7 +1152,7 @@ public:
     }
 
     bool needsDropTimestamp(const std::array<std::uint32_t, 5>& data) const noexcept {
-        if (!active_ || awaitingSelection_ || data[0] != sourceWindow_ || !hasUriList_) {
+        if (!active_ || awaitingSelection_ || data[0] != sourceWindow_ || !accepted_) {
             return false;
         }
         const std::uint32_t ts = version_ >= 1 ? data[2] : lastTimestamp_;
@@ -927,23 +1181,32 @@ public:
             return {true, sourceWindow_, false, superseded};
         }
         const std::array<std::uint32_t, 3> inlineTypes{data[2], data[3], data[4]};
-        hasUriList_ = containsAtom(inlineTypes, atoms_.uriList);
+        setTypeList(inlineTypes);
         return {false, sourceWindow_, hasUriList_, superseded};
     }
 
     bool setTypeList(std::span<const std::uint32_t> types) noexcept {
         if (!active_) return false;
         hasUriList_ = containsAtom(types, atoms_.uriList);
+        choose(hasUriList_ ? atoms_.uriList : 0, atoms_.actionCopy);
         return hasUriList_;
     }
+
+    void choose(std::uint32_t target, std::uint32_t action) noexcept {
+        if (!active_ || awaitingSelection_) return;
+        target_ = target;
+        action_ = action;
+        accepted_ = target && action;
+    }
+
+    std::uint32_t target() const noexcept { return target_; }
 
     std::optional<XdndStatusReply> onPosition(const std::array<std::uint32_t, 5>& data) noexcept {
         if (!active_ || data[0] != sourceWindow_) return std::nullopt;
         rootX_ = static_cast<std::int16_t>((data[2] >> 16) & 0xffffu);
         rootY_ = static_cast<std::int16_t>(data[2] & 0xffffu);
         lastTimestamp_ = data[3];
-        accepted_ = hasUriList_;
-        return XdndStatusReply{sourceWindow_, accepted_, accepted_ ? atoms_.actionCopy : 0u};
+        return XdndStatusReply{sourceWindow_, accepted_, accepted_ ? action_ : 0u};
     }
 
     bool onLeave(std::uint32_t sourceWindow) noexcept {
@@ -957,7 +1220,7 @@ public:
                                          std::uint32_t fallbackTimestamp = 0u) noexcept {
         const std::uint32_t src = data[0];
         if (!active_ || awaitingSelection_ || src != sourceWindow_) return std::nullopt;
-        if (!hasUriList_) {
+        if (!accepted_) {
             reset();
             return XdndDropAction{false, src, 0u, 0u, 0u, 0u, XdndFinishedReply{src, false, 0u}};
         }
@@ -969,14 +1232,14 @@ public:
         pendingDropTimestamp_ = ts;
         pendingDropProperty_ = prop;
         activeGeneration_ = dropGeneration_;
-        return XdndDropAction{true, sourceWindow_, atoms_.uriList, prop, ts, activeGeneration_,
+        return XdndDropAction{true, sourceWindow_, target_, prop, ts, activeGeneration_,
                               std::nullopt};
     }
 
     std::optional<XdndFinishedReply> onSelectionComplete(bool succeeded) noexcept {
         if (!awaitingSelection_) return std::nullopt;
         const std::uint32_t src = sourceWindow_;
-        const std::uint32_t action = succeeded ? atoms_.actionCopy : 0u;
+        const std::uint32_t action = succeeded ? action_ : 0u;
         reset();
         return XdndFinishedReply{src, succeeded, action};
     }
@@ -1065,6 +1328,7 @@ private:
         return 0u;
     }
 
+    std::uint32_t target_{}, action_{};
     XdndAtoms atoms_{};
     std::array<DropSlot, 8> dropSlots_{};
     std::size_t nextDropSlot_{0};

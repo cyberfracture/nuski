@@ -171,7 +171,11 @@ public:
         if (!state_) return e;
         const U keycode = code + 8u;
         e.key = mapKeysym(lookupBaseKeysym(keycode), e.key);
-        if (!down || (mods & (ModCtrl | ModAlt | ModSuper))) return e;
+        if (!down) return e;
+        if (mods & (ModCtrl | ModAlt | ModSuper)) {
+            resetCompose();
+            return e;
+        }
         e.text = lookupText(keycode);
         return e;
     }

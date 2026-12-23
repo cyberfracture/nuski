@@ -32,6 +32,10 @@ struct MenuColumns {
     float width() const { return 2 * (padding + itemInset) + check + title + hintWidth() + arrow; }
 };
 
+float menuTextSize(bool compact) {
+    return compact ? 12.5f : 14.f;
+}
+
 float itemHeight(const Widget& w, bool compact) {
     if (w.role != SemanticRole::MenuItem) return 9.f;
     return compact ? 24.f : 28.f;
@@ -82,7 +86,7 @@ private:
         const float right = box.right() - columns.arrow;
         box.x += columns.check;
         box.width = std::max(0.f, right - box.x - columns.hintWidth());
-        textTruncated = c.text(p, box, accessibleName, fg, c.compactDesktop() ? 12.5f : 14.f);
+        textTruncated = c.text(p, box, accessibleName, fg, menuTextSize(c.compactDesktop()));
         if (shortcut.empty()) return;
         const float shortcutWidth = std::min(c.width(shortcut, 12), std::max(0.f, right - box.right()));
         const Color muted = states.enabled ? ensureContrast(c.theme.textMuted, bg) : fg;
@@ -131,7 +135,7 @@ void PopupMenu::addSeparator() {
     submenus_.emplace_back();
 }
 
-SizeF PopupMenu::measure(float, float) {
+SizeF PopupMenu::measure(float, float height) {
     MenuColumns columns;
     contentHeight_ = 2 * padding;
     for (size_t i = 0; i < children().size(); ++i) {
@@ -140,12 +144,14 @@ SizeF PopupMenu::measure(float, float) {
         if (!item) continue;
         if (checkable_[i] || item->states.checked) columns.check = 22;
         if (item->arrow) columns.arrow = 18;
-        columns.title = std::max(columns.title, textWidth(item->accessibleName, compactDesktop() ? 12.5f : 14.f));
+        columns.title = std::max(columns.title, textWidth(item->accessibleName, menuTextSize(compactDesktop())));
         columns.shortcut = std::max(columns.shortcut, textWidth(item->shortcut, 12));
     }
     for (auto& child : children())
         if (auto* item = dynamic_cast<MenuEntry*>(child.get())) item->columns = columns;
-    return sized({std::max(minimumWidth, columns.width()), contentHeight_});
+    const bool scrolling = compactDesktop() && contentHeight_ > height;
+    const float gutter = scrolling ? detail::VerticalBar::gutter : 0.f;
+    return sized({std::max(minimumWidth, columns.width() + gutter), contentHeight_});
 }
 
 void PopupMenu::layoutItems() {

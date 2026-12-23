@@ -247,7 +247,7 @@ private:
 
 class Writer {
 public:
-    explicit Writer(unsigned indent) : indent_(indent) {}
+    Writer(unsigned indent, unsigned depthLimit) : indent_(indent), depthLimit_(depthLimit) {}
 
     std::string write(const JsonValue& value) {
         append(value, 0);
@@ -301,7 +301,7 @@ private:
     template<class Container, class AppendElement>
     void container(const Container& values, unsigned depth, std::string_view brackets,
                    AppendElement appendElement) {
-        if (depth == JsonValue::maxDepth) throw std::invalid_argument("Excessive JSON nesting");
+        if (depth >= depthLimit_) throw std::invalid_argument("Excessive JSON nesting");
         out_ += brackets.front();
         bool first = true;
         for (const auto& entry : values) {
@@ -343,6 +343,7 @@ private:
     }
 
     unsigned indent_;
+    unsigned depthLimit_;
     std::string out_;
 };
 
@@ -394,7 +395,11 @@ std::optional<JsonValue> JsonValue::parse(std::string_view text, const JsonParse
 }
 
 std::string JsonValue::serialize(unsigned indent) const {
-    return Writer(indent).write(*this);
+    return serialize(indent, maxDepth);
+}
+
+std::string JsonValue::serialize(unsigned indent, unsigned depthLimit) const {
+    return Writer(indent, depthLimit).write(*this);
 }
 
 } // namespace nuski::core

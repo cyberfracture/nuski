@@ -91,6 +91,9 @@ public:
     // A positive indent specifies spaces per nesting level. Invalid UTF-8,
     // nonfinite doubles and excessive nesting throw std::invalid_argument.
     std::string serialize(unsigned indent = 0) const;
+    // Match a format-specific JsonParseOptions::maxDepth. Containers count,
+    // scalar leaves do not. The one-argument overload retains its default limit.
+    std::string serialize(unsigned indent, unsigned depthLimit) const;
 
 private:
     std::variant<std::monostate, bool, std::int64_t, double, std::string, Array,

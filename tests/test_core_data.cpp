@@ -128,6 +128,17 @@ void testJsonWriterErrors() {
         nested = std::move(parent);
     }
     CHECK(rejects(nested));
+    const unsigned limit = JsonValue::maxDepth + 1;
+    const auto bytes = nested.serialize(0, limit);
+    CHECK(JsonValue::parse(bytes, nuski::core::JsonParseOptions{true, limit}) == nested);
+    CHECK(JsonValue(42).serialize(2, 0) == "42");
+    bool rejected = false;
+    try {
+        JsonValue(JsonValue::Object{}).serialize(0, 0);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    CHECK(rejected);
 }
 
 void checkParseDouble(std::string_view text, double expected, std::size_t consumed) {

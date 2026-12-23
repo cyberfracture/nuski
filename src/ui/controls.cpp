@@ -307,7 +307,7 @@ void drawCheckmark(Painter& p, UiContext& c, RectF box, Color color) {
 void drawToggleIndicator(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked) {
     auto& t = c.theme;
     if (role == SemanticRole::Toggle) {
-        c.fill(p, {box.x + (checked ? 20 : 2), box.y + 2, 14, 14}, checked ? t.onAccent : t.text, 7);
+        c.fill(p, {box.x + (checked ? 20 : 2), box.y + 2, 14, 14}, checked ? t.onAccent : t.text, c.controlRadius(7));
     } else if (checked) {
         if (role == SemanticRole::Radio)
             c.fill(p, inset(box, 5, 5), t.onAccent, 4);
@@ -317,7 +317,7 @@ void drawToggleIndicator(Painter& p, UiContext& c, RectF box, SemanticRole role,
 }
 void drawToggleTrack(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked, bool hot) {
     auto& t = c.theme;
-    const float radius = role == SemanticRole::CheckBox ? 4.f : 10.f;
+    const float radius = role == SemanticRole::Radio ? 10.f : c.controlRadius(role == SemanticRole::CheckBox ? 4.f : 10.f);
     c.fill(p, box, checked ? t.accent : t.surfaceSunken, radius);
     c.outline(p, box, hot && !checked ? t.accent : t.borderStrong, radius);
     drawToggleIndicator(p, c, box, role, checked);

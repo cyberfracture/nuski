@@ -4,6 +4,7 @@
 #include <nuski/ui/icons.h>
 
 #include <algorithm>
+#include <array>
 
 namespace nuski::ui {
 void UiContext::setCompactDesktop(bool enabled) {
@@ -67,7 +68,7 @@ void desktopCombo(Painter& p, UiContext& c, ComboBox& w) {
     c.fill(p, {rtl ? slot.right() - 1 : slot.x, b.y, 1, b.height}, face.rim);
     c.outline(p, b, face.rim);
     w.textTruncated = buttonText(p, c, label, w.value, ink);
-    c.drawChevron(p, slot, ink);
+    c.drawChevron(p, slot, ensureContrastOnAll(ink, std::array{face.top, face.bottom}, 3.0));
 }
 
 void desktopCheck(Painter& p, UiContext& c, ToggleSwitch& w) {

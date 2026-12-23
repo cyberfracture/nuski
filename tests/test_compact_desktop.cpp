@@ -53,6 +53,7 @@ void controls(gfx::FontFace face, Theme theme, float scale) {
     });
     auto& tool = page.emplace<ToolButton>("+", "Add");
     page.emplace<CheckBox>("Preview", true);
+    page.emplace<ToggleSwitch>("Enable", true);
     auto& entry = page.emplace<LineEdit>("Example");
     page.emplace<Button>("Save");
     auto render = [&] { c.RenderFrame(root, list, 350, 300, scale); };
@@ -80,10 +81,45 @@ void controls(gfx::FontFace face, Theme theme, float scale) {
     checkSquare(list);
     check(menu.states.expanded && root.top());
     root.close(c);
+    root.push(std::make_unique<ModalDialog>("Options"), c);
+    render();
+    checkSquare(list);
+    root.close(c);
     c.setCompactDesktop(false);
     render();
     check(std::ranges::any_of(list.prims(), rounded));
     check(combo.bounds.height == 34 && entry.bounds.height == 34);
+}
+
+void longMenu(gfx::FontFace face) {
+    UiContext c(std::move(face));
+    c.setCompactDesktop(true);
+    gfx::DrawList list;
+    OverlayStack root;
+    auto& page = root.emplace<FlexBox>(Direction::Column);
+    std::vector<std::string> clients;
+    for (int i = 0; i < 60; ++i) clients.push_back("Item " + std::to_string(i));
+    auto& box = page.emplace<ComboBox>(std::move(clients));
+    auto draw = [&] { c.RenderFrame(root, list, 320, 220, 1.5f); };
+    draw();
+    check(box.open(c));
+    draw();
+    auto* menu = root.top();
+    check(menu && menu->children().back()->clippedBounds.empty());
+    const auto r = menu->bounds;
+    const float x = r.right() - 7, y = r.bottom() - 2;
+    auto send = [&](window::InputEvent e) { return c.dispatch(root, e); };
+    check(send(PointerButtonEvent{x, r.y + 6, MouseButton::Left, true}));
+    check(send(PointerMoveEvent{x, y}));
+    check(send(PointerButtonEvent{x, y, MouseButton::Left, false}));
+    draw();
+    checkSquare(list);
+    check(root.top() == menu && box.currentIndex() == 0);
+    const auto last = menu->children().back()->clippedBounds;
+    check(last.height == 24 && menu->children().front()->clippedBounds.empty());
+    check(send(PointerButtonEvent{last.x + 10, last.y + 10, MouseButton::Left, true}));
+    check(send(PointerButtonEvent{last.x + 10, last.y + 10, MouseButton::Left, false}));
+    check(box.currentIndex() == 59 && !root.top());
 }
 
 void scrolling(gfx::FontFace face) {
@@ -120,4 +156,5 @@ int main() {
     for (auto theme : {Theme::Daylight, Theme::Midnight})
         for (float scale : {1.f, 1.25f, 1.5f, 2.f}) controls(*face, theme, scale);
     scrolling(*face);
+    longMenu(*face);
 }

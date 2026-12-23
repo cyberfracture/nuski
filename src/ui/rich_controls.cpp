@@ -161,7 +161,9 @@ public:
         c.outline(p, bounds, t.border, c.controlRadius(6.f));
         RectF iconBox{bounds.x + 10.f, bounds.y + (bounds.height - 14.f) * 0.5f, 14.f, 14.f};
         auto& mask = states.expanded ? downMask_ : rightMask_;
-        mask.draw(p, c, iconBox, t.text);
+        if (c.compactDesktop())
+            c.drawChevron(p, iconBox, t.text, states.expanded ? UiContext::Chevron::Down : UiContext::Chevron::Right);
+        else mask.draw(p, c, iconBox, t.text);
         RectF labelBox{bounds.x + 30.f, bounds.y, std::max(0.f, bounds.width - 38.f), bounds.height};
         textTruncated = c.text(p, labelBox, accessibleName, t.text, 14.f, false, true);
     }

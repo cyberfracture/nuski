@@ -44,8 +44,10 @@ void exactContrast() {
     check(ensureContrastOnAll(result, {}) == result);
 }
 
-void verifyBoundary(const ThemeTokens& t, const ButtonAppearance& a, const ButtonVisualState& state) {
+void verifyBoundary(const ThemeTokens& t, const ButtonAppearance& a, const ButtonVisualState& state,
+                    bool interfaceStyled = false) {
     if (!state.enabled && !a.fill.a) {
+        if (interfaceStyled) return;
         const bool plain = state.variant == ButtonVariant::Ghost || state.variant == ButtonVariant::AccentText;
         check(a.border == t.border && a.borderWidth == (plain ? 0 : 1));
         return;
@@ -61,8 +63,9 @@ void verifyBoundary(const ThemeTokens& t, const ButtonAppearance& a, const Butto
     }
 }
 
-void verifyAppearance(const ThemeTokens& t, const ButtonAppearance& a, const ButtonVisualState& state) {
-    verifyBoundary(t, a, state);
+void verifyAppearance(const ThemeTokens& t, const ButtonAppearance& a, const ButtonVisualState& state,
+                      bool interfaceStyled = false) {
+    verifyBoundary(t, a, state, interfaceStyled);
     for (auto host : {t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase}) {
         const auto fill = blend(a.fill, host);
         check(contrast(a.text, fill) >= 4.5);
@@ -284,6 +287,119 @@ void geometry() {
     auto fixed = dsl::button("Fixed").buttonStyle(Preset::Pill).size(72, 45).build();
     check(fixed->measure(80, 60).height == 45);
 }
+
+void checkCompactMetric(Preset preset) {
+    const auto dense = resolveButtonMetrics(preset, {preset, InterfaceStyle::Standard, UiDensity::Compact});
+    const float wantH = preset == Preset::Compact ? 23.f : 25.f;
+    const float wantCH = preset == Preset::Compact ? 21.f : 23.f;
+    const float wantP = preset == Preset::Compact ? 7.f : (preset == Preset::Pill ? 13.f : 9.f);
+    const float wantCP = preset == Preset::Compact ? 5.f : (preset == Preset::Pill ? 10.f : 7.f);
+    check(dense.height == wantH && dense.compactHeight == wantCH);
+    check(dense.padding == wantP && dense.compactPadding == wantCP);
+}
+
+void densityMetrics() {
+    for (auto preset : presets) {
+        checkCompactMetric(preset);
+        const ThemeStyle comfortable{preset, InterfaceStyle::Sculpted, UiDensity::Comfortable};
+        const auto base = resolveButtonMetrics(preset);
+        const auto roomy = resolveButtonMetrics(preset, comfortable);
+        check(roomy.height == base.height + 4 && roomy.compactHeight == base.compactHeight + 4);
+        check(roomy.padding == base.padding + 4 && roomy.compactPadding == base.compactPadding + 4);
+    }
+}
+
+void interfaceMatrix() {
+    constexpr std::array interfaces{InterfaceStyle::Sculpted, InterfaceStyle::Flat,
+                                    InterfaceStyle::Minimal, InterfaceStyle::HighContrast};
+    constexpr std::array densities{UiDensity::Standard, UiDensity::Compact, UiDensity::Comfortable};
+    for (auto theme : {Theme::Daylight, Theme::Midnight}) {
+        const auto t = themeTokens(theme);
+        for (auto interface : interfaces) {
+            for (auto density : densities) {
+                for (auto preset : presets) {
+                    const ThemeStyle style{preset, interface, density};
+                    const auto metrics = resolveButtonMetrics(preset, style);
+                    for (auto variant : variants) {
+                        for (auto size : {ButtonSize::Regular, ButtonSize::Compact}) {
+                            const auto height = size == ButtonSize::Regular ? metrics.height : metrics.compactHeight;
+                            for (auto state : states) {
+                                state.variant = variant;
+                                state.size = size;
+                                const auto appearance = resolveButtonAppearance(t, style, state, height);
+                                try {
+                                    verifyAppearance(t, appearance, state, true);
+                                } catch (...) {
+                                    std::cerr << "interface " << int(interface) << " density " << int(density)
+                                              << " preset " << int(preset) << " variant " << int(variant)
+                                              << " checked " << state.checked << " hovered " << state.hovered
+                                              << " pressed " << state.pressed << " enabled " << state.enabled << '\n';
+                                    throw;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+std::uint64_t presetDigest(const gfx::FontFace& font, Preset preset, ButtonVisualState state) {
+    Scene s(font);
+    s.ctx.setInterfaceStyle(InterfaceStyle::Sculpted);
+    s.ctx.setButtonStyle(preset);
+    s.b.hovered = state.hovered;
+    s.b.states.pressed = state.pressed;
+    s.b.states.checked = state.checked;
+    return s.frame();
+}
+
+void sculptedDigests(const gfx::FontFace& font) {
+    for (auto state : {ButtonVisualState{}, ButtonVisualState{.hovered = true},
+                       ButtonVisualState{.pressed = true}, ButtonVisualState{.checked = true}}) {
+        std::array<std::uint64_t, presets.size()> digests{};
+        for (std::size_t i = 0; i < presets.size(); ++i) digests[i] = presetDigest(font, presets[i], state);
+        for (std::size_t i = 0; i < digests.size(); ++i)
+            for (std::size_t j = i + 1; j < digests.size(); ++j) check(digests[i] != digests[j]);
+    }
+    const auto t = themeTokens();
+    const ThemeStyle sculptClassic{Preset::Classic, InterfaceStyle::Sculpted, UiDensity::Standard};
+    const ThemeStyle sculptFlat{Preset::ModernFlat, InterfaceStyle::Sculpted, UiDensity::Standard};
+    const auto classicA = resolveButtonAppearance(t, sculptClassic, {}, 34);
+    const auto flatA = resolveButtonAppearance(t, sculptFlat, {}, 34);
+    check(classicA.gradientTop != classicA.fill && flatA.gradientTop == flatA.fill);
+    const ThemeStyle sculptOutline{Preset::Outline, InterfaceStyle::Sculpted, UiDensity::Standard};
+    const auto outline = resolveButtonAppearance(t, sculptOutline, {}, 34);
+    check(outline.fill.a == 0 && outline.borderWidth == 1.5f);
+}
+
+gfx::MaskImage solidMask(unsigned px) {
+    return {px, px, std::vector<std::uint8_t>(px * px, 255)};
+}
+
+bool squareMask(const gfx::DrawPrim& prim, float px) {
+    return prim.kind == std::uint8_t(gfx::PrimKind::GlyphMask) &&
+           std::abs(prim.x1 - prim.x0 - px) < 0.6f && std::abs(prim.y1 - prim.y0 - px) < 0.6f;
+}
+
+void buttonMasks(const gfx::FontFace& font) {
+    Scene s(font);
+    const auto plain = s.b.measure(200, 50);
+    s.b.setMask("test/solid", solidMask(14));
+    const auto withIcon = s.b.measure(200, 50);
+    check(s.b.hasMask() && withIcon.width == plain.width + 19);
+    s.frame();
+    check(std::ranges::any_of(s.list.prims(), [](const gfx::DrawPrim& p) { return squareMask(p, 14); }));
+
+    auto& menu = s.row.emplace<MenuButton>("Menu", [](PopupMenu&) {});
+    menu.showLabel = false;
+    menu.showChevron = false;
+    menu.setMask("test/menu", solidMask(14));
+    s.frame();
+    check(menu.bounds.width == menu.bounds.height);
+    check(std::ranges::count_if(s.list.prims(), [](const gfx::DrawPrim& p) { return squareMask(p, 14); }) >= 2);
+}
 } // namespace
 
 int main() {
@@ -293,8 +409,12 @@ int main() {
         focusHosts();
         classic();
         geometry();
+        densityMetrics();
+        interfaceMatrix();
         const auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
         check(face.has_value());
+        sculptedDigests(*face);
+        buttonMasks(*face);
         Scene scene(*face);
         colors(scene);
         liveStyles(scene);

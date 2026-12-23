@@ -142,7 +142,7 @@ private:
     size_t updateViewport(UiContext&, RectF, std::span<const VisualLine>, bool syncIme);
     void positionCaret(UiContext&, RectF, size_t rowIndex, const VisualLine& row);
     void syncIme(UiContext*);
-    bool dense() const noexcept { return compact || compactDesktop(); }
+    bool dense() const noexcept { return compact || compactMetrics(); }
     float typeSize() const noexcept { return dense() ? 13.f : 14.f; }
     float maxScroll(size_t rowCount) const;
     float maxScroll() const;

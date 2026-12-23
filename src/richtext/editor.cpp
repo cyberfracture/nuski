@@ -696,7 +696,7 @@ struct RichTextEditor::Impl {
         view.onScroll({0, 0, 0, dy}, ctx);
     }
     bool scrollPointer(const window::PointerButtonEvent& e, ui::UiContext& ctx) {
-        if (!ctx.compactDesktop()) return false;
+        if (!ctx.compactMetrics()) return false;
         if (!scrollBar().pointer(e, scrollGrab)) return false;
         owner.states.pressed = e.pressed;
         if (e.pressed) dragScroll(e.y, ctx);
@@ -1453,7 +1453,7 @@ gfx::PointF RichTextEditor::Impl::local(float x, float y) const {
 
 void RichTextEditor::Impl::prepare(ui::UiContext& ctx) {
     auto box = owner.bounds;
-    if (ctx.compactDesktop()) {
+    if (ctx.compactMetrics()) {
         box = ui::inset(box, 9, 7);
         box.width = std::max(0.f, box.width - ui::detail::VerticalBar::gutter);
     }
@@ -1512,7 +1512,7 @@ bool RichTextEditor::Impl::paintErrors(gfx::Painter& p, ui::UiContext& ctx) {
 void RichTextEditor::paint(gfx::Painter& p, ui::UiContext& ctx) {
     auto& d = *impl_;
     d.prepare(ctx);
-    if (ctx.compactDesktop()) {
+    if (ctx.compactMetrics()) {
         ctx.surface(p, bounds, ctx.theme.surface, 0, states.focused ? ctx.theme.focusRing : ctx.theme.border);
         d.scrollBar().paint(p, ctx, d.scrollGrab >= 0);
     }

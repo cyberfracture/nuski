@@ -67,6 +67,8 @@ public:
         bool sortable{true};
         bool resizable{true};
         bool visible{true};
+        std::string iconKey{};
+        bool centered{false};
     };
 
     using ColumnState = ui::ColumnState;
@@ -82,6 +84,7 @@ public:
     using RowDragProvider = std::function<std::optional<DragPayload>(std::size_t row)>;
     void setRowDragProvider(RowDragProvider provider);
     using RowKeyProvider = std::function<std::string(std::size_t row)>;
+    using HeaderIconProvider = std::function<gfx::MaskImage(std::string_view iconKey, unsigned px)>;
 
     static constexpr float kHeaderHeight = 34.f;
     static constexpr float kRowHeight = 32.f;
@@ -100,6 +103,9 @@ public:
     float headerHeight() const noexcept { return headerHeight_; }
     void setRowHeight(float height);
     float rowHeight() const noexcept { return rowHeight_; }
+    void setHeaderIconProvider(HeaderIconProvider provider);
+    void setGradientHeader(bool enabled);
+    bool gradientHeader() const noexcept { return gradientHeader_; }
     void setCellDelegate(CellDelegate delegate);
     void setCellHitProvider(CellHitProvider provider);
     void setRowMetaProvider(RowMetaProvider provider);
@@ -178,6 +184,9 @@ private:
     void toggleHeaderSort(std::size_t col);
     void paintHeader(Painter& p, UiContext& c);
     void paintHeaderCell(Painter& p, UiContext& c, std::size_t col);
+    void paintHeaderIcon(Painter& p, UiContext& c, std::string key, RectF box, Color fg);
+    bool handleVerticalScrollPointer(const PointerButtonEvent& e);
+    void scrollFromVerticalBar(float y);
     bool fetchCellText(std::size_t row, std::size_t col, std::string& out);
     bool paintRow(Painter& p, UiContext& c, std::size_t row, std::size_t colLo, std::size_t colHi);
     void paintScrollbars(Painter& p, UiContext& c) const;
@@ -247,6 +256,11 @@ private:
     float scrollY_{0.f};
     IconMask sortAscMask_;
     IconMask sortDescMask_;
+    HeaderIconProvider headerIconProvider_;
+    std::unordered_map<std::string, std::shared_ptr<IconMask>> headerIcons_;
+    std::uint64_t headerIconRevision_{};
+    bool gradientHeader_{};
+    float scrollGrab_{-1.f};
 };
 
 struct TreeDropTarget {
@@ -321,6 +335,8 @@ public:
     std::string_view selectedId() const noexcept { return selectedId_; }
     void selectId(std::string_view id);
 
+    void setRowHeight(float height);
+    float rowHeight() const noexcept { return rowHeight_; }
     float scrollY() const noexcept { return scrollY_; }
     float maxScrollY() const noexcept;
     void scrollTo(float y);
@@ -370,6 +386,8 @@ private:
     void paintRow(Painter& p, UiContext& c, std::size_t index);
     void paintIndentGuides(Painter& p, UiContext& c, const FlatRow& row, RectF box) const;
     bool selectFirstChild(std::size_t parent);
+    bool handleVerticalScrollPointer(const PointerButtonEvent& e);
+    void scrollFromVerticalBar(float y);
     bool handleHorizontalKey(Key key, std::size_t cur);
     bool handleVerticalKey(Key key, std::size_t cur);
 
@@ -394,6 +412,8 @@ private:
     std::string selectedId_;
     std::size_t hoveredRow_{kNone};
     float scrollY_{0.f};
+    float rowHeight_{kRowHeight};
+    float scrollGrab_{-1.f};
     IconMask chevronRightMask_;
     IconMask chevronDownMask_;
 };

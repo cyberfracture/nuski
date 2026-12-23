@@ -86,11 +86,22 @@ public:
         flexShrink = 0;
     }
 
+    bool compactMode() const noexcept {
+        const auto* bar = dynamic_cast<const TabBar*>(parent());
+        return (bar && bar->compact) || compactMetrics();
+    }
+
     RectF closeBounds() const {
+        if (compactMode())
+            return {bounds.right() - 20.f, bounds.y + (bounds.height - 16.f) * 0.5f, 16.f, 16.f};
         return {bounds.right() - 24.f, bounds.y + (bounds.height - 20.f) * 0.5f, 20.f, 20.f};
     }
 
     SizeF measure(float, float) override {
+        if (compactMode()) {
+            const float extra = closable_ ? 16.f : 0.f;
+            return sized({std::max(40.f, textWidth(accessibleName, 12.5f) + 16.f + extra), 28.f});
+        }
         const float extra = closable_ ? 20.f : 0.f;
         return sized({std::max(48.f, textWidth(accessibleName) + 28.f + extra), 34.f});
     }
@@ -99,25 +110,33 @@ public:
         const auto box = closeBounds();
         if (closePressed_ || closeHovered_)
             c.fill(p, inset(box, 1.f, 1.f), closePressed_ ? c.theme.surfacePressed : c.theme.surfaceHover, c.controlRadius(8));
-        const auto r = c.physical(inset(box, 6.f, 6.f));
+        const float markInset = compactMode() ? 4.f : 6.f;
+        const auto r = c.physical(inset(box, markInset, markInset));
         const auto color = UiContext::rgba(closeHovered_ ? c.theme.text : c.theme.textSecondary);
         p.drawCapsule({r.x, r.y}, {r.right(), r.bottom()}, c.scale, color);
         p.drawCapsule({r.right(), r.y}, {r.x, r.bottom()}, c.scale, color);
     }
 
+    void paintSelectionBar(Painter& p, UiContext& c, bool compact) const {
+        if (!states.selected) return;
+        const float insetX = compact ? 4.f : 6.f;
+        const float height = compact ? 2.f : 3.f;
+        const float barW = std::max(0.f, bounds.width - 2.f * insetX);
+        c.fill(p, {bounds.x + insetX, bounds.bottom() - height, barW, height}, c.theme.accent,
+               c.controlRadius(height * 0.5f));
+    }
+
     void paint(Painter& p, UiContext& c) override {
         const auto& t = c.theme;
+        const bool compact = compactMode();
         Color bg = tabBackground(t, states, hovered);
-        if (bg.a > 0) c.fill(p, bounds, bg, c.controlRadius(6));
+        if (bg.a > 0) c.fill(p, bounds, bg, c.controlRadius(compact ? 4.f : 6.f));
         Color fg = tabForeground(t, states, hovered);
-        auto textBox = inset(bounds, 10, 0);
-        if (closable_) textBox.width = std::max(0.f, textBox.width - 18.f);
-        textTruncated = c.text(p, textBox, accessibleName, fg, 14, true);
+        auto textBox = inset(bounds, compact ? 8.f : 10.f, 0);
+        if (closable_) textBox.width = std::max(0.f, textBox.width - (compact ? 16.f : 18.f));
+        textTruncated = c.text(p, textBox, accessibleName, fg, compact ? 12.5f : 14.f, true);
         if (closable_) paintClose(p, c);
-        if (states.selected) {
-            float barW = std::max(0.f, bounds.width - 12.f);
-            c.fill(p, {bounds.x + 6.f, bounds.bottom() - 3.f, barW, 3.f}, t.accent, c.controlRadius(1.5f));
-        }
+        paintSelectionBar(p, c, compact);
     }
 
     bool onPointer(const PointerButtonEvent& e, UiContext& c) override {
@@ -619,17 +638,17 @@ Splitter::Layout Splitter::computeLayout(RectF box) const {
         return {box, empty, empty};
     }
     if (direction == Direction::Row) {
-        float usable = std::max(0.f, box.width - dividerThickness);
+        float usable = std::max(0.f, box.width - thickness);
         float firstW = firstPaneSize(usable, ratio_);
-        float divW = std::min(dividerThickness, std::max(0.f, box.width - firstW));
+        float divW = std::min(thickness, std::max(0.f, box.width - firstW));
         RectF r1{box.x, box.y, firstW, box.height};
         RectF div{box.x + firstW, box.y, divW, box.height};
         RectF r2{div.right(), box.y, usable - firstW, box.height};
         return {r1, div, r2};
     }
-    float usable = std::max(0.f, box.height - dividerThickness);
+    float usable = std::max(0.f, box.height - thickness);
     float firstH = firstPaneSize(usable, ratio_);
-    float divH = std::min(dividerThickness, std::max(0.f, box.height - firstH));
+    float divH = std::min(thickness, std::max(0.f, box.height - firstH));
     RectF r1{box.x, box.y, box.width, firstH};
     RectF div{box.x, box.y + firstH, box.width, divH};
     RectF r2{box.x, div.bottom(), box.width, usable - firstH};
@@ -655,7 +674,7 @@ void Splitter::setSecondVisible(bool show) {
 
 void Splitter::setRatio(float nextRatio) {
     if (!std::isfinite(nextRatio)) return;
-    const float usable = (direction == Direction::Row ? bounds.width : bounds.height) - dividerThickness;
+    const float usable = (direction == Direction::Row ? bounds.width : bounds.height) - thickness;
     float clamped = std::clamp(nextRatio, firstCollapsible ? 0.f : 0.1f, 0.9f);
     if (usable > 0.f) clamped = firstPaneSize(usable, clamped) / usable;
     const bool changed = clamped != ratio_;
@@ -675,8 +694,8 @@ SizeF Splitter::measure(float availW, float availH) {
     SizeF b = secondVisible && second() && second()->visible ? second()->measureCached(availW, availH) : SizeF{};
     if (!secondVisible) return sized({a.width, a.height});
     if (direction == Direction::Row)
-        return sized({a.width + b.width + dividerThickness, std::max(a.height, b.height)});
-    return sized({std::max(a.width, b.width), a.height + b.height + dividerThickness});
+        return sized({a.width + b.width + thickness, std::max(a.height, b.height)});
+    return sized({std::max(a.width, b.width), a.height + b.height + thickness});
 }
 
 void Splitter::arrange(RectF box) {
@@ -707,6 +726,18 @@ void paintDividerFocus(Painter& p, UiContext& c, const Splitter& splitter) {
     const auto ring = ensureContrastOnAll(t.focusRing, std::array{t.window, t.surface, t.surfaceHover}, 3.0);
     chrome::focusStroke(p, c, splitter, splitter.dividerBounds(), 2, ring);
 }
+
+void paintDotGrip(Painter& p, UiContext& c, RectF div, Direction direction, Color ink) {
+    const float cx = div.x + div.width * 0.5f;
+    const float cy = div.y + div.height * 0.5f;
+    for (int i = 0; i < 7; ++i) {
+        const float offset = float(i - 3) * 4.f;
+        const RectF dot = direction == Direction::Row
+                              ? RectF{cx - 1.f, cy + offset - 1.f, 2.f, 2.f}
+                              : RectF{cx + offset - 1.f, cy - 1.f, 2.f, 2.f};
+        c.fill(p, dot, ink, c.controlRadius(1.f));
+    }
+}
 } // namespace
 
 void Splitter::paint(Painter& p, UiContext& c) {
@@ -717,6 +748,10 @@ void Splitter::paint(Painter& p, UiContext& c) {
     if (dragging_ || hot) c.fill(p, div, t.surfaceHover, c.controlRadius(2));
     paintDividerFocus(p, c, *this);
     Color grip = dragging_ ? t.accent : (hot ? t.borderStrong : t.divider);
+    if (thickness <= 6.f || c.compactMetrics()) {
+        paintDotGrip(p, c, div, direction, grip);
+        return;
+    }
     if (direction == Direction::Row) {
         float h = std::min(36.f, std::max(8.f, div.height * 0.35f));
         c.fill(p, {div.x + (div.width - 2.f) * 0.5f, div.y + (div.height - h) * 0.5f, 2.f, h}, grip, c.controlRadius(1));
@@ -747,10 +782,10 @@ bool Splitter::onMove(const PointerMoveEvent& e, UiContext&) {
     bool over = contains(dividerBounds(), e.x, e.y);
     bool hoverChanged = std::exchange(overDivider_, over) != over;
     if (!dragging_) return hoverChanged;
-    float usable = (direction == Direction::Row ? bounds.width : bounds.height) - dividerThickness;
+    float usable = (direction == Direction::Row ? bounds.width : bounds.height) - thickness;
     if (usable <= 0.f) return true;
     float coord = direction == Direction::Row ? (e.x - bounds.x) : (e.y - bounds.y);
-    setRatio((coord - dividerThickness * 0.5f) / usable);
+    setRatio((coord - thickness * 0.5f) / usable);
     return true;
 }
 

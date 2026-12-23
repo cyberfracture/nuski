@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/ui/app_chrome.h>
+#include <nuski/ui/desktop_controls.h>
 #include <nuski/ui/overlays.h>
 #include <nuski/ui/text_controls.h>
 
@@ -122,6 +124,31 @@ void longMenu(gfx::FontFace face) {
     check(box.currentIndex() == 59 && !root.top());
 }
 
+void densityCompact(gfx::FontFace face) {
+    UiContext c(std::move(face));
+    c.setUiDensity(UiDensity::Compact);
+    gfx::DrawList list;
+    OverlayStack root;
+    auto& page = root.emplace<FlexBox>(Direction::Column, 0.f, 0.f);
+    auto& tabs = page.emplace<TabBar>();
+    auto& tab = tabs.addTab("home", "Home", true);
+    auto& split = page.emplace<Splitter>(std::make_unique<Label>("Left"), std::make_unique<Label>("Right"));
+    split.flexGrow = 1.f;
+    split.thickness = 5.f;
+    split.minPaneSize = 20.f;
+    auto& status = page.emplace<StatusBar>();
+    status.setSegment("state", "Ready");
+    c.RenderFrame(root, list, 480, 180);
+    check(tab.bounds.height == 28);
+    check(split.dividerBounds().width == 5);
+    check(status.bounds.height == 24);
+    const auto dots = std::ranges::count_if(list.prims(), [&](const gfx::DrawPrim& prim) {
+        return prim.fill_rgba == c.theme.divider.rgba8() &&
+               std::abs(prim.x1 - prim.x0 - 2) < .2f && std::abs(prim.y1 - prim.y0 - 2) < .2f;
+    });
+    check(dots >= 7);
+}
+
 void scrolling(gfx::FontFace face) {
     UiContext c(std::move(face));
     c.setCompactDesktop(true);
@@ -155,6 +182,7 @@ int main() {
     check(face.has_value());
     for (auto theme : {Theme::Daylight, Theme::Midnight})
         for (float scale : {1.f, 1.25f, 1.5f, 2.f}) controls(*face, theme, scale);
+    densityCompact(*face);
     scrolling(*face);
     longMenu(*face);
 }

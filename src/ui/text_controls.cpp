@@ -891,13 +891,15 @@ bool LineEdit::hasClear() const {
 }
 
 RectF LineEdit::clearBounds() const {
-    return {bounds.right() - 30, bounds.y + (bounds.height - 26) / 2, 26, 26};
+    if (!dense()) return {bounds.right() - 30, bounds.y + (bounds.height - 26) / 2, 26, 26};
+    const float size = std::min(21.f, bounds.height);
+    return {bounds.right() - size - 4, bounds.y + (bounds.height - size) / 2, size, size};
 }
 
 RectF LineEdit::textBounds() const {
     auto b = dense() ? inset(bounds, 4, 2) : inset(bounds, 8, 6);
     if (dense() && !multiline_ && b.height > lineHeight) b.y += (b.height - lineHeight) / 2;
-    if (multiline_ && compactDesktop()) b.width -= detail::VerticalBar::gutter;
+    if (multiline_ && compactMetrics()) b.width -= detail::VerticalBar::gutter;
     if (!multiline_ && leading_) {
         b.x += 26;
         b.width -= 26;
@@ -1022,7 +1024,7 @@ bool LineEdit::onMove(const PointerMoveEvent& e, UiContext& c) {
 }
 
 bool LineEdit::scrollPointer(const PointerButtonEvent& e) {
-    if (!multiline_ || !compactDesktop()) return false;
+    if (!multiline_ || !compactMetrics()) return false;
     const detail::VerticalBar bar(inset(bounds, 1, 1), maxScroll(), scrollY_);
     if (!bar.pointer(e, scrollGrab_)) return false;
     if (e.pressed) scrollFromPointer(e.y);
@@ -1177,8 +1179,9 @@ void LineEdit::paintIcons(Painter& p, UiContext& c) {
     if (!hasClear()) return;
     const auto button = clearBounds();
     const bool hot = hovered && overClear_;
-    if (hot) c.fill(p, inset(button, 2, 2), clearPressed_ ? t.surfacePressed : t.surfaceHover, c.controlRadius(11));
-    const auto r = c.physical(inset(button, 9, 9));
+    if (hot) c.fill(p, inset(button, 2, 2), clearPressed_ ? t.surfacePressed : t.surfaceHover,
+                    c.controlRadius(std::min(11.f, button.width * 0.5f)));
+    const auto r = c.physical(inset(button, dense() ? 7.f : 9.f, dense() ? 7.f : 9.f));
     const auto color = c.rgba(hot ? t.text : t.textSecondary);
     p.drawCapsule({r.x, r.y}, {r.right(), r.bottom()}, c.scale, color);
     p.drawCapsule({r.right(), r.y}, {r.x, r.bottom()}, c.scale, color);
@@ -1199,7 +1202,7 @@ void LineEdit::paint(Painter& p, UiContext& c) {
         y += lineHeight;
     }
     p.popClip();
-    if (multiline_ && c.compactDesktop()) {
+    if (multiline_ && c.compactMetrics()) {
         const detail::VerticalBar bar(inset(bounds, 1, 1), maxScroll(rows.size()), scrollY_);
         bar.paint(p, c, scrollGrab_ >= 0);
     }

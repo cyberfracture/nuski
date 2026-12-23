@@ -78,11 +78,26 @@ Button::Button(std::string caption, ButtonVariant variant)
     states.focusable = true;
 }
 
+IconMask& Button::mutableMask() {
+    if (!iconMask_) iconMask_ = std::make_unique<IconMask>();
+    return *iconMask_;
+}
+
+void Button::setMask(std::string key, gfx::MaskImage image) {
+    mutableMask().set(std::move(key), std::move(image));
+    if (auto* c = contextPtr(); c && c->window) c->window->requestFrame();
+}
+
+void Button::setMaskProvider(std::string baseKey, std::function<gfx::MaskImage(unsigned)> provider) {
+    mutableMask().setProvider(std::move(baseKey), std::move(provider));
+    if (auto* c = contextPtr(); c && c->window) c->window->requestFrame();
+}
+
 SizeF Button::buttonSizeHint() const noexcept {
-    if (compactDesktop()) return {18, 25};
+    if (compactMetrics()) return {18, 25};
     const auto* ctx = contextPtr();
     const auto style = chrome::buttonStyle(*this, ctx ? ctx->style : ThemeStyle{});
-    const auto metrics = resolveButtonMetrics(style.buttonStyle);
+    const auto metrics = resolveButtonMetrics(style.buttonStyle, style);
     const bool compact = buttonSize == ButtonSize::Compact;
     float height = compact ? metrics.compactHeight : metrics.height;
     float width = 2 * (compact ? metrics.compactPadding : metrics.padding);
@@ -100,9 +115,13 @@ float Button::buttonExtent() const noexcept {
 }
 
 SizeF Button::measure(float, float) {
-    if (compactDesktop()) return sized({std::ceil(textWidth(accessibleName, 12.5f)) + 18, 25});
+    const auto* ctx = contextPtr();
+    const float fontSize = ctx ? ctx->uiFontSize() : 14.f;
+    const float iconWidth = hasMask() ? iconSize + (accessibleName.empty() ? 0.f : 5.f) : 0.f;
+    if (compactMetrics())
+        return sized({std::ceil(textWidth(accessibleName, fontSize)) + 18 + iconWidth, 25});
     const auto hint = buttonSizeHint();
-    return sized({textWidth(accessibleName) + hint.width, hint.height});
+    return sized({textWidth(accessibleName, fontSize) + hint.width + iconWidth, hint.height});
 }
 
 window::CursorShape Button::cursorShape() const {
@@ -195,11 +214,44 @@ void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
     chrome::paintButton(p, c, *this, appearance);
 }
 
+namespace {
+struct IconTextLayout {
+    RectF icon;
+    RectF text;
+};
+
+IconTextLayout iconTextLayout(RectF bounds, float padding, float iconSize, float textWidth,
+                              bool centered, bool rtl, bool hasText) {
+    const auto content = inset(bounds, padding, 0);
+    const float iconW = std::min(iconSize, content.width);
+    const float gap = hasText ? 5.f : 0.f;
+    const float textW = hasText ? std::min(textWidth, std::max(0.f, content.width - iconW - gap)) : 0.f;
+    const float group = iconW + gap + textW;
+    float start = centered ? content.x + (content.width - group) * 0.5f
+                           : rtl ? content.right() - group : content.x;
+    start = std::clamp(start, content.x, std::max(content.x, content.right() - group));
+    const float iconX = rtl ? start + group - iconW : start;
+    const float textX = rtl ? start : start + iconW + gap;
+    const float side = std::min(iconSize, bounds.height);
+    return {{iconX, bounds.y + (bounds.height - side) * 0.5f, iconW, side},
+            {textX, bounds.y, textW, bounds.height}};
+}
+} // namespace
+
 void Button::paint(Painter& p, UiContext& c) {
     const auto appearance = paintBackground(p, c);
     if (paintLoading(p, c, appearance.text)) return;
-    const auto text = inset(bounds, c.compactDesktop() ? 6 : chrome::buttonPadding(*this, c.style), 0);
-    textTruncated = chrome::buttonText(p, c, text, accessibleName, appearance.text, centered);
+    const float padding = c.compactMetrics() ? 6.f : chrome::buttonPadding(*this, c.style);
+    if (!hasMask()) {
+        const auto text = inset(bounds, padding, 0);
+        textTruncated = chrome::buttonText(p, c, text, accessibleName, appearance.text, centered);
+        return;
+    }
+    const bool hasText = !accessibleName.empty();
+    const auto layout = iconTextLayout(bounds, padding, iconSize, c.width(accessibleName, c.uiFontSize()),
+                                       centered, resolvedDirection() == LayoutDirection::Rtl, hasText);
+    if (auto* icon = mask()) icon->draw(p, c, layout.icon, appearance.text);
+    textTruncated = hasText && chrome::buttonText(p, c, layout.text, accessibleName, appearance.text, false);
 }
 
 bool Button::onPointer(const PointerButtonEvent& e, UiContext& c) {
@@ -235,10 +287,10 @@ ToolButton::ToolButton(std::string glyph, std::string tip)
     tooltip = std::move(tip);
 }
 void ToolButton::setMask(std::string key, gfx::MaskImage image) {
-    mask_.set(std::move(key), std::move(image));
+    Button::setMask(std::move(key), std::move(image));
 }
 void ToolButton::setMaskProvider(std::string baseKey, std::function<gfx::MaskImage(unsigned)> provider) {
-    mask_.setProvider(std::move(baseKey), std::move(provider));
+    Button::setMaskProvider(std::move(baseKey), std::move(provider));
 }
 SizeF ToolButton::measure(float, float) {
     const float extent = buttonExtent();
@@ -259,7 +311,8 @@ void ToolButton::paint(Painter& p, UiContext& c) {
         icon.width = std::min(bounds.width, buttonExtent());
         if (rtl) icon.x = bounds.right() - icon.width;
     }
-    if (!mask_.draw(p, c, inset(icon, toolPadding, toolPadding), color))
+    auto* iconMask = mask();
+    if (!iconMask || !iconMask->draw(p, c, inset(icon, toolPadding, toolPadding), color))
         c.text(p, icon, glyph_, color, 17, true);
     const RectF label{rtl ? bounds.x + toolPadding : icon.right(), bounds.y,
                       std::max(0.f, bounds.width - icon.width - toolPadding), bounds.height};
@@ -286,8 +339,9 @@ RadioButton::RadioButton(std::string caption, std::string group, bool checked)
 }
 
 SizeF ToggleSwitch::measure(float, float) {
-    if (compactDesktop() && role == SemanticRole::CheckBox)
+    if (compactMetrics() && role == SemanticRole::CheckBox)
         return sized({showLabel ? std::ceil(textWidth(accessibleName, 12.5f)) + 28 : 18.f, 25});
+    if (compactMetrics()) return sized({showLabel ? textWidth(accessibleName, 12.5f) + 50.f : 44.f, 25});
     if (!showLabel) return sized({role == SemanticRole::Toggle ? 44.f : 26.f, 28});
     return sized({textWidth(accessibleName) + (role == SemanticRole::Toggle ? 50.f : 30.f), 32});
 }
@@ -339,7 +393,7 @@ void ToggleSwitch::paint(Painter& p, UiContext& c) {
     }
     float left = width + 12;
     textTruncated = c.text(p, {bounds.x + left, bounds.y, std::max(0.f, bounds.width - left), bounds.height},
-                           accessibleName, foreground(c));
+                           accessibleName, foreground(c), c.uiFontSize());
 }
 
 namespace {
@@ -401,7 +455,7 @@ void SegmentedControl::select(size_t i) {
 }
 
 SizeF SegmentedControl::measure(float, float) {
-    return sized({(optionWidth() + 22) * options_.size(), 34});
+    return sized({(optionWidth() + 22) * options_.size(), compactMetrics() ? 25.f : 34.f});
 }
 
 float SegmentedControl::optionWidth() const {
@@ -439,7 +493,7 @@ void SegmentedControl::paint(Painter& p, UiContext& c) {
         } else if (hot) {
             c.fill(p, pill, c.theme.surfaceHover, c.controlRadius(5));
         }
-        textTruncated |= c.text(p, inset(box, 6, 0), options_[i], color, 14, true);
+        textTruncated |= c.text(p, inset(box, 6, 0), options_[i], color, c.uiFontSize(), true);
     }
 }
 
@@ -480,13 +534,13 @@ ComboBox::ComboBox(std::vector<std::string> options, size_t selected)
 }
 
 SizeF ComboBox::measure(float, float) {
-    if (compactDesktop()) return sized({std::max(100.f, optionWidth() + 30), 25});
+    if (compactMetrics()) return sized({std::max(100.f, optionWidth() + 30), 25});
     return sized({std::max(96.f, optionWidth() + 42), 34});
 }
 
 void ComboBox::paint(Painter& p, UiContext& c) {
     if (c.compactDesktop()) return chrome::desktopCombo(p, c, *this);
-    chrome::tonal(*this, c.theme).paint(p, c, bounds, 6);
+    chrome::tonal(*this, c.theme, c.style).paint(p, c, bounds, c.controlRadius(6));
     const auto color = states.enabled ? c.theme.text : c.theme.textDisabled;
     auto label = inset(bounds, 10, 0);
     label.width = std::max(0.f, label.width - 20.f);

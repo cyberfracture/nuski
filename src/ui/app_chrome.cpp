@@ -474,8 +474,12 @@ std::string_view StatusBar::segmentText(std::string_view key) const noexcept {
 }
 
 SizeF StatusBar::measure(float availW, float availH) {
+    const bool compact = compactMetrics();
+    insets = compact ? gfx::EdgeInsets{6.f, 0.f, 6.f, 0.f} : gfx::EdgeInsets{};
+    for (auto& segment : segments_)
+        segment.label.invoke([compact](Label& label) { label.fontSize = compact ? 11.5f : 12.f; });
     auto sz = FlexBox::measure(availW, availH);
-    return sized({sz.width, std::max(26.f, sz.height)});
+    return sized({sz.width, std::max(compact ? 24.f : 26.f, sz.height)});
 }
 
 void StatusBar::paint(Painter& p, UiContext& c) {

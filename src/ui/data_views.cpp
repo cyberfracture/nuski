@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/data_views.h>
 #include "text_metrics.h"
+#include "vertical_bar.h"
 
 #include <algorithm>
 #include <charconv>
@@ -39,6 +40,7 @@ std::size_t indexForKey(std::string_view key, std::size_t count) noexcept {
 }
 
 float minimumColumnWidth(const TableView::Column& col) noexcept {
+    if (!col.iconKey.empty() && col.minWidth < 48.f) return std::max(22.f, col.minWidth);
     if (col.resizable && col.sortable) return 48.f;
     return 24.f;
 }
@@ -83,7 +85,8 @@ const TreeView::Node* findNodeByIdConst(const std::vector<TreeView::Node>& nodes
 Color tableRowBg(const ThemeTokens& t, bool selected, bool hot, std::size_t row) noexcept {
     if (selected) return t.selection;
     if (hot) return t.surfaceHover;
-    return (row & 1u) != 0u ? t.surfaceSunken : t.surface;
+    return (row & 1u) != 0u ? (t.alternateBase != t.surface ? t.alternateBase : t.surfaceSunken)
+                            : t.surface;
 }
 
 Color tableRowFg(const ThemeTokens& t, bool selected) noexcept {
@@ -117,6 +120,21 @@ void fnv1aByte(std::uint64_t& hash, unsigned char byte) noexcept {
 
 void fnv1aText(std::uint64_t& hash, std::string_view text) noexcept {
     for (unsigned char ch : text) fnv1aByte(hash, ch);
+}
+
+Color lightenedSurface(Color base) noexcept {
+    const auto amount = relativeLuminance(base) < 0.5 ? 22 : 12;
+    return blend(Color{255, 255, 255, static_cast<std::uint8_t>(amount)}, base);
+}
+
+detail::VerticalBar tableVerticalBar(const TableView& table) {
+    const float bodyH = std::max(0.f, table.bounds.height - table.headerHeight());
+    const RectF body{table.bounds.x, table.bounds.y + table.headerHeight(), table.bounds.width, bodyH};
+    return {body, table.maxScrollY(), table.scrollY()};
+}
+
+detail::VerticalBar treeVerticalBar(const TreeView& tree) {
+    return {tree.bounds, tree.maxScrollY(), tree.scrollY()};
 }
 
 std::string formatRowKey(std::uint64_t hash) {
@@ -156,13 +174,14 @@ void paintTreeRowText(Painter& p, UiContext& c, const TreeView::FlatRow& row, Re
                       Color fg, bool selected) {
     if (!row.badgeText.empty() && area.width >= 20.f) {
         const float w = std::min(area.width, std::max(20.f, std::ceil(c.width(row.badgeText, 12.f)) + 12.f));
-        RectF pill{area.right() - w, area.y + 5.f, w, 20.f};
+        const float pillH = std::min(18.f, std::max(0.f, area.height - 6.f));
+        RectF pill{area.right() - w, area.y + (area.height - pillH) * 0.5f, w, pillH};
         Color bg = row.badgeAccent ? c.theme.accent : c.theme.surfaceSunken;
         bg.a = 255;
         Color ink = row.badgeAccent ? c.theme.onAccent : c.theme.text;
         ink.a = 255;
         ink = ensureContrast(ink, bg);
-        c.fill(p, pill, bg, 10.f);
+        c.fill(p, pill, bg, c.controlRadius(pillH * 0.5f));
         c.text(p, inset(pill, 3.f, 0.f), row.badgeText, ink, 12.f, true, true);
         area.width -= w + 6.f;
     }
@@ -291,6 +310,19 @@ void TableView::setRowHeight(float height) {
     hoveredRow_ = kNone;
     updateRegionHover({});
     clampScroll();
+}
+
+void TableView::setHeaderIconProvider(HeaderIconProvider provider) {
+    headerIconProvider_ = std::move(provider);
+    headerIcons_.clear();
+    ++headerIconRevision_;
+    ++modelRevision_;
+}
+
+void TableView::setGradientHeader(bool enabled) {
+    if (gradientHeader_ == enabled) return;
+    gradientHeader_ = enabled;
+    ++modelRevision_;
 }
 
 void TableView::setCellDelegate(CellDelegate delegate) {
@@ -625,7 +657,10 @@ RectF TableView::resizeHandleBounds(std::size_t col) const noexcept {
     float hdrH = std::min(headerHeight_, bounds.height);
     if (hdrH <= 0.f) return {};
     float colRight = bounds.x + colOffsets_[col + 1] - scrollX_;
-    RectF handle{colRight - kResizeHandleWidth, bounds.y, kResizeHandleWidth, hdrH};
+    const float width = columns_[col].width < 48.f
+        ? std::min(kResizeHandleWidth, std::max(8.f, columns_[col].width * 0.35f))
+        : kResizeHandleWidth;
+    RectF handle{colRight - width, bounds.y, width, hdrH};
     RectF hdr{bounds.x, bounds.y, bounds.width, hdrH};
     return handle.intersected(hdr);
 }
@@ -712,9 +747,38 @@ window::CursorShape TableView::cursorShape() const {
 static void sortChevron(Painter& p, UiContext& c, RectF slot, SortOrder order,
                         IconMask& up, IconMask& down) {
     const bool ascending = order == SortOrder::Ascending;
-    if (c.compactDesktop())
+    if (c.compactMetrics())
         c.drawChevron(p, slot, c.theme.accent, ascending ? UiContext::Chevron::Up : UiContext::Chevron::Down);
     else (ascending ? up : down).draw(p, c, slot, c.theme.accent);
+}
+
+void TableView::paintHeaderIcon(Painter& p, UiContext& c, std::string key, RectF box, Color fg) {
+    auto& slot = headerIcons_[key];
+    if (!slot) {
+        slot = std::make_shared<IconMask>();
+        auto base = "table/" + std::to_string(nodeId()) + "/" + std::to_string(headerIconRevision_) + "/" + key;
+        slot->setProvider(std::move(base), [provider = headerIconProvider_, key](unsigned px) {
+            return provider(key, px);
+        });
+    }
+    auto mask = slot; // Keep alive if the provider replaces itself.
+    mask->draw(p, c, box, fg);
+}
+
+static void paintHeaderSort(Painter& p, UiContext& c, RectF cell, bool showIcon, SortOrder order,
+                            IconMask& up, IconMask& down) {
+    const float side = showIcon ? 8.f : 14.f;
+    const float insetR = showIcon ? 10.f : 22.f;
+    RectF sortBox{cell.right() - insetR, cell.y + (cell.height - side) * 0.5f, side, side};
+    sortChevron(p, c, sortBox, order, up, down);
+}
+
+static bool paintHeaderLabel(Painter& p, UiContext& c, RectF cell, const TableView::Column& col,
+                             bool showSort) {
+    RectF textBox = inset(cell, 10.f, 0.f);
+    if (showSort) textBox.width = std::max(0.f, textBox.width - 20.f);
+    c.text(p, textBox, col.title, c.theme.text, 13.f, col.centered, true);
+    return true;
 }
 
 void TableView::paintHeaderCell(Painter& p, UiContext& c, std::size_t col) {
@@ -722,14 +786,17 @@ void TableView::paintHeaderCell(Painter& p, UiContext& c, std::size_t col) {
     RectF cell = headerCellBounds(col);
     if (cell.empty()) return;
     if (hovered && col == hoveredHeader_ && columns_[col].sortable) c.fill(p, cell, t.surfaceHover);
-    bool showSort = sortColumn_ == col && sortOrder_ != SortOrder::None;
-    RectF textBox = inset(cell, 10.f, 0.f);
-    if (showSort) textBox.width = std::max(0.f, textBox.width - 20.f);
-    c.text(p, textBox, columns_[col].title, t.text, 13.f, false, true);
-    if (showSort) {
-        RectF iconBox{cell.right() - 22.f, cell.y + (cell.height - 14.f) * 0.5f, 14.f, 14.f};
-        sortChevron(p, c, iconBox, sortOrder_, sortAscMask_, sortDescMask_);
+    const bool showSort = sortColumn_ == col && sortOrder_ != SortOrder::None;
+    const bool showIcon = !columns_[col].iconKey.empty() && static_cast<bool>(headerIconProvider_);
+    if (showIcon) {
+        const auto revision = modelRevision_;
+        RectF iconBox{cell.x + (cell.width - 14.f) * 0.5f, cell.y + (cell.height - 14.f) * 0.5f, 14.f, 14.f};
+        paintHeaderIcon(p, c, columns_[col].iconKey, iconBox, t.text);
+        if (revision != modelRevision_) return;
+    } else {
+        paintHeaderLabel(p, c, cell, columns_[col], showSort);
     }
+    if (showSort) paintHeaderSort(p, c, cell, showIcon, sortOrder_, sortAscMask_, sortDescMask_);
     c.fill(p, {cell.right() - 1.f, cell.y + 6.f, 1.f, std::max(0.f, cell.height - 12.f)}, t.divider);
 }
 
@@ -737,12 +804,17 @@ void TableView::paintHeader(Painter& p, UiContext& c) {
     float hdrH = std::min(headerHeight_, bounds.height);
     if (hdrH <= 0.f) return;
     RectF hdr{bounds.x, bounds.y, bounds.width, hdrH};
-    c.fill(p, hdr, c.theme.surfaceRaised);
+    const bool sculpted =
+        gradientHeader_ || c.compactDesktop() || c.style.interfaceStyle == InterfaceStyle::Sculpted;
+    if (sculpted)
+        c.gradientFill(p, hdr, lightenedSurface(c.theme.surfaceRaised), c.theme.surfaceRaised);
+    else c.fill(p, hdr, c.theme.surfaceRaised);
     p.pushClip(c.physical(hdr));
     auto [colLo, colHi] = visibleColumnRange();
     for (std::size_t col = colLo; col < colHi; ++col) paintHeaderCell(p, c, col);
     p.popClip();
-    c.fill(p, {bounds.x, hdr.bottom() - 1.f, bounds.width, 1.f}, c.theme.borderStrong);
+    const auto hairline = sculpted ? c.theme.border : c.theme.borderStrong;
+    c.fill(p, {bounds.x, hdr.bottom() - 1.f, bounds.width, 1.f}, hairline);
 }
 
 bool TableView::fetchCellText(std::size_t row, std::size_t col, std::string& out) {
@@ -857,10 +929,14 @@ void TableView::paintScrollbars(Painter& p, UiContext& c) const {
     float maxY = maxScrollY();
     float bodyH = std::max(0.f, bounds.height - headerHeight_);
     if (maxY > 0.f && bodyH > 20.f) {
-        float thumbH = std::min(bodyH, std::max(20.f, bodyH * bodyH / totalHeight()));
-        float thumbY = bounds.y + headerHeight_ + (bodyH - thumbH) * (scrollY_ / maxY);
-        c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
-               c.theme.scrollbar, c.controlRadius(3.f));
+        if (c.compactDesktop()) {
+            tableVerticalBar(*this).paint(p, c, scrollGrab_ >= 0.f);
+        } else {
+            float thumbH = std::min(bodyH, std::max(20.f, bodyH * bodyH / totalHeight()));
+            float thumbY = bounds.y + headerHeight_ + (bodyH - thumbH) * (scrollY_ / maxY);
+            c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
+                   c.theme.scrollbar, c.controlRadius(3.f));
+        }
     }
     float maxX = maxScrollX();
     if (maxX > 0.f && bounds.width > 20.f) {
@@ -895,8 +971,8 @@ void TableView::paintForeground(Painter& p, UiContext& c) {
     bg.a = 255;
     Color ink = c.theme.onTooltip;
     ink.a = 255;
-    c.fill(p, box, bg, 5.f);
-    c.outline(p, box, c.theme.border, 5.f);
+    c.fill(p, box, bg, c.controlRadius(5.f));
+    c.outline(p, box, c.theme.border, c.controlRadius(5.f));
     c.text(p, inset(box, 8.f, 0.f), region.tooltip, ensureContrast(ink, bg), 13.f, false, true);
 }
 
@@ -973,6 +1049,22 @@ bool TableView::handleBodyClick(const PointerButtonEvent& e) {
     return true;
 }
 
+void TableView::scrollFromVerticalBar(float y) {
+    const auto bar = tableVerticalBar(*this);
+    scrollTo(scrollX_, bar.offsetAt(y, scrollGrab_));
+}
+
+bool TableView::handleVerticalScrollPointer(const PointerButtonEvent& e) {
+    if (e.button != MouseButton::Left) return false;
+    const auto bar = tableVerticalBar(*this);
+    if (!bar.pointer(e, scrollGrab_)) return false;
+    if (e.pressed) {
+        states.pressed = true;
+        scrollFromVerticalBar(e.y);
+    } else states.pressed = false;
+    return true;
+}
+
 bool TableView::onPointer(const PointerButtonEvent& e, UiContext&) {
     dragPress_.reset();
     if (e.button == MouseButton::Right && e.pressed) {
@@ -982,6 +1074,7 @@ bool TableView::onPointer(const PointerButtonEvent& e, UiContext&) {
         return true;
     }
     if (e.button != MouseButton::Left) return false;
+    if (handleVerticalScrollPointer(e)) return true;
     if (!e.pressed) {
         bool wasResizing = std::exchange(resizingCol_, kNone) != kNone;
         states.pressed = false;
@@ -1003,6 +1096,10 @@ bool TableView::onPointer(const PointerButtonEvent& e, UiContext&) {
 }
 
 bool TableView::onMove(const PointerMoveEvent& e, UiContext& ctx) {
+    if (scrollGrab_ >= 0.f) {
+        scrollFromVerticalBar(e.y);
+        return true;
+    }
     if (ctx.captured() != this) dragPress_.reset();
     if (dragPress_ && dragPress_->reached(e)) {
         startRowDrag(ctx);
@@ -1111,6 +1208,7 @@ bool TableView::onKey(const KeyEvent& e, UiContext&) {
 
 void TableView::onCancel() {
     dragPress_.reset();
+    scrollGrab_ = -1.f;
     updateRegionHover({});
     resizingCol_ = kNone;
     hoverResizeCol_ = kNone;
@@ -1226,8 +1324,17 @@ void TreeView::selectId(std::string_view id) {
     if (idx != kNone) selectFlatIndex(idx);
 }
 
+void TreeView::setRowHeight(float height) {
+    if (!std::isfinite(height)) return;
+    rowHeight_ = std::max(18.f, height);
+    ++modelRevision_;
+    clearDrop();
+    hoveredRow_ = kNone;
+    clampScroll();
+}
+
 float TreeView::maxScrollY() const noexcept {
-    return std::max(0.f, float(flat_.size()) * kRowHeight - bounds.height);
+    return std::max(0.f, float(flat_.size()) * rowHeight_ - bounds.height);
 }
 
 void TreeView::clampScroll() {
@@ -1240,8 +1347,8 @@ void TreeView::scrollTo(float y) {
 
 void TreeView::revealIndex(std::size_t index) {
     if (index >= flat_.size() || bounds.height <= 0.f) return;
-    float top = float(index) * kRowHeight;
-    float bot = top + kRowHeight;
+    float top = float(index) * rowHeight_;
+    float bot = top + rowHeight_;
     if (top < scrollY_)
         scrollTo(top);
     else if (bot > scrollY_ + bounds.height)
@@ -1254,8 +1361,8 @@ std::pair<std::size_t, std::size_t> TreeView::visibleRange() const noexcept {
     if (vis.empty()) return {0, 0};
     float top = std::max(0.f, (vis.y - bounds.y) + scrollY_);
     float bottom = std::max(0.f, (vis.bottom() - bounds.y) + scrollY_);
-    auto first = static_cast<std::size_t>(std::floor(top / kRowHeight));
-    auto last = static_cast<std::size_t>(std::ceil(bottom / kRowHeight));
+    auto first = static_cast<std::size_t>(std::floor(top / rowHeight_));
+    auto last = static_cast<std::size_t>(std::ceil(bottom / rowHeight_));
     first = std::min(first, flat_.size());
     last = std::min(last, flat_.size());
     return first < last ? std::pair{first, last} : std::pair<std::size_t, std::size_t>{0, 0};
@@ -1263,29 +1370,30 @@ std::pair<std::size_t, std::size_t> TreeView::visibleRange() const noexcept {
 
 RectF TreeView::rowBounds(std::size_t flatIndex) const noexcept {
     if (flatIndex >= flat_.size()) return {};
-    return {bounds.x, bounds.y + float(flatIndex) * kRowHeight - scrollY_, bounds.width, kRowHeight};
+    return {bounds.x, bounds.y + float(flatIndex) * rowHeight_ - scrollY_, bounds.width, rowHeight_};
 }
 
 RectF TreeView::chevronBounds(std::size_t flatIndex) const noexcept {
     if (flatIndex >= flat_.size()) return {};
     RectF r = rowBounds(flatIndex);
     float x = bounds.x + 4.f + float(flat_[flatIndex].depth) * kIndentWidth;
-    return {x, r.y + (kRowHeight - 24.f) * 0.5f, 24.f, 24.f};
+    const float size = std::min(24.f, rowHeight_);
+    return {x, r.y + (rowHeight_ - size) * 0.5f, size, size};
 }
 
 std::size_t TreeView::rowAt(float x, float y) const noexcept {
     if (!contains(clippedBounds, x, y)) return kNone;
     float relY = y - bounds.y + scrollY_;
     if (relY < 0.f) return kNone;
-    auto idx = static_cast<std::size_t>(std::floor(relY / kRowHeight));
+    auto idx = static_cast<std::size_t>(std::floor(relY / rowHeight_));
     return idx < flat_.size() && !flat_[idx].separator ? idx : kNone;
 }
 
 SizeF TreeView::measure(float availW, float availH) {
-    float natH = std::max(kRowHeight * 3.f, float(flat_.size()) * kRowHeight);
+    float natH = std::max(rowHeight_ * 3.f, float(flat_.size()) * rowHeight_);
     float w = availW > 0.f && std::isfinite(availW) ? std::min(availW, 280.f) : 240.f;
     float h = availH > 0.f && std::isfinite(availH) ? std::min(availH, natH) : natH;
-    return sized({std::max(120.f, w), std::max(kRowHeight, h)});
+    return sized({std::max(120.f, w), std::max(rowHeight_, h)});
 }
 
 void TreeView::arrange(RectF box) {
@@ -1321,7 +1429,7 @@ void TreeView::paintIcon(Painter& p, UiContext& c, std::string key, RectF box, C
 
 static void treeChevron(Painter& p, UiContext& c, RectF slot, Color ink, bool expanded,
                         IconMask& down, IconMask& right) {
-    if (c.compactDesktop())
+    if (c.compactMetrics())
         c.drawChevron(p, slot, ink, expanded ? UiContext::Chevron::Down : UiContext::Chevron::Right);
     else (expanded ? down : right).draw(p, c, inset(slot, 5.f, 5.f), ink);
 }
@@ -1331,7 +1439,7 @@ void TreeView::paintRow(Painter& p, UiContext& c, std::size_t index) {
     const auto& row = flat_[index];
     RectF box = rowBounds(index);
     if (row.separator) {
-        c.fill(p, {box.x, box.y + 14.f, box.width, 1.f}, t.divider);
+        c.fill(p, {box.x, box.y + (box.height - 1.f) * 0.5f, box.width, 1.f}, t.divider);
         return;
     }
     const bool selected = row.id == selectedId_;
@@ -1344,7 +1452,7 @@ void TreeView::paintRow(Painter& p, UiContext& c, std::size_t index) {
     float textX = chev.right() + 4.f;
     if (iconProvider_ && !row.iconKey.empty()) {
         const auto revision = modelRevision_;
-        paintIcon(p, c, row.iconKey, {textX, box.y + 7.f, 16.f, 16.f}, fg);
+        paintIcon(p, c, row.iconKey, {textX, box.y + (box.height - 16.f) * 0.5f, 16.f, 16.f}, fg);
         if (revision != modelRevision_) return;
         textX += 22.f;
     }
@@ -1363,11 +1471,15 @@ void TreeView::paint(Painter& p, UiContext& c) {
     }
     float maxY = maxScrollY();
     if (maxY > 0.f && bounds.height > 20.f) {
-        float thumbH = std::min(bounds.height, std::max(20.f, bounds.height * bounds.height /
-                                                                  (float(flat_.size()) * kRowHeight)));
-        float thumbY = bounds.y + (bounds.height - thumbH) * (scrollY_ / maxY);
-        c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
-               c.theme.scrollbar, c.controlRadius(3.f));
+        if (c.compactDesktop()) {
+            treeVerticalBar(*this).paint(p, c, scrollGrab_ >= 0.f);
+        } else {
+            float thumbH = std::min(bounds.height, std::max(20.f, bounds.height * bounds.height /
+                                                                      (float(flat_.size()) * rowHeight_)));
+            float thumbY = bounds.y + (bounds.height - thumbH) * (scrollY_ / maxY);
+            c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
+                   c.theme.scrollbar, c.controlRadius(3.f));
+        }
     }
     c.outline(p, bounds, c.theme.border, c.controlRadius(6.f));
     paintDropIndicator(p, c);
@@ -1382,6 +1494,7 @@ void TreeView::activateRow(const std::string& id, bool hasChildren) {
 
 bool TreeView::onPointer(const PointerButtonEvent& e, UiContext&) {
     dragPress_.reset();
+    if (handleVerticalScrollPointer(e)) return true;
     if (!e.pressed) return false;
     std::size_t idx = rowAt(e.x, e.y);
     if (idx == kNone) return false;
@@ -1410,6 +1523,22 @@ bool TreeView::pressNode(std::size_t idx, const PointerButtonEvent& e) {
     return true;
 }
 
+void TreeView::scrollFromVerticalBar(float y) {
+    const auto bar = treeVerticalBar(*this);
+    scrollTo(bar.offsetAt(y, scrollGrab_));
+}
+
+bool TreeView::handleVerticalScrollPointer(const PointerButtonEvent& e) {
+    if (e.button != MouseButton::Left) return false;
+    const auto bar = treeVerticalBar(*this);
+    if (!bar.pointer(e, scrollGrab_)) return false;
+    if (e.pressed) {
+        states.pressed = true;
+        scrollFromVerticalBar(e.y);
+    } else states.pressed = false;
+    return true;
+}
+
 void TreeView::setNodeDragProvider(NodeDragProvider provider) {
     dragPress_.reset();
     dragProvider_ = std::move(provider);
@@ -1428,6 +1557,10 @@ void TreeView::startNodeDrag(UiContext& ctx) {
 }
 
 bool TreeView::onMove(const PointerMoveEvent& e, UiContext& ctx) {
+    if (scrollGrab_ >= 0.f) {
+        scrollFromVerticalBar(e.y);
+        return true;
+    }
     if (ctx.captured() != this) dragPress_.reset();
     if (dragPress_ && dragPress_->reached(e)) {
         startNodeDrag(ctx);
@@ -1505,6 +1638,7 @@ bool TreeView::onKey(const KeyEvent& e, UiContext&) {
 
 void TreeView::onCancel() {
     dragPress_.reset();
+    scrollGrab_ = -1.f;
     clearDrop();
     hoveredRow_ = kNone;
     Widget::onCancel();
@@ -1591,7 +1725,7 @@ void TreeView::timerTick(UiContext& ctx, bool scroll) {
     if (!ctx.isDragging()) ctx.cancelDrag();
     if (!ctx.drag_.hovering(*this) || ctx.loop != dragLoop_) return clearDrop();
     if (scroll) {
-        scrollTo(scrollY_ + scrollDirection() * kRowHeight * 0.5f);
+        scrollTo(scrollY_ + scrollDirection() * rowHeight_ * 0.5f);
     } else {
         springTimer_ = 0;
         const auto row = rowAt(dragX_, dragY_);
@@ -1603,9 +1737,9 @@ void TreeView::timerTick(UiContext& ctx, bool scroll) {
 namespace {
 using window::DragAction;
 
-DropPosition dropPosition(float offset) {
-    if (offset < TreeView::kRowHeight * .25f) return DropPosition::AboveItem;
-    if (offset >= TreeView::kRowHeight * .75f) return DropPosition::BelowItem;
+DropPosition dropPosition(float offset, float rowHeight) {
+    if (offset < rowHeight * .25f) return DropPosition::AboveItem;
+    if (offset >= rowHeight * .75f) return DropPosition::BelowItem;
     return DropPosition::OnItem;
 }
 
@@ -1661,7 +1795,7 @@ DragAction TreeView::onDragMove(const window::DragMoveEvent& e, UiContext& ctx) 
     if (ctx.loop && ctx.isDragging()) updateTimers(ctx, row);
     if (!self.alive() || revision != dropRevision_) return DragAction::None;
     if (row == kNone || !flat_[row].droppable) return DragAction::None;
-    return validateDrop({flat_[row].id, dropPosition(e.y - rowBounds(row).y)}, e);
+    return validateDrop({flat_[row].id, dropPosition(e.y - rowBounds(row).y, rowHeight_)}, e);
 }
 
 DragAction TreeView::onDragLeave(UiContext&) {
@@ -1690,13 +1824,13 @@ void TreeView::paintDropIndicator(Painter& p, UiContext& c) const {
     if (dropTarget_->position == DropPosition::OnItem) {
         Color tint = accent;
         tint.a = 44;
-        c.surface(p, inset(box, 2.f, 1.f), tint, 5.f, accent, 2.f);
+        c.surface(p, inset(box, 2.f, 1.f), tint, c.controlRadius(5.f), accent, 2.f);
         return;
     }
     const float edge = dropTarget_->position == DropPosition::AboveItem ? box.y : box.bottom();
     const float y = std::clamp(edge, bounds.y + 1.f, std::max(bounds.y + 1.f, bounds.bottom() - 1.f));
     c.fill(p, {box.x + 6.f, y - 1.f, std::max(0.f, box.width - 12.f), 2.f}, accent);
-    c.fill(p, {box.x + 3.f, y - 3.f, 6.f, 6.f}, accent, 3.f);
+    c.fill(p, {box.x + 3.f, y - 3.f, 6.f, 6.f}, accent, c.controlRadius(3.f));
 }
 
 } // namespace nuski::ui

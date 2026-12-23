@@ -89,6 +89,7 @@ public:
     std::string_view currentKey() const noexcept;
     std::size_t tabCount() const noexcept { return keys_.size(); }
 
+    bool compact{false};
     Signal<std::string> changed;
     Signal<std::string> closeRequested;
 
@@ -117,6 +118,7 @@ public:
     static constexpr float dividerThickness = 8.f;
 
     Direction direction{Direction::Row};
+    float thickness{dividerThickness};
     float minPaneSize{80.f};
     std::optional<float> minFirst, minSecond; // Unset panes inherit minPaneSize.
     bool secondVisible{true};

@@ -25,7 +25,11 @@ public:
     std::optional<ButtonStylePreset> buttonStyleOverride;
     bool isDefault{false};
     bool centered{true};
+    float iconSize{14.f};
     Signal<> clicked;
+    void setMask(std::string key, gfx::MaskImage image);
+    void setMaskProvider(std::string baseKey, std::function<gfx::MaskImage(unsigned)> provider);
+    bool hasMask() const noexcept { return iconMask_ && *iconMask_; }
     // Retain focus, the accessible name and the measured size while a command runs.
     void setLoading(bool);
     bool loading() const noexcept { return loading_; }
@@ -49,11 +53,15 @@ protected:
     Color focusRingColor(const UiContext&) const override;
     Color background(UiContext&) const;
     Color foreground(UiContext&) const;
+    IconMask* mask() noexcept { return iconMask_.get(); }
+    const IconMask* mask() const noexcept { return iconMask_.get(); }
+    IconMask& mutableMask();
 
 private:
     friend class Widget;
     // Only a background painted during this paintTree call can shape the focus ring.
     mutable std::optional<float> paintedRadius_;
+    std::unique_ptr<IconMask> iconMask_;
     bool loading_{};
     bool loadingTickPending_{};
     void requestLoadingTick(UiContext&);
@@ -70,7 +78,6 @@ public:
 
 private:
     std::string glyph_;
-    IconMask mask_;
 };
 
 // A latching command with button chrome and a persistent checked state.
@@ -91,6 +98,7 @@ public:
     MenuButton(std::string caption, std::function<void(PopupMenu&)> populate,
                ButtonVariant variant = ButtonVariant::Tonal);
     bool showLabel{true};
+    bool showChevron{true};
     Signal<std::string> triggered;
     bool open(UiContext&);
     SizeF measure(float, float) override;

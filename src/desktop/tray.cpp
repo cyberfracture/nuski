@@ -31,10 +31,9 @@ bool validText(std::string_view text) {
     return text.size() < maxMessageSize && text.find('\0') == text.npos && core::isValidUtf8(text);
 }
 
-V pixmap(const gfx::Image& icon) {
-    auto result = V::array("(iiay)");
+void appendPixmap(V& result, const gfx::Image& icon) {
     if (icon.pixels.empty())
-        return result;
+        return;
     auto bytes = V::array("y");
     bytes.items.reserve(icon.pixels.size());
     for (std::size_t i = 0; i < icon.pixels.size(); i += 4)
@@ -42,17 +41,39 @@ V pixmap(const gfx::Image& icon) {
             bytes.items.push_back(V::number('y', icon.pixels[i + channel]));
     result.items.push_back(V::structure({V::integer(static_cast<int>(icon.width)),
                                         V::integer(static_cast<int>(icon.height)), std::move(bytes)}));
+}
+
+V pixmap(const std::vector<gfx::Image>& icons) {
+    auto result = V::array("(iiay)");
+    for (const auto& icon : icons)
+        appendPixmap(result, icon);
     return result;
 }
 
+std::vector<gfx::Image> effectiveIcons(const TrayOptions& options) {
+    if (!options.icons.empty())
+        return options.icons;
+    return {options.icon};
+}
+
+bool hasPixels(const std::vector<gfx::Image>& icons) {
+    for (const auto& icon : icons)
+        if (!icon.pixels.empty())
+            return true;
+    return false;
+}
+
 V itemProperties(const TrayOptions& options) {
-    auto iconName = options.icon.pixels.empty() ? options.iconName : std::string{};
+    const auto icons = effectiveIcons(options);
+    const auto packed = pixmap(icons);
+    auto iconName = hasPixels(icons) ? std::string{} : options.iconName;
     return V::array("{sv}", {
         V::entry("Category", V::text("ApplicationStatus")),
         V::entry("Id", V::text(options.title)), V::entry("Title", V::text(options.title)),
         V::entry("Status", V::text("Active")), V::entry("WindowId", V::number('u', 0)),
-        V::entry("IconName", V::text(iconName)), V::entry("IconPixmap", pixmap(options.icon)),
-        V::entry("ToolTip", V::structure({V::text(iconName), V::array("(iiay)"),
+        V::entry("IconName", V::text(iconName)), V::entry("IconPixmap", packed),
+        V::entry("IconThemePath", V::text("")),
+        V::entry("ToolTip", V::structure({V::text(iconName), packed,
                                          V::text(options.title), V::text("")})),
         V::entry("ItemIsMenu", V::boolean(false)),
         V::entry("Menu", V::text(options.menu.empty() ? "/NO_DBUSMENU" : menuPath, 'o'))});
@@ -89,20 +110,157 @@ struct MenuModel {
     std::uint32_t firstId{1};
 };
 
+Values menuItemFields(std::string_view label) {
+    return {V::entry("label", V::text(std::string(label))),
+            V::entry("type", V::text("standard")),
+            V::entry("enabled", V::boolean(true)),
+            V::entry("visible", V::boolean(true))};
+}
+
+Values menuRootFields() {
+    return {V::entry("children-display", V::text("submenu"))};
+}
+
+std::size_t menuActionIndex(const MenuModel& model, std::int32_t id) {
+    const auto index = static_cast<long long>(id) - static_cast<long long>(model.firstId);
+    if (index < 0 || static_cast<std::size_t>(index) >= model.actions.size())
+        return std::string::npos;
+    return static_cast<std::size_t>(index);
+}
+
 Message layout(const Message& m, const MenuModel& model) {
     Values children;
     auto next = model.firstId;
     for (const auto& action : model.actions) {
         auto id = static_cast<std::int32_t>(next++);
-        auto node = menuNode(id, {V::entry("label", V::text(action.label))});
+        auto node = menuNode(id, menuItemFields(action.label));
         if (m.body[0].asInt() == id)
             return m.reply({V::number('u', model.revision), std::move(node)});
         children.push_back(V::variant(std::move(node)));
     }
     if (m.body[0].asInt() != 0)
         return error(m, "InvalidArgs");
-    auto root = menuNode(0, {V::entry("children-display", V::text("submenu"))}, std::move(children));
+    auto root = menuNode(0, menuRootFields(), std::move(children));
     return m.reply({V::number('u', model.revision), std::move(root)});
+}
+
+bool propertyRequested(const V& names, std::string_view key) {
+    if (names.items.empty())
+        return true;
+    for (const auto& name : names.items)
+        if (name.string == key)
+            return true;
+    return false;
+}
+
+Values filterMenuFields(Values fields, const V& names) {
+    Values result;
+    for (auto& field : fields)
+        if (propertyRequested(names, field.items[0].string))
+            result.push_back(std::move(field));
+    return result;
+}
+
+Values menuFieldsForId(const MenuModel& model, std::int32_t id, bool& known) {
+    known = true;
+    if (id == 0)
+        return menuRootFields();
+    const auto index = menuActionIndex(model, id);
+    if (index == std::string::npos) {
+        known = false;
+        return {};
+    }
+    return menuItemFields(model.actions[index].label);
+}
+
+void appendGroupRow(const MenuModel& model, std::int32_t id, const V& names, Values& rows) {
+    bool known{};
+    auto fields = menuFieldsForId(model, id, known);
+    if (!known)
+        return;
+    rows.push_back(V::structure({V::integer(id), V::array("{sv}", filterMenuFields(std::move(fields), names))}));
+}
+
+Message groupProperties(const Message& m, const MenuModel& model) {
+    const auto& ids = m.body[0];
+    const auto& names = m.body[1];
+    Values rows;
+    if (ids.items.empty()) {
+        appendGroupRow(model, 0, names, rows);
+        for (std::size_t i = 0; i < model.actions.size(); ++i)
+            appendGroupRow(model, static_cast<std::int32_t>(model.firstId + i), names, rows);
+    } else {
+        for (const auto& id : ids.items)
+            appendGroupRow(model, id.asInt(), names, rows);
+    }
+    return m.reply({V::array("(ia{sv})", std::move(rows))});
+}
+
+Message menuProperty(const Message& m, const MenuModel& model) {
+    bool known{};
+    auto fields = menuFieldsForId(model, m.body[0].asInt(), known);
+    if (!known)
+        return error(m, "InvalidArgs");
+    for (auto& field : fields)
+        if (field.items[0].string == m.body[1].string)
+            return m.reply({std::move(field.items[1])});
+    return error(m, "UnknownProperty");
+}
+
+constexpr std::string_view itemIntrospection = R"xml(<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="WindowId" type="u" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="IconThemePath" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+    <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+    <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+    <signal name="NewIcon"/><signal name="NewTitle"/><signal name="NewToolTip"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+    <method name="GetAll"><arg type="s" direction="in"/><arg type="a{sv}" direction="out"/></method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect"><arg type="s" direction="out"/></method>
+  </interface>
+</node>)xml";
+
+constexpr std::string_view menuIntrospection = R"xml(<node>
+  <interface name="com.canonical.dbusmenu">
+    <property name="Version" type="u" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <method name="GetLayout"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/><arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/></method>
+    <method name="GetGroupProperties"><arg type="ai" direction="in"/><arg type="as" direction="in"/><arg type="a(ia{sv})" direction="out"/></method>
+    <method name="GetProperty"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+    <method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/><arg type="u" direction="in"/></method>
+    <method name="EventGroup"><arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/></method>
+    <method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+    <method name="GetAll"><arg type="s" direction="in"/><arg type="a{sv}" direction="out"/></method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect"><arg type="s" direction="out"/></method>
+  </interface>
+</node>)xml";
+
+Message introspect(const Message& m, std::string_view xml) {
+    if (!m.signature().empty())
+        return error(m);
+    return m.reply({V::text(std::string(xml))});
 }
 } // namespace
 
@@ -193,30 +351,86 @@ struct SystemTrayIcon::Impl : WeakAnchor {
             session->send(std::move(result));
     }
 
-    void menuMethod(const Message& m) {
-        if (m.interface == properties) {
-            auto props = V::array("{sv}", {V::entry("Version", V::number('u', 3)),
-                                           V::entry("Status", V::text("normal")),
-                                           V::entry("TextDirection", V::text("ltr"))});
-            return reply(m, getProperties(m, props, menu));
+    void menuPropertiesMethod(const Message& m) {
+        auto props = V::array("{sv}", {V::entry("Version", V::number('u', 3)),
+                                       V::entry("Status", V::text("normal")),
+                                       V::entry("TextDirection", V::text("ltr"))});
+        reply(m, getProperties(m, props, menu));
+    }
+
+    bool menuQueryMethod(const Message& m) {
+        if (m.member == "GetLayout" && m.signature() == "iias") {
+            reply(m, layout(m, model));
+            return true;
         }
+        if (m.member == "GetGroupProperties" && m.signature() == "aias") {
+            reply(m, groupProperties(m, model));
+            return true;
+        }
+        if (m.member != "GetProperty" || m.signature() != "is")
+            return false;
+        reply(m, menuProperty(m, model));
+        return true;
+    }
+
+    bool menuEventMethod(const Message& m) {
+        if (m.member == "EventGroup" && m.signature() == "a(isvu)") {
+            menuEventGroup(m);
+            return true;
+        }
+        if (m.member == "AboutToShow") {
+            reply(m, m.reply({V::boolean(false)}));
+            return true;
+        }
+        if (m.member != "Event" || m.signature() != "isvu")
+            return false;
+        menuEvent(m);
+        return true;
+    }
+
+    void menuMethod(const Message& m) {
+        if (m.interface == "org.freedesktop.DBus.Introspectable" && m.member == "Introspect")
+            return reply(m, introspect(m, menuIntrospection));
+        if (m.interface == properties)
+            return menuPropertiesMethod(m);
         if (m.interface != menu)
             return reply(m, error(m));
-        if (m.member == "GetLayout" && m.signature() == "iias")
-            return reply(m, layout(m, model));
-        if (m.member == "AboutToShow")
-            return reply(m, m.reply({V::boolean(false)}));
-        if (m.member != "Event" || m.signature() != "isvu")
-            return reply(m, error(m));
-        menuEvent(m);
+        if (menuQueryMethod(m) || menuEventMethod(m))
+            return;
+        reply(m, error(m));
+    }
+
+    void dispatchMenuEvent(const Values& event) {
+        if (event.size() < 2)
+            return;
+        const auto index = menuActionIndex(model, event[0].asInt());
+        if (event[1].string == "clicked" && index != std::string::npos)
+            icon.menuActionTriggered.emit(model.actions[index].id);
     }
 
     void menuEvent(const Message& m) {
         reply(m, m.reply());
-        auto id = m.body[0].bits;
-        auto index = id - model.firstId;
-        if (m.body[1].string == "clicked" && index < model.actions.size())
-            icon.menuActionTriggered.emit(model.actions[index].id);
+        dispatchMenuEvent(m.body);
+    }
+
+    void menuEventGroup(const Message& m) {
+        for (const auto& event : m.body[0].items)
+            dispatchMenuEvent(event.items);
+        reply(m, m.reply({V::array("i")}));
+    }
+
+    void itemMethod(const Message& m) {
+        const bool activation = m.member == "Activate" || m.member == "SecondaryActivate";
+        if (m.interface != item)
+            return reply(m, error(m));
+        if (m.member == "ContextMenu" && m.signature() == "ii")
+            return reply(m, m.reply());
+        if (m.member == "Scroll" && m.signature() == "is")
+            return reply(m, m.reply());
+        if (!activation || m.signature() != "ii")
+            return reply(m, error(m));
+        reply(m, m.reply());
+        icon.activated.emit();
     }
 
     void method(const Message& m) {
@@ -224,14 +438,11 @@ struct SystemTrayIcon::Impl : WeakAnchor {
             return menuMethod(m);
         if (m.path != itemPath)
             return reply(m, error(m, "UnknownObject"));
+        if (m.interface == "org.freedesktop.DBus.Introspectable" && m.member == "Introspect")
+            return reply(m, introspect(m, itemIntrospection));
         if (m.interface == properties)
             return reply(m, getProperties(m, fields, item));
-        if (m.interface != item || m.signature() != "ii")
-            return reply(m, error(m));
-        if (m.member != "Activate" && m.member != "SecondaryActivate")
-            return reply(m, error(m));
-        reply(m, m.reply());
-        icon.activated.emit();
+        itemMethod(m);
     }
 };
 #elif defined(_WIN32)
@@ -355,9 +566,18 @@ bool validIcon(const gfx::Image& image) {
     return image.width <= 128 && image.height <= 128 && image.pixels.size() == image.width * image.height * 4;
 }
 
+std::vector<gfx::Image> validIcons(std::vector<gfx::Image> icons) {
+    std::vector<gfx::Image> result;
+    for (auto& icon : icons)
+        if (validIcon(icon))
+            result.push_back(std::move(icon));
+    return result;
+}
+
 TrayOptions validated(TrayOptions options) {
     if (!validIcon(options.icon))
         options.icon = {};
+    options.icons = validIcons(std::move(options.icons));
     return options;
 }
 } // namespace
@@ -372,10 +592,18 @@ SystemTrayIcon::SystemTrayIcon(std::unique_ptr<DbusSession> bus, TrayOptions opt
 void SystemTrayIcon::setIcon(gfx::Image image) {
     if (!validIcon(image))
         return;
-    auto name = V::text(image.pixels.empty() ? impl_->fallbackName : std::string{});
+    setIcons({std::move(image)});
+}
+
+void SystemTrayIcon::setIcons(std::vector<gfx::Image> images) {
+    images = validIcons(std::move(images));
+    const auto packed = pixmap(images);
+    auto name = V::text(hasPixels(images) ? std::string{} : impl_->fallbackName);
     impl_->property("IconName") = name;
-    impl_->property("IconPixmap") = pixmap(image);
-    impl_->property("ToolTip").items[0] = std::move(name);
+    impl_->property("IconPixmap") = packed;
+    auto& tooltip = impl_->property("ToolTip").items;
+    tooltip[0] = std::move(name);
+    tooltip[1] = std::move(packed);
     impl_->emitSignal(itemPath, item, "NewIcon");
 }
 

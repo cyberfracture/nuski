@@ -24,6 +24,15 @@ float clamped(float n, float maximum) {
     return std::isfinite(n) ? std::clamp(n, 0.f, std::max(0.f, maximum)) : 0;
 }
 
+DocPos clampPosition(const RichLayout& layout, DocPos pos) {
+    pos = std::min(pos, layout.end());
+    auto text = layout.text(pos.blockIndex);
+    auto& offset = pos.utf8Offset;
+    offset = std::min(offset, text.size());
+    while (offset && offset < text.size() && (text[offset] & 0xc0) == 0x80) --offset;
+    return pos;
+}
+
 void repaint(ui::UiContext* ctx) {
     if (ctx && ctx->window) ctx->window->requestFrame();
 }
@@ -284,6 +293,20 @@ void DocumentView::setDocument(RichDocument doc) {
     hover({});
 }
 
+void DocumentView::updateDocument(RichDocument doc) {
+    auto plain = doc.plainText();
+    document_ = std::move(doc);
+    value = std::move(plain);
+    width_ = 0;
+    if (auto ctx = contextPtr()) {
+        ensureLayout(*ctx);
+        repaint(ctx);
+    } else {
+        layout_ = {};
+        matches_.clear();
+    }
+}
+
 void DocumentView::setImageCache(DocumentImageCache* images) {
     images_ = images;
     width_ = 0;
@@ -292,7 +315,6 @@ void DocumentView::setImageCache(DocumentImageCache* images) {
 
 void DocumentView::setZoom(float zoom) {
     if (!std::isfinite(zoom)) return;
-    onCancel();
     zoom_ = std::clamp(zoom, .5f, 3.f);
     repaint(contextPtr());
     hover({});
@@ -307,6 +329,8 @@ void DocumentView::ensureLayout(ui::UiContext& ctx) {
     if (width == width_ && scale == scale_ && fonts.revision() == fontRevision_ && monoRevision_ == revision)
         return;
     layout_ = RichLayoutEngine::layout(document_, fonts, width, 14, scale, images_, mono);
+    anchor_ = clampPosition(layout_, anchor_);
+    caret_ = clampPosition(layout_, caret_);
     if (pendingSelectAll_) {
         caret_ = layout_.end();
         pendingSelectAll_ = false;

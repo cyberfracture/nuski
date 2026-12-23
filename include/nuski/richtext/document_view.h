@@ -11,6 +11,8 @@ class DocumentView : public ui::Widget {
 public:
     explicit DocumentView(RichDocument document = {}, gfx::DocumentImageCache* images = nullptr);
     void setDocument(RichDocument);
+    // Reflow the same logical content without restarting selection, drag or search.
+    void updateDocument(RichDocument);
     const RichDocument& document() const { return document_; }
     // Non-owning. Call again after loading images to refresh intrinsic sizes.
     void setImageCache(gfx::DocumentImageCache*);

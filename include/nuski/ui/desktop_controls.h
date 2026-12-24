@@ -76,11 +76,21 @@ private:
     std::uint64_t trackKey_{0};
 };
 
+enum class TabStyle : std::uint8_t { Underline, Document };
+
+struct TabOptions {
+    bool closable = false;
+    bool pinned = false;
+    bool iconOnly = false;
+    std::string tooltip;
+};
+
 class TabBar : public FlexBox {
 public:
     TabBar();
 
     Button& addTab(std::string key, std::string label, bool closable = false);
+    Button& addTab(std::string key, std::string label, TabOptions opts);
     bool removeTab(std::string_view key);
     void clearTabs();
     void select(std::size_t index);
@@ -90,9 +100,12 @@ public:
     std::size_t tabCount() const noexcept { return keys_.size(); }
 
     bool compact{false};
+    TabStyle style{TabStyle::Underline};
     Signal<std::string> changed;
     Signal<std::string> closeRequested;
 
+    SizeF measure(float availW, float availH) override;
+    void arrange(RectF box) override;
     void paint(Painter& p, UiContext& c) override;
     bool onKey(const KeyEvent& e, UiContext& c) override;
 
@@ -105,6 +118,7 @@ private:
     void retireTabButton(Button*);
 
     std::vector<std::string> keys_;
+    std::vector<TabOptions> options_;
     std::vector<WeakRef<Button>> tabs_;
     std::size_t current_{kNone};
 };

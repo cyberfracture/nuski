@@ -433,6 +433,21 @@ void loading(const gfx::FontFace& face) {
     check(calls == 1);
 }
 
+void pointerFocusModality(const gfx::FontFace& face) {
+    Scene s(face);
+    auto& b = s.root.emplace<Button>("Save");
+    s.frame();
+    s.ctx.focus(&b, FocusReason::Keyboard);
+    check(s.ctx.focused() == &b && s.ctx.focusVisible());
+    const auto box = b.bounds;
+    const PointerButtonEvent down{box.x + box.width * 0.5f, box.y + box.height * 0.5f,
+                                  MouseButton::Left, true};
+    check(s.ctx.dispatch(s.root, down));
+    check(s.ctx.focused() == &b && b.states.pressed);
+    check(s.ctx.inputModality() == InputModality::Pointer && !s.ctx.focusVisible());
+    s.ctx.dispatch(s.root, PointerButtonEvent{down.x, down.y, MouseButton::Left, false});
+}
+
 void loadingClock(const gfx::FontFace& face) {
     HeadlessEventLoop loop;
     auto window = window::Window::createHeadless({}, loop);
@@ -799,6 +814,7 @@ int main() {
         sizing(*face);
         retained(*face);
         loading(*face);
+        pointerFocusModality(*face);
         loadingClock(*face);
         toggleInteraction(*face);
         menuKeyboard(*face);

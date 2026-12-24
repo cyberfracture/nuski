@@ -62,7 +62,7 @@ Color boundary(Color preferred, Color fill, const ThemeTokens& t) noexcept {
 }
 
 bool emphasized(const ButtonVisualState& s) noexcept {
-    return s.pressed || s.checked || s.focused || s.isDefault;
+    return s.checked || s.focused || s.isDefault;
 }
 
 bool solidVariant(ButtonVariant variant) noexcept {
@@ -80,6 +80,13 @@ Color solidFill(const ButtonVisualState& s, Color brand, Color ink) noexcept {
     return ensureContrast(tinted, ink);
 }
 
+Color classicTonalFill(const ThemeTokens& t, Color base, Color tinted, bool pressed) noexcept {
+    const auto shade = static_cast<std::uint8_t>(relativeLuminance(t.window) < 0.5 ? 14 : 8);
+    if (pressed) tinted = tint(tinted, black, shade);
+    if (contrast(t.buttonText, tinted) >= 4.5) return tinted;
+    return pressed ? tint(base, black, shade) : base;
+}
+
 Color tonalFill(const ThemeTokens& t, const Preset& preset, const ButtonVisualState& s,
                 Color brand) noexcept {
     const auto base = blend(t.button, t.window);
@@ -87,8 +94,8 @@ Color tonalFill(const ThemeTokens& t, const Preset& preset, const ButtonVisualSt
     if (!active && !s.hovered)
         return preset.treatment == Treatment::Soft ? tint(base, brand, 22) : base;
     const auto tinted = tint(base, brand, active ? preset.pressTint : preset.hoverTint);
-    if (preset.treatment == Treatment::Classic && contrast(t.buttonText, tinted) < 4.5) return base;
-    return tinted;
+    if (preset.treatment != Treatment::Classic) return tinted;
+    return classicTonalFill(t, base, tinted, s.pressed);
 }
 
 Color outlineFill(const ThemeTokens& t, const Preset& preset, const ButtonVisualState& s,
@@ -124,9 +131,17 @@ Color readableInk(Color ink, Color fill, const ThemeTokens& t) noexcept {
 }
 
 float strokeWidth(const ButtonVisualState& s) noexcept {
+    if (s.variant == ButtonVariant::Ghost || s.variant == ButtonVariant::AccentText)
+        return (s.enabled && s.focused) ? 2 : 0;
     if (s.enabled && emphasized(s)) return 2;
-    if (s.variant == ButtonVariant::Ghost || s.variant == ButtonVariant::AccentText) return 0;
     return 1;
+}
+
+Color preferredBoundaryColor(const ThemeTokens& t, const Preset& preset,
+                             const ButtonVisualState& s, Color brand) noexcept {
+    const bool outlined = preset.treatment == Treatment::Outline && s.variant != ButtonVariant::Tonal;
+    const bool branded = outlined || (s.enabled && (s.focused || s.isDefault));
+    return branded ? brand : t.borderStrong;
 }
 
 void resolveBoundary(ButtonAppearance& a, const ThemeTokens& t, const Preset& preset,
@@ -136,8 +151,7 @@ void resolveBoundary(ButtonAppearance& a, const ThemeTokens& t, const Preset& pr
         a.border = t.border;
         return;
     }
-    const bool outlined = preset.treatment == Treatment::Outline && s.variant != ButtonVariant::Tonal;
-    const auto preferred = a.borderWidth >= 1.5f || outlined ? brand : t.borderStrong;
+    const auto preferred = preferredBoundaryColor(t, preset, s, brand);
     if (a.fill.a && needsSeparator(a.fill, t.window)) {
         a.border = readableText(t.window);
         a.borderSeparator = readableText(a.fill);
@@ -258,14 +272,31 @@ Color readableStyledInk(Color ink, const ButtonAppearance& a, const ThemeTokens&
     return ensureContrastOnAll(ink, std::array{a.fill, a.gradientTop}, 4.5);
 }
 
-void applySculptedGradient(ButtonAppearance& a, bool pressed, bool dark) noexcept {
+struct GradientAlphas {
+    std::uint8_t top, bottom;
+};
+
+GradientAlphas sculptedAlphas(bool pressed, bool dark) noexcept {
+    if (pressed) return {static_cast<std::uint8_t>(dark ? 24 : 18), static_cast<std::uint8_t>(dark ? 10 : 6)};
+    return {static_cast<std::uint8_t>(dark ? 14 : 18), static_cast<std::uint8_t>(dark ? 16 : 10)};
+}
+
+void applySculptedGradient(ButtonAppearance& a, bool pressed, bool dark, Color ink) noexcept {
     if (!a.fill.a) return;
-    const auto light = static_cast<std::uint8_t>(dark ? 30 : 96);
-    const auto shade = static_cast<std::uint8_t>(dark ? 28 : 14);
-    const Color lighter = tint(a.fill, white, light);
-    const Color darker = tint(a.fill, black, shade);
-    a.gradientTop = pressed ? darker : lighter;
-    a.fill = pressed ? lighter : darker;
+    const Color base = a.fill;
+    const auto alphas = sculptedAlphas(pressed, dark);
+    const Color topInk = pressed ? black : white;
+    constexpr std::array damping{1.0, 0.75, 0.5, 0.25, 0.0};
+    for (const double amplitude : damping) {
+        const auto topAmount = static_cast<std::uint8_t>(std::lround(alphas.top * amplitude));
+        const auto bottomAmount = static_cast<std::uint8_t>(std::lround(alphas.bottom * amplitude));
+        const Color top = tint(base, topInk, topAmount);
+        const Color bottom = tint(base, black, bottomAmount);
+        if (contrast(top, ink) < 4.5 || contrast(bottom, ink) < 4.5) continue;
+        a.gradientTop = top;
+        a.fill = bottom;
+        return;
+    }
 }
 
 float sculptedRadius(ButtonStylePreset type, float radius) noexcept {
@@ -286,11 +317,13 @@ void finalizeSculptedInk(ButtonAppearance& a, const ThemeTokens& t, Color ink, b
         a.text = t.textDisabled;
         return;
     }
-    if (a.fill.a) {
-        a.fill = ensureContrast(a.fill, ink);
-        a.gradientTop = ensureContrast(a.gradientTop, ink);
-    }
     a.text = readableStyledInk(ink, a, t);
+}
+
+bool usesSculptedPressSheen(const ThemeStyle& style, const ButtonVisualState& s,
+                            bool solidLike) noexcept {
+    return s.enabled && sculptedGradient(style.buttonStyle, solidLike) &&
+           (s.variant == ButtonVariant::Tonal || solidLike);
 }
 
 void applySculpted(ButtonAppearance& a, const ThemeTokens& t, const ThemeStyle& style,
@@ -298,11 +331,14 @@ void applySculpted(ButtonAppearance& a, const ThemeTokens& t, const ThemeStyle& 
     const bool solidLike = s.enabled && (solidVariant(s.variant) || accentChecked(s));
     const Color brand = danger ? t.danger : t.accent;
     a.radius = sculptedRadius(style.buttonStyle, a.radius);
-    a.fill = styledFill(style.buttonStyle, t, s, a.fill, danger);
+    auto fillState = s;
+    if (usesSculptedPressSheen(style, s, solidLike)) fillState.pressed = false;
+    const auto baseFill = surfaceFill(t, preset, fillState, brand);
+    a.fill = styledFill(style.buttonStyle, t, fillState, baseFill, danger);
     a.gradientTop = a.fill;
-    if (s.enabled && sculptedGradient(style.buttonStyle, solidLike))
-        applySculptedGradient(a, s.pressed, relativeLuminance(t.window) < 0.5);
     finalizeSculptedInk(a, t, solidLike ? brandInk(t, danger) : surfaceInk(t, s), s.enabled);
+    if (s.enabled && sculptedGradient(style.buttonStyle, solidLike))
+        applySculptedGradient(a, s.pressed, relativeLuminance(t.window) < 0.5, a.text);
     const float width = style.buttonStyle == ButtonStylePreset::Outline ? 1.5f : -1.f;
     resolveBoundary(a, t, preset, s, brand, width);
     a.dottedFocus = a.checkedIndicator = false;

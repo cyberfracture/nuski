@@ -161,10 +161,12 @@ void classic() {
     accent.a = 33;
     const auto tinted = blend(accent, t.button);
     check(resolve({.hovered = true}).fill == tinted);
-    for (auto state : {ButtonVisualState{.checked = true}, ButtonVisualState{.pressed = true}}) {
-        const auto active = resolve(state);
-        check(active.fill == tinted && active.borderWidth == 2 && active.border == t.accent);
-    }
+    const auto checked = resolve({.checked = true});
+    check(checked.fill == tinted && checked.borderWidth == 2 && checked.border != t.accent);
+    const auto pressed = resolve({.pressed = true});
+    const Color shade{0, 0, 0, 8};
+    check(pressed.fill == blend(shade, tinted));
+    check(pressed.borderWidth == 1 && pressed.border != t.accent && contrast(pressed.border, t.window) >= 3);
     const auto focus = resolve({.focused = true});
     check(focus.dottedFocus && focus.borderWidth == 2 && focus.border == t.accent);
     check(resolve({.isDefault = true}).borderWidth == 2);
@@ -175,6 +177,63 @@ void classic() {
     check(resolve({}).border == t.text);
     t.text = t.window;
     check(resolve({}).border == Color{});
+}
+
+void pressBorderRules() {
+    const auto t = themeTokens();
+    for (auto variant : {ButtonVariant::Tonal, ButtonVariant::Primary, ButtonVariant::Danger,
+                         ButtonVariant::Ghost, ButtonVariant::AccentText}) {
+        for (auto state : {ButtonVisualState{}, ButtonVisualState{.hovered = true}, ButtonVisualState{.pressed = true}}) {
+            state.variant = variant;
+            const auto a = resolveButtonAppearance(t, {}, state, 34);
+            const bool plain = variant == ButtonVariant::Ghost || variant == ButtonVariant::AccentText;
+            check(a.borderWidth == (plain ? 0 : 1));
+            check(contrast(a.border, t.window) >= 3);
+        }
+    }
+    const auto checkedGhost = resolveButtonAppearance(t, {}, {.variant = ButtonVariant::Ghost, .checked = true}, 34);
+    check(checkedGhost.borderWidth == 0);
+    for (auto preset : {Preset::ModernFlat, Preset::Outline, Preset::Soft}) {
+        const ThemeStyle style{preset, InterfaceStyle::Sculpted, UiDensity::Standard};
+        const auto rest = resolveButtonAppearance(t, style, {}, 34);
+        const auto pressed = resolveButtonAppearance(t, style, {.pressed = true}, 34);
+        check(pressed.fill != rest.fill);
+    }
+    const ThemeStyle sculpted{Preset::Classic, InterfaceStyle::Sculpted, UiDensity::Standard};
+    const auto ghostRest = resolveButtonAppearance(t, sculpted, {.variant = ButtonVariant::Ghost}, 34);
+    const auto ghostPressed =
+        resolveButtonAppearance(t, sculpted, {.variant = ButtonVariant::Ghost, .pressed = true}, 34);
+    check(ghostPressed.fill != ghostRest.fill && ghostPressed.borderWidth == 0);
+}
+
+void flatClassicRestIdentity() {
+    const auto t = themeTokens();
+    const ThemeStyle standard{Preset::Classic, InterfaceStyle::Standard, UiDensity::Standard};
+    const ThemeStyle flat{Preset::Classic, InterfaceStyle::Flat, UiDensity::Standard};
+    const auto a = resolveButtonAppearance(t, standard, {}, 34);
+    const auto b = resolveButtonAppearance(t, flat, {}, 34);
+    check(a.fill == b.fill && a.gradientTop == b.gradientTop && a.text == b.text);
+    check(a.border == b.border && a.borderWidth == b.borderWidth && a.radius == b.radius);
+}
+
+void sculptedSheenTheme(const ThemeTokens& t, bool dark) {
+    const ThemeStyle style{Preset::Classic, InterfaceStyle::Sculpted, UiDensity::Standard};
+    const auto base = blend(t.button, t.window);
+    const auto rest = resolveButtonAppearance(t, style, {}, 34);
+    const auto pressed = resolveButtonAppearance(t, style, {.pressed = true}, 34);
+    const auto restLight = static_cast<std::uint8_t>(dark ? 14 : 18);
+    const auto restShade = static_cast<std::uint8_t>(dark ? 16 : 10);
+    const auto pressTop = static_cast<std::uint8_t>(dark ? 24 : 18);
+    const auto pressBottom = static_cast<std::uint8_t>(dark ? 10 : 6);
+    check(rest.gradientTop == blend(Color{255, 255, 255, restLight}, base));
+    check(rest.fill == blend(Color{0, 0, 0, restShade}, base));
+    check(pressed.gradientTop == blend(Color{0, 0, 0, pressTop}, base));
+    check(pressed.fill == blend(Color{0, 0, 0, pressBottom}, base));
+}
+
+void sculptedSheen() {
+    sculptedSheenTheme(themeTokens(Theme::Daylight), false);
+    sculptedSheenTheme(themeTokens(Theme::Midnight), true);
 }
 
 struct Scene {
@@ -408,6 +467,9 @@ int main() {
         allThemes();
         focusHosts();
         classic();
+        pressBorderRules();
+        flatClassicRestIdentity();
+        sculptedSheen();
         geometry();
         densityMetrics();
         interfaceMatrix();

@@ -170,6 +170,90 @@ struct Scene {
     }
 };
 
+std::vector<gfx::DrawPrim> semanticPrims(const Scene& s, const Widget& w) {
+    std::vector<gfx::DrawPrim> result;
+    const auto id = semanticHash(w.semanticId);
+    for (const auto& prim : s.list.prims())
+        if (prim.semantic_id == id) result.push_back(prim);
+    return result;
+}
+
+bool near(float a, float b, float tolerance = 0.35f) {
+    return std::abs(a - b) <= tolerance;
+}
+
+bool isCenteredIconPrim(const gfx::DrawPrim& p, float cx, float cy) {
+    return p.kind == std::uint8_t(gfx::PrimKind::GlyphMask) &&
+           near(p.x1 - p.x0, 15.f) && near(p.y1 - p.y0, 15.f) &&
+           near((p.x0 + p.x1) * 0.5f, cx, 0.55f) && near((p.y0 + p.y1) * 0.5f, cy, 0.55f);
+}
+
+bool isSelectedDocumentSurface(const gfx::DrawPrim& p, const Scene& s, float bottom) {
+    return p.fill_rgba == s.c.theme.surface.rgba8() && near(p.y1, bottom) &&
+           p.p0 > 0.f && p.p1 > 0.f && p.p2 == 0.f && p.p3 == 0.f;
+}
+
+bool isDocumentSeparator(const gfx::DrawPrim& p, const Scene& s, float height) {
+    return p.fill_rgba == s.c.theme.divider.rgba8() && near(p.x1 - p.x0, 1.f) &&
+           near(p.y1 - p.y0, height);
+}
+
+bool isCloseBadgePrim(const gfx::DrawPrim& p, float right, float cy) {
+    return near(p.x1 - p.x0, 14.f) && near(p.y1 - p.y0, 14.f) && near(p.p0, 2.5f) &&
+           near(p.x0, right - 19.f) && near(p.y0, cy - 7.f);
+}
+
+void verifyHomeDocumentTab(const Scene& s, const Button& home) {
+    const auto homePrims = semanticPrims(s, home);
+    const float cx = home.bounds.x + home.bounds.width * 0.5f;
+    const float cy = home.bounds.y + home.bounds.height * 0.5f;
+    check(std::ranges::any_of(homePrims, [&](const auto& p) { return isCenteredIconPrim(p, cx, cy); }));
+    check(std::ranges::any_of(homePrims, [&](const auto& p) {
+        return isSelectedDocumentSurface(p, s, home.bounds.bottom());
+    }));
+    check(std::ranges::any_of(homePrims, [&](const auto& p) {
+        return p.fill_rgba == s.c.theme.accent.rgba8() && near(p.y1 - p.y0, 2.f);
+    }));
+    check(std::ranges::any_of(homePrims, [&](const auto& p) {
+        return isDocumentSeparator(p, s, home.bounds.height);
+    }));
+}
+
+void testDocumentTabBar(gfx::FontFace face) {
+    Scene s(face);
+    auto& tabs = s.root.emplace<TabBar>();
+    tabs.style = TabStyle::Document;
+    TabOptions homeOptions;
+    homeOptions.pinned = true;
+    homeOptions.iconOnly = true;
+    homeOptions.tooltip = "Home";
+    auto& home = tabs.addTab("home", "Home", homeOptions);
+    home.setMask("test/home", gfx::MaskImage{15, 15, std::vector<std::uint8_t>(225, 255)});
+    TabOptions closable;
+    closable.closable = true;
+    auto& general = tabs.addTab("general", "General", closable);
+    auto& network = tabs.addTab("network", "Network");
+    s.frame(420, 80);
+
+    check(home.bounds.width == 34.f && home.tooltip == "Home");
+    check(general.bounds.x == home.bounds.right() && network.bounds.x == general.bounds.right());
+    check(!tabs.removeTab("home") && tabs.tabCount() == 3);
+    verifyHomeDocumentTab(s, home);
+    const float cy = home.bounds.y + home.bounds.height * 0.5f;
+    const auto generalPrims = semanticPrims(s, general);
+    check(std::ranges::any_of(generalPrims, [&](const auto& p) {
+        return isCloseBadgePrim(p, general.bounds.right(), cy);
+    }));
+    check(std::ranges::any_of(generalPrims, [&](const auto& p) {
+        return isDocumentSeparator(p, s, general.bounds.height - 16.f);
+    }));
+
+    tabs.selectKey("network");
+    s.frame(420, 80);
+    for (const auto& prim : semanticPrims(s, general))
+        check(!isDocumentSeparator(prim, s, general.bounds.height - 16.f));
+}
+
 void testSlider(gfx::FontFace face) {
     Scene s(face);
     auto& slider = s.root.emplace<Slider>(0.f, 100.f, 25.f, 5.f);
@@ -570,6 +654,7 @@ int main() {
         testSlider(*face);
         testProgressBar(*face);
         testTabBar(*face);
+        testDocumentTabBar(*face);
         testSplitter(*face);
         testImageView(*face);
         testToastHost(*face);

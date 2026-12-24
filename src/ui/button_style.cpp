@@ -251,7 +251,7 @@ Color outlinePresetFill(const ThemeTokens& t, const ButtonVisualState& s, Color 
 }
 
 bool accentChecked(const ButtonVisualState& s) noexcept {
-    return s.enabled && s.checked && !solidVariant(s.variant);
+    return s.enabled && s.checked && s.variant == ButtonVariant::Tonal;
 }
 
 Color solidLikeFill(const ThemeTokens& t, const ButtonVisualState& s, bool danger) noexcept {

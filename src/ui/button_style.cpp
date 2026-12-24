@@ -674,7 +674,7 @@ void applyDesktopTonal(ButtonAppearance& a, const ThemeTokens& t,
                        const ButtonVisualState& s) noexcept {
     a.borderWidth = 1.f;
     if (!s.enabled) {
-        a.fill = a.gradientTop = blend(withAlpha(t.window, 100), t.button);
+        a.fill = a.gradientTop = t.surfaceSunken;
         a.border = t.divider;
         a.text = t.textDisabled;
         applyDesktopFocus(a, t);

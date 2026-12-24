@@ -7,6 +7,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <thread>
 
 namespace {
 using namespace nuski::window;
@@ -20,6 +21,159 @@ void require(bool condition, const char* message) {
 ClipboardMimeData sample() {
     return {{{"text/plain", {'a'}}, {"text/html", {'<', 'b', '>'}},
              {"application/x-test", {0, 255, 0}}}};
+}
+
+void uriEncoding() {
+    constexpr std::string_view paths[]{"/a b/%#?/:&", "/AZ-._~09/\xc3\xa9\t\x01", "/"};
+    const auto encoded = encodeUriList(paths);
+    require(encoded == "file:///a%20b/%25%23%3F/%3A%26\r\n"
+                       "file:///AZ-._~09/%C3%A9%09%01\r\nfile:///\r\n", "UTF-8 URI list");
+    require(!encodeUriList({}), "empty list");
+    constexpr std::string_view invalid[]{"", "relative", "/cr\r", "/lf\n", {"/a\0b", 4}};
+    for (auto path : invalid) {
+        const std::string_view mixed[]{"/valid", path};
+        require(!encodeUriList(mixed), "reject entire invalid list");
+    }
+}
+
+void deferredRequests() {
+    nuski::HeadlessEventLoop loop;
+    detail::DeferredSends sends(loop);
+    OutboundDragRequest offer;
+    offer.deferredFormats = {"text/uri-list"};
+    require(!detail::validOutbound(offer), "provider required");
+    std::vector<OutboundDragRequest::Completion> replies;
+    offer.provideDeferred = [&](std::string_view mime, auto done) {
+        require(mime == "text/uri-list", "requested format");
+        replies.push_back(std::move(done));
+    };
+    require(detail::validOutbound(offer), "deferred-only offer");
+    offer.immediate = detail::singleMime("text/uri-list", "private");
+    require(!detail::validOutbound(offer), "ambiguous offer");
+    offer.immediate = sample();
+    require(detail::validOutbound(offer), "mixed offer");
+    std::vector<int> delivered;
+    auto request = [&](int number) {
+        sends.request(offer.provideDeferred, offer.deferredFormats.front(),
+            [&, number](OutboundDragRequest::Result bytes) {
+                delivered.push_back(bytes ? number * 10 + bytes->at(0) : -number);
+            });
+    };
+    request(1);
+    request(2);
+    require(replies.size() == 2 && loop.activeTimerCount() == 2, "independent early requests");
+    replies[1](std::vector<std::uint8_t>{4});
+    replies[1](std::nullopt);
+    replies[0](std::vector<std::uint8_t>{3});
+    require(delivered.empty(), "marshalled to event loop");
+    loop.run();
+    require(delivered == std::vector<int>{24, 13}, "first reply wins per request");
+    request(3);
+    loop.advance(nuski::Clock::Time{7999});
+    loop.run();
+    require(sends.size() == 1, "before timeout");
+    loop.advance(nuski::Clock::Time{1});
+    loop.run();
+    replies[2](std::vector<std::uint8_t>{1});
+    request(4);
+    replies[3](std::vector<std::uint8_t>{2});
+    sends.cancel();
+    request(5);
+    replies[4](std::nullopt);
+    loop.run();
+    require(delivered == std::vector<int>{24, 13, -3, -4, -5}, "timeout, cancellation, failure");
+    require(sends.size() == 0 && !loop.activeTimerCount(), "all requests retired");
+}
+
+void deferredTeardown() {
+    nuski::HeadlessEventLoop loop;
+    OutboundDragRequest::Completion late;
+    int failures = 0;
+    {
+        detail::DeferredSends sends(loop);
+        sends.request([&](auto, auto done) { late = std::move(done); }, "text/plain",
+                      [&](auto bytes) { if (!bytes) ++failures; });
+    }
+    late(std::vector<std::uint8_t>{1});
+    loop.run();
+    require(failures == 1 && !loop.activeTimerCount(), "late completion after teardown");
+}
+
+void deferredDeadline() {
+    nuski::HeadlessEventLoop loop;
+    detail::DeferredSends sends(loop);
+    OutboundDragRequest::Completion complete;
+    auto save = [&](auto, auto done) { complete = std::move(done); };
+    int failures = 0;
+    auto reply = [&](auto bytes) { if (!bytes) ++failures; };
+    sends.request(save, "text/plain", reply, 17);
+    require(sends.busy(17) && !sends.busy(18), "reserve only the requested property");
+    loop.advance(nuski::Clock::Time{8000});
+    std::thread worker([complete] { complete(std::vector<std::uint8_t>{1}); });
+    worker.join();
+    loop.run();
+    require(failures == 1 && !sends.busy(17), "deadline wins over queued worker reply");
+    sends.request(save, "text/plain", reply, 17);
+    sends.cancel();
+    complete(std::vector<std::uint8_t>{2});
+    loop.run();
+    require(failures == 2 && !sends.busy(17), "property released on cancellation");
+}
+
+void deferredReentrantCancel() {
+    nuski::HeadlessEventLoop loop;
+    detail::DeferredSends sends(loop);
+    loop.setTimerChangedHook([&] { sends.cancel(); });
+    int failures = 0;
+    sends.request([](auto, auto) { require(false, "provider started after cancellation"); },
+                  "text/plain", [&](auto bytes) { if (!bytes) ++failures; });
+    loop.setTimerChangedHook({});
+    require(failures == 1 && !loop.activeTimerCount(), "cancel during timer registration");
+}
+
+void deferredCancelOwnerDestroyed() {
+    nuski::HeadlessEventLoop loop;
+    auto sends = std::make_unique<detail::DeferredSends>(loop);
+    int failures = 0;
+    sends->request([](auto, auto) {}, "text/plain", [&](auto bytes) { if (!bytes) ++failures; }, 1);
+    sends->request([](auto, auto) {}, "text/uri-list", [&](auto bytes) { if (!bytes) ++failures; }, 2);
+    loop.setTimerChangedHook([&] { sends.reset(); });
+    sends->cancel();
+    loop.setTimerChangedHook({});
+    require(!sends && failures == 2 && !loop.activeTimerCount(),
+            "cancel tolerates owner destruction during timer teardown");
+}
+
+void deferredResolveTimerClearedBeforeReply() {
+    nuski::HeadlessEventLoop loop;
+    detail::DeferredSends sends(loop);
+    OutboundDragRequest::Completion deliver;
+    bool replied = false;
+    sends.request([&](auto, auto done) { deliver = std::move(done); }, "text/uri-list",
+                  [&](auto bytes) {
+                      require(bytes && loop.activeTimerCount() == 0,
+                              "resolve cancels timer before invoking reply");
+                      replied = true;
+                  });
+    require(loop.activeTimerCount() == 1, "deadline timer armed");
+    deliver(std::vector<std::uint8_t>{'o', 'k'});
+    loop.run();
+    require(replied && loop.activeTimerCount() == 0, "resolved cleanly");
+}
+
+void incrPropertyLifetime() {
+    detail::OutgoingIncrManager transfers;
+    require(transfers.begin(1, 2, 3, "drag", 4, 10, 8), "begin drag transfer");
+    require(transfers.busy(1, 2) && !transfers.busy(1, 4) && !transfers.busy(2, 2),
+            "reserve only the active requestor property");
+    const auto payload = transfers.nextChunk(1, 2, 11);
+    require(payload && payload->data == "drag" && transfers.hasSelection(8),
+            "retain selection until terminator");
+    const auto end = transfers.nextChunk(1, 2, 12);
+    require(end && end->finished && !transfers.busy(1, 2), "release property after terminator");
+    require(transfers.begin(1, 2, 3, "more", 4, 13, 8), "reuse released property");
+    transfers.expire(13 + detail::OutgoingIncrManager::kExpiryMs);
+    require(!transfers.hasSelection(8) && !transfers.busy(1, 2), "release on expiry");
 }
 
 void roundTrip() {
@@ -358,6 +512,14 @@ void cursorsAndCompose() {
 } // namespace
 
 int main() {
+    uriEncoding();
+    deferredRequests();
+    deferredTeardown();
+    deferredDeadline();
+    deferredReentrantCancel();
+    deferredCancelOwnerDestroyed();
+    deferredResolveTimerClearedBeforeReply();
+    incrPropertyLifetime();
     roundTrip();
     limits();
     lifecycle();

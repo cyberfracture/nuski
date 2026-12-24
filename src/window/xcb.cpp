@@ -231,7 +231,7 @@ struct Atoms {
     Id netWmStateAbove{}, netWmStateSkipTaskbar{}, netWmStateSkipPager{};
     Id netWmUserTime{}, wmHints{}, wmNormalHints{};
     Id netWmMaxVert{}, netWmMaxHorz{}, netWmFullscreen{}, netWmHidden{};
-    Id xdndAware{}, xdndEnter{}, xdndPosition{}, xdndStatus{};
+    Id xdndAware{}, xdndProxy{}, xdndEnter{}, xdndPosition{}, xdndStatus{};
     Id xdndLeave{}, xdndDrop{}, xdndFinished{}, xdndTypeList{};
     Id xdndSelection{}, xdndActionCopy{}, uriList{}, actionMove{}, actionLink{}, actionList{};
     std::array<Id, 8> xdndProps{};
@@ -328,7 +328,8 @@ struct XcbDisplay : WeakAnchor, std::enable_shared_from_this<XcbDisplay> {
             conn, api.getProperty(conn, 0, window, property, windowType, 0, 1), nullptr);
         if (!reply) return std::nullopt;
         std::optional<Id> result;
-        if (reply->type == windowType && reply->format == 32 && api.getPropertyLength(reply) >= 4) {
+        if (reply->type == windowType && reply->format == 32 && api.getPropertyLength(reply) == 4 &&
+            reply->bytesAfter == 0) {
             Id value{};
             std::memcpy(&value, api.getPropertyValue(reply), sizeof value);
             result = value;
@@ -433,7 +434,10 @@ class XcbWindow final : public detail::MimeWindow {
     std::array<Id, detail::xcbGlyphs.size()> cursors_{};
     Byte depth{};
     bool clipboardOwnerTimeUnknown_{false};
-    ClipboardMimeData selection_, dragData_;
+    ClipboardMimeData selection_;
+    OutboundDragRequest outbound_;
+    detail::DeferredSends deferred_{*loop_};
+    std::uint64_t dragGeneration_{};
     using Formats = std::map<Id, std::string>;
     Formats clipFormats_, dragFormats_;
     detail::XdndOffer incoming_;
@@ -443,9 +447,9 @@ class XcbWindow final : public detail::MimeWindow {
     Byte pressedButton_{};
     Id lastInputTime_{};
     struct Outbound {
-        Id target{}, time{};
+        Id target{}, destination{}, version{}, time{};
         DragAction allowed{}, accepted{};
-        bool pending{}, dirty{}, released{}, dropped{};
+        bool pending{}, dirty{}, released{}, dropped{}, finished{}, ending{};
     } drag_;
     bool mapped_{}, obscured_{};
     gfx::RectF workAreaPx_{};
@@ -513,6 +517,7 @@ class XcbWindow final : public detail::MimeWindow {
             {"_NET_WM_STATE_FULLSCREEN", &Atoms::netWmFullscreen},
             {"_NET_WM_STATE_HIDDEN", &Atoms::netWmHidden},
             {"XdndAware", &Atoms::xdndAware},
+            {"XdndProxy", &Atoms::xdndProxy},
             {"XdndEnter", &Atoms::xdndEnter},
             {"XdndPosition", &Atoms::xdndPosition},
             {"XdndStatus", &Atoms::xdndStatus},
@@ -803,7 +808,9 @@ class XcbWindow final : public detail::MimeWindow {
         injectEvent(ScrollEvent{x, y, detail >= 6 ? delta : 0, detail < 6 ? delta : 0, mods});
     }
     void pointer(const Event& e, int type) {
+        WeakRef<XcbWindow> self(*this);
         trackDrag(e, type);
+        if (!self.alive() || externalRelease(e, type)) return;
         const float x = e.x / scale(), y = e.y / scale();
         const auto mods = modifiers(e.state);
         if (type == 6) return injectEvent(PointerMoveEvent{x, y, mods});
@@ -826,9 +833,10 @@ class XcbWindow final : public detail::MimeWindow {
         if (!xkb_.hasState()) xkb_.mods = modifiers(e.state);
         const Id code = e.detail >= 8 ? Id(e.detail - 8) : 0u;
         auto ev = xkb_.key(code, down);
-        if (down && ev.key == Key::Escape) endDrag();
+        const bool escape = down && ev.key == Key::Escape;
         ev.repeat = repeat;
         injectEvent(std::move(ev));
+        if (escape && !outbound_.localPointerEvents) endDrag();
     }
     void configure(const Configure& e) {
         if (e.width == 0 || e.height == 0) return;
@@ -901,14 +909,18 @@ class XcbWindow final : public detail::MimeWindow {
     void cancelOutgoingIncrPrune() const {
         if (incrPruneTimer_ && loop_) loop_->cancelTimer(std::exchange(incrPruneTimer_, 0));
     }
-    void cancelOutgoingIncr(Id requestor, Id prop) const {
-        if (!requestor || !prop) return;
-        if (outgoingIncr_.cancel(requestor, prop)) setRequestorEventMask(requestor, 0u);
-        if (outgoingIncr_.activeCount() == 0) cancelOutgoingIncrPrune();
+    void queueDragFinish() const {
+        if (!drag_.finished || transfersPending()) return;
+        auto self = WeakRef<XcbWindow>(*this, *const_cast<XcbWindow*>(this));
+        loop_->post(self, [generation = dragGeneration_](XcbWindow& window) {
+            if (window.dragGeneration_ == generation) window.finishIfDrained();
+        });
     }
     void pruneOutgoingIncr(std::int64_t now) const {
+        const auto count = outgoingIncr_.activeCount();
         for (Id req : outgoingIncr_.expire(now)) unsubscribeRequestor(req);
         if (outgoingIncr_.activeCount() == 0) cancelOutgoingIncrPrune();
+        if (count != outgoingIncr_.activeCount()) queueDragFinish();
     }
     void scheduleOutgoingIncrPrune(std::int64_t now) const {
         if (!loop_ || incrPruneTimer_ != 0) return;
@@ -938,6 +950,7 @@ class XcbWindow final : public detail::MimeWindow {
         if (chunk->unsubscribeRequestor) setRequestorEventMask(win, 0u);
         api.flush(conn);
         if (outgoingIncr_.activeCount() == 0) cancelOutgoingIncrPrune();
+        if (chunk->finished) queueDragFinish();
         return true;
     }
     void refreshWorkArea() {
@@ -983,7 +996,7 @@ class XcbWindow final : public detail::MimeWindow {
         if (e.window == id) windowPropertyNotify(e);
     }
     void selectionClear(const SelectionClear& e) {
-        if (e.selection == atoms_.xdndSelection && selectionOwner(e.selection) != id) endDrag();
+        if (e.selection == atoms_.xdndSelection && selectionOwner(e.selection) != id) return endDrag();
         if (e.selection != atoms_.clipboard) return;
         if (detail::isTimestampBefore(e.time, clipboardOwnerTime_)) return;
         if (selectionOwner(atoms_.clipboard) == id) return;
@@ -1081,28 +1094,74 @@ class XcbWindow final : public detail::MimeWindow {
             sendClipboardPayload(e, prop, reply, *latin);
         }
     }
-    void selectionRequest(const SelectionRequest& e) const {
+    static SelectionNotify selectionReply(const SelectionRequest& e) {
         SelectionNotify reply{};
         reply.type = 31;
         reply.time = e.time;
         reply.requestor = e.requestor;
         reply.selection = e.selection;
         reply.target = e.target;
-        const Id prop = e.property ? e.property : e.target;
-        if (prop) {
-            if (e.selection == atoms_.clipboard && ownsClipboard_ &&
-                detail::isClipboardRequestTimeValid(e.time, clipboardOwnerTime_,
-                                                    clipboardOwnerTimeUnknown_)) {
-                cancelOutgoingIncr(e.requestor, prop);
-                fulfillClipboardRequest(e, prop, reply, clipFormats_, selection_);
-            } else if (e.selection == atoms_.xdndSelection && drag_.target &&
-                       !detail::isTimestampBefore(e.time, drag_.time)) {
-                cancelOutgoingIncr(e.requestor, prop);
-                fulfillClipboardRequest(e, prop, reply, dragFormats_, dragData_);
-            }
-        }
-        api.sendEvent(conn, 0, e.requestor, 0, reinterpret_cast<const char*>(&reply));
+        return reply;
+    }
+    void sendSelectionReply(const SelectionNotify& reply) const {
+        api.sendEvent(conn, 0, reply.requestor, 0, reinterpret_cast<const char*>(&reply));
         api.flush(conn);
+    }
+    // An X property holds one result. A concurrent conversion must use a
+    // different property, even when it requests the same MIME or another selection.
+    static std::uint64_t propertyKey(Id requestor, Id property) {
+        return (std::uint64_t(requestor) << 32) | property;
+    }
+    bool propertyBusy(Id requestor, Id property) const {
+        return deferred_.busy(propertyKey(requestor, property)) || outgoingIncr_.busy(requestor, property);
+    }
+    void clipboardRequest(const SelectionRequest& e) const {
+        auto reply = selectionReply(e);
+        const Id prop = e.property ? e.property : e.target;
+        if (propertyBusy(e.requestor, prop)) return sendSelectionReply(reply);
+        if (prop && e.selection == atoms_.clipboard && ownsClipboard_ &&
+            detail::isClipboardRequestTimeValid(e.time, clipboardOwnerTime_, clipboardOwnerTimeUnknown_)) {
+            fulfillClipboardRequest(e, prop, reply, clipFormats_, selection_);
+        }
+        sendSelectionReply(reply);
+    }
+    void completeDeferred(const SelectionRequest& e, Id prop, std::uint64_t generation,
+                          OutboundDragRequest::Result bytes) {
+        auto reply = selectionReply(e);
+        const bool current = generation == dragGeneration_ && isLocalDragActive();
+        const bool owned = current && selectionOwner(e.selection) == id;
+        if (bytes && owned) {
+            detail::ClipboardWipe wipe{*bytes};
+            const auto* data = bytes->empty() ? "" : reinterpret_cast<const char*>(bytes->data());
+            sendClipboardPayload(e, prop, reply, {data, bytes->size()});
+        }
+        sendSelectionReply(reply);
+        if (current && !owned) return endDrag();
+        if (current) finishIfDrained();
+    }
+    bool canServeDrag(const SelectionRequest& e) const {
+        return e.owner == id && e.requestor && e.target && drag_.target && !drag_.finished &&
+               !detail::isTimestampBefore(e.time, drag_.time) && selectionOwner(e.selection) == id;
+    }
+    void selectionRequest(const SelectionRequest& e) {
+        if (e.selection != atoms_.xdndSelection) return clipboardRequest(e);
+        auto reply = selectionReply(e);
+        if (!canServeDrag(e)) return sendSelectionReply(reply);
+        const Id prop = e.property ? e.property : e.target;
+        if (propertyBusy(e.requestor, prop)) return sendSelectionReply(reply);
+        const auto format = dragFormats_.find(e.target);
+        if (format != dragFormats_.end() && !detail::findMime(outbound_.immediate, format->second)) {
+            // Copy the complete wire request. The dispatch buffer expires on return.
+            return deferred_.request(outbound_.provideDeferred, format->second,
+                [self = WeakRef<XcbWindow>(*this), e, prop,
+                 generation = dragGeneration_](OutboundDragRequest::Result bytes) mutable {
+                    self.invoke([&](XcbWindow& window) {
+                        window.completeDeferred(e, prop, generation, std::move(bytes));
+                    });
+                }, propertyKey(e.requestor, prop));
+        }
+        fulfillClipboardRequest(e, prop, reply, dragFormats_, outbound_.immediate);
+        sendSelectionReply(reply);
     }
     void sendXdndStatus(const detail::XdndStatusReply& rep) {
         const Id flags = rep.accepted ? 3u : 2u;
@@ -1343,7 +1402,17 @@ class XcbWindow final : public detail::MimeWindow {
     }
     // During the implicit X button grab motion stays routed to the source.
     // Walk through window-manager frames to find the XDND-aware client.
-    std::pair<Id, Id> dragTarget() const {
+    struct DragTarget {
+        Id window{}, destination{}, version{};
+    };
+    Id proxyFor(Id window) const {
+        const auto proxy = session->readWindowId(window, atoms_.xdndProxy);
+        // XDND requires a self-reference on the proxy. Never follow chains or cycles.
+        if (!proxy || !*proxy || session->readWindowId(*proxy, atoms_.xdndProxy) != proxy)
+            return window;
+        return *proxy;
+    }
+    DragTarget dragTarget() const {
         Id window = root_;
         for (int depth = 0; depth < 16; ++depth) {
             auto cookie = api.translateCoords(conn, root_, window, pointerEvent_.rootX, pointerEvent_.rootY);
@@ -1352,48 +1421,79 @@ class XcbWindow final : public detail::MimeWindow {
             window = reply->child;
             std::free(reply);
             if (!window) break;
-            auto version = readPropertyAtoms(window, atoms_.xdndAware, 4u, 256);
-            if (!version.empty() && version.front() >= 3) return {window, std::min(5u, version.front())};
+            const Id destination = proxyFor(window);
+            auto version = readPropertyAtoms(destination, atoms_.xdndAware, 4u, 256);
+            if (!version.empty() && version.front() >= 3)
+                return {window, destination, std::min(5u, version.front())};
         }
         return {};
     }
     void leaveTarget() {
         if (drag_.target && !drag_.dropped)
-            sendClientMessage(drag_.target, drag_.target, atoms_.xdndLeave, 0, {id});
+            sendClientMessage(drag_.destination, drag_.target, atoms_.xdndLeave, 0, {id});
         cancelTimer(dragTimer_);
         drag_.pending = drag_.dirty = false;
         drag_.accepted = DragAction::None;
-        drag_.target = 0;
+        drag_.target = drag_.destination = 0;
     }
-    void endDrag() {
-        if (dragData_.entries.empty()) return;
+    bool isLocalDragActive() const noexcept override { return !dragFormats_.empty(); }
+    void cancelDrag() override { endDrag(); }
+    bool transfersPending() const {
+        return deferred_.size() != 0 || outgoingIncr_.hasSelection(atoms_.xdndSelection);
+    }
+    void finishIfDrained() {
+        if (drag_.finished && !transfersPending()) endDrag(DragOutcome::Finished);
+    }
+    void endDrag(DragOutcome outcome = DragOutcome::Cancelled) {
+        if (!isLocalDragActive() || std::exchange(drag_.ending, true)) return;
+        auto callback = std::move(outbound_.onFinished);
+        ++dragGeneration_;
         leaveTarget();
+        deferred_.cancel();
         cancelTransfers(atoms_.xdndSelection);
         if (selectionOwner(atoms_.xdndSelection) == id)
             api.setSelectionOwner(conn, 0, atoms_.xdndSelection, drag_.time);
         deleteProperty(id, atoms_.xdndTypeList);
         deleteProperty(id, atoms_.actionList);
-        detail::wipeData(dragData_);
+        detail::wipeData(outbound_.immediate);
+        outbound_ = {};
         dragFormats_.clear();
         drag_ = {};
+        api.flush(conn);
+        detail::notifyDrag(std::move(callback), outcome);
     }
-    void enterTarget(Id target, Id version) {
+    void enterTarget(DragTarget target) {
         leaveTarget();
-        if (!target) return;
-        drag_.target = target;
+        if (!target.window) return;
+        drag_.target = target.window;
+        drag_.destination = target.destination;
+        drag_.version = target.version;
         const auto types = formatIds(dragFormats_);
-        std::array<Id, 5> data{id, (version << 24) | Id(types.size() > 3)};
+        std::array<Id, 5> data{id, (target.version << 24) | Id(types.size() > 3)};
         std::copy_n(types.begin(), std::min<std::size_t>(3, types.size()), data.begin() + 2);
-        sendClientMessage(target, target, atoms_.xdndEnter, 0, data);
+        sendClientMessage(target.destination, target.window, atoms_.xdndEnter, 0, data);
     }
-    void armDragTimeout() {
+    bool armDragTimeout() {
+        const auto generation = dragGeneration_;
+        const WeakRef<XcbWindow> self(*this);
+        auto& loop = *loop_;
         cancelTimer(dragTimer_);
-        dragTimer_ = loop_->addTimer(10000, false, [self = WeakRef<XcbWindow>(*this)] {
-            self.invoke([](XcbWindow& window) {
+        if (!self.alive() || generation != dragGeneration_) return false;
+        const auto timer = loop.addTimer(10000, false, [self, generation] {
+            self.invoke([generation](XcbWindow& window) {
+                if (window.dragGeneration_ != generation) return;
                 window.dragTimer_ = 0;
-                window.endDrag();
+                if (window.drag_.dropped && window.transfersPending()) window.armDragTimeout();
+                else window.endDrag();
             });
         });
+        // A synchronous timer hook may have cancelled or replaced this drag.
+        if (!self.alive() || generation != dragGeneration_) {
+            loop.cancelTimer(timer);
+            return false;
+        }
+        dragTimer_ = timer;
+        return true;
     }
     void sendPosition() {
         const auto& e = pointerEvent_;
@@ -1402,14 +1502,19 @@ class XcbWindow final : public detail::MimeWindow {
         if ((e.state & 1) && hasAction(drag_.allowed, DragAction::Move)) action = DragAction::Move;
         drag_.dirty = false;
         drag_.pending = true;
-        sendClientMessage(drag_.target, drag_.target, atoms_.xdndPosition, 0,
+        sendClientMessage(drag_.destination, drag_.target, atoms_.xdndPosition, 0,
                           {id, 0, coords, e.time, actionAtom(action)});
         armDragTimeout();
     }
     void updateDrag() {
-        auto [target, version] = dragTarget();
-        if (target != drag_.target) enterTarget(target, version);
-        if (!target) {
+        const auto target = dragTarget();
+        if (target.window == id && outbound_.localPointerEvents) {
+            leaveTarget();
+            if (drag_.released) armDragTimeout();
+            return;
+        }
+        if (target.window != drag_.target || target.destination != drag_.destination) enterTarget(target);
+        if (!target.window) {
             if (drag_.released) endDrag();
             return;
         }
@@ -1419,23 +1524,34 @@ class XcbWindow final : public detail::MimeWindow {
     void dragStatus(const std::array<Id, 5>& data) {
         if (!drag_.pending || data[0] != drag_.target) return;
         drag_.pending = false;
+        const WeakRef<XcbWindow> self(*this);
+        const auto generation = dragGeneration_;
         cancelTimer(dragTimer_);
+        if (!self.alive() || generation != dragGeneration_) return;
         if (drag_.dirty) return sendPosition();
         drag_.accepted = (data[1] & 1) ? dragAction(data[4]) : DragAction::None;
         if (!drag_.released) return;
         if (!hasAction(drag_.allowed, drag_.accepted)) return endDrag();
         drag_.dropped = true;
-        sendClientMessage(drag_.target, drag_.target, atoms_.xdndDrop, 0, {id, 0, pointerEvent_.time});
-        armDragTimeout();
+        sendClientMessage(drag_.destination, drag_.target, atoms_.xdndDrop, 0, {id, 0, pointerEvent_.time});
+        if (armDragTimeout()) detail::notifyDrag(outbound_.onFinished, DragOutcome::DropPerformed);
+    }
+    bool externalRelease(const Event& e, int type) const {
+        // The source still gets ButtonRelease under X11's implicit pointer grab.
+        // Let XdndStatus decide the remote drop before ending the UI session.
+        constexpr Byte kX11LeftButton = 1;
+        return type == 5 && e.detail == kX11LeftButton && outbound_.localPointerEvents &&
+               drag_.released && drag_.target;
     }
     void trackDrag(const Event& e, int type) {
         lastInputTime_ = e.time;
         if (drag_.released) return;
         pointerEvent_ = e;
-        if (type == 4 && e.detail <= 3 && !pressedButton_) pressedButton_ = e.detail;
-        const bool release = type == 5 && e.detail == pressedButton_;
+        constexpr Byte kX11LeftButton = 1;
+        if (type == 4 && e.detail == kX11LeftButton) pressedButton_ = kX11LeftButton;
+        const bool release = type == 5 && e.detail == kX11LeftButton;
         if (release) pressedButton_ = 0;
-        if (dragData_.entries.empty() || (type != 6 && !release)) return;
+        if (!isLocalDragActive() || (type != 6 && !release)) return;
         drag_.released = release;
         updateDrag();
     }
@@ -1448,21 +1564,36 @@ class XcbWindow final : public detail::MimeWindow {
         writePropertyChunks<Id>(atoms_.actionList, 4u, actions);
     }
     bool startDrag(ClipboardMimeData data, DragAction allowed) override {
-        if (!isVisible() || !pressedButton_ || !dragData_.entries.empty() || !atoms_.xdndSelection)
+        return startDrag(OutboundDragRequest{std::move(data), {}, allowed});
+    }
+    Formats dragFormats(const OutboundDragRequest& request) const {
+        auto offered = formats(request.immediate);
+        if (offered.empty() && !request.immediate.entries.empty()) return {};
+        for (const auto& type : request.deferredFormats) {
+            auto target = mimeAtom(type);
+            if (!target) return {};
+            offered[target] = type;
+        }
+        return offered;
+    }
+    bool startDrag(OutboundDragRequest request) override {
+        if (!isVisible() || !pressedButton_ || isLocalDragActive() || !atoms_.xdndSelection)
             return false;
-        if (!data.valid() || !detail::validActions(allowed)) return false;
-        DrainGuard guard{this};
-        auto offered = formats(data);
+        if (!detail::validOutbound(request)) return false;
+        auto display = session;
+        display->scheduleDrain();
+        auto offered = dragFormats(request);
         if (offered.empty()) return false;
         api.setSelectionOwner(conn, id, atoms_.xdndSelection, pointerEvent_.time);
         if (selectionOwner(atoms_.xdndSelection) != id) return false;
-        dragData_ = std::move(data);
+        ++dragGeneration_;
+        outbound_ = std::move(request);
         dragFormats_ = std::move(offered);
-        drag_.allowed = allowed;
+        drag_.allowed = outbound_.allowedActions;
         drag_.time = pointerEvent_.time;
         publishDragFormats();
         updateDrag();
-        api.flush(conn);
+        display->api.flush(display->conn);
         return true;
     }
     void client(const ClientMessage& e) {
@@ -1477,7 +1608,13 @@ class XcbWindow final : public detail::MimeWindow {
     }
     void sourceMessage(Id message, const std::array<Id, 5>& data) {
         if (message == atoms_.xdndStatus) return dragStatus(data);
-        if (message == atoms_.xdndFinished && drag_.dropped && data[0] == drag_.target) endDrag();
+        if (message != atoms_.xdndFinished || !drag_.dropped || drag_.finished || data[0] != drag_.target)
+            return;
+        if (drag_.version >= 5 && (!(data[1] & 1) || !hasAction(drag_.allowed, dragAction(data[2]))))
+            return endDrag();
+        drag_.finished = true;
+        cancelTimer(dragTimer_);
+        finishIfDrained();
     }
     void handleLeave(const Event& e) {
         if (e.mode == 1 || e.mode == 2 || e.detail == 2) return;
@@ -1490,8 +1627,7 @@ class XcbWindow final : public detail::MimeWindow {
     void handleFocus(const FocusEventX11& e, bool focused) {
         if (e.mode == 1 || e.mode == 2 || e.detail == 2 || e.detail == 5) return;
         if (!focused) {
-            pressedButton_ = 0;
-            if (!drag_.released) endDrag();
+            if (!isLocalDragActive()) pressedButton_ = 0;
             xkb_.resetCompose();
             xkb_.mods = 0;
             clicks_.reset();
@@ -1707,8 +1843,9 @@ class XcbWindow final : public detail::MimeWindow {
     bool handleClipboardWaitEvent(void* raw) const {
         const int type = *static_cast<Byte*>(raw) & 127;
         if (type == 30) {
-            if (static_cast<SelectionRequest*>(raw)->owner != id) return false;
-            selectionRequest(*static_cast<SelectionRequest*>(raw));
+            const auto& request = *static_cast<SelectionRequest*>(raw);
+            if (request.owner != id || request.selection == atoms_.xdndSelection) return false;
+            clipboardRequest(request);
             return true;
         }
         if (type == 31) return consumeStaleClipboardNotify(*static_cast<SelectionNotify*>(raw));
@@ -1820,6 +1957,7 @@ public:
         dismissChildren();
         detachLifetime();
         cancelTimer(dropTimer_);
+        pressedButton_ = 0;
         endDrag();
         forgetClipboard();
         session->windows.erase(id);
@@ -2079,7 +2217,9 @@ public:
         WindowBase::hide();
         pressedButton_ = 0;
         xkb_.resetCompose();
+        WeakRef<XcbWindow> self(*this);
         endDrag();
+        if (!self.alive()) return;
         api.unmap(conn, id);
         api.flush(conn);
         cancelIncoming();

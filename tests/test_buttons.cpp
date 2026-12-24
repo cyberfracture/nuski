@@ -240,9 +240,10 @@ void verifyControlFocus(Scene& s, Button& b, float radius, bool dots = false) {
 void verifyRail(const Scene& s, const Button& b) {
     const auto ps = primitives(s, b);
     check(ps.front().fill_rgba == s.ctx.theme.selection.rgba8());
-    check(ps.front().param_8_8 == 0 && ps.front().p0 == 7);
-    check(ps.size() > 1 && ps[1].fill_rgba == s.ctx.theme.accent.rgba8());
-    check(ps[1].x0 == b.bounds.x + 2 && ps[1].x1 - ps[1].x0 == 3);
+    check(ps.front().param_8_8 == 0 && ps.front().p0 == s.ctx.itemRadius(7));
+    check(std::ranges::none_of(ps, [&](const auto& p) {
+        return p.fill_rgba == s.ctx.theme.accent.rgba8() && p.x0 == b.bounds.x + 2 && p.x1 - p.x0 == 3;
+    }));
 }
 
 void controlFocus(const gfx::FontFace& face) {
@@ -261,10 +262,10 @@ void controlFocus(const gfx::FontFace& face) {
     for (auto preset : {Preset::Classic, Preset::Pill, Preset::Square}) {
         s.ctx.setButtonStyle(preset);
         s.frame();
-        verifyControlFocus(s, tab, 6);
-        verifyControlFocus(s, header, 6);
-        verifyControlFocus(s, toggle, 6);
-        verifyControlFocus(s, item, 7);
+        verifyControlFocus(s, tab, std::round(s.ctx.itemRadius(6)));
+        verifyControlFocus(s, header, std::round(s.ctx.itemRadius(6)));
+        verifyControlFocus(s, toggle, std::round(s.ctx.itemRadius(6)));
+        verifyControlFocus(s, item, std::round(s.ctx.itemRadius(7)));
         verifyRail(s, item);
         const float radius = resolveButtonMetrics(preset).radius;
         verifyControlFocus(s, back, radius, preset == Preset::Classic);

@@ -121,17 +121,8 @@ public:
         const auto box = closeBounds();
         if (documentMode()) return paintCloseBadge(p, c, box);
         if (closePressed_ || closeHovered_)
-            c.fill(p, inset(box, 1.f, 1.f), closePressed_ ? c.theme.surfacePressed : c.theme.surfaceHover, c.controlRadius(8));
+            c.fill(p, inset(box, 1.f, 1.f), closePressed_ ? c.theme.surfacePressed : c.theme.surfaceHover, c.itemRadius(8));
         paintCloseMark(p, c, box, compactMode() ? 4.f : 6.f);
-    }
-
-    void paintSelectionBar(Painter& p, UiContext& c, bool compact) const {
-        if (!states.selected) return;
-        const float insetX = compact ? 4.f : 6.f;
-        const float height = compact ? 2.f : 3.f;
-        const float barW = std::max(0.f, bounds.width - 2.f * insetX);
-        c.fill(p, {bounds.x + insetX, bounds.bottom() - height, barW, height}, c.theme.accent,
-               c.controlRadius(height * 0.5f));
     }
 
     void paint(Painter& p, UiContext& c) override {
@@ -139,10 +130,9 @@ public:
         if (documentMode()) return paintDocument(p, c, compact);
         const auto& t = c.theme;
         Color bg = tabBackground(t, states, hovered);
-        if (bg.a > 0) c.fill(p, bounds, bg, c.controlRadius(compact ? 4.f : 6.f));
+        if (bg.a > 0) c.fill(p, bounds, bg, tabRadius(c, compact));
         paintContent(p, c, compact, tabForeground(t, states, hovered));
         if (closable_) paintClose(p, c);
-        paintSelectionBar(p, c, compact);
     }
 
     bool onPointer(const PointerButtonEvent& e, UiContext& c) override {
@@ -172,8 +162,8 @@ public:
 private:
     static constexpr Color clear{0, 0, 0, 0};
 
-    float documentRadius(const UiContext& c, bool compact) const {
-        return c.controlRadius(compact ? 4.f : 6.f);
+    float tabRadius(const UiContext& c, bool compact) const {
+        return c.itemRadius(compact ? 4.f : 6.f);
     }
 
     Color documentBackground(const ThemeTokens& t) const {
@@ -213,11 +203,6 @@ private:
         p.strokeRoundedRect({physical.x, physical.y, physical.width, physical.height + width},
                             {r, r, 0.f, 0.f}, width, UiContext::rgba(c.theme.border));
         p.popClip();
-        const float horizontal = std::max(width, r * 0.7f);
-        const float capWidth = physical.width - 2 * horizontal;
-        if (capWidth > 0.f)
-            p.fillRoundedRect({physical.x + horizontal, physical.y, capWidth, 2 * c.scale}, {},
-                              UiContext::rgba(c.theme.accent));
     }
 
     void paintDocumentSeparator(Painter& p, UiContext& c) const {
@@ -238,7 +223,7 @@ private:
 
     void paintDocument(Painter& p, UiContext& c, bool compact) {
         const auto& t = c.theme;
-        const float radius = documentRadius(c, compact);
+        const float radius = tabRadius(c, compact);
         paintDocumentSurface(p, c, documentBackground(t), radius);
         if (states.selected) paintDocumentStroke(p, c, radius);
         paintDocumentSeparator(p, c);
@@ -316,7 +301,7 @@ private:
         const Color rim = emphasized ? blend(Color{0, 0, 0, 30}, fill) : c.theme.border;
         const Color mark = emphasized ? ensureContrast(c.theme.onDanger, fill, 4.5)
                                       : ensureContrast(c.theme.textSecondary, fill, 3.0);
-        c.surface(p, badge, fill, 2.5f, rim, 1.f);
+        c.surface(p, badge, fill, c.itemRadius(2.5f), rim, 1.f);
         paintCloseMark(p, c, badge, 4.f, mark);
     }
 
@@ -345,10 +330,10 @@ public:
 
     void paint(Painter& p, UiContext& c) override {
         const auto& t = c.theme;
-        c.fill(p, bounds, t.surfaceRaised, c.controlRadius(8));
-        c.outline(p, bounds, t.border, c.controlRadius(8));
+        c.fill(p, bounds, t.surfaceRaised, c.surfaceRadius(8));
+        c.outline(p, bounds, t.border, c.surfaceRadius(8));
         c.fill(p, {bounds.x + 1.f, bounds.y + 6.f, 4.f, std::max(0.f, bounds.height - 12.f)},
-               severityAccent(t, severity_), c.controlRadius(2));
+               severityAccent(t, severity_), c.itemRadius(2));
         auto content = RectF{bounds.x + 14.f, bounds.y + 8.f, std::max(0.f, bounds.width - 24.f),
                              std::max(0.f, bounds.height - 16.f)};
         if (value.empty()) {
@@ -460,21 +445,21 @@ void Slider::paint(Painter& p, UiContext& c) {
     float trackW = std::max(0.f, bounds.width - 2.f * kSliderPadX);
     float trackY = bounds.y + (bounds.height - kSliderTrackHeight) * 0.5f;
     RectF track{bounds.x + kSliderPadX, trackY, trackW, kSliderTrackHeight};
-    c.fill(p, track, t.surfaceSunken, c.controlRadius(kSliderTrackHeight * 0.5f));
-    c.outline(p, track, t.borderStrong, c.controlRadius(kSliderTrackHeight * 0.5f));
+    c.fill(p, track, t.surfaceSunken, c.pillRadius(kSliderTrackHeight));
+    c.outline(p, track, t.borderStrong, c.pillRadius(kSliderTrackHeight));
     float frac = fraction();
     float fillW = trackW * frac;
     Color accent = !states.enabled ? t.textDisabled
                    : states.pressed ? t.accentPressed
                    : hovered        ? t.accentHover
                                     : t.accent;
-    if (fillW > 0.f) c.fill(p, {track.x, track.y, fillW, track.height}, accent, c.controlRadius(kSliderTrackHeight * 0.5f));
+    if (fillW > 0.f) c.fill(p, {track.x, track.y, fillW, track.height}, accent, c.pillRadius(kSliderTrackHeight));
     float cx = track.x + fillW;
     float cy = bounds.y + bounds.height * 0.5f;
     RectF thumb{cx - kSliderThumbRadius, cy - kSliderThumbRadius, kSliderThumbRadius * 2.f,
                 kSliderThumbRadius * 2.f};
-    c.fill(p, thumb, states.enabled ? t.surfaceRaised : t.surfaceSunken, c.controlRadius(kSliderThumbRadius));
-    c.outline(p, thumb, accent, c.controlRadius(kSliderThumbRadius), 2.f);
+    c.fill(p, thumb, states.enabled ? t.surfaceRaised : t.surfaceSunken, c.pillRadius(thumb.height));
+    c.outline(p, thumb, accent, c.pillRadius(thumb.height), 2.f);
 }
 
 bool Slider::onPointer(const PointerButtonEvent& e, UiContext&) {
@@ -604,7 +589,7 @@ SizeF ProgressBar::measure(float, float) {
 void ProgressBar::paint(Painter& p, UiContext& c) {
     const auto& t = c.theme;
     float h = std::min(bounds.height, 8.f);
-    float r = c.controlRadius(h * 0.5f);
+    const float r = c.pillRadius(h);
     RectF track{bounds.x, bounds.y + (bounds.height - h) * 0.5f, bounds.width, h};
     c.fill(p, track, t.surfaceSunken, r);
     c.outline(p, track, t.border, r);
@@ -950,7 +935,7 @@ void paintDotGrip(Painter& p, UiContext& c, RectF div, Direction direction, Colo
         const RectF dot = direction == Direction::Row
                               ? RectF{cx - 1.f, cy + offset - 1.f, 2.f, 2.f}
                               : RectF{cx + offset - 1.f, cy - 1.f, 2.f, 2.f};
-        c.fill(p, dot, ink, c.controlRadius(1.f));
+        c.fill(p, dot, ink, c.itemRadius(1.f));
     }
 }
 } // namespace
@@ -960,7 +945,7 @@ void Splitter::paint(Painter& p, UiContext& c) {
     const auto& t = c.theme;
     auto div = dividerBounds();
     const bool hot = hovered && overDivider_;
-    if (dragging_ || hot) c.fill(p, div, t.surfaceHover, c.controlRadius(2));
+    if (dragging_ || hot) c.fill(p, div, t.surfaceHover, c.itemRadius(2));
     paintDividerFocus(p, c, *this);
     Color grip = dragging_ ? t.accent : (hot ? t.borderStrong : t.divider);
     if (thickness <= 6.f || c.compactMetrics()) {
@@ -969,11 +954,11 @@ void Splitter::paint(Painter& p, UiContext& c) {
     }
     if (direction == Direction::Row) {
         float h = std::min(36.f, std::max(8.f, div.height * 0.35f));
-        c.fill(p, {div.x + (div.width - 2.f) * 0.5f, div.y + (div.height - h) * 0.5f, 2.f, h}, grip, c.controlRadius(1));
+        c.fill(p, {div.x + (div.width - 2.f) * 0.5f, div.y + (div.height - h) * 0.5f, 2.f, h}, grip, c.itemRadius(1));
         return;
     }
     float w = std::min(36.f, std::max(8.f, div.width * 0.35f));
-    c.fill(p, {div.x + (div.width - w) * 0.5f, div.y + (div.height - 2.f) * 0.5f, w, 2.f}, grip, c.controlRadius(1));
+    c.fill(p, {div.x + (div.width - w) * 0.5f, div.y + (div.height - 2.f) * 0.5f, w, 2.f}, grip, c.itemRadius(1));
 }
 
 bool Splitter::onPointer(const PointerButtonEvent& e, UiContext&) {
@@ -1065,8 +1050,9 @@ void ImageView::paint(Painter& p, UiContext& c) {
     if (!region) return;
     auto phys = c.physical(bounds);
     auto dst = imageDestPhysical(phys, image_->width, image_->height, scaleMode);
-    bool rounded = cornerRadius > 0.f;
-    if (rounded) p.pushClip(phys, gfx::CornerRadii::uniform(cornerRadius * c.scale));
+    const float radius = c.controlRadius(cornerRadius);
+    const bool rounded = radius > 0.f;
+    if (rounded) p.pushClip(phys, gfx::CornerRadii::uniform(radius * c.scale));
     std::uint16_t flags = static_cast<std::uint16_t>(
         scaleMode == ScaleMode::PixelExact ? 0u : static_cast<unsigned>(gfx::Bilinear));
     p.drawSprite(dst, *region, {255, 255, 255, 255}, flags);

@@ -145,9 +145,9 @@ std::string formatRowKey(std::uint64_t hash) {
 
 void paintTreeRowBackground(Painter& p, UiContext& c, RectF box, bool selected, bool hot) {
     if (selected) {
-        c.fill(p, inset(box, 2.f, 1.f), c.theme.selection, c.controlRadius(5.f));
+        c.fill(p, inset(box, 2.f, 1.f), c.theme.selection, c.itemRadius());
     } else if (hot) {
-        c.fill(p, inset(box, 2.f, 1.f), c.theme.surfaceHover, c.controlRadius(5.f));
+        c.fill(p, inset(box, 2.f, 1.f), c.theme.surfaceHover, c.itemRadius());
     }
 }
 
@@ -167,7 +167,7 @@ void paintTreeRowText(Painter& p, UiContext& c, const TreeView::FlatRow& row, Re
         Color ink = row.badgeAccent ? c.theme.onAccent : c.theme.text;
         ink.a = 255;
         ink = ensureContrast(ink, bg);
-        c.fill(p, pill, bg, c.controlRadius(pillH * 0.5f));
+        c.fill(p, pill, bg, c.pillRadius(pillH));
         c.text(p, inset(pill, 3.f, 0.f), row.badgeText, ink, 12.f, true, true);
         area.width -= w + 6.f;
     }
@@ -921,7 +921,7 @@ void TableView::paintScrollbars(Painter& p, UiContext& c) const {
             float thumbH = std::min(bodyH, std::max(20.f, bodyH * bodyH / totalHeight()));
             float thumbY = bounds.y + headerHeight_ + (bodyH - thumbH) * (scrollY_ / maxY);
             c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
-                   c.theme.scrollbar, c.controlRadius(3.f));
+                   c.theme.scrollbar, c.itemRadius(3.f));
         }
     }
     float maxX = maxScrollX();
@@ -929,17 +929,17 @@ void TableView::paintScrollbars(Painter& p, UiContext& c) const {
         float thumbW = std::min(bounds.width, std::max(20.f, bounds.width * bounds.width / totalWidth()));
         float thumbX = bounds.x + (bounds.width - thumbW) * (scrollX_ / maxX);
         c.fill(p, {thumbX, bounds.bottom() - kScrollbarThickness - 2.f, thumbW, kScrollbarThickness},
-               c.theme.scrollbar, c.controlRadius(3.f));
+               c.theme.scrollbar, c.itemRadius(3.f));
     }
 }
 
 void TableView::paint(Painter& p, UiContext& c) {
     if (!hovered || !interactive()) hoveredRegion_.reset();
-    c.fill(p, bounds, c.theme.surface, c.controlRadius(6.f));
+    c.fill(p, bounds, c.theme.surface, c.surfaceRadius(6.f));
     paintBody(p, c);
     paintHeader(p, c);
     paintScrollbars(p, c);
-    c.outline(p, bounds, c.theme.border, c.controlRadius(6.f));
+    c.outline(p, bounds, c.theme.border, c.surfaceRadius(6.f));
 }
 
 void TableView::paintForeground(Painter& p, UiContext& c) {
@@ -957,8 +957,8 @@ void TableView::paintForeground(Painter& p, UiContext& c) {
     bg.a = 255;
     Color ink = c.theme.onTooltip;
     ink.a = 255;
-    c.fill(p, box, bg, c.controlRadius(5.f));
-    c.outline(p, box, c.theme.border, c.controlRadius(5.f));
+    c.fill(p, box, bg, c.surfaceRadius(5.f));
+    c.outline(p, box, c.theme.border, c.surfaceRadius(5.f));
     c.text(p, inset(box, 8.f, 0.f), region.tooltip, ensureContrast(ink, bg), 13.f, false, true);
 }
 
@@ -1448,7 +1448,7 @@ void TreeView::paintRow(Painter& p, UiContext& c, std::size_t index) {
 }
 
 void TreeView::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surface, c.controlRadius(6.f));
+    c.fill(p, bounds, c.theme.surface, c.surfaceRadius(6.f));
     auto [lo, hi] = visibleRange();
     const auto revision = modelRevision_;
     for (std::size_t i = lo; i < hi; ++i) {
@@ -1464,10 +1464,10 @@ void TreeView::paint(Painter& p, UiContext& c) {
                                                                       (float(flat_.size()) * rowHeight_)));
             float thumbY = bounds.y + (bounds.height - thumbH) * (scrollY_ / maxY);
             c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
-                   c.theme.scrollbar, c.controlRadius(3.f));
+                   c.theme.scrollbar, c.itemRadius(3.f));
         }
     }
-    c.outline(p, bounds, c.theme.border, c.controlRadius(6.f));
+    c.outline(p, bounds, c.theme.border, c.surfaceRadius(6.f));
     paintDropIndicator(p, c);
 }
 
@@ -1810,13 +1810,13 @@ void TreeView::paintDropIndicator(Painter& p, UiContext& c) const {
     if (dropTarget_->position == DropPosition::OnItem) {
         Color tint = accent;
         tint.a = 44;
-        c.surface(p, inset(box, 2.f, 1.f), tint, c.controlRadius(5.f), accent, 2.f);
+        c.surface(p, inset(box, 2.f, 1.f), tint, c.itemRadius(), accent, 2.f);
         return;
     }
     const float edge = dropTarget_->position == DropPosition::AboveItem ? box.y : box.bottom();
     const float y = std::clamp(edge, bounds.y + 1.f, std::max(bounds.y + 1.f, bounds.bottom() - 1.f));
     c.fill(p, {box.x + 6.f, y - 1.f, std::max(0.f, box.width - 12.f), 2.f}, accent);
-    c.fill(p, {box.x + 3.f, y - 3.f, 6.f, 6.f}, accent, c.controlRadius(3.f));
+    c.fill(p, {box.x + 3.f, y - 3.f, 6.f, 6.f}, accent, c.itemRadius(3.f));
 }
 
 } // namespace nuski::ui

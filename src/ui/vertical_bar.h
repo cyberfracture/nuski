@@ -41,7 +41,7 @@ struct VerticalBar {
         if (track.empty()) return;
         c.fill(p, track, c.theme.surfaceSunken);
         const auto ink = dragging ? c.theme.accent : c.theme.scrollbar;
-        c.fill(p, inset(thumb, 2, 1), ensureContrast(ink, c.theme.surfaceSunken, 3.0));
+        c.fill(p, inset(thumb, 2, 1), ensureContrast(ink, c.theme.surfaceSunken, 3.0), c.itemRadius(3));
     }
 };
 } // namespace nuski::ui::detail

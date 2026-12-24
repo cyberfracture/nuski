@@ -181,7 +181,7 @@ bool Button::paintLoading(Painter& p, UiContext& c, Color color) {
     for (int i = 0; i < 3; ++i) {
         const float x = center + (i - 1) * 7.f;
         const float r = i == active ? 2.75f : 2.f;
-        c.fill(p, {x - r, y - r, 2 * r, 2 * r}, color, r);
+        c.fill(p, {x - r, y - r, 2 * r, 2 * r}, color, c.pillRadius(2 * r));
     }
     return true;
 }
@@ -209,7 +209,7 @@ ButtonAppearance Button::paintBackground(Painter& p, UiContext& c) const {
 void Button::paintBackground(Painter& p, UiContext& c, float radius) const {
     auto appearance = chrome::button(*this, c);
     // Existing push-button subclasses pass 6 for the default corner radius.
-    if (radius != 6 || !chrome::isPushButton(*this)) appearance.radius = radius;
+    if (radius != 6 || !chrome::isPushButton(*this)) appearance.radius = c.itemRadius(radius);
     paintedRadius_ = appearance.radius;
     chrome::paintButton(p, c, *this, appearance);
 }
@@ -361,17 +361,17 @@ void drawCheckmark(Painter& p, UiContext& c, RectF box, Color color) {
 void drawToggleIndicator(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked) {
     auto& t = c.theme;
     if (role == SemanticRole::Toggle) {
-        c.fill(p, {box.x + (checked ? 20 : 2), box.y + 2, 14, 14}, checked ? t.onAccent : t.text, c.controlRadius(7));
+        c.fill(p, {box.x + (checked ? 20 : 2), box.y + 2, 14, 14}, checked ? t.onAccent : t.text, c.pillRadius(14));
     } else if (checked) {
         if (role == SemanticRole::Radio)
-            c.fill(p, inset(box, 5, 5), t.onAccent, 4);
+            c.fill(p, inset(box, 5, 5), t.onAccent, c.itemRadius(4));
         else
             drawCheckmark(p, c, box, t.onAccent);
     }
 }
 void drawToggleTrack(Painter& p, UiContext& c, RectF box, SemanticRole role, bool checked, bool hot) {
     auto& t = c.theme;
-    const float radius = role == SemanticRole::Radio ? 10.f : c.controlRadius(role == SemanticRole::CheckBox ? 4.f : 10.f);
+    const float radius = c.itemRadius(role == SemanticRole::CheckBox ? 4.f : 10.f);
     c.fill(p, box, checked ? t.accent : t.surfaceSunken, radius);
     c.outline(p, box, hot && !checked ? t.accent : t.borderStrong, radius);
     drawToggleIndicator(p, c, box, role, checked);
@@ -383,7 +383,7 @@ void ToggleSwitch::paint(Painter& p, UiContext& c) {
     auto& t = c.theme;
     if (c.compactDesktop() && role == SemanticRole::CheckBox) return chrome::desktopCheck(p, c, *this);
     bool hot = hovered && states.enabled;
-    if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, c.controlRadius(6));
+    if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, c.itemRadius(6));
     float width = role == SemanticRole::Toggle ? 36.f : 18.f;
     RectF box{bounds.x + 4, bounds.y + bounds.height / 2 - 9, width, 18};
     drawToggleTrack(p, c, box, role, states.checked, hot);
@@ -475,7 +475,7 @@ size_t SegmentedControl::segmentAt(float x, float y) const {
 }
 
 void SegmentedControl::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceSunken, c.controlRadius(7));
+    c.fill(p, bounds, c.theme.surfaceSunken, c.surfaceRadius(7));
     if (options_.empty()) return;
     float w = bounds.width / options_.size();
     for (size_t i = 0; i < options_.size(); ++i) {
@@ -486,12 +486,12 @@ void SegmentedControl::paint(Painter& p, UiContext& c) {
         Color color = c.theme.text;
         if (i == current_) {
             auto fill = pressed ? c.theme.surfacePressed : c.theme.selection;
-            c.fill(p, pill, fill, c.controlRadius(5));
+            c.fill(p, pill, fill, c.itemRadius());
             color = ensureContrast(c.theme.link, fill);
         } else if (pressed) {
-            c.fill(p, pill, c.theme.surfacePressed, c.controlRadius(5));
+            c.fill(p, pill, c.theme.surfacePressed, c.itemRadius());
         } else if (hot) {
-            c.fill(p, pill, c.theme.surfaceHover, c.controlRadius(5));
+            c.fill(p, pill, c.theme.surfaceHover, c.itemRadius());
         }
         textTruncated |= c.text(p, inset(box, 6, 0), options_[i], color, c.uiFontSize(), true);
     }
@@ -540,7 +540,7 @@ SizeF ComboBox::measure(float, float) {
 
 void ComboBox::paint(Painter& p, UiContext& c) {
     if (c.compactDesktop()) return chrome::desktopCombo(p, c, *this);
-    chrome::tonal(*this, c.theme, c.style).paint(p, c, bounds, c.controlRadius(6));
+    chrome::tonal(*this, c.theme, c.style).paint(p, c, bounds, c.fieldRadius(6.f, bounds.height));
     const auto color = states.enabled ? c.theme.text : c.theme.textDisabled;
     auto label = inset(bounds, 10, 0);
     label.width = std::max(0.f, label.width - 20.f);
@@ -598,8 +598,8 @@ void StatusPill::paint(Painter& p, UiContext& c) {
     Color bg[]{t.info, t.success, t.warning, t.danger, t.surfaceSunken};
     Color fg[]{t.onInfo, t.onSuccess, t.onWarning, t.onDanger, t.textSecondary};
     auto i = static_cast<size_t>(tone);
-    c.fill(p, bounds, bg[i], c.controlRadius(bounds.height / 2));
-    if (tone == Tone::Neutral) c.outline(p, bounds, t.border, c.controlRadius(bounds.height / 2));
+    c.fill(p, bounds, bg[i], c.pillRadius(bounds.height));
+    if (tone == Tone::Neutral) c.outline(p, bounds, t.border, c.pillRadius(bounds.height));
     textTruncated = c.text(p, inset(bounds, 6, 0), accessibleName, fg[i], 12, true);
 }
 } // namespace nuski::ui

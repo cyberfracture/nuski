@@ -62,7 +62,7 @@ public:
         const Color bg = states.selected ? t.selection : t.surfaceRaised;
         const Color fg = states.enabled ? ensureContrast(states.selected ? t.onSelection : t.text, bg)
                                         : t.textDisabled;
-        if (states.selected) c.surface(p, bounds, bg, c.controlRadius(5), selectionRim(c));
+        if (states.selected) c.surface(p, bounds, bg, c.itemRadius(), selectionRim(c));
         auto box = inset(bounds, itemInset, 0);
         if (states.checked)
             drawMenuCheck(p, c, {box.x, box.y + (box.height - 16) * 0.5f, 16, 16}, fg);
@@ -311,7 +311,7 @@ void PopupMenu::choose(size_t i, UiContext& c, bool keyboard) {
 }
 
 void PopupMenu::paint(Painter& p, UiContext& c) {
-    c.surface(p, bounds, c.theme.surfaceRaised, c.controlRadius(8), c.theme.border);
+    c.surface(p, bounds, c.theme.surfaceRaised, c.surfaceRadius(8), c.theme.border);
     if (c.compactMetrics()) {
         const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
         bar.paint(p, c, scrollGrab_ >= 0);
@@ -572,11 +572,11 @@ void ModalDialog::arrange(RectF box) {
 }
 
 void ModalDialog::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceRaised, header_.visible ? c.controlRadius(12) : 0.f);
+    c.fill(p, bounds, c.theme.surfaceRaised, header_.visible ? c.surfaceRadius(12) : 0.f);
 }
 
 void ModalDialog::paintChildren(Painter& p, UiContext& c) {
-    p.pushClip(c.physical(bounds), gfx::CornerRadii::uniform(header_.visible ? c.controlRadius(12) * c.scale : 0.f));
+    p.pushClip(c.physical(bounds), gfx::CornerRadii::uniform(header_.visible ? c.surfaceRadius(12) * c.scale : 0.f));
     const auto band = chrome::ChromePalette(c.theme).band;
     if (headerDivider_->visible) c.fill(p, header_.bounds, band);
     if (buttonBar.visible) c.fill(p, buttonBar.bounds, band);
@@ -585,7 +585,7 @@ void ModalDialog::paintChildren(Painter& p, UiContext& c) {
 }
 
 void ModalDialog::paintForeground(Painter& p, UiContext& c) {
-    if (header_.visible) c.outline(p, bounds, c.theme.border, c.controlRadius(12));
+    if (header_.visible) c.outline(p, bounds, c.theme.border, c.surfaceRadius(12));
 }
 
 void ModalDialog::finish(bool result) {

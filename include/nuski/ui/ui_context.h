@@ -10,6 +10,7 @@
 #include <nuski/core/theme.h>
 #include <nuski/gfx/text_layout.h>
 #include <nuski/window/window.h>
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -274,8 +275,36 @@ public:
     void setCompactDesktop(bool enabled);
     bool compactDesktop() const noexcept { return compactDesktop_; }
     bool compactMetrics() const noexcept { return compactDesktop_ || style.density == UiDensity::Compact; }
-    float controlRadius(float normal) const noexcept {
+    // Preserve nominal geometry for controls that only opt into square corners.
+    constexpr float controlRadius(float normal) const noexcept {
         return compactDesktop_ || style.buttonStyle == ButtonStylePreset::Square ? 0.f : normal;
+    }
+    constexpr float surfaceRadius(float normal) const noexcept {
+        const float radius = controlRadius(normal);
+        switch (style.buttonStyle) {
+        case ButtonStylePreset::Compact: return std::min(radius * 0.5f, 10.f);
+        case ButtonStylePreset::ModernFlat: return std::min(radius * (2.f / 3.f), 12.f);
+        case ButtonStylePreset::Soft: return std::min(radius * 1.4f, 16.f);
+        case ButtonStylePreset::Pill: return std::min(radius * 1.5f, 18.f);
+        default: return std::min(radius, 14.f);
+        }
+    }
+    constexpr float itemRadius(float normal = 5.f) const noexcept {
+        return surfaceRadius(normal);
+    }
+    constexpr float fieldRadius(float normal = 5.f, float height = 0.f) const noexcept {
+        if (style.buttonStyle == ButtonStylePreset::Pill && height > 0.f && height <= 36.f)
+            return controlRadius(height * 0.5f);
+        return surfaceRadius(normal);
+    }
+    constexpr float pillRadius(float height) const noexcept {
+        const float half = std::max(0.f, height * 0.5f);
+        if (style.buttonStyle == ButtonStylePreset::Compact || style.buttonStyle == ButtonStylePreset::ModernFlat)
+            return itemRadius(half);
+        return controlRadius(half);
+    }
+    constexpr float focusRadius(float cornerRadius) const noexcept {
+        return itemRadius(cornerRadius);
     }
     float uiFontSize(float normal = 14.f) const noexcept {
         if (compactMetrics() && normal == 14.f) return 12.5f;

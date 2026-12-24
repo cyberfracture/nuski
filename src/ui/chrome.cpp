@@ -112,9 +112,10 @@ bool focusVisible(const Button& b, const UiContext& c) {
 }
 
 // Navigation and menu items have their own selection affordances.
-ButtonAppearance itemAppearance(const Button& b, const ThemeTokens& t) {
+ButtonAppearance itemAppearance(const Button& b, const UiContext& c) {
+    const auto& t = c.theme;
     ButtonAppearance a{};
-    a.radius = b.focusCornerRadius;
+    a.radius = c.itemRadius(b.focusCornerRadius);
     a.fill = clear;
     a.text = t.textDisabled;
     if (b.interactive()) {
@@ -146,7 +147,7 @@ static bool desktopFaceEnabled(const Button& b, const UiContext& c) {
 }
 
 ButtonAppearance button(const Button& b, const UiContext& c) {
-    if (!isPushButton(b)) return itemAppearance(b, c.theme);
+    if (!isPushButton(b)) return itemAppearance(b, c);
     if (desktopFaceEnabled(b, c)) return desktopButton(b, c);
     const bool enabled = b.interactive();
     const auto variant = !enabled && dynamic_cast<const ToolButton*>(&b) ? ButtonVariant::Ghost : b.variant;
@@ -162,9 +163,6 @@ void paintButtonDecorations(Painter& p, const UiContext& c, const Button& b,
     if (a.checkedIndicator && !b.states.expanded)
         c.fill(p, {b.bounds.x + b.bounds.width / 2 - 6, b.bounds.bottom() - 6, 12, 2}, a.text,
                c.controlRadius(1));
-    if (b.role == SemanticRole::NavItem && b.states.selected)
-        c.fill(p, {b.bounds.x + 2, b.bounds.y + 7, 3, b.bounds.height - 14}, c.theme.accent,
-               c.controlRadius(1.5f));
 }
 
 bool hasSculptedRestHighlight(const UiContext& c, const Button& b, const ButtonAppearance& a) {
@@ -178,6 +176,7 @@ void paintButton(Painter& p, const UiContext& c, const Button& b, const ButtonAp
     const auto* split = dynamic_cast<const SplitButton*>(b.parent());
     const ControlSurface surface{a.fill, a.borderWidth > 0 ? a.border : clear, a.gradientTop, a.fill};
     const auto box = split ? split->bounds : b.bounds;
+    // The appearance already includes any button or split-button preset override.
     const float radius = c.compactDesktop() ? 0.f : a.radius;
     surface.paint(p, c, box, radius, a.borderWidth);
     // A visible focus ring supplies its own inner stroke over this same edge.
@@ -228,10 +227,15 @@ void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
     p.drawCapsule({cx, cy + dy}, {cx + dx, cy - dy}, stroke, col);
 }
 
-void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF bounds,
-                 float cornerRadius, Color color, Color separator) {
+namespace {
+bool hasFieldChrome(SemanticRole role) {
+    return role == SemanticRole::ComboBox || role == SemanticRole::SpinBox ||
+           role == SemanticRole::TextInput || role == SemanticRole::TextArea;
+}
+
+void drawFocusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF bounds,
+                     float logicalRadius, Color color, Color separator) {
     const float width = std::max(1.f, std::round(1.5f * c.scale));
-    const float logicalRadius = c.compactDesktop() ? 0.f : cornerRadius;
     const float radius = std::round(logicalRadius * c.scale);
     const auto box = snapped(c.physical(bounds), c.physical(owner.clippedBounds));
     if (!validStrokeBox(box)) return;
@@ -242,7 +246,6 @@ void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF boun
                         std::max(1.f, std::round(c.scale)), UiContext::rgba(separator));
 }
 
-namespace {
 void dottedFocus(Painter& p, const UiContext& c, const Button& b, Color ink) {
     const float pad = std::round(5.f * c.scale);
     const auto box = inset(snapped(c.physical(b.bounds), c.physical(b.clippedBounds)), pad, pad);
@@ -264,19 +267,26 @@ void dottedFocus(Painter& p, const UiContext& c, const Button& b, Color ink) {
 }
 } // namespace
 
+void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF bounds,
+                 float cornerRadius, Color color, Color separator) {
+    drawFocusStroke(p, c, owner, bounds, c.focusRadius(cornerRadius), color, separator);
+}
+
 void focusRing(Painter& p, const UiContext& c, const Widget& w, Color color,
                std::optional<float> paintedRadius) {
     if (w.role == SemanticRole::ComboBox) color = tonal(w, c.theme, c.style).ring(color);
     Color separator = clear;
-    float radius = w.focusCornerRadius;
+    float radius = c.focusRadius(w.focusCornerRadius);
+    if (hasFieldChrome(w.role))
+        radius = c.fieldRadius(w.focusCornerRadius, w.bounds.height);
     if (const auto* b = dynamic_cast<const Button*>(&w); b && paintedRadius) {
-        if (w.focusCornerRadius == 6) radius = *paintedRadius;
+        if (w.focusCornerRadius == 6) radius = c.compactDesktop() ? 0.f : *paintedRadius;
         if (isPushButton(*b)) {
             const auto a = button(*b, c);
             if (a.dottedFocus) dottedFocus(p, c, *b, a.text);
             separator = a.focusSeparator;
         }
     }
-    focusStroke(p, c, w, w.bounds, radius, color, separator);
+    drawFocusStroke(p, c, w, w.bounds, radius, color, separator);
 }
 } // namespace nuski::ui::chrome

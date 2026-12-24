@@ -477,15 +477,20 @@ void selectedGhostFeedback(gfx::FontFace face) {
     auto& button = s.root.emplace<Button>("Item", ButtonVariant::Ghost);
     button.states.selected = true;
     s.frame(160, 32);
-    check(rectFillAt(s, button.bounds) == s.c.theme.selection);
+    const auto checkedFill = [&](bool hovered) {
+        const ButtonVisualState state{.variant = ButtonVariant::Ghost, .hovered = hovered, .checked = true};
+        return resolveButtonAppearance(s.c.theme, s.c.style, state, button.bounds.height).fill;
+    };
+    check(rectFillAt(s, button.bounds) == checkedFill(false));
     s.send(PointerMoveEvent{40, 16});
     for (auto role : {SemanticRole::Button, SemanticRole::MenuItem, SemanticRole::NavItem}) {
         button.role = role;
         s.frame(160, 32);
         check(button.hovered);
-        check(rectFillAt(s, button.bounds) == s.c.theme.selection);
+        const auto expected = role == SemanticRole::Button ? checkedFill(true) : s.c.theme.selection;
+        check(rectFillAt(s, button.bounds) == expected);
         const auto stripe = rectFillAt(s, {2, 7, 3, 18});
-        check((stripe == s.c.theme.accent) == (role == SemanticRole::NavItem));
+        check(!stripe.a);
     }
 }
 
@@ -517,17 +522,22 @@ void selectionContrast(gfx::FontFace face) {
     rail.addItem("light", "Daylight", "D");
     rail.select("light");
     column.emplace<SegmentedControl>(std::vector<std::string>{"List"});
-    column.emplace<ToolButton>("+", "Add").states.checked = true;
+    auto& tool = column.emplace<ToolButton>("+", "Add");
+    tool.semanticId = "selection/tool";
+    tool.states.checked = true;
     for (auto theme : {Theme::Daylight, Theme::Midnight, Theme::SolarizedDark}) {
         s.c.theme = themeTokens(theme);
         s.frame();
         check(hasColorRect(s.list, s.c.theme.selection));
+        const auto toolFill = rectFillAt(s, tool.bounds);
+        check(toolFill.a == 255);
         size_t glyphs = 0;
         for (const auto& p : s.list.prims()) {
             if (p.kind != uint8_t(gfx::PrimKind::GlyphMask)) continue;
             ++glyphs;
             auto ink = Color::fromPremultipliedRgba8(p.fill_rgba);
-            check(contrast(ink, s.c.theme.selection) >= 4.5);
+            const auto bg = p.semantic_id == semanticHash(tool.semanticId) ? toolFill : s.c.theme.selection;
+            check(contrast(ink, bg) >= 4.5);
         }
         check(glyphs > 0);
     }

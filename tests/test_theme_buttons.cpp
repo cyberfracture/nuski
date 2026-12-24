@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/software_backend.h>
+#include <nuski/ui/data_views.h>
+#include <nuski/ui/desktop_controls.h>
 #include <nuski/ui/dsl.h>
+#include <nuski/ui/overlays.h>
+#include <nuski/ui/rich_controls.h>
+#include <nuski/ui/text_controls.h>
 
 #include <algorithm>
 #include <array>
@@ -336,6 +341,213 @@ void keyboardFocus(const gfx::FontFace& font) {
     check(dots() == 0 && s.ctx.focused() == &s.b);
 }
 
+void radiusOrder(UiContext& c) {
+    constexpr std::array order{Preset::Square, Preset::Compact, Preset::ModernFlat, Preset::Classic,
+                               Preset::Outline, Preset::Soft, Preset::Pill};
+    constexpr std::array caps{0.f, 10.f, 12.f, 14.f, 14.f, 16.f, 18.f};
+    for (float size : {0.f, 0.5f, 6.f, 12.f, 14.f, 16.f, 20.f, 32.f, 40.f, 64.f}) {
+        float surface = 0, pill = 0;
+        for (size_t i = 0; i < order.size(); ++i) {
+            c.setButtonStyle(order[i]);
+            check(c.surfaceRadius(32) == caps[i]);
+            check(c.surfaceRadius(size) >= surface);
+            check(c.pillRadius(size) >= pill);
+            surface = c.surfaceRadius(size);
+            pill = c.pillRadius(size);
+            check(pill <= size / 2);
+            if (order[i] == Preset::Classic) check(pill == size / 2);
+        }
+    }
+}
+
+void radiusPresets(const gfx::FontFace& font) {
+    UiContext c(font);
+    radiusOrder(c);
+    for (auto preset : {Preset::Classic, Preset::Outline}) {
+        c.setButtonStyle(preset);
+        check(c.surfaceRadius(12) == 12 && c.itemRadius() == 5);
+        check(c.fieldRadius(5, 34) == 5 && c.pillRadius(24) == 12);
+        check(c.focusRadius(7) == 7);
+    }
+    float previous = 0;
+    for (auto preset : {Preset::Compact, Preset::ModernFlat, Preset::Classic, Preset::Soft, Preset::Pill}) {
+        c.setButtonStyle(preset);
+        const float radius = c.surfaceRadius(6);
+        check(radius > previous && radius <= 9);
+        check(c.itemRadius(6) == radius && c.focusRadius(6) == radius);
+        check(c.fieldRadius(6, 37) == radius);
+        previous = radius;
+    }
+    check(c.fieldRadius(5, 36) == 18 && c.pillRadius(44) == 22);
+    check(c.surfaceRadius(32) <= 18);
+    c.setCompactDesktop(true);
+    check(c.fieldRadius(5, 25) == 0 && c.pillRadius(24) == 0);
+    check(c.surfaceRadius(12) == 0);
+    check(c.itemRadius() == 0);
+    check(c.focusRadius(6) == 0);
+}
+
+void checkSquareChrome(const gfx::DrawList& list) {
+    for (const auto& p : list.prims()) {
+        const auto kind = gfx::PrimKind(p.kind);
+        if (kind == gfx::PrimKind::RoundedRect || kind == gfx::PrimKind::Shadow) {
+            check(p.p0 == 0 && p.p1 == 0);
+            check(p.p2 == 0 && p.p3 == 0);
+        }
+    }
+    for (const auto& clip : list.clips()) {
+        check(!clip.r_tl && !clip.r_tr);
+        check(!clip.r_br && !clip.r_bl);
+    }
+}
+
+void checkFace(const gfx::DrawList& list, const Widget& w, float radius) {
+    const auto id = semanticHash(w.semanticId);
+    const auto prims = list.prims();
+    const auto it = std::ranges::find_if(prims, [id](const auto& p) {
+        return p.semantic_id == id && p.kind == std::uint8_t(gfx::PrimKind::RoundedRect);
+    });
+    check(it != prims.end() && it->p0 == radius);
+}
+
+void checkFocusStroke(const gfx::DrawList& list, const Widget& w, float radius) {
+    const auto id = semanticHash(w.semanticId);
+    check(std::ranges::any_of(list.prims(), [&](const gfx::DrawPrim& p) {
+        return p.semantic_id == id && p.kind == std::uint8_t(gfx::PrimKind::RoundedRect) &&
+               !p.fill_rgba && p.param_8_8 == 512 && p.p0 == radius;
+    }));
+}
+
+void pillOverride(const gfx::FontFace& font) {
+    Scene s(font);
+    s.b.semanticId = "save";
+    s.ctx.setButtonStyle(Preset::Square);
+    s.b.buttonStyleOverride = Preset::Pill;
+    s.frame();
+    s.ctx.focus(&s.b, FocusReason::Keyboard);
+    s.frame();
+    const float radius = s.b.bounds.height / 2;
+    check(radius > 0);
+    checkFace(s.list, s.b, radius);
+    checkFocusStroke(s.list, s.b, radius);
+    s.ctx.setCompactDesktop(true);
+    s.frame();
+    checkFace(s.list, s.b, 0);
+    checkFocusStroke(s.list, s.b, 0);
+}
+
+void pillField(const gfx::FontFace& font, LineEdit& edit) {
+    UiContext c(font);
+    gfx::DrawList list;
+    edit.semanticId = "field";
+    c.setButtonStyle(Preset::Pill);
+    c.RenderFrame(edit, list, 160, 32);
+    c.focus(&edit, FocusReason::Keyboard);
+    c.RenderFrame(edit, list, 160, 32);
+    checkFace(list, edit, 16);
+    check(std::ranges::any_of(list.prims(), [](const auto& p) {
+        return p.kind == std::uint8_t(gfx::PrimKind::RoundedRect) && p.p0 == 16 && p.param_8_8 == 384;
+    }));
+    check(std::ranges::none_of(list.prims(), [](const auto& p) {
+        return p.kind == std::uint8_t(gfx::PrimKind::RoundedRect) && p.y0 == 30 && p.y1 == 32 &&
+               (p.x0 < 16 || p.x1 > 144);
+    }));
+    edit.focusVisual = FocusVisual::Always;
+    c.RenderFrame(edit, list, 160, 32);
+    checkFocusStroke(list, edit, 16);
+}
+
+void pillFields(const gfx::FontFace& font) {
+    LineEdit line;
+    TextEdit area;
+    pillField(font, line);
+    pillField(font, area);
+
+    UiContext c(font);
+    SpinBox spin;
+    gfx::DrawList list;
+    spin.semanticId = "spin";
+    c.setButtonStyle(Preset::Pill);
+    c.RenderFrame(spin, list, 160, 32);
+    checkFace(list, spin, 16);
+    for (auto box : {spin.decrementBounds(), spin.incrementBounds()}) {
+        const auto count = std::ranges::count_if(list.prims(), [&](const auto& p) {
+            return p.kind == std::uint8_t(gfx::PrimKind::RoundedRect) && p.x0 == box.x &&
+                   p.x1 == box.right() && p.y0 == box.y && p.y1 == box.bottom() && p.p0 == 14;
+        });
+        check(count == 2); // Fill and outline.
+    }
+}
+
+void checkRowFill(const gfx::DrawList& list, const Widget& view, Color color, float radius) {
+    const auto id = semanticHash(view.semanticId);
+    check(std::ranges::any_of(list.prims(), [&](const auto& p) {
+        return p.semantic_id == id && p.kind == std::uint8_t(gfx::PrimKind::RoundedRect) &&
+               p.fill_rgba == color.rgba8() && p.p0 == radius;
+    }));
+}
+
+void controlCorners(const gfx::FontFace& font) {
+    UiContext c(font);
+    OverlayStack root;
+    gfx::DrawList list;
+    auto& column = root.emplace<FlexBox>(Direction::Column);
+    column.emplace<Button>("Save").semanticId = "save";
+    auto& nav = column.emplace<Button>("Home", ButtonVariant::Ghost);
+    nav.semanticId = "nav";
+    nav.role = SemanticRole::NavItem;
+    nav.states.selected = true;
+    auto& tabs = column.emplace<TabBar>();
+    tabs.style = TabStyle::Document;
+    auto& tab = tabs.addTab("tab", "File", true);
+    auto& edit = column.emplace<LineEdit>("Name");
+    edit.semanticId = "edit";
+    auto& combo = column.emplace<ComboBox>(std::vector<std::string>{"One", "Two"});
+    combo.semanticId = "combo";
+    column.emplace<CheckBox>("Check", true).semanticId = "check";
+    column.emplace<RadioButton>("Radio", "group", true).semanticId = "radio";
+    auto& table = column.emplace<TableView>();
+    table.semanticId = "table";
+    table.setColumns({{"name", "Name"}});
+    table.setRows({{"File"}});
+    table.selectRow(0);
+    auto& tree = column.emplace<TreeView>();
+    tree.semanticId = "tree";
+    tree.setRoots({{.id = "folder", .label = "Folder", .detail = {}, .children = {},
+                    .badgeText = "1", .badgeAccent = true}});
+    tree.selectId("folder");
+    column.emplace<Badge>("New").semanticId = "badge";
+    column.emplace<StatusPill>("Ready").semanticId = "status";
+    auto render = [&] { c.RenderFrame(root, list, 360, 640); };
+    render();
+    checkFace(list, nav, 6);
+    checkFace(list, tab, 6);
+    checkFace(list, edit, 5);
+    checkFace(list, combo, 6);
+    checkRowFill(list, tree, c.theme.selection, 5);
+    checkRowFill(list, tree, c.theme.accent, 9);
+    c.setUiDensity(UiDensity::Compact);
+    render();
+    checkFace(list, edit, 5);
+    c.setButtonStyle(Preset::Square);
+    c.focus(&nav, FocusReason::Keyboard);
+    render();
+    for (const auto& child : column.children())
+        if (child.get() != &tabs) checkFace(list, *child, 0);
+    checkFace(list, tab, 0);
+    checkFocusStroke(list, nav, 0);
+    checkRowFill(list, table, c.theme.selection, 0);
+    checkRowFill(list, tree, c.theme.selection, 0);
+    checkRowFill(list, tree, c.theme.accent, 0);
+    checkSquareChrome(list);
+    check(combo.open(c));
+    render();
+    check(root.top() != nullptr);
+    checkFace(list, *root.top(), 0);
+    checkSquareChrome(list);
+    check(root.close(c));
+}
+
 void geometry() {
     const auto theme = themeTokens();
     check(resolveButtonAppearance(theme, {Preset::Pill}, {}, 52).radius == 26);
@@ -475,6 +687,10 @@ int main() {
         interfaceMatrix();
         const auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
         check(face.has_value());
+        radiusPresets(*face);
+        pillOverride(*face);
+        pillFields(*face);
+        controlCorners(*face);
         sculptedDigests(*face);
         buttonMasks(*face);
         Scene scene(*face);

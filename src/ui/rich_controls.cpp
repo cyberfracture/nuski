@@ -157,8 +157,8 @@ public:
     void paint(Painter& p, UiContext& c) override {
         const auto& t = c.theme;
         Color bg = states.pressed ? t.surfacePressed : hovered ? t.surfaceHover : t.surfaceRaised;
-        c.fill(p, bounds, bg, c.controlRadius(6.f));
-        c.outline(p, bounds, t.border, c.controlRadius(6.f));
+        c.fill(p, bounds, bg, c.itemRadius(6.f));
+        c.outline(p, bounds, t.border, c.itemRadius(6.f));
         RectF iconBox{bounds.x + 10.f, bounds.y + (bounds.height - 14.f) * 0.5f, 14.f, 14.f};
         auto& mask = states.expanded ? downMask_ : rightMask_;
         if (c.compactDesktop())
@@ -325,8 +325,8 @@ void RichText::paintFragment(Painter& p, UiContext& c, const Fragment& frag) con
     const auto& t = c.theme;
     RectF r{bounds.x + frag.rect.x, bounds.y + frag.rect.y, frag.rect.width, frag.rect.height};
     if (span.code) {
-        c.fill(p, r, t.surfaceSunken, c.controlRadius(4.f));
-        c.outline(p, r, t.border, c.controlRadius(4.f));
+        c.fill(p, r, t.surfaceSunken, c.itemRadius(4.f));
+        c.outline(p, r, t.border, c.itemRadius(4.f));
     }
     bool hotLink = hovered && hoveredSpan_ == frag.spanIndex && static_cast<bool>(span.onClick);
     Color fg = resolveSpanColor(t, span, hotLink);
@@ -461,16 +461,18 @@ void SpinBox::paintButton(Painter& p, UiContext& c, RectF box, Part part, IconMa
     bool hot = enabled && hovered && hoveredPart_ == part;
     bool pressed = enabled && pressedPart_ == part;
     Color bg = pressed ? t.surfacePressed : hot ? t.surfaceHover : t.surfaceRaised;
-    c.fill(p, box, bg, c.controlRadius(4.f));
-    c.outline(p, box, t.border, c.controlRadius(4.f));
+    const float insetRadius = std::max(0.f, c.fieldRadius(5.f, bounds.height) - 2.f);
+    const float radius = std::min(box.height * 0.5f, std::max(c.itemRadius(4.f), insetRadius));
+    c.fill(p, box, bg, radius);
+    c.outline(p, box, t.border, radius);
     Color fg = enabled ? t.text : t.textDisabled;
     mask.draw(p, c, inset(box, 6.f, 6.f), fg);
 }
 
 void SpinBox::paint(Painter& p, UiContext& c) {
     const auto& t = c.theme;
-    c.fill(p, bounds, t.surfaceSunken, c.controlRadius(5.f));
-    c.outline(p, bounds, hovered ? t.borderStrong : t.border, c.controlRadius(5.f));
+    c.fill(p, bounds, t.surfaceSunken, c.fieldRadius(5.f, bounds.height));
+    c.outline(p, bounds, hovered ? t.borderStrong : t.border, c.fieldRadius(5.f, bounds.height));
     RectF dec = decrementBounds();
     RectF inc = incrementBounds();
     paintButton(p, c, dec, Part::Decrement, minusMask_, states.enabled && value_ > min);
@@ -556,9 +558,9 @@ SizeF Badge::measure(float, float) {
 
 void Badge::paint(Painter& p, UiContext& c) {
     auto [bg, fg] = badgeColors(c.theme, tone);
-    float r = bounds.height * 0.5f;
-    c.fill(p, bounds, bg, c.controlRadius(r));
-    if (tone == BadgeTone::Neutral) c.outline(p, bounds, c.theme.border, c.controlRadius(r));
+    const float r = c.pillRadius(bounds.height);
+    c.fill(p, bounds, bg, r);
+    if (tone == BadgeTone::Neutral) c.outline(p, bounds, c.theme.border, r);
     textTruncated = c.text(p, inset(bounds, 7.f, 0.f), accessibleName, fg, 12.f, true);
 }
 

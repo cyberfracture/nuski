@@ -6,12 +6,19 @@
 
 namespace nuski::window {
 
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+namespace detail {
+std::optional<bool> nativeBackendRoleSupport(EventLoop& loop, WindowRole role);
+}
+#endif
+
 struct WindowManager::Impl : WeakAnchor {
     struct Slot {
         std::uint64_t generation{};
         WindowState state{WindowState::Retired};
         std::uint32_t remainingChildren{};
         WindowHandle parent{};
+        bool countsAsTopLevel{};
         std::unique_ptr<Window> window;
     };
 
@@ -63,8 +70,9 @@ struct WindowManager::Impl : WeakAnchor {
     void retire(WindowHandle handle) {
         auto* slot = lookup(handle);
         if (!slot || slot->state != WindowState::Closing) return;
-        const bool root = !slot->parent;
+        const bool root = slot->countsAsTopLevel;
         auto window = std::move(slot->window);
+        slot->countsAsTopLevel = false;
         slot->state = WindowState::Retired;
         if (root && --roots == 0 && autoQuit) loop.quit();
     }
@@ -77,7 +85,7 @@ struct WindowManager::Impl : WeakAnchor {
     }
 
     template<class Factory>
-    WindowHandle create(WindowHandle parent, Factory factory) {
+    WindowHandle create(WindowHandle parent, WindowRole role, Factory factory) {
         const auto handle = reserve();
         if (!handle) return {};
         auto window = factory();
@@ -87,9 +95,10 @@ struct WindowManager::Impl : WeakAnchor {
             return {};
         }
         slot.parent = parent;
+        slot.countsAsTopLevel = !parent && role != WindowRole::NotificationToast;
         slot.state = WindowState::Configuring;
         slot.window = std::move(window);
-        if (!parent) ++roots;
+        if (slot.countsAsTopLevel) ++roots;
         observe(handle, static_cast<detail::WindowBase&>(*slot.window));
         return handle;
     }
@@ -117,17 +126,18 @@ WindowManager::WindowManager(EventLoop& loop) : impl_(std::make_unique<Impl>(loo
 WindowManager::~WindowManager() = default;
 
 WindowHandle WindowManager::createNative(const WindowConfig& config) {
-    return impl_->create({}, [&] { return Window::createNative(config, impl_->loop); });
+    return impl_->create({}, config.role, [&] { return Window::createNative(config, impl_->loop); });
 }
 
 WindowHandle WindowManager::createHeadless(const WindowConfig& config) {
-    return impl_->create({}, [&] { return Window::createHeadless(config, impl_->loop); });
+    return impl_->create({}, config.role, [&] { return Window::createHeadless(config, impl_->loop); });
 }
 
 WindowHandle WindowManager::createPopup(WindowHandle parent, const PopupConfig& config) {
     auto* owner = get(parent);
     if (!owner || owner->isClosed()) return {};
-    return impl_->create(parent, [&] { return Window::createPopup(*owner, config, impl_->loop); });
+    return impl_->create(parent, WindowRole::TopLevel,
+                         [&] { return Window::createPopup(*owner, config, impl_->loop); });
 }
 
 Window* WindowManager::get(WindowHandle handle) const noexcept {
@@ -146,6 +156,19 @@ WindowHandle WindowManager::parent(WindowHandle handle) const noexcept {
 }
 
 std::size_t WindowManager::topLevelCount() const noexcept { return impl_->roots; }
+
+bool WindowManager::supportsRole(WindowRole role) const noexcept {
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+    try {
+        if (const auto native = detail::nativeBackendRoleSupport(impl_->loop, role)) return *native;
+    } catch (...) {
+        return false;
+    }
+    return true;
+#else
+    return role == WindowRole::TopLevel;
+#endif
+}
 
 bool WindowManager::close(WindowHandle handle) {
     auto* window = get(handle);

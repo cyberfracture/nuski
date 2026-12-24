@@ -32,6 +32,9 @@ public:
     [[nodiscard]] WindowState state(WindowHandle handle) const noexcept;
     [[nodiscard]] WindowHandle parent(WindowHandle handle) const noexcept;
     [[nodiscard]] std::size_t topLevelCount() const noexcept;
+    // Reports support in the preferred native backend. Without a native backend,
+    // this reflects the always-available headless implementation.
+    [[nodiscard]] bool supportsRole(WindowRole role) const noexcept;
     bool close(WindowHandle handle);
     void quitOnLastWindowClosed(bool enabled) noexcept;
 

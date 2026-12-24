@@ -153,6 +153,7 @@ struct Api {
     int (*getPropertyLength)(const GetPropertyReply*){};
     Cookie (*deleteProperty)(Connection*, Id, Id){};
     Cookie (*changeAttributes)(Connection*, Id, Id, const void*){};
+    Cookie (*configureWindow)(Connection*, Id, Word, const void*){};
     Cookie (*getAttributes)(Connection*, Id){};
     WindowAttributesReply* (*attributesReply)(Connection*, Cookie, void**){};
     Cookie (*sendEvent)(Connection*, Byte, Id, Id, const char*){};
@@ -193,6 +194,7 @@ struct Api {
                 {"xcb_get_property_value_length", &getPropertyLength},
                 {"xcb_delete_property", &deleteProperty},
                 {"xcb_change_window_attributes", &changeAttributes},
+                {"xcb_configure_window", &configureWindow},
                 {"xcb_get_window_attributes", &getAttributes},
                 {"xcb_get_window_attributes_reply", &attributesReply},
                 {"xcb_send_event", &sendEvent},
@@ -225,6 +227,9 @@ struct Atoms {
     Id clipboard{}, targets{}, incr{}, timestampProp{}, png{};
     Id workArea{}, currentDesktop{}, supportingWm{}, motifHints{};
     Id wmState{}, wmChangeState{}, netWmState{};
+    Id netWmWindowType{}, netWmWindowTypeNotification{};
+    Id netWmStateAbove{}, netWmStateSkipTaskbar{}, netWmStateSkipPager{};
+    Id netWmUserTime{}, wmHints{}, wmNormalHints{};
     Id netWmMaxVert{}, netWmMaxHorz{}, netWmFullscreen{}, netWmHidden{};
     Id xdndAware{}, xdndEnter{}, xdndPosition{}, xdndStatus{};
     Id xdndLeave{}, xdndDrop{}, xdndFinished{}, xdndTypeList{};
@@ -307,6 +312,37 @@ struct XcbDisplay : WeakAnchor, std::enable_shared_from_this<XcbDisplay> {
         themeWatcher_.start(loop, [this](const SystemThemeInfo& info) { themeChanged(info); });
 #endif
         return watch != 0;
+    }
+
+    Id internAtom(const char* name) const {
+        auto* reply = api.reply(conn, api.intern(conn, 0, Word(std::strlen(name)), name), nullptr);
+        if (!reply) return 0;
+        const Id value = reply->atom;
+        std::free(reply);
+        return value;
+    }
+    std::optional<Id> readWindowId(Id window, Id property) const {
+        if (!conn || !window || !property) return std::nullopt;
+        constexpr Id windowType = 33;
+        auto* reply = api.getPropertyReply(
+            conn, api.getProperty(conn, 0, window, property, windowType, 0, 1), nullptr);
+        if (!reply) return std::nullopt;
+        std::optional<Id> result;
+        if (reply->type == windowType && reply->format == 32 && api.getPropertyLength(reply) >= 4) {
+            Id value{};
+            std::memcpy(&value, api.getPropertyValue(reply), sizeof value);
+            result = value;
+        }
+        std::free(reply);
+        return result;
+    }
+    bool supportsNotificationType() {
+        if (!selected) return false;
+        const Id supporting = internAtom("_NET_SUPPORTING_WM_CHECK");
+        const auto manager = readWindowId(selected->root, supporting);
+        const bool ok = manager && readWindowId(*manager, supporting) == manager;
+        scheduleDrain();
+        return ok;
     }
 
     void scheduleDrain() {
@@ -464,6 +500,14 @@ class XcbWindow final : public detail::MimeWindow {
             {"WM_STATE", &Atoms::wmState},
             {"WM_CHANGE_STATE", &Atoms::wmChangeState},
             {"_NET_WM_STATE", &Atoms::netWmState},
+            {"_NET_WM_WINDOW_TYPE", &Atoms::netWmWindowType},
+            {"_NET_WM_WINDOW_TYPE_NOTIFICATION", &Atoms::netWmWindowTypeNotification},
+            {"_NET_WM_STATE_ABOVE", &Atoms::netWmStateAbove},
+            {"_NET_WM_STATE_SKIP_TASKBAR", &Atoms::netWmStateSkipTaskbar},
+            {"_NET_WM_STATE_SKIP_PAGER", &Atoms::netWmStateSkipPager},
+            {"_NET_WM_USER_TIME", &Atoms::netWmUserTime},
+            {"WM_HINTS", &Atoms::wmHints},
+            {"WM_NORMAL_HINTS", &Atoms::wmNormalHints},
             {"_NET_WM_STATE_MAXIMIZED_VERT", &Atoms::netWmMaxVert},
             {"_NET_WM_STATE_MAXIMIZED_HORZ", &Atoms::netWmMaxHorz},
             {"_NET_WM_STATE_FULLSCREEN", &Atoms::netWmFullscreen},
@@ -646,6 +690,22 @@ class XcbWindow final : public detail::MimeWindow {
         originY = Coord(std::clamp(std::round(y + popupRect_->y * s), -32768.f, 32767.f));
         return true;
     }
+    bool isToast() const noexcept { return config_.role == WindowRole::NotificationToast; }
+    void positionToast(unsigned physW, unsigned physH, float factor) {
+        refreshWorkArea();
+        const float marginX = float(detail::pixels(config_.toastMarginX, factor));
+        const float marginY = float(detail::pixels(config_.toastMarginY, factor));
+        const bool right = config_.toastAnchor == ToastAnchor::BottomRight ||
+                           config_.toastAnchor == ToastAnchor::TopRight;
+        const bool bottom = config_.toastAnchor == ToastAnchor::BottomRight ||
+                            config_.toastAnchor == ToastAnchor::BottomLeft;
+        const double x = right ? double(workAreaPx_.x + workAreaPx_.width - marginX - physW)
+                               : double(workAreaPx_.x + marginX);
+        const double y = bottom ? double(workAreaPx_.y + workAreaPx_.height - marginY - physH)
+                                : double(workAreaPx_.y + marginY);
+        originX = Coord(std::clamp(std::round(x), -32768.0, 32767.0));
+        originY = Coord(std::clamp(std::round(y), -32768.0, 32767.0));
+    }
     struct InitialGeometry {
         float scale{};
         unsigned width{};
@@ -666,21 +726,37 @@ class XcbWindow final : public detail::MimeWindow {
     static Id hintDimension(unsigned logical, float scale) noexcept {
         return std::min<unsigned>(detail::pixels(logical, scale), 32767u);
     }
-    void publishSizeHints(unsigned physW, unsigned physH, float scale) const {
-        constexpr Id wmNormalHints = 40;
-        constexpr Id wmSizeHints = 41;
+    void fillToastSizeHints(std::array<Id, 18>& hints, unsigned physW, unsigned physH) const {
+        constexpr Id posFlag = 1u << 2;
         constexpr Id minSizeFlag = 1u << 4;
         constexpr Id maxSizeFlag = 1u << 5;
-        std::array<Id, 18> hints{};
-        const bool hasMin = !config_.resizable || config_.minWidth > 0 || config_.minHeight > 0;
-        hints[0] = (hasMin ? minSizeFlag : 0u) | (config_.resizable ? 0u : maxSizeFlag);
-        hints[5] = config_.resizable ? hintDimension(config_.minWidth, scale) : physW;
-        hints[6] = config_.resizable ? hintDimension(config_.minHeight, scale) : physH;
-        if (!config_.resizable) {
+        hints[0] = posFlag | minSizeFlag | maxSizeFlag;
+        hints[1] = static_cast<Id>(std::int32_t{originX});
+        hints[2] = static_cast<Id>(std::int32_t{originY});
+        hints[5] = hints[7] = physW;
+        hints[6] = hints[8] = physH;
+    }
+    void fillTopLevelSizeHints(std::array<Id, 18>& hints, unsigned physW, unsigned physH,
+                               float scale) const {
+        constexpr Id minSizeFlag = 1u << 4;
+        constexpr Id maxSizeFlag = 1u << 5;
+        const bool fixed = !config_.resizable;
+        const bool hasMin = fixed || config_.minWidth > 0 || config_.minHeight > 0;
+        hints[0] = (hasMin ? minSizeFlag : 0u) | (fixed ? maxSizeFlag : 0u);
+        hints[5] = fixed ? physW : hintDimension(config_.minWidth, scale);
+        hints[6] = fixed ? physH : hintDimension(config_.minHeight, scale);
+        if (fixed) {
             hints[7] = physW;
             hints[8] = physH;
         }
-        api.property(conn, 0, id, wmNormalHints, wmSizeHints, 32, Id(hints.size()), hints.data());
+    }
+    void publishSizeHints(unsigned physW, unsigned physH, float scale) const {
+        constexpr Id wmSizeHints = 41;
+        std::array<Id, 18> hints{};
+        if (isToast()) fillToastSizeHints(hints, physW, physH);
+        else fillTopLevelSizeHints(hints, physW, physH, scale);
+        const Id property = atoms_.wmNormalHints ? atoms_.wmNormalHints : 40u;
+        api.property(conn, 0, id, property, wmSizeHints, 32, Id(hints.size()), hints.data());
     }
     Id createNativeWindow(Screen& screen, unsigned physW, unsigned physH, bool popup) {
         constexpr Id events = 0xf | (1 << 5) | (1 << 6) | (1 << 15) | (1 << 16) |
@@ -708,6 +784,7 @@ class XcbWindow final : public detail::MimeWindow {
         const auto geometry = prepareGeometry(screen);
         if (!geometry) return false;
         if (popup && !positionPopup(*popup)) return false;
+        if (!popup && isToast()) positionToast(geometry->width, geometry->height, geometry->scale);
         const Id xid = createNativeWindow(screen, geometry->width, geometry->height, popup != nullptr);
         if (!xid) return false;
         id = xid;
@@ -1755,7 +1832,7 @@ public:
         return validDimension(physicalWidth(), physicalHeight());
     }
     void updateDecorationMode() {
-        if (!config_.decorated) return;
+        if (!config_.decorated || isToast()) return;
         const auto mode = session->hasWindowManager() ? WindowDecorationMode::System : WindowDecorationMode::Client;
         if (std::exchange(decorationMode_, mode) != mode && id) requestFrame();
     }
@@ -1775,10 +1852,41 @@ public:
             api.property(conn, 0, id, atoms_.netWmPid, cardinal, 32, 1, &value);
         }
     }
+    void writeToastTypeAndState() const {
+        constexpr Id atomType = 4;
+        if (atoms_.netWmWindowType && atoms_.netWmWindowTypeNotification) {
+            api.property(conn, 0, id, atoms_.netWmWindowType, atomType, 32, 1,
+                         &atoms_.netWmWindowTypeNotification);
+        }
+        const Id states[]{atoms_.netWmStateAbove, atoms_.netWmStateSkipTaskbar,
+                          atoms_.netWmStateSkipPager};
+        if (atoms_.netWmState && std::all_of(states, states + 3, [](Id value) { return value != 0; })) {
+            api.property(conn, 0, id, atoms_.netWmState, atomType, 32, 3, states);
+        }
+    }
+    void writeToastHints() const {
+        if (atoms_.motifHints) {
+            const Id hints[]{1u << 1, 0, 0, 0, 0}; // MWM_HINTS_DECORATIONS, decorations = 0
+            api.property(conn, 0, id, atoms_.motifHints, atoms_.motifHints, 32, 5, hints);
+        }
+        std::array<Id, 9> inputHints{};
+        inputHints[0] = 1u; // InputHint: the WM must not give this toast keyboard focus.
+        const Id wmHints = atoms_.wmHints ? atoms_.wmHints : 35u;
+        api.property(conn, 0, id, wmHints, wmHints, 32, Id(inputHints.size()), inputHints.data());
+        if (atoms_.netWmUserTime) {
+            const Id never = 0;
+            api.property(conn, 0, id, atoms_.netWmUserTime, 6u, 32, 1, &never);
+        }
+    }
+    void setupToastProperties() const {
+        writeToastTypeAndState();
+        writeToastHints();
+    }
     void setupWindowProperties() {
         // Predefined ICCCM atoms WM_TRANSIENT_FOR (68) and WINDOW (33).
         if (owner) api.property(conn, 0, id, 68, 33, 32, 1, &owner);
-        if (!owner && !config_.decorated && atoms_.motifHints) {
+        if (isToast()) setupToastProperties();
+        else if (!owner && !config_.decorated && atoms_.motifHints) {
             const Id hints[]{1u << 1, 0, 0, 0, 0}; // MWM_HINTS_DECORATIONS, decorations = 0
             api.property(conn, 0, id, atoms_.motifHints, atoms_.motifHints, 32, 5, hints);
         }
@@ -1873,10 +1981,26 @@ public:
                           {fullscreen ? 1u : 0u, atoms_.netWmFullscreen, 0u, 1u, 0u});
     }
     void activate(std::string_view) override {
-        if (isClosed()) return;
+        if (isToast() || isClosed()) return;
         if (!isVisible()) show();
         sendClientMessage(root_, id, atoms_.activeWindow, (1u << 20) | (1u << 19),
                           {1u, lastInputTime_, 0u, 0u, 0u});
+    }
+    bool requestSize(std::uint32_t width, std::uint32_t height) override {
+        if (!isToast() || isClosed() || !id || !width || !height) return false;
+        const float factor = scale();
+        const unsigned physW = detail::pixels(width, factor);
+        const unsigned physH = detail::pixels(height, factor);
+        if (!validDimension(physW, physH)) return false;
+        positionToast(physW, physH, factor);
+        publishSizeHints(physW, physH, factor);
+        const Id values[]{static_cast<Id>(std::int32_t{originX}),
+                          static_cast<Id>(std::int32_t{originY}), physW, physH};
+        api.configureWindow(conn, id, 0xfu, values);
+        if (api.flush(conn) <= 0) return false;
+        injectEvent(ResizeEvent{width, height, physW, physH, factor});
+        requestFrame();
+        return true;
     }
     bool setClipboardData(ClipboardMimeData data) override {
         if (!conn || !atoms_.clipboard || isClosed() || !data.valid()) return false;
@@ -2092,9 +2216,19 @@ void XcbDisplay::drain() {
 }
 } // namespace
 
+namespace detail {
+bool xcbNativeRoleSupport(EventLoop& loop, WindowRole role) {
+    auto display = sessionFor<XcbDisplay>(loop);
+    if (!display) return false;
+    if (role == WindowRole::TopLevel) return true;
+    return display->supportsNotificationType();
+}
+} // namespace detail
+
 std::unique_ptr<Window> createXcb(const WindowConfig& config, EventLoop& loop, bool requireWindowManager) {
     auto display = detail::sessionFor<XcbDisplay>(loop);
     if (!display) return {};
+    if (config.role == WindowRole::NotificationToast && !display->supportsNotificationType()) return {};
     auto window = std::make_unique<XcbWindow>(config, loop, std::move(display));
     if (window->init(nullptr, requireWindowManager)) return window;
     return {};

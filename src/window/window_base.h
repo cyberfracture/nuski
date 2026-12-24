@@ -83,7 +83,9 @@ public:
     void setMaximized(bool maximized) override;
     void setFullscreen(bool fullscreen) override;
     void requestFrame() override;
-    void activate(std::string_view) override { injectEvent(FocusEvent{true}); }
+    void activate(std::string_view) override {
+        if (config_.role != WindowRole::NotificationToast) injectEvent(FocusEvent{true});
+    }
     void requestActivationToken(std::string_view, std::function<void(std::string)> cb) override;
 
     void setClipboardText(std::string_view text) override;

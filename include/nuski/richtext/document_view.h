@@ -39,9 +39,13 @@ public:
     void onCancel() override;
     void onFocus(bool focused) override;
 
+protected:
+    void updateDocumentWithoutRepaint(RichDocument);
+
 private:
     RichDocument document_;
     RichLayout layout_;
+    std::shared_ptr<detail::RichLayoutCache> layoutCache_;
     gfx::DocumentImageCache* images_{};
     float zoom_{1}, width_{}, scale_{};
     std::uint64_t fontRevision_{}, monoRevision_{};

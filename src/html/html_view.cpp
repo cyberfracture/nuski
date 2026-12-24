@@ -30,6 +30,17 @@ void fitImages(std::vector<richtext::Block>& blocks, float width, std::uint64_t 
             for (auto& c : row.cells) fitImages(c.blocks, width, generation, images);
     }
 }
+
+bool usesViewportPercent(const HtmlNode& node) {
+    for (const auto& decl : node.style) {
+        if (decl.property == "font-size") continue;
+        if (decl.property == "width" && node.tag != "img") continue;
+        if (decl.value.find('%') != std::string::npos) return true;
+    }
+    for (const auto& child : node.children)
+        if (usesViewportPercent(child)) return true;
+    return false;
+}
 } // namespace
 
 HtmlView::HtmlView() {
@@ -55,6 +66,7 @@ void HtmlView::reload() {
     keys_.clear();
     images_.clear();
     resizedImages_ = false;
+    viewportDependent_ = usesViewportPercent(tree_.body);
     auto doc = renderDocument(width_, appearance_);
     std::vector<std::string> requests;
     for (auto entry : doc.textBlocks()) {
@@ -88,18 +100,21 @@ richtext::RichDocument HtmlView::renderDocument(float width, const HtmlAppearanc
     return doc;
 }
 
-void HtmlView::refresh() {
+void HtmlView::refresh(bool fromPaint) {
     auto ctx = contextPtr();
     auto theme = ctx ? ctx->theme : appearance_.theme;
     bool dark = dark_.value_or(relativeLuminance(theme.surface) < .2);
     float width = bounds.width / zoom();
-    if (width == width_ && dark == appearance_.darkMode && !resizedImages_ &&
-        std::memcmp(&appearance_.theme, &theme, sizeof(theme)) == 0)
-        return;
+    const bool appearanceChanged =
+        dark != appearance_.darkMode || std::memcmp(&appearance_.theme, &theme, sizeof(theme)) != 0;
+    const bool needsWidthRebuild = width != width_ && (viewportDependent_ || images_.size() > 0);
+    if (!appearanceChanged && !resizedImages_ && !needsWidthRebuild) return;
     width_ = width;
     appearance_ = {theme, dark};
     resizedImages_ = false;
-    updateDocument(renderDocument(width, appearance_));
+    auto doc = renderDocument(width, appearance_);
+    if (fromPaint) updateDocumentWithoutRepaint(std::move(doc));
+    else updateDocument(std::move(doc));
 }
 
 void HtmlView::setDarkMode(std::optional<bool> enabled) {
@@ -109,7 +124,7 @@ void HtmlView::setDarkMode(std::optional<bool> enabled) {
 
 void HtmlView::paint(gfx::Painter& p, ui::UiContext& ctx) {
     WeakRef<HtmlView> self(*this);
-    refresh();
+    refresh(true);
     if (self.alive()) DocumentView::paint(p, ctx);
 }
 

@@ -270,7 +270,7 @@ struct Canvas {
 } // namespace
 
 DocumentView::DocumentView(RichDocument doc, DocumentImageCache* images)
-    : Widget(ui::SemanticRole::RichText), images_(images) {
+    : Widget(ui::SemanticRole::RichText), layoutCache_(detail::createRichLayoutCache()), images_(images) {
     states.focusable = true;
     preferred = {480, 320};
     setDocument(std::move(doc));
@@ -279,6 +279,7 @@ DocumentView::DocumentView(RichDocument doc, DocumentImageCache* images)
 void DocumentView::setDocument(RichDocument doc) {
     auto plain = doc.plainText();
     onCancel();
+    detail::clearRichLayoutCache(*layoutCache_);
     document_ = std::move(doc);
     value = std::move(plain);
     layout_ = {};
@@ -293,21 +294,28 @@ void DocumentView::setDocument(RichDocument doc) {
     hover({});
 }
 
-void DocumentView::updateDocument(RichDocument doc) {
+void DocumentView::updateDocumentWithoutRepaint(RichDocument doc) {
     auto plain = doc.plainText();
+    detail::clearRichLayoutCache(*layoutCache_);
     document_ = std::move(doc);
     value = std::move(plain);
     width_ = 0;
-    if (auto ctx = contextPtr()) {
-        ensureLayout(*ctx);
-        repaint(ctx);
-    } else {
+    if (!contextPtr()) {
         layout_ = {};
         matches_.clear();
     }
 }
 
+void DocumentView::updateDocument(RichDocument doc) {
+    updateDocumentWithoutRepaint(std::move(doc));
+    if (auto ctx = contextPtr()) {
+        ensureLayout(*ctx);
+        repaint(ctx);
+    }
+}
+
 void DocumentView::setImageCache(DocumentImageCache* images) {
+    detail::clearRichLayoutCache(*layoutCache_);
     images_ = images;
     width_ = 0;
     repaint(contextPtr());
@@ -328,7 +336,7 @@ void DocumentView::ensureLayout(ui::UiContext& ctx) {
     auto revision = mono ? mono->revision() : 0;
     if (width == width_ && scale == scale_ && fonts.revision() == fontRevision_ && monoRevision_ == revision)
         return;
-    layout_ = RichLayoutEngine::layout(document_, fonts, width, 14, scale, images_, mono);
+    layout_ = detail::layoutCached(document_, fonts, width, 14, scale, images_, mono, *layoutCache_);
     anchor_ = clampPosition(layout_, anchor_);
     caret_ = clampPosition(layout_, caret_);
     if (pendingSelectAll_) {

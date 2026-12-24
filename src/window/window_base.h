@@ -130,8 +130,16 @@ protected:
     WindowStateEvent state_{};
 
 private:
+    struct CoalescedMove {
+        PointerMoveEvent event;
+        bool active{true};
+    };
     void wipeClipboard() noexcept;
     void requestClose();
+    void sealPendingMove() noexcept { pendingMove_.reset(); }
+    void cancelPendingMove() noexcept;
+    void dispatchCoalescedMove(const std::shared_ptr<CoalescedMove>& slot);
+    void deliverMove(const PointerMoveEvent& move);
     template<class Event, class Callback>
     void deliver(const Event& event, std::shared_ptr<Callback> WindowBase::*slot);
 
@@ -141,6 +149,7 @@ private:
     mutable std::vector<WeakRef<WindowBase>> children_;
     std::shared_ptr<EventCallback> callback_;
     std::shared_ptr<PlatformEventCallback> platformCallback_;
+    std::shared_ptr<CoalescedMove> pendingMove_;
     bool closed_{}, framePending_{};
     std::vector<std::uint8_t> framebuffer_;
 };

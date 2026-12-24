@@ -2439,6 +2439,40 @@ int displayScenario(std::string_view option) {
     return 2;
 }
 #endif
+void pointerMoveCoalescingAndSingleFlightPaint() {
+    HeadlessEventLoop loop;
+    auto window = Window::createHeadless({}, loop);
+    std::vector<std::string> log;
+    int paints = 0;
+    window->setEventCallback([&](const InputEvent& e) {
+        if (auto* m = std::get_if<PointerMoveEvent>(&e)) {
+            log.push_back("move:" + std::to_string(int(m->x)));
+        } else if (auto* b = std::get_if<PointerButtonEvent>(&e)) {
+            log.push_back(b->pressed ? "down" : "up");
+        } else if (std::holds_alternative<PaintEvent>(e)) {
+            ++paints;
+            log.push_back("paint");
+        }
+    });
+    window->setPlatformEventCallback([&](const PlatformEvent& e) {
+        if (std::holds_alternative<PointerLeaveEvent>(e)) log.push_back("leave");
+    });
+    window->injectEvent(PointerButtonEvent{10.f, 10.f, MouseButton::Left, true, ModNone, 1});
+    for (int i = 1; i <= 50; ++i)
+        window->injectEvent(PointerMoveEvent{float(10 + i), 10.f, ModNone});
+    window->requestFrame();
+    window->requestFrame();
+    window->injectEvent(PointerButtonEvent{60.f, 10.f, MouseButton::Left, false, ModNone, 1});
+    window->injectEvent(PointerMoveEvent{70.f, 10.f, ModNone});
+    window->injectEvent(PointerMoveEvent{-1e9f, -1e9f, ModNone});
+    window->injectPlatformEvent(PointerLeaveEvent{});
+    loop.run();
+    const std::vector<std::string> expected{
+        "down", "move:60", "paint", "up", "move:70", "move:-1000000000", "leave"};
+    require(log == expected, "consecutive moves coalesce while keeping strict FIFO order");
+    require(paints == 1, "single-flight requestFrame delivers one PaintEvent");
+}
+
 } // namespace
 
 int main(int argc, [[maybe_unused]] char** argv) {
@@ -2451,6 +2485,7 @@ int main(int argc, [[maybe_unused]] char** argv) {
     framebuffer();
     exhaustiveInputVisit();
     fifoOrdering();
+    pointerMoveCoalescingAndSingleFlightPaint();
     callbackState(false);
     callbackState(true);
     synchronousFrameWake();

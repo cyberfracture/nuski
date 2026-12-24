@@ -645,6 +645,40 @@ void testLineEditFallbackAndWrap(gfx::FontFace primary) {
     check(wrappedMulti.lines.size() == 1);
 }
 
+void testWeightedTextAndWrapCache(gfx::FontFace face) {
+    Scene s(face);
+    auto& split = s.root.emplace<Splitter>(Direction::Row, 0.5f);
+    split.firstCollapsible = true;
+    split.minFirst = 120.f;
+    split.emplace<Label>("Sidebar");
+    auto& wrapped = split.emplace<Label>("Short metadata line for cache verification");
+    wrapped.wordWrap = true;
+    s.frame(600, 200);
+
+    const auto missesBefore = s.c.shapeMisses;
+    const float w400 = s.c.width("Unread Subject", 13.f, 400);
+    const float w700 = s.c.width("Unread Subject", 13.f, 700);
+    check(w400 > 0.f && w700 > 0.f);
+    const auto missesAfterFirst = s.c.shapeMisses;
+    check(missesAfterFirst >= missesBefore + 2);
+    check(s.c.width("Unread Subject", 13.f, 400) == w400);
+    check(s.c.width("Unread Subject", 13.f, 700) == w700);
+    check(s.c.shapeMisses == missesAfterFirst);
+
+    const auto wide1 = s.c.wrapText("Short metadata line", 13.f, 500.f, false, 700);
+    const auto wide2 = s.c.wrapText("Short metadata line", 13.f, 420.f, false, 700);
+    check(wide1.lines.size() == 1 && wide2.lines.size() == 1);
+    check(wide1.width == wide2.width);
+
+    // Dragging past the collapse clamp does not report spurious state changes.
+    auto div = split.dividerBounds();
+    s.send(PointerButtonEvent{div.x + 2.f, div.y + 10.f, MouseButton::Left, true});
+    s.send(PointerMoveEvent{0.f, div.y + 10.f});
+    check(split.ratio() == 0.f);
+    check(!s.send(PointerMoveEvent{-40.f, div.y + 10.f}));
+    s.send(PointerButtonEvent{-40.f, div.y + 10.f, MouseButton::Left, false});
+}
+
 } // namespace
 
 int main() {
@@ -656,6 +690,7 @@ int main() {
         testTabBar(*face);
         testDocumentTabBar(*face);
         testSplitter(*face);
+        testWeightedTextAndWrapCache(*face);
         testImageView(*face);
         testToastHost(*face);
         testAuditsAndAgentBridge(*face);

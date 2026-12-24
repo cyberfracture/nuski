@@ -118,6 +118,7 @@ void WindowBase::setCloseInterceptor(CloseInterceptor callback) {
 void WindowBase::finishClose() {
     if (closed_) return;
     closed_ = true;
+    cancelPendingMove();
     dismissChildren();
     hide();
     // Queue retirement behind the final user callback. An immediate
@@ -157,7 +158,8 @@ void WindowBase::requestFrame() {
     framePending_ = true;
     const bool posted = loop_->post(WeakRef<WindowBase>(*this), [](WindowBase& w) {
         w.framePending_ = false;
-        if (w.config_.visible) w.injectEvent(PaintEvent{});
+        if (w.closed_ || !w.config_.visible) return;
+        if (auto current = w.callback_) (*current)(InputEvent{PaintEvent{}});
     });
     if (!posted) framePending_ = false;
 }
@@ -201,8 +203,41 @@ void WindowBase::setPlatformEventCallback(PlatformEventCallback callback) {
     platformCallback_ = callback ? std::make_shared<PlatformEventCallback>(std::move(callback)) : nullptr;
 }
 
+void WindowBase::cancelPendingMove() noexcept {
+    if (pendingMove_) pendingMove_->active = false;
+    pendingMove_.reset();
+}
+
+static bool isCoalescableMove(const PointerMoveEvent& move) noexcept {
+    return move.x != -1e9f || move.y != -1e9f;
+}
+
+void WindowBase::dispatchCoalescedMove(const std::shared_ptr<CoalescedMove>& slot) {
+    if (!slot->active) return;
+    slot->active = false;
+    if (pendingMove_ == slot) pendingMove_.reset();
+    if (closed_) return;
+    if (auto current = callback_) (*current)(InputEvent{slot->event});
+}
+
+void WindowBase::deliverMove(const PointerMoveEvent& move) {
+    auto fn = callback_;
+    if (!fn) return;
+    if (!loop_) return (*fn)(InputEvent{move});
+    if (pendingMove_ && pendingMove_->active) {
+        pendingMove_->event = move;
+        return;
+    }
+    auto slot = std::make_shared<CoalescedMove>(CoalescedMove{move, true});
+    pendingMove_ = slot;
+    const bool posted = loop_->post(WeakRef<WindowBase>(*this),
+                                    [slot](WindowBase& w) { w.dispatchCoalescedMove(slot); });
+    if (!posted && pendingMove_ == slot) cancelPendingMove();
+}
+
 template<class Event, class Callback>
 void WindowBase::deliver(const Event& event, std::shared_ptr<Callback> WindowBase::*slot) {
+    sealPendingMove();
     // Keep the active callable alive if it replaces itself or closes the window.
     auto fn = this->*slot;
     if (!fn) return;
@@ -214,6 +249,9 @@ void WindowBase::deliver(const Event& event, std::shared_ptr<Callback> WindowBas
 
 void WindowBase::injectEvent(const InputEvent& event) {
     if (closed_) return;
+    if (auto* move = std::get_if<PointerMoveEvent>(&event); move && isCoalescableMove(*move)) {
+        return deliverMove(*move);
+    }
     if (auto* size = std::get_if<ResizeEvent>(&event)) {
         resize(*size);
         return deliver(InputEvent{currentSize()}, &WindowBase::callback_);

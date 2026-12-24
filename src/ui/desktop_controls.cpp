@@ -865,6 +865,25 @@ void Splitter::setSecondVisible(bool show) {
     if (!bounds.empty()) arrange(bounds);
 }
 
+namespace {
+bool sameRect(RectF a, RectF b) noexcept {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+bool paneBoundsMatch(const Widget* pane, RectF expected, bool requireArrange) noexcept {
+    return !pane || !requireArrange || sameRect(pane->bounds, expected);
+}
+
+bool splitterLayoutUnchanged(const Splitter& s, RectF firstBox, RectF secondBox) {
+    const auto* a = s.first();
+    const auto* b = s.second();
+    if (a && s.firstCollapsible && a->visible != (!s.secondVisible || !firstBox.empty()))
+        return false;
+    return paneBoundsMatch(a, firstBox, a && a->visible) &&
+           paneBoundsMatch(b, secondBox, b && (b->visible || !s.secondVisible));
+}
+} // namespace
+
 void Splitter::setRatio(float nextRatio) {
     if (!std::isfinite(nextRatio)) return;
     const float usable = (direction == Direction::Row ? bounds.width : bounds.height) - thickness;
@@ -872,7 +891,10 @@ void Splitter::setRatio(float nextRatio) {
     if (usable > 0.f) clamped = firstPaneSize(usable, clamped) / usable;
     const bool changed = clamped != ratio_;
     ratio_ = clamped;
-    if (!bounds.empty()) arrange(bounds);
+    if (!bounds.empty()) {
+        const auto layout = computeLayout(bounds);
+        if (changed || !splitterLayoutUnchanged(*this, layout.first, layout.second)) arrange(bounds);
+    }
     if (!changed) return;
     syncValueString();
     ratioChanged.emit(ratio_);
@@ -978,8 +1000,9 @@ bool Splitter::onMove(const PointerMoveEvent& e, UiContext&) {
     float usable = (direction == Direction::Row ? bounds.width : bounds.height) - thickness;
     if (usable <= 0.f) return true;
     float coord = direction == Direction::Row ? (e.x - bounds.x) : (e.y - bounds.y);
+    const float prev = ratio_;
     setRatio((coord - thickness * 0.5f) / usable);
-    return true;
+    return ratio_ != prev || hoverChanged;
 }
 
 void Splitter::onCancel() {

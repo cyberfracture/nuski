@@ -533,6 +533,51 @@ void positions(ui::UiContext& ctx) {
     CHECK(view.selectedPlainText().empty());
 }
 
+void noInPaintRepaintAndNestedTables(ui::UiContext& ctx) {
+    EventLoop loop;
+    window::WindowConfig cfg;
+    cfg.width = 600;
+    cfg.height = 400;
+    auto window = window::Window::createHeadless(cfg, loop);
+    int paints = 0;
+    window->setEventCallback([&](const window::InputEvent& ev) {
+        if (std::holds_alternative<window::PaintEvent>(ev)) ++paints;
+    });
+    ctx.window = window.get();
+    HtmlView view;
+    std::string html = "<html><body>";
+    for (int d = 0; d < 6; ++d) html += "<table width=\"100%\"><tr><td>";
+    html += "<table width=\"100%\" border=\"1\">";
+    for (int i = 0; i < 20; ++i)
+        html += "<tr><td><b>Row " + std::to_string(i) + "</b></td><td>Repeated newsletter body text.</td></tr>";
+    html += "</table>";
+    for (int d = 0; d < 6; ++d) html += "</td></tr></table>";
+    html += "</body></html>";
+    view.setHtml(html);
+    gfx::DrawList list;
+    ctx.RenderFrame(view, list, 600, 400);
+    loop.pumpNonBlocking();
+    paints = 0;
+    ctx.RenderFrame(view, list, 480, 400);
+    ctx.RenderFrame(view, list, 540, 400);
+    loop.pumpNonBlocking();
+    CHECK(paints == 0);
+    const auto baseline = richtext::RichLayoutEngine::layout(view.document(), ctx.glyphs.fonts, 540.f, 14.f, 1.f);
+    CHECK(view.layout().lines().size() == baseline.lines().size());
+    CHECK(std::abs(view.layout().height() - baseline.height()) < 0.5f);
+    // Viewport-percentage CSS still reflows without scheduling an extra frame during paint.
+    view.setHtml("<div style='padding:5%'><p>Percent padded paragraph text.</p></div>");
+    ctx.RenderFrame(view, list, 600, 400);
+    const float xWide = view.layout().runs().front().rect.x;
+    loop.pumpNonBlocking();
+    paints = 0;
+    ctx.RenderFrame(view, list, 400, 400);
+    loop.pumpNonBlocking();
+    CHECK(paints == 0);
+    CHECK(view.layout().runs().front().rect.x < xWide - 8.f);
+    ctx.window = nullptr;
+}
+
 void render() {
     auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
     CHECK(face);
@@ -575,6 +620,7 @@ void render() {
     linksAndMode(ctx);
     reflow(ctx);
     positions(ctx);
+    noInPaintRepaintAndNestedTables(ctx);
 }
 } // namespace
 

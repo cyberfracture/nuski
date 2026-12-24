@@ -154,9 +154,9 @@ public:
 
 private:
     friend class UiContext;
-    template <class Key, class Value, class Hash, class Eq>
+    template <class Key, class Value, class Hash, class Eq, std::size_t Limit = 2048>
     struct TwoGenCache {
-        static constexpr size_t limit = 2048;
+        static constexpr size_t limit = Limit;
         std::unordered_map<Key, Value, Hash, Eq> current, previous;
         void rotateIfFull() {
             if (current.size() < limit) return;
@@ -182,6 +182,8 @@ private:
         std::uint64_t fontRevision;
         std::uint32_t sizeBits, widthBits, scaleBits;
         LayoutDirection baseDirection;
+        std::uint16_t weight{400};
+        bool monospace{false};
     };
     using TextKey = Key<std::string>;
     using KeyView = Key<std::string_view>;
@@ -196,6 +198,8 @@ private:
             mix(k.widthBits);
             mix(k.scaleBits);
             mix(static_cast<unsigned>(k.baseDirection));
+            mix(k.weight);
+            mix(k.monospace ? 1u : 0u);
             return h;
         }
     };
@@ -204,15 +208,17 @@ private:
         template<class A, class B> bool operator()(const Key<A>& a, const Key<B>& b) const noexcept {
             return a.fontRevision == b.fontRevision && a.sizeBits == b.sizeBits &&
                    a.widthBits == b.widthBits && a.scaleBits == b.scaleBits &&
-                   a.baseDirection == b.baseDirection && a.language == b.language && a.text == b.text;
+                   a.baseDirection == b.baseDirection && a.weight == b.weight &&
+                   a.monospace == b.monospace && a.language == b.language && a.text == b.text;
         }
     };
     static TextKey own(KeyView k) {
         return {std::string(k.text), std::string(k.language), k.fontRevision,
-                k.sizeBits, k.widthBits, k.scaleBits, k.baseDirection};
+                k.sizeBits, k.widthBits, k.scaleBits, k.baseDirection, k.weight, k.monospace};
     }
     TwoGenCache<TextKey, gfx::ShapedRun, Hash, Equal> shapes_;
     TwoGenCache<TextKey, std::string, Hash, Equal> ellipses_;
+    TwoGenCache<TextKey, gfx::ParagraphLayout, Hash, Equal, 512> wraps_;
 };
 
 struct FrameSemanticId {
@@ -329,13 +335,13 @@ public:
     void gradientFill(Painter&, RectF, Color top, Color bottom, float radius = 0.f) const;
     void shadow(Painter&, RectF, float radius, Elevation) const;
     void outline(Painter&, RectF, Color, float radius = 0, float width = 1) const;
-    float width(std::string_view, float size = 14) const;
+    float width(std::string_view, float size = 14, std::uint16_t weight = 400) const;
     // Wraps sanitized display text; byte offsets in the returned ParagraphLayout
     // refer to the sanitized display string rather than raw input bytes.
     gfx::ParagraphLayout wrapText(std::string_view, float size, float maxWidth,
-                                  bool monospace = false) const;
+                                  bool monospace = false, std::uint16_t weight = 400) const;
     bool text(Painter&, RectF, std::string_view, Color, float size = 14, bool centered = false,
-              bool ellipsis = true);
+              bool ellipsis = true, std::uint16_t weight = 400);
     static gfx::Rgba8 rgba(Color c) { return gfx::Rgba8::unpack(c.rgba8()); }
 
 private:
@@ -384,9 +390,14 @@ private:
     void deliverA11yBatch(const detail::QueuedA11yBatch&);
     void dispatchA11yUpdates(detail::QueuedA11yBatch);
     void syncA11yTree(Widget& root, bool retained = false);
-    TextResources::KeyView textKey(std::string_view, float size, float width) const;
-    const gfx::ShapedRun& shapeCached(std::string_view, float size) const;
-    const std::string& ellipsizeCached(std::string_view, float size, float maxWidth) const;
+    TextResources::KeyView textKey(std::string_view, float size, float width,
+                                   std::uint16_t weight = 400, bool monospace = false) const;
+    const gfx::ShapedRun& shapeCached(std::string_view, float size,
+                                      std::uint16_t weight = 400) const;
+    const std::string& ellipsizeCached(std::string_view, float size, float maxWidth,
+                                       std::uint16_t weight = 400) const;
+    const gfx::ParagraphLayout& wrapCached(std::string_view, float size, float maxWidth,
+                                           bool monospace = false, std::uint16_t weight = 400) const;
     void paintTooltip(Painter&, float, float);
     void scheduleTooltip(Widget*);
     void cancelTooltip();

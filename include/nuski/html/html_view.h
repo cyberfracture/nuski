@@ -44,8 +44,9 @@ class HtmlView : public richtext::DocumentView {
     std::optional<bool> dark_;
     float width_{};
     bool resizedImages_{};
+    bool viewportDependent_{};
     void reload();
-    void refresh();
+    void refresh(bool fromPaint = false);
     richtext::RichDocument renderDocument(float width, const HtmlAppearance& appearance);
 };
 

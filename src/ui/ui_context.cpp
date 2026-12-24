@@ -941,16 +941,49 @@ namespace {
 float textScale(float scale) noexcept {
     return static_cast<float>(std::max(1., std::round(double(sanitizeScale(scale)) * 1024)) / 1024);
 }
+
+float normalizedWrapCacheWidth(float maxWidth) noexcept {
+    if (std::isinf(maxWidth) && maxWidth > 0.f) return std::numeric_limits<float>::infinity();
+    return (std::isfinite(maxWidth) && maxWidth > 0.f) ? maxWidth : 0.f;
+}
+
+bool isAsciiLineBreak(unsigned char ch) noexcept {
+    return ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f';
+}
+
+bool isUtf8BreakAt(std::string_view text, std::size_t i) noexcept {
+    const auto b0 = static_cast<unsigned char>(text[i]);
+    if (b0 == 0xc2u && i + 1 < text.size()) {
+        const auto b1 = static_cast<unsigned char>(text[i + 1]);
+        return b1 == 0x85u || b1 == 0xadu;
+    }
+    if (b0 == 0xe2u && i + 2 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0x80u) {
+        const auto b2 = static_cast<unsigned char>(text[i + 2]);
+        return b2 == 0xa8u || b2 == 0xa9u;
+    }
+    return false;
+}
+
+bool hasSoftHyphenOrHardBreak(std::string_view text) noexcept {
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(text[i]);
+        if (isAsciiLineBreak(ch) || (ch >= 0xc2u && isUtf8BreakAt(text, i))) return true;
+    }
+    return false;
+}
 } // namespace
 
-TextResources::KeyView UiContext::textKey(std::string_view text, float size, float width) const {
+TextResources::KeyView UiContext::textKey(std::string_view text, float size, float width,
+                                          std::uint16_t weight, bool monospace) const {
     const auto scaleBits = floatBits(textScale(scale));
     // A measurement at another DPI invalidates this context's retained drawing
     // only. Both scales remain available to every user of the shared caches.
     if (retainedFrame_ && scaleBits != floatBits(textScale(retainedFrame_->scale)))
         retainedFrame_->valid = false;
-    return {text, language, glyphs.fonts.revision(), floatBits(size), floatBits(width),
-            scaleBits, baseDirection == LayoutDirection::Rtl ? LayoutDirection::Rtl : LayoutDirection::Ltr};
+    const auto rev = fontCollection(monospace).revision();
+    return {text, language, rev, floatBits(size), floatBits(width),
+            scaleBits, baseDirection == LayoutDirection::Rtl ? LayoutDirection::Rtl : LayoutDirection::Ltr,
+            weight, monospace};
 }
 
 gfx::TextShapeParams shapeParamsFor(LayoutDirection dir) noexcept {
@@ -959,50 +992,69 @@ gfx::TextShapeParams shapeParamsFor(LayoutDirection dir) noexcept {
     return params;
 }
 
-const gfx::ShapedRun& UiContext::shapeCached(std::string_view s, float size) const {
-    const auto key = textKey(s, size, 0);
+const gfx::ShapedRun& UiContext::shapeCached(std::string_view s, float size,
+                                             std::uint16_t weight) const {
+    const auto key = textKey(s, size, 0, weight, false);
     auto& cache = resources_->shapes_;
     if (auto* hit = cache.find(key)) return *hit;
     ++shapeMisses;
     auto clean = sanitizeForFont(s, glyphs.fonts);
     auto run = gfx::TextLayout::shape(clean ? std::string_view(*clean) : s, glyphs.fonts,
-                                      size, shapeParamsFor(baseDirection), textScale(scale));
+                                      size, shapeParamsFor(baseDirection), textScale(scale), weight);
     return cache.insert(TextResources::own(key), std::move(run));
 }
 
-const std::string& UiContext::ellipsizeCached(std::string_view s, float size, float maxWidth) const {
-    const auto key = textKey(s, size, maxWidth);
+const std::string& UiContext::ellipsizeCached(std::string_view s, float size, float maxWidth,
+                                              std::uint16_t weight) const {
+    const auto key = textKey(s, size, maxWidth, weight, false);
     auto& cache = resources_->ellipses_;
     if (auto* hit = cache.find(key)) return *hit;
     ++ellipsizeMisses;
     auto clean = sanitizeForFont(s, glyphs.fonts);
     auto shortText = gfx::TextLayout::ellipsize(clean ? std::string_view(*clean) : s, glyphs.fonts,
                                                 size, maxWidth, shapeParamsFor(baseDirection),
-                                                textScale(scale));
+                                                textScale(scale), weight);
     return cache.insert(TextResources::own(key), std::move(shortText));
 }
 
-float UiContext::width(std::string_view s, float size) const {
-    return float(shapeCached(s, size).width() / textScale(scale));
+float UiContext::width(std::string_view s, float size, std::uint16_t weight) const {
+    return float(shapeCached(s, size, weight).width() / textScale(scale));
+}
+
+const gfx::ParagraphLayout& UiContext::wrapCached(std::string_view s, float size, float maxWidth,
+                                                  bool monospace, std::uint16_t weight) const {
+    const float normW = normalizedWrapCacheWidth(maxWidth);
+    const auto key = textKey(s, size, normW, weight, monospace);
+    auto& cache = resources_->wraps_;
+    if (auto* hit = cache.find(key)) return *hit;
+    const float effScale = textScale(scale);
+    if (std::isfinite(normW) && normW > 0.f && !hasSoftHyphenOrHardBreak(s)) {
+        const auto& flat = wrapCached(s, size, std::numeric_limits<float>::infinity(), monospace, weight);
+        if (flat.width + double(size) * effScale <= double(normW) * effScale) return flat;
+    }
+    const auto& fonts = fontCollection(monospace);
+    auto clean = sanitizeForFont(s, fonts);
+    const double wrapPx = std::isinf(normW) ? std::numeric_limits<double>::infinity()
+                                            : double(normW) * effScale;
+    auto layout = gfx::TextLayout::wrap(clean ? std::string_view(*clean) : s, fonts, size,
+                                        wrapPx, shapeParamsFor(baseDirection), effScale, weight);
+    return cache.insert(TextResources::own(key), std::move(layout));
 }
 
 gfx::ParagraphLayout UiContext::wrapText(std::string_view s, float size, float maxWidth,
-                                         bool monospace) const {
-    const auto& fonts = fontCollection(monospace);
-    auto clean = sanitizeForFont(s, fonts);
-    return gfx::TextLayout::wrap(clean ? std::string_view(*clean) : s, fonts, size,
-                                 double(maxWidth) * scale, shapeParamsFor(baseDirection), scale);
+                                         bool monospace, std::uint16_t weight) const {
+    return wrapCached(s, size, maxWidth, monospace, weight);
 }
 
 bool UiContext::text(Painter& p, RectF box, std::string_view s, Color color, float size, bool centered,
-                     bool ellipsis) {
+                     bool ellipsis, std::uint16_t weight) {
     auto b = physical(box);
     if (!isFiniteRect(b) || b.empty()) return !s.empty();
-    const auto* run = &shapeCached(s, size);
+    const auto* run = &shapeCached(s, size, weight);
     bool clipped = run->width() > double(b.width) + 0.5;
     if (clipped && ellipsis) {
-        const auto& shortText = ellipsizeCached(s, size, box.width * textScale(scale));
-        run = &shapeCached(shortText, size);
+        const auto& shortText = ellipsizeCached(s, size, box.width * textScale(scale), weight);
+        run = &shapeCached(shortText, size, weight);
     }
     auto m = glyphs.fonts.primary().metrics();
     float px = size * scale;

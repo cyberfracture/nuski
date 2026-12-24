@@ -9,11 +9,99 @@
 #include <map>
 #include <numeric>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
 namespace nuski::richtext {
+namespace detail {
+struct Piece {
+    InlineRun run;
+    float ascent{}, descent{}, shift{};
+    std::uint8_t level{};
+    bool breakAfter{}, newline{};
+    bool endsWord() const { return breakAfter || newline; }
+    bool needsSplit(float width) const { return !run.image && run.rect.width > width; }
+};
+
+struct Widths {
+    float minimum{}, preferred{};
+};
+
+struct RichLayoutCache {
+    struct Key {
+        const Block* block{};
+        gfx::BidiDirection dir{gfx::BidiDirection::Auto};
+        bool operator==(const Key&) const = default;
+    };
+    struct KeyHash {
+        std::size_t operator()(Key k) const noexcept {
+            const auto h = std::hash<const void*>{}(k.block);
+            return h ^ (static_cast<std::size_t>(k.dir) + 0x9e3779b9u + (h << 6) + (h >> 2));
+        }
+    };
+
+    const RichDocument* document{};
+    std::uint64_t generation{};
+    const gfx::FontCollection* fonts{};
+    std::uint64_t fontRevision{};
+    const gfx::FontCollection* mono{};
+    std::uint64_t monoRevision{};
+    gfx::DocumentImageCache* images{};
+    std::size_t imageCount{};
+    float base{};
+    float scale{};
+    std::unordered_map<Key, std::vector<Piece>, KeyHash> pieces;
+    std::unordered_map<Key, Widths, KeyHash> intrinsics;
+
+    void clear() noexcept {
+        pieces.clear();
+        intrinsics.clear();
+        document = nullptr;
+    }
+
+    bool matchesFonts(const gfx::FontCollection& f, const gfx::FontCollection* m, float b, float s) const noexcept {
+        const auto mRev = m ? m->revision() : 0;
+        return fonts == &f && fontRevision == f.revision() && mono == m && monoRevision == mRev &&
+               base == b && scale == s;
+    }
+
+    bool matchesDoc(const RichDocument& doc, gfx::DocumentImageCache* img) const noexcept {
+        const auto count = img ? img->size() : 0;
+        return document == &doc && generation == doc.generation && images == img && imageCount == count;
+    }
+
+    void sync(const RichDocument& doc, const gfx::FontCollection& f, const gfx::FontCollection* m,
+              gfx::DocumentImageCache* img, float b, float s) {
+        if (matchesDoc(doc, img) && matchesFonts(f, m, b, s)) return;
+        pieces.clear();
+        intrinsics.clear();
+        document = &doc;
+        generation = doc.generation;
+        fonts = &f;
+        fontRevision = f.revision();
+        mono = m;
+        monoRevision = m ? m->revision() : 0;
+        images = img;
+        imageCount = img ? img->size() : 0;
+        base = b;
+        scale = s;
+    }
+};
+
+std::shared_ptr<RichLayoutCache> createRichLayoutCache() {
+    return std::make_shared<RichLayoutCache>();
+}
+
+void clearRichLayoutCache(RichLayoutCache& cache) noexcept {
+    cache.clear();
+}
+} // namespace detail
+
 namespace {
 using namespace gfx;
+using detail::Piece;
+using detail::RichLayoutCache;
+using detail::Widths;
 
 float dimension(float n) {
     return std::isfinite(n) ? std::clamp(n, 0.f, 1000000.f) : 0;
@@ -86,25 +174,13 @@ struct Flow {
     }
 };
 
-struct Piece {
-    InlineRun run;
-    float ascent{}, descent{}, shift{};
-    std::uint8_t level{};
-    bool breakAfter{}, newline{};
-    bool endsWord() const { return breakAfter || newline; }
-    bool needsSplit(float width) const { return !run.image && run.rect.width > width; }
-};
-
-struct Widths {
-    float minimum{}, preferred{};
-};
-
 struct Shaper {
     const FontCollection& fonts;
     const FontCollection* mono;
     DocumentImageCache* cache;
     std::uint64_t generation;
     float base, scale;
+    RichLayoutCache* layoutCache{};
     BidiDirection inherited{BidiDirection::Auto};
 
     ShapedRun shapeText(std::string_view text, const InlineRun& r, const FontCollection& collection,
@@ -188,6 +264,12 @@ struct Shaper {
     // Split at style and embedding boundaries while retaining paragraph levels.
     // Legal line breaks are independent of the boundaries between spans.
     std::vector<Piece> pieces(const Block& b, std::size_t index) const;
+    const std::vector<Piece>& cachedPieces(const Block& b) const {
+        const RichLayoutCache::Key key{&b, inherited};
+        auto& map = layoutCache->pieces;
+        if (auto it = map.find(key); it != map.end()) return it->second;
+        return map.emplace(key, pieces(b, 0)).first->second;
+    }
 };
 
 struct Breaks {
@@ -243,7 +325,7 @@ std::vector<Piece> Shaper::pieces(const Block& b, std::size_t index) const {
 Widths textWidths(const Shaper& shaper, const Block& b) {
     Widths w;
     float word = 0, line = 0;
-    for (const auto& p : shaper.pieces(b, 0)) {
+    for (const auto& p : shaper.cachedPieces(b)) {
         line += p.run.rect.width;
         word += p.run.rect.width;
         w.preferred = std::max(w.preferred, line);
@@ -448,6 +530,9 @@ Widths tableWidths(const Shaper& shaper, const TableData& data) {
 }
 
 Widths intrinsic(const Shaper& shaper, const Block& b) {
+    const RichLayoutCache::Key key{&b, shaper.inherited};
+    if (auto it = shaper.layoutCache->intrinsics.find(key); it != shaper.layoutCache->intrinsics.end())
+        return it->second;
     bool table = b.kind == BlockKind::Table;
     auto w = table ? tableWidths(shaper, b.table) : textWidths(shaper, b);
     Widths children;
@@ -467,6 +552,7 @@ Widths intrinsic(const Shaper& shaper, const Block& b) {
     w.minimum = std::max({std::max(w.minimum, children.minimum) + extra,
                           dimension(b.style.minWidth), dimension(b.style.widthPx)});
     w.preferred = std::max(std::max(w.preferred, children.preferred) + extra, w.minimum);
+    shaper.layoutCache->intrinsics.emplace(key, w);
     return w;
 }
 
@@ -610,7 +696,11 @@ class LayoutBuilder {
     }
 
     float paragraph(const Block& b, const Flow& flow, float y) {
-        auto parts = shaper.pieces(b, index);
+        auto parts = shaper.cachedPieces(b);
+        for (auto& p : parts) {
+            p.run.start.blockIndex = index;
+            p.run.end.blockIndex = index;
+        }
         Row row{};
         Lane lane = flow.area;
         bool wrap = b.kind != BlockKind::Pre;
@@ -852,12 +942,21 @@ public:
     }
 };
 
+RichLayout detail::layoutCached(const RichDocument& doc, const FontCollection& fonts, float width,
+                                float base, float scale, DocumentImageCache* images,
+                                const FontCollection* monospace, RichLayoutCache& cache) {
+    const float clampedBase = std::clamp(dimension(base), 1.f, 512.f);
+    const float clampedScale = std::clamp(dimension(scale), .125f, 16.f);
+    cache.sync(doc, fonts, monospace, images, clampedBase, clampedScale);
+    Shaper shaper{fonts, monospace, images, doc.generation, clampedBase, clampedScale, &cache};
+    return LayoutBuilder(shaper).build(doc, std::max(1.f, dimension(width)));
+}
+
 RichLayout RichLayoutEngine::layout(const RichDocument& doc, const FontCollection& fonts, float width,
                                     float base, float scale, DocumentImageCache* images,
                                     const FontCollection* monospace) {
-    Shaper shaper{fonts, monospace, images, doc.generation, std::clamp(dimension(base), 1.f, 512.f),
-                  std::clamp(dimension(scale), .125f, 16.f)};
-    return LayoutBuilder(shaper).build(doc, std::max(1.f, dimension(width)));
+    detail::RichLayoutCache cache;
+    return detail::layoutCached(doc, fonts, width, base, scale, images, monospace, cache);
 }
 
 RectF tileRect(RectF r, const DocumentImageCache::Entry& entry, const DocumentImageCache::Tile& tile) {

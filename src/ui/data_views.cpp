@@ -153,21 +153,7 @@ void paintTreeRowBackground(Painter& p, UiContext& c, RectF box, bool selected, 
 
 void paintTreeLabel(Painter& p, UiContext& c, const TreeView::FlatRow& row, RectF box, Color fg) {
     if (box.empty()) return;
-    if (!row.bold) {
-        c.text(p, box, row.label, fg, 13.f, false, true);
-        return;
-    }
-    auto phys = c.physical(box);
-    const auto& fonts = c.fontCollection(false);
-    gfx::TextShapeParams params;
-    if (c.baseDirection == LayoutDirection::Rtl) params.direction = gfx::BidiDirection::Rtl;
-    auto label = gfx::TextLayout::ellipsize(row.label, fonts, 13.f, phys.width, params, c.scale, 700);
-    auto run = gfx::TextLayout::shape(label, fonts, 13.f, params, c.scale, 700);
-    float px = 13.f * c.scale;
-    auto baseline = detail::centeredBaseline(phys, fonts.primary().metrics(), px);
-    p.pushClip(phys);
-    c.glyphs.draw(p, run, phys.x, baseline, px, fg);
-    p.popClip();
+    c.text(p, box, row.label, fg, 13.f, false, true, row.bold ? 700 : 400);
 }
 
 void paintTreeRowText(Painter& p, UiContext& c, const TreeView::FlatRow& row, RectF area,

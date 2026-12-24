@@ -8,6 +8,7 @@
 #include <nuski/gfx/vector_sink.h>
 
 #include <compare>
+#include <memory>
 #include <string_view>
 
 namespace nuski::richtext {
@@ -100,6 +101,15 @@ public:
                              gfx::DocumentImageCache* images = nullptr,
                              const gfx::FontCollection* monospace = nullptr);
 };
+
+namespace detail {
+struct RichLayoutCache;
+std::shared_ptr<RichLayoutCache> createRichLayoutCache();
+void clearRichLayoutCache(RichLayoutCache&) noexcept;
+RichLayout layoutCached(const RichDocument&, const gfx::FontCollection&, float viewportWidth,
+                        float baseFontSize, float scale, gfx::DocumentImageCache* images,
+                        const gfx::FontCollection* monospace, RichLayoutCache& cache);
+} // namespace detail
 
 // Resolve tiles only while painting, so eviction cannot leave dangling pixels.
 gfx::RectF tileRect(gfx::RectF box, const gfx::DocumentImageCache::Entry& entry,

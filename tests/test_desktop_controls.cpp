@@ -212,6 +212,10 @@ void verifyHomeDocumentTab(const Scene& s, const Button& home) {
         return isSelectedDocumentSurface(p, s, home.bounds.bottom());
     }));
     check(std::ranges::any_of(homePrims, [&](const auto& p) {
+        return p.aux_rgba == s.c.theme.border.rgba8() && p.param_8_8 == 256 &&
+               near(p.y0, home.bounds.y) && p.y1 > home.bounds.bottom();
+    }));
+    check(std::ranges::none_of(homePrims, [&](const auto& p) {
         return p.fill_rgba == s.c.theme.accent.rgba8() && near(p.y1 - p.y0, 2.f);
     }));
     check(std::ranges::any_of(homePrims, [&](const auto& p) {
@@ -350,6 +354,9 @@ void testTabBar(gfx::FontFace face) {
     check(tabs.currentIndex() == 0);
     check(tabs.currentKey() == "general");
     check(t0.states.selected);
+    check(std::ranges::none_of(semanticPrims(s, t0), [&](const auto& p) {
+        return p.fill_rgba == s.c.theme.accent.rgba8() && near(p.y1, t0.bounds.bottom());
+    }));
     check(!t1.states.selected);
 
     s.click(t1);

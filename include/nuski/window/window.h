@@ -162,6 +162,12 @@ public:
     }
     // Native backends require an active pointer press. Success means initiated.
     virtual bool startDrag(ClipboardMimeData, DragAction) { return false; }
+    virtual bool startDrag(OutboundDragRequest request) {
+        if (!request.deferredFormats.empty() || request.onFinished) return false;
+        return startDrag(std::move(request.immediate), request.allowedActions);
+    }
+    virtual bool isLocalDragActive() const noexcept { return false; }
+    virtual void cancelDrag() {}
 
     virtual void setClipboardText(std::string_view utf8) = 0;
     virtual std::string clipboardText() const = 0;

@@ -697,7 +697,7 @@ Widget* attachedOverlayChild(const Ref& childRef, const Widget* owner) {
 void paintOverlayBackdrop(Painter& p, UiContext& c, RectF area, const Widget& child, bool anchored) {
     if (!anchored) c.fill(p, area, c.theme.scrim);
     const bool menu = anchored || child.role == SemanticRole::Menu;
-    c.shadow(p, child.bounds, c.controlRadius(menu ? 8.f : 12.f), menu ? Elevation::Menu : Elevation::Dialog);
+    c.shadow(p, child.bounds, c.surfaceRadius(menu ? 8.f : 12.f), menu ? Elevation::Menu : Elevation::Dialog);
 }
 
 RectF positionLayer(RectF area, SizeF size, std::optional<RectF> anchor, WeakRef<Widget> header) {

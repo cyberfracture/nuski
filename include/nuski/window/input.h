@@ -6,8 +6,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -186,6 +189,49 @@ struct ClipboardMimeData {
     bool valid() const noexcept;
     bool operator==(const ClipboardMimeData&) const = default;
 };
+
+enum class DragOutcome { DropPerformed, Finished, Cancelled };
+
+struct OutboundDragRequest {
+    using Result = std::optional<std::vector<std::uint8_t>>;
+    using Completion = std::function<void(Result)>;
+    using Provider = std::function<void(std::string_view, Completion)>;
+
+    ClipboardMimeData immediate{};
+    std::vector<std::string> deferredFormats{};
+    DragAction allowedActions{DragAction::Copy};
+    // MIME is borrowed during this call. Complete once per request, from any thread.
+    Provider provideDeferred{};
+    // On the window thread. DropPerformed is nonterminal.
+    std::function<void(DragOutcome)> onFinished{};
+    // The initiating widget handles drops on its own surface through pointer events.
+    bool localPointerEvents{};
+};
+
+// RFC 2483 text/uri-list of absolute local paths, encoded byte by byte.
+inline std::optional<std::string> encodeUriList(std::span<const std::string_view> paths) {
+    if (paths.empty()) return std::nullopt;
+    constexpr std::string_view literal =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/";
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string result;
+    for (auto path : paths) {
+        if (!path.starts_with('/') || path.find_first_of("\0\r\n", 0, 3) != path.npos)
+            return std::nullopt;
+        result += "file://";
+        for (char ch : path) {
+            const auto byte = static_cast<unsigned char>(ch);
+            if (literal.find(ch) != literal.npos) result += ch;
+            else {
+                result += '%';
+                result += hex[static_cast<std::size_t>(byte >> 4U)];
+                result += hex[static_cast<std::size_t>(byte & 15U)];
+            }
+        }
+        result += "\r\n";
+    }
+    return result;
+}
 
 // Drag feedback is synchronous. Pointers are borrowed only during dispatch.
 // Select one offered action and MIME type, or choose None to reject.

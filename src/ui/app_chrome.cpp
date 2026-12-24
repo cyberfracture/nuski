@@ -658,8 +658,8 @@ private:
         const auto& m = cp.matches_[idx];
         RectF row{bounds.x, y, bounds.width, kPaletteRowHeight};
         bool sel = idx == cp.selected_;
-        if (sel) c.fill(p, inset(row, 2.f, 2.f), t.selection, c.controlRadius(6.f));
-        else if (hovered && idx == hoveredIdx_) c.fill(p, inset(row, 2.f, 2.f), t.surfaceHover, c.controlRadius(6.f));
+        if (sel) c.fill(p, inset(row, 2.f, 2.f), t.selection, c.itemRadius(6.f));
+        else if (hovered && idx == hoveredIdx_) c.fill(p, inset(row, 2.f, 2.f), t.surfaceHover, c.itemRadius(6.f));
         Color fg = sel ? ensureContrast(t.onSelection, t.selection) : t.text;
         RectF inner = inset(row, 10.f, 0.f);
         if (m.shortcutHint.empty()) {
@@ -815,8 +815,8 @@ void CommandPalette::executeSelected(UiContext& c) {
 }
 
 void CommandPalette::paint(Painter& p, UiContext& c) {
-    c.fill(p, bounds, c.theme.surfaceRaised, c.controlRadius(10.f));
-    c.outline(p, bounds, c.theme.border, c.controlRadius(10.f));
+    c.fill(p, bounds, c.theme.surfaceRaised, c.surfaceRadius(10.f));
+    c.outline(p, bounds, c.theme.border, c.surfaceRadius(10.f));
 }
 
 bool CommandPalette::onKey(const KeyEvent& e, UiContext& c) {

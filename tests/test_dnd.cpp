@@ -517,6 +517,147 @@ struct CursorWindow : window::detail::WindowBase {
     window::CursorShape cursor() const { return cursor_; }
 };
 
+struct DragWindow : CursorWindow {
+    using CursorWindow::startDrag;
+    window::OutboundDragRequest request;
+    bool active{};
+    bool startDrag(window::OutboundDragRequest next) override {
+        if (active || !window::detail::validOutbound(next)) return false;
+        active = true;
+        request = std::move(next);
+        return true;
+    }
+    bool isLocalDragActive() const noexcept override { return active; }
+    void cancelDrag() override {
+        if (!std::exchange(active, false)) return;
+        auto callback = std::move(request.onFinished);
+        request = {};
+        callback(window::DragOutcome::Cancelled);
+    }
+};
+
+using Outcome = window::DragOutcome;
+DragPayload publicFiles(std::vector<Outcome>& events) {
+    auto payload = data();
+    payload.externalAllowedActions = DragAction::Copy;
+    payload.externalDeferredFormats = {"text/uri-list"};
+    payload.provideExternal = [](std::string_view type, auto done) {
+        check(type == "text/uri-list");
+        done(std::vector<std::uint8_t>{42});
+    };
+    payload.onExternalFinished = [&](Outcome event) { events.push_back(event); };
+    return payload;
+}
+
+void internalAndExternal(const gfx::FontFace& font) {
+    std::vector<Outcome> events;
+    DragWindow win;
+    Fixture f(font);
+    f.ctx.window = &win;
+    check(f.ctx.beginDrag(f.views.table, publicFiles(events)));
+    check(win.request.immediate.entries.empty());
+    check(win.request.deferredFormats == std::vector<std::string>{"text/uri-list"});
+    check(win.request.allowedActions == DragAction::Copy);
+    int requests = 0;
+    win.request.provideDeferred("text/plain", [&](auto bytes) { check(!bytes); ++requests; });
+    win.request.provideDeferred("text/uri-list", [&](auto bytes) { check(bytes->at(0) == 42); ++requests; });
+    check(requests == 2);
+    f.ctx.dispatch(f.views, window::FocusEvent{false});
+    f.move(-1e9f, -1e9f);
+    check(win.active && f.ctx.isDragging());
+    f.move(230, 15);
+    check(win.cursor() == window::CursorShape::Move);
+    f.release(230, 15);
+    check(f.views.drops.size() == 1 && !win.active);
+    check(events == std::vector{Outcome::Cancelled});
+    f.idle();
+}
+
+void selfOffer(const gfx::FontFace& font) {
+    std::vector<Outcome> events;
+    DragWindow win;
+    UiContext ctx(font);
+    ctx.window = &win;
+    FileReceiver root;
+    root.arrange({0, 0, 100, 100});
+    win.setPlatformEventCallback([&](const auto& e) { ctx.dispatch(root, e); });
+    check(ctx.beginDrag(root, publicFiles(events)));
+    const auto copy = DragAction::Copy;
+    const std::vector<std::string> types{"text/uri-list"};
+    const auto file = window::detail::initialChoice(types, copy);
+    auto enter = window::detail::negotiateDrag<window::DragEnterEvent>(win, 4, 4, types, copy, file);
+    auto move = window::detail::negotiateDrag<window::DragMoveEvent>(win, 5, 5, types, copy, file);
+    check(enter.action == DragAction::None && move.action == DragAction::None);
+    check(!window::detail::deliverDrop(win, 5, 5, copy, file, "file:///tmp/self\r\n"));
+    check(root.paths.empty() && ctx.isDragging() && win.active);
+    window::KeyEvent escape;
+    escape.key = window::Key::Escape;
+    escape.pressed = true;
+    ctx.dispatch(root, escape);
+    check(!win.active && !ctx.isDragging());
+    check(events == std::vector{Outcome::Cancelled});
+}
+
+void outboundSourceRemoved(const gfx::FontFace& font) {
+    std::vector<Outcome> events;
+    DragWindow win;
+    Fixture f(font);
+    f.ctx.window = &win;
+    check(f.ctx.beginDrag(f.views.table, publicFiles(events)));
+    auto provider = win.request.provideDeferred;
+    f.views.take(f.views.table).reset();
+    bool refused = false;
+    provider("text/uri-list", [&](auto bytes) { refused = !bytes; });
+    check(refused);
+    f.idle();
+    check(!win.active && events == std::vector{Outcome::Cancelled});
+}
+
+void outboundReentry(const gfx::FontFace& font) {
+    std::vector<Outcome> events;
+    DragWindow win;
+    Fixture f(font);
+    f.ctx.window = &win;
+    auto files = publicFiles(events);
+    files.onExternalFinished = [&](Outcome event) {
+        events.push_back(event);
+        if (event == Outcome::DropPerformed) f.ctx.cancelDrag();
+    };
+    check(f.ctx.beginDrag(f.views.table, std::move(files)));
+    auto finish = win.request.onFinished;
+    finish(Outcome::DropPerformed);
+    finish(Outcome::Finished);
+    check(!win.active && events == std::vector{Outcome::DropPerformed, Outcome::Cancelled});
+    f.idle();
+}
+
+void outboundTeardown(const gfx::FontFace& font) {
+    std::vector<Outcome> events;
+    DragWindow win;
+    Widget source;
+    {
+        UiContext ctx(font);
+        ctx.window = &win;
+        check(ctx.beginDrag(source, publicFiles(events)));
+        auto stale = win.request.onFinished;
+        ctx.cancelDrag();
+        check(ctx.beginDrag(source, publicFiles(events)));
+        stale(Outcome::Finished);
+        check(ctx.isDragging() && win.active);
+        auto callback = win.request.onFinished;
+        callback(Outcome::DropPerformed);
+        check(ctx.isDragging());
+        win.active = false;
+        callback(Outcome::Finished);
+        callback(Outcome::Cancelled);
+        check(!ctx.isDragging());
+        check(ctx.beginDrag(source, publicFiles(events)));
+    }
+    check(!win.active);
+    check(events == std::vector{Outcome::Cancelled, Outcome::DropPerformed,
+                                Outcome::Finished, Outcome::Cancelled});
+}
+
 void cursorAndGhost(const gfx::FontFace& font) {
     using window::CursorShape;
     CursorWindow win;
@@ -738,6 +879,11 @@ int main() {
         staleUriEcho(*font);
         invalidFileFallback(*font);
         changingFileOffer(*font);
+        internalAndExternal(*font);
+        selfOffer(*font);
+        outboundSourceRemoved(*font);
+        outboundReentry(*font);
+        outboundTeardown(*font);
         cursorAndGhost(*font);
         deadSource(*font);
         external(*font);

@@ -409,7 +409,10 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     EventLoop* loop_;
     std::map<Proxy*, WaylandTarget*> windows;
     WaylandTarget *pointerFocus{}, *keyboardFocus{}, *textFocus{}, *dragFocus{};
-    ClipboardMimeData clipboard_, dragData_;
+    ClipboardMimeData clipboard_;
+    OutboundDragRequest drag_;
+    detail::DeferredSends deferred_{*loop_};
+    bool dropPerformed_{}, localDrop_{};
     Proxy *dragSource_{}, *dragOrigin_{}, *exporter{};
     detail::DragChoice choice_;
     U pointerPress_{};
@@ -602,7 +605,6 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     bool forgetDrag(WaylandTarget* target, Proxy* surface) {
         bool notify = target == dragFocus;
         if (target == pointerFocus) pointerPress_ = 0;
-        if (dragOrigin_ == surface) releaseDrag();
         if (notify) {
             dragFocus = nullptr;
             dndLeave(nullptr, nullptr);
@@ -619,6 +621,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
                 finishDropRead(fd, false);
             }
         }
+        if (dragOrigin_ == surface) releaseDrag();
         return notify;
     }
 
@@ -827,12 +830,29 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     void discard(Proxy* object) {
         if (object && offers.erase(object)) api.release(object, 2);
     }
+    bool localTarget() const {
+        return drag_.localPointerEvents && dragFocus && dragFocus == find(dragOrigin_);
+    }
+    void acceptOffer(const char* mime, U action) {
+        api.send(dragOffer_, 0, dragSerial_, mime);
+        if (api.version(dragOffer_) >= 3) api.send(dragOffer_, 4, action, action);
+        flush();
+    }
+    void negotiateLocal(const detail::WaylandOffer& info) {
+        // During a Wayland grab only the data device gets motion and release.
+        // Accept the offer for routing, but never request our own public bytes.
+        dragFocus->injectEvent(PointerMoveEvent{dragX_, dragY_, keys.mods});
+        if (info.types.empty()) return;
+        const U action = U(detail::firstAction(info.allowed & drag_.allowedActions));
+        acceptOffer(info.types.front().c_str(), action);
+    }
     template<class Event>
     void negotiate() {
         auto* offerProxy = dragOffer_;
         const auto it = offers.find(offerProxy);
         if (it == offers.end() || !dragFocus) return;
         const auto& info = it->second;
+        if (localTarget()) return negotiateLocal(info);
         const auto serialAtDispatch = dragSerial_;
         const auto allowed = info.allowed;
         auto choice = detail::negotiateDrag<Event>(*dragFocus, dragX_, dragY_, info.types,
@@ -842,9 +862,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (current == offers.end() || current->second.allowed != allowed) return;
         choice_ = std::move(choice);
         const U action = U(choice_.action);
-        api.send(offerProxy, 0, dragSerial_, action ? choice_.mime.c_str() : nullptr);
-        if (api.version(offerProxy) >= 3) api.send(offerProxy, 4, action, action);
-        flush();
+        acceptOffer(action ? choice_.mime.c_str() : nullptr, action);
     }
     void dndEnter(Proxy*, Arg* args) {
         dndLeave(nullptr, nullptr);
@@ -864,6 +882,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         negotiate<DragEnterEvent>();
     }
     void dndLeave(Proxy*, Arg*) {
+        if (localTarget() && !localDrop_) dragFocus->injectPlatformEvent(PointerLeaveEvent{});
         discard(std::exchange(dragOffer_, nullptr));
         dragSerial_ = 0;
         choice_ = {};
@@ -946,6 +965,14 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (progress) resetDropTimeout(fd, it->second);
     }
     void dndDrop(Proxy*, Arg*) {
+        if (localTarget()) {
+            localDrop_ = true;
+            dragFocus->injectEvent(PointerButtonEvent{dragX_, dragY_, MouseButton::Left, false, keys.mods});
+            return;
+        }
+        receiveDrop();
+    }
+    void receiveDrop() {
         if (!dragFocus || choice_.action == DragAction::None || dropReads_.size() >= 8)
             return dndLeave(nullptr, nullptr);
         const auto it = offers.find(dragOffer_);
@@ -970,19 +997,50 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         resetDropTimeout(readFd, dr);
     }
     void cancelTransfers(Proxy* owner) {
-        for (auto it = transfers.begin(); it != transfers.end();) {
-            auto& [fd, transfer] = *it++;
-            if (transfer.owner == owner) finishTransfer(fd);
+        // Removing a timer can run host code that changes the other transfers.
+        for (;;) {
+            const auto it = std::ranges::find_if(transfers, [owner](const auto& item) {
+                return item.second.owner == owner;
+            });
+            if (it == transfers.end()) return;
+            finishTransfer(it->first);
         }
     }
-    void releaseDrag() {
-        cancelTransfers(dragSource_);
-        detail::wipeData(dragData_);
-        api.release(dragSource_, 1);
+    void releaseDrag(DragOutcome outcome = DragOutcome::Cancelled) {
+        if (!dragOrigin_) return;
+        if (localTarget()) {
+            dragFocus = nullptr;
+            dndLeave(nullptr, nullptr);
+        }
+        // Mark the origin inactive before timer hooks can re-enter cancelDrag.
+        // Keep the proxy reserved until all of its pending sends are retired.
         dragOrigin_ = nullptr;
+        auto callback = std::move(drag_.onFinished);
+        deferred_.cancel();
+        if (outcome == DragOutcome::Finished) {
+            // A receiver may finish before draining the pipe.
+            for (auto& [fd, transfer] : transfers)
+                if (transfer.owner == dragSource_) transfer.owner = nullptr;
+        } else {
+            cancelTransfers(dragSource_);
+        }
+        detail::wipeData(drag_.immediate);
+        drag_ = {};
+        api.release(dragSource_, 1);
+        dropPerformed_ = localDrop_ = false;
+        flush();
+        detail::notifyDrag(std::move(callback), outcome);
+    }
+    void dropPerformed(Proxy* object, Arg*) {
+        if (object != dragSource_ || localTarget() || localDrop_ || std::exchange(dropPerformed_, true))
+            return;
+        detail::notifyDrag(drag_.onFinished, DragOutcome::DropPerformed);
+    }
+    void dragFinished(Proxy* object, Arg*) {
+        if (object == dragSource_) releaseDrag(DragOutcome::Finished);
     }
     void releaseClipboard() {
-        cancelTransfers(source);
+        if (source) cancelTransfers(source);
         detail::wipeData(clipboard_);
         api.release(source, 1);
     }
@@ -995,38 +1053,91 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (dragSource_ == object) releaseDrag();
     }
     void finishTransfer(int fd) {
-        if (!transfers.contains(fd)) return;
-        auto& transfer = transfers.at(fd);
-        if (transfer.timeout) loop_->cancelTimer(transfer.timeout);
+        auto entry = transfers.extract(fd);
+        if (entry.empty()) return;
+        auto& transfer = entry.mapped();
         loop_->removeFdWatch(transfer.watch);
         detail::wipeString(transfer.bytes);
-        transfers.erase(fd);
         ::close(fd);
+        if (transfer.timeout) loop_->cancelTimer(transfer.timeout);
     }
     void writeTransfer(int fd) {
         if (!transfers.contains(fd)) return;
         auto& t = transfers.at(fd);
         auto n = pipeWrite(fd, std::string_view(t.bytes).substr(t.offset));
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
         if (n > 0) t.offset += n;
         if (n <= 0 || t.offset == t.bytes.size()) finishTransfer(fd);
     }
+    struct SendFd {
+        explicit SendFd(int value) : fd(value) {}
+        SendFd(const SendFd&) = delete;
+        SendFd& operator=(const SendFd&) = delete;
+        ~SendFd() { if (fd >= 0) ::close(fd); }
+        int fd;
+    };
+
     void sendSelection(Proxy* object, Arg* args) {
         const int fd = args[1].fd;
-        if (object != source && object != dragSource_) return void(::close(fd));
-        if (!args[0].s || transfers.size() >= 8) return void(::close(fd));
-        auto* entry = detail::findMime(object == source ? clipboard_ : dragData_, args[0].s);
-        if (!entry || entry->bytes.empty()) return void(::close(fd));
-        startTransfer(object, fd, *entry);
+        if (fd < 0) return;
+        auto pending = std::make_shared<SendFd>(fd);
+        if (object != source && (object != dragSource_ || !dragOrigin_)) return;
+        if (!args[0].s || transfers.size() + deferred_.size() >= 8) return;
+        const auto& data = object == source ? clipboard_ : drag_.immediate;
+        if (auto* entry = detail::findMime(data, args[0].s))
+            return startTransfer(object, *pending, detail::byteView(*entry));
+        if (object == dragSource_) sendDeferred(object, args[0].s, std::move(pending));
     }
-    void startTransfer(Proxy* object, int fd, const ClipboardMimeData::Entry& entry) {
+    void sendDeferred(Proxy* object, const char* mime, std::shared_ptr<SendFd> pending) {
+        const auto& types = drag_.deferredFormats;
+        if (std::ranges::find(types, mime) == types.end()) return;
+        deferred_.request(drag_.provideDeferred, mime,
+            [weak = weak_from_this(), object, pending = std::move(pending)](OutboundDragRequest::Result bytes) {
+                auto display = weak.lock();
+                if (!bytes || bytes->empty() || !display || object != display->dragSource_) return;
+                detail::ClipboardWipe wipe{*bytes};
+                display->startTransfer(object, *pending,
+                    {reinterpret_cast<const char*>(bytes->data()), bytes->size()});
+            });
+    }
+    void startTransfer(Proxy* object, SendFd& pending, std::string_view bytes) {
+        if (bytes.empty()) return;
+        const int fd = pending.fd;
         const int flags = fcntl(fd, F_GETFL, 0);
-        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return void(::close(fd));
-        const auto id = loop_->addFdWatch(fd, false, [this, fd] { writeTransfer(fd); });
-        if (!id) return void(::close(fd));
-        const auto timer = loop_->addTimer(10000, false, [this, fd] { finishTransfer(fd); });
-        transfers.emplace(fd, Transfer{id, std::string(detail::byteView(entry)), 0, object, timer});
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return;
+        std::string payload(bytes);
+        const auto weak = weak_from_this();
+        const auto id = loop_->addFdWatch(fd, false, [weak, fd] {
+            if (auto display = weak.lock()) display->writeTransfer(fd);
+        });
+        if (!id) return;
+        struct WatchGuard {
+            EventLoop* loop;
+            EventLoop::FdWatchId watch;
+            ~WatchGuard() { if (loop && watch) loop->removeFdWatch(watch); }
+        } guard{loop_, id};
+        transfers.emplace(fd, Transfer{id, std::move(payload), 0, object, 0});
+        guard.loop = nullptr;
+        pending.fd = -1;
+        armTransfer(fd, id);
+    }
+    void armTransfer(int fd, EventLoop::FdWatchId id) {
+        // The timer hook can synchronously cancel this transfer and reuse its fd.
+        const auto timer = loop_->addTimer(10000, false, [weak = weak_from_this(), fd, id] {
+            if (auto display = weak.lock()) display->expireTransfer(fd, id);
+        });
+        const auto it = transfers.find(fd);
+        if (it == transfers.end() || it->second.watch != id) {
+            if (timer) loop_->cancelTimer(timer);
+            return;
+        }
+        if (!timer) return finishTransfer(fd);
+        it->second.timeout = timer;
         writeTransfer(fd);
+    }
+    void expireTransfer(int fd, EventLoop::FdWatchId watchId) {
+        const auto it = transfers.find(fd);
+        if (it != transfers.end() && it->second.watch == watchId) finishTransfer(fd);
     }
 
     std::vector<WeakRef<WaylandTarget>> snapshotTargets() const {
@@ -1138,7 +1249,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         auto* next = api.make(dataMgr, 0, api.source);
         if (!next) return nullptr;
         listen<nullptr, &WaylandDisplay::sendSelection, &WaylandDisplay::cancelled,
-               nullptr, &WaylandDisplay::cancelled, nullptr>(next);
+               &WaylandDisplay::dropPerformed, &WaylandDisplay::dragFinished, nullptr>(next);
         for (const auto& entry : data.entries) {
             api.send(next, 0, entry.mimeType.c_str());
             if (entry.mimeType == detail::plainMime) api.send(next, 0, detail::utf8Mime.data());
@@ -1150,19 +1261,23 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         return device && dataMgr && !dragSource_ && pointerFocus == &origin && pointerPress_ &&
                api.version(dataMgr) >= 3;
     }
-    bool startDrag(WaylandTarget& origin, Proxy* surface, ClipboardMimeData data, DragAction allowed) {
-        if (!canStartDrag(origin)) return false;
-        if (!data.valid() || !detail::validActions(allowed)) return false;
-        allowed = detail::waylandActions(allowed);
+    bool startDrag(WaylandTarget& origin, Proxy* surface, OutboundDragRequest request) {
+        if (!canStartDrag(origin) || !detail::validOutbound(request)) return false;
+        const auto allowed = detail::waylandActions(request.allowedActions);
         if (allowed == DragAction::None) return false;
-        dragSource_ = makeSource(data);
+        dragSource_ = makeSource(request.immediate);
         if (!dragSource_) return false;
-        dragData_ = std::move(data);
+        for (const auto& type : request.deferredFormats) api.send(dragSource_, 0, type.c_str());
+        drag_ = std::move(request);
         dragOrigin_ = surface;
         api.send(dragSource_, 2, U(allowed));
         api.send(device, 0, dragSource_, surface, static_cast<Proxy*>(nullptr),
                  std::exchange(pointerPress_, 0));
+        // The data device takes the grab, so wl_pointer may never send a release.
+        pressedButtons_ = 0;
+        grabSerial = 0;
         if (flush()) return true;
+        drag_.onFinished = {};
         releaseDrag();
         return false;
     }
@@ -1237,6 +1352,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         removeDisplayWatches();
         if (!display) return;
         releaseSeat();
+        cancelTransfers(nullptr);
         releaseInput(layerShell, 1, 3);
         for (auto p : {exporter, cursorMgr, inputMgr, decorMgr, kdeDecorMgr, activationMgr, fractionMgr,
                        views, wm, dataMgr, shm, compositor, registry})
@@ -1652,7 +1768,10 @@ public:
     }
     void hide() override {
         WindowBase::hide();
-        const bool leave = session->forgetDrag(this, surface);
+        WeakRef<WaylandWindow> self(*this);
+        auto display = session;
+        const bool leave = display->forgetDrag(this, surface);
+        if (!self.alive()) return;
         unmap();
         // Finish teardown first. The leave callback may destroy or re-show us.
         if (leave) injectPlatformEvent(DragLeaveEvent{});
@@ -1781,7 +1900,17 @@ public:
         return session->clipboardData(types);
     }
     bool startDrag(ClipboardMimeData data, DragAction allowed) override {
-        return isVisible() && session->startDrag(*this, surface, std::move(data), allowed);
+        return startDrag(OutboundDragRequest{std::move(data), {}, allowed});
+    }
+    bool startDrag(OutboundDragRequest request) override {
+        return isVisible() && session->startDrag(*this, surface, std::move(request));
+    }
+    bool isLocalDragActive() const noexcept override {
+        return surface && session->dragOrigin_ == surface;
+    }
+    void cancelDrag() override {
+        auto display = session;
+        if (isLocalDragActive()) display->releaseDrag();
     }
 
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, U w, U h) override {

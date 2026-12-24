@@ -244,14 +244,15 @@ void VirtualList::updateInsertion(float x, float y) {
 void VirtualList::drawBackground(Painter& p, UiContext& c, RectF box, size_t i) const {
     auto& t = c.theme;
     auto b = inset(box, 3, 2);
+    const float radius = mode_ == Mode::Cards ? c.surfaceRadius(7) : c.itemRadius(7);
     if (i == pressedIndex() && !dragging_)
-        c.fill(p, b, t.surfacePressed, c.controlRadius(7));
+        c.fill(p, b, t.surfacePressed, radius);
     else if (i == current_)
-        c.fill(p, b, t.selection, c.controlRadius(7));
+        c.fill(p, b, t.selection, radius);
     else if (i == hoveredIndex())
-        c.fill(p, b, t.surfaceHover, c.controlRadius(7));
+        c.fill(p, b, t.surfaceHover, radius);
     else if (mode_ == Mode::Cards)
-        c.fill(p, b, t.surfaceRaised, c.controlRadius(7));
+        c.fill(p, b, t.surfaceRaised, radius);
 }
 
 void VirtualList::drawItem(Painter& p, UiContext& c, size_t i) {

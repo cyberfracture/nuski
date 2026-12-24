@@ -236,6 +236,110 @@ inline bool validActions(DragAction allowed) noexcept {
     return hasAction(all, allowed);
 }
 
+inline bool validOutbound(const OutboundDragRequest& request) {
+    if (!validActions(request.allowedActions)) return false;
+    if (request.deferredFormats.empty()) return request.immediate.valid();
+    if (!request.provideDeferred || request.deferredFormats.size() > ClipboardMimeData::kMaxFormats)
+        return false;
+    if (!request.immediate.entries.empty() && !request.immediate.valid()) return false;
+    ClipboardMimeData names;
+    for (const auto& entry : request.immediate.entries) names.entries.push_back({entry.mimeType, {}});
+    for (const auto& type : request.deferredFormats) names.entries.push_back({type, {}});
+    return names.valid();
+}
+
+inline void notifyDrag(std::function<void(DragOutcome)> callback, DragOutcome outcome) noexcept {
+    if (!callback) return;
+    try {
+        callback(outcome);
+    } catch (...) {
+        // Never propagate a client exception through a native event dispatcher.
+    }
+}
+
+// Only the loop owns pending replies and native resources. Provider callbacks
+// retain a weak posting handle and a unique request number, even for repeated MIME.
+class DeferredSends : public WeakAnchor {
+    using Result = OutboundDragRequest::Result;
+    using Completion = OutboundDragRequest::Completion;
+    static constexpr int timeoutMs = 8000;
+    struct Pending {
+        EventLoop::TimerId timer{};
+        Clock::Time started{};
+        std::uint64_t destination{};
+        Completion reply;
+    };
+    EventLoop& loop_;
+    std::uint64_t serial_{};
+    std::map<std::uint64_t, Pending> pending_;
+
+    void resolve(std::uint64_t serial, Result result) {
+        auto entry = pending_.extract(serial);
+        if (entry.empty()) return;
+        auto& pending = entry.mapped();
+        // Posted completions can run ahead of already-due timers.
+        auto& loop = loop_;
+        const auto started = pending.started;
+        if (pending.timer) loop.cancelTimer(pending.timer);
+        if (loop.now() - started >= Clock::Time{timeoutMs}) result.reset();
+        if (result && result->size() > ClipboardMimeData::kMaxBytes) result.reset();
+        pending.reply(std::move(result));
+    }
+
+public:
+    explicit DeferredSends(EventLoop& loop) : loop_(loop) {}
+    ~DeferredSends() {
+        detachLifetime();
+        cancel();
+    }
+    std::size_t size() const noexcept { return pending_.size(); }
+
+    bool busy(std::uint64_t destination) const {
+        return std::ranges::any_of(pending_, [destination](const auto& item) {
+            return item.second.destination == destination;
+        });
+    }
+
+    void cancel() {
+        auto& loop = loop_;
+        auto old = std::exchange(pending_, {});
+        for (auto& [serial, entry] : old) {
+            if (entry.timer) loop.cancelTimer(entry.timer);
+        }
+        for (auto& [serial, entry] : old) {
+            entry.reply(std::nullopt);
+        }
+    }
+
+    void request(OutboundDragRequest::Provider provider, std::string mime, Completion reply,
+                 std::uint64_t destination = 0) {
+        if (!provider || size() >= 8) return reply(std::nullopt);
+        const auto serial = ++serial_;
+        const WeakRef<DeferredSends> self(*this);
+        auto& loop = loop_;
+        pending_.emplace(serial, Pending{0, loop.now(), destination, std::move(reply)});
+        auto timer = loop.addTimer(timeoutMs, false, [self, serial] {
+            self.invoke([&](DeferredSends& queue) { queue.resolve(serial, std::nullopt); });
+        });
+        if (!self.alive() || !pending_.contains(serial)) {
+            if (timer) loop.cancelTimer(timer);
+            return;
+        }
+        if (!timer) return resolve(serial, std::nullopt);
+        pending_.at(serial).timer = timer;
+        auto complete = [post = loop_.poster(), self, serial](Result result) {
+            post.post(self, [serial, result = std::move(result)](DeferredSends& queue) mutable {
+                queue.resolve(serial, std::move(result));
+            });
+        };
+        try {
+            provider(mime, complete);
+        } catch (...) {
+            complete(std::nullopt);
+        }
+    }
+};
+
 inline DragAction firstAction(DragAction allowed) noexcept {
     for (auto action : {DragAction::Copy, DragAction::Move, DragAction::Link})
         if (hasAction(allowed, action)) return action;
@@ -642,6 +746,16 @@ public:
     OutgoingIncrManager& operator=(const OutgoingIncrManager&) = delete;
 
     std::size_t activeCount() const noexcept { return transfers_.size(); }
+    bool busy(std::uint32_t requestor, std::uint32_t property) const noexcept {
+        return std::ranges::any_of(transfers_, [requestor, property](const Transfer& t) {
+            return t.requestor == requestor && t.property == property;
+        });
+    }
+    bool hasSelection(std::uint32_t selection) const noexcept {
+        return std::ranges::any_of(transfers_, [selection](const auto& transfer) {
+            return transfer.selection == selection;
+        });
+    }
     std::size_t wipedBytes() const noexcept { return wipedBytes_; }
 
     std::size_t requestorActiveCount(std::uint32_t requestor) const noexcept {

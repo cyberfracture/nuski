@@ -1155,20 +1155,21 @@ void LineEdit::paintPlaceholder(Painter& p, UiContext& c, RectF box) {
 }
 
 void LineEdit::paintChrome(Painter& p, UiContext& c) {
+    const float radius = c.fieldRadius(5.f, bounds.height);
     const auto& t = c.theme;
     if (dense()) {
         const auto edge = states.focused ? t.focusRing : (hovered ? t.borderStrong : t.border);
-        c.surface(p, bounds, t.surface, 0, edge);
+        c.surface(p, bounds, t.surface, radius, edge);
         return;
     }
     if (!states.focused || focusVisual != FocusVisual::Custom || !showFocusRing(c)) {
-        c.surface(p, bounds, t.surfaceSunken, 5, hovered ? t.borderStrong : t.border);
+        c.surface(p, bounds, t.surfaceSunken, radius, hovered ? t.borderStrong : t.border);
         return;
     }
     const Color edge = ensureContrast(t.accent, t.surfaceSunken, 3.0);
-    c.surface(p, bounds, t.surfaceSunken, 5, edge, 1.5f);
-    if (!readOnly)
-        c.fill(p, {bounds.x + 5, bounds.bottom() - 2, std::max(0.f, bounds.width - 10.f), 2}, edge, 1);
+    c.surface(p, bounds, t.surfaceSunken, radius, edge, 1.5f);
+    if (!readOnly && radius <= 8.f)
+        c.fill(p, {bounds.x + 5, bounds.bottom() - 2, std::max(0.f, bounds.width - 10.f), 2}, edge, c.controlRadius(1.f));
 }
 
 void LineEdit::paintIcons(Painter& p, UiContext& c) {
@@ -1180,7 +1181,7 @@ void LineEdit::paintIcons(Painter& p, UiContext& c) {
     const auto button = clearBounds();
     const bool hot = hovered && overClear_;
     if (hot) c.fill(p, inset(button, 2, 2), clearPressed_ ? t.surfacePressed : t.surfaceHover,
-                    c.controlRadius(std::min(11.f, button.width * 0.5f)));
+                    c.itemRadius(std::min(11.f, button.width * 0.5f)));
     const auto r = c.physical(inset(button, dense() ? 7.f : 9.f, dense() ? 7.f : 9.f));
     const auto color = c.rgba(hot ? t.text : t.textSecondary);
     p.drawCapsule({r.x, r.y}, {r.right(), r.bottom()}, c.scale, color);

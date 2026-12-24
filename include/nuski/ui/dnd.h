@@ -13,6 +13,11 @@ struct DragPayload {
     window::ClipboardMimeData payload;
     window::DragAction allowedActions{window::DragAction::Move};
     std::string ghostLabel;
+    // Only these explicitly public representations may leave the window.
+    window::DragAction externalAllowedActions{window::DragAction::None};
+    std::vector<std::string> externalDeferredFormats{};
+    window::OutboundDragRequest::Provider provideExternal{};
+    std::function<void(window::DragOutcome)> onExternalFinished{};
 };
 
 enum class DropPosition { OnItem, AboveItem, BelowItem };
@@ -29,7 +34,9 @@ class DragManager {
 
     bool active() const;
     bool local() const;
+    bool nativeActive() const;
     bool begin(Widget& source, DragPayload data);
+    void startExternal(const std::shared_ptr<Session>& session);
     void cancel();
     void validate(Widget& root);
     void remove(Widget& subtree);

@@ -1694,7 +1694,8 @@ bool UiContext::handle(Widget& root, const PointerMoveEvent& e) {
     if (e.x == -1e9f && e.y == -1e9f) {
         hover(nullptr);
         cancelCapture();
-        cancelDrag();
+        if (drag_.nativeActive()) drag_.leave(true);
+        else cancelDrag();
         return true;
     }
     if (drag_.session_) {
@@ -1770,7 +1771,7 @@ bool UiContext::handle(Widget&, const window::CloseEvent&) {
 bool UiContext::handle(Widget& root, const window::FocusEvent& e) {
     if (e.focused) return false;
     ScopedFlag guard(blurring_);
-    cancelDrag();
+    if (!drag_.nativeActive()) cancelDrag();
     cancelCapture();
     hover(nullptr);
     cancelTooltip();

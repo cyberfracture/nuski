@@ -39,15 +39,24 @@ Color tint(Color base, Color ink, std::uint8_t alpha) {
     ink.a = alpha;
     return blend(ink, base);
 }
+
+struct FaceGradient {
+    Color top, bottom;
+};
+
+FaceGradient desktopGradient(Color base, Color window, bool dark, bool active) {
+    if (active)
+        return {tint(base, {}, dark ? 24 : 18), tint(base, {}, dark ? 10 : 6)};
+    return {tint(base, {255, 255, 255}, dark ? 22 : 174), tint(base, window, 34)};
+}
 } // namespace
 
 ControlSurface desktopFace(const Widget& w, const ThemeTokens& t) {
-    const bool hot = w.interactive() && (w.hovered || w.states.expanded);
-    const auto base = hot ? tint(t.button, t.accent, 32) : t.button;
+    const bool active = w.interactive() && (w.states.pressed || w.states.expanded);
+    const bool hot = w.interactive() && w.hovered && !active;
+    const auto base = hot || active ? tint(t.button, t.accent, 32) : t.button;
     const bool dark = relativeLuminance(base) < .32;
-    auto top = tint(base, {255, 255, 255}, dark ? 22 : 174);
-    auto bottom = tint(base, t.window, 34);
-    if (w.states.pressed || w.states.expanded) std::swap(top, bottom);
+    const auto [top, bottom] = desktopGradient(base, t.window, dark, active);
     const auto edge = dark ? tint(base, {255, 255, 255}, 44) : t.border;
     return {base, hot ? t.accent : edge, top, bottom};
 }

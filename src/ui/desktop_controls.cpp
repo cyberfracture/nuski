@@ -79,10 +79,13 @@ Color tabForeground(const ThemeTokens& t, const SemanticStates& states, bool hov
 
 class TabItem final : public Button {
 public:
-    TabItem(std::string key, std::string label, bool closable, std::function<void()> close)
-        : Button(std::move(label), ButtonVariant::Ghost), close_(std::move(close)), closable_(closable) {
+    TabItem(std::string key, std::string label, TabOptions opts, std::function<void()> close)
+        : Button(std::move(label), ButtonVariant::Ghost), close_(std::move(close)),
+          closable_(opts.closable && !(opts.pinned && opts.iconOnly)),
+          pinned_(opts.pinned), iconOnly_(opts.iconOnly) {
         role = SemanticRole::Tab;
         value = std::move(key);
+        tooltip = std::move(opts.tooltip);
         flexShrink = 0;
     }
 
@@ -91,30 +94,35 @@ public:
         return (bar && bar->compact) || compactMetrics();
     }
 
+    bool documentMode() const noexcept {
+        const auto* bar = dynamic_cast<const TabBar*>(parent());
+        return bar && bar->style == TabStyle::Document;
+    }
+
     RectF closeBounds() const {
-        if (compactMode())
+        if (documentMode() || compactMode())
             return {bounds.right() - 20.f, bounds.y + (bounds.height - 16.f) * 0.5f, 16.f, 16.f};
         return {bounds.right() - 24.f, bounds.y + (bounds.height - 20.f) * 0.5f, 20.f, 20.f};
     }
 
     SizeF measure(float, float) override {
+        const float height = compactMode() ? 28.f : 34.f;
+        if (iconOnly_) return sized({34.f, height});
+        const float iconExtra = hasMask() ? 20.f : 0.f;
         if (compactMode()) {
-            const float extra = closable_ ? 16.f : 0.f;
-            return sized({std::max(40.f, textWidth(accessibleName, 12.5f) + 16.f + extra), 28.f});
+            const float extra = (closable_ ? 16.f : 0.f) + iconExtra;
+            return sized({std::max(40.f, textWidth(accessibleName, 12.5f) + 16.f + extra), height});
         }
-        const float extra = closable_ ? 20.f : 0.f;
-        return sized({std::max(48.f, textWidth(accessibleName) + 28.f + extra), 34.f});
+        const float extra = (closable_ ? 20.f : 0.f) + iconExtra;
+        return sized({std::max(48.f, textWidth(accessibleName) + 28.f + extra), height});
     }
 
     void paintClose(Painter& p, UiContext& c) {
         const auto box = closeBounds();
+        if (documentMode()) return paintCloseBadge(p, c, box);
         if (closePressed_ || closeHovered_)
             c.fill(p, inset(box, 1.f, 1.f), closePressed_ ? c.theme.surfacePressed : c.theme.surfaceHover, c.controlRadius(8));
-        const float markInset = compactMode() ? 4.f : 6.f;
-        const auto r = c.physical(inset(box, markInset, markInset));
-        const auto color = UiContext::rgba(closeHovered_ ? c.theme.text : c.theme.textSecondary);
-        p.drawCapsule({r.x, r.y}, {r.right(), r.bottom()}, c.scale, color);
-        p.drawCapsule({r.right(), r.y}, {r.x, r.bottom()}, c.scale, color);
+        paintCloseMark(p, c, box, compactMode() ? 4.f : 6.f);
     }
 
     void paintSelectionBar(Painter& p, UiContext& c, bool compact) const {
@@ -127,14 +135,12 @@ public:
     }
 
     void paint(Painter& p, UiContext& c) override {
-        const auto& t = c.theme;
         const bool compact = compactMode();
+        if (documentMode()) return paintDocument(p, c, compact);
+        const auto& t = c.theme;
         Color bg = tabBackground(t, states, hovered);
         if (bg.a > 0) c.fill(p, bounds, bg, c.controlRadius(compact ? 4.f : 6.f));
-        Color fg = tabForeground(t, states, hovered);
-        auto textBox = inset(bounds, compact ? 8.f : 10.f, 0);
-        if (closable_) textBox.width = std::max(0.f, textBox.width - (compact ? 16.f : 18.f));
-        textTruncated = c.text(p, textBox, accessibleName, fg, compact ? 12.5f : 14.f, true);
+        paintContent(p, c, compact, tabForeground(t, states, hovered));
         if (closable_) paintClose(p, c);
         paintSelectionBar(p, c, compact);
     }
@@ -164,8 +170,160 @@ public:
     }
 
 private:
+    static constexpr Color clear{0, 0, 0, 0};
+
+    float documentRadius(const UiContext& c, bool compact) const {
+        return c.controlRadius(compact ? 4.f : 6.f);
+    }
+
+    Color documentBackground(const ThemeTokens& t) const {
+        if (states.selected) return t.surface;
+        if (states.enabled && states.pressed) return t.surfacePressed;
+        if (states.enabled && hovered) return t.surfaceHover;
+        return clear;
+    }
+
+    std::size_t siblingIndex() const {
+        const auto* owner = parent();
+        if (!owner) return std::string::npos;
+        const auto& siblings = owner->children();
+        for (std::size_t i = 0; i < siblings.size(); ++i)
+            if (siblings[i].get() == this) return i;
+        return std::string::npos;
+    }
+
+    bool beforeSelectedTab() const {
+        const auto* owner = parent();
+        const std::size_t index = siblingIndex();
+        if (!owner || index == std::string::npos || index + 1 >= owner->children().size()) return false;
+        return owner->children()[index + 1]->states.selected;
+    }
+
+    void paintDocumentSurface(Painter& p, UiContext& c, Color bg, float radius) const {
+        if (!bg.a) return;
+        const float r = radius * c.scale;
+        p.fillRoundedRect(c.physical(bounds), {r, r, 0.f, 0.f}, UiContext::rgba(bg));
+    }
+
+    void paintDocumentStroke(Painter& p, UiContext& c, float radius) const {
+        const auto physical = c.physical(bounds);
+        const float width = std::max(1.f, c.scale);
+        const float r = radius * c.scale;
+        p.pushClip(physical);
+        p.strokeRoundedRect({physical.x, physical.y, physical.width, physical.height + width},
+                            {r, r, 0.f, 0.f}, width, UiContext::rgba(c.theme.border));
+        p.popClip();
+        const float horizontal = std::max(width, r * 0.7f);
+        const float capWidth = physical.width - 2 * horizontal;
+        if (capWidth > 0.f)
+            p.fillRoundedRect({physical.x + horizontal, physical.y, capWidth, 2 * c.scale}, {},
+                              UiContext::rgba(c.theme.accent));
+    }
+
+    void paintDocumentSeparator(Painter& p, UiContext& c) const {
+        if (!pinned_ && states.selected) return;
+        if (!pinned_ && beforeSelectedTab()) return;
+        const auto physical = c.physical(bounds);
+        const float width = std::max(1.f, c.scale);
+        float y = physical.y;
+        float height = physical.height;
+        if (!pinned_) {
+            const float insetY = (compactMode() ? 6.f : 8.f) * c.scale;
+            y += insetY;
+            height = std::max(0.f, height - 2 * insetY);
+        }
+        if (height > 0.f)
+            p.fillRoundedRect({physical.right() - width, y, width, height}, {}, UiContext::rgba(c.theme.divider));
+    }
+
+    void paintDocument(Painter& p, UiContext& c, bool compact) {
+        const auto& t = c.theme;
+        const float radius = documentRadius(c, compact);
+        paintDocumentSurface(p, c, documentBackground(t), radius);
+        if (states.selected) paintDocumentStroke(p, c, radius);
+        paintDocumentSeparator(p, c);
+        paintContent(p, c, compact, tabForeground(t, states, hovered));
+        if (closable_) paintClose(p, c);
+    }
+
+    RectF contentBounds(bool compact) const {
+        auto textBox = inset(bounds, compact ? 8.f : 10.f, 0);
+        if (closable_) textBox.width = std::max(0.f, textBox.width - (compact ? 16.f : 18.f));
+        return textBox;
+    }
+
+    void paintIconOnly(Painter& p, UiContext& c, RectF box, Color fg, float fontSize) {
+        constexpr float side = 15.f;
+        if (auto* icon = mask()) {
+            const RectF image{bounds.x + (bounds.width - side) * 0.5f,
+                              bounds.y + (bounds.height - side) * 0.5f, side, side};
+            if (icon->draw(p, c, image, fg)) {
+                textTruncated = false;
+                return;
+            }
+        }
+        textTruncated = c.text(p, box, accessibleName, fg, fontSize, true);
+    }
+
+    void paintIconText(Painter& p, UiContext& c, RectF box, Color fg, float fontSize) {
+        const bool hasText = !accessibleName.empty();
+        const float iconW = std::min(iconSize, box.width);
+        const float gap = hasText && iconW > 0.f ? 5.f : 0.f;
+        const float textW = hasText ? std::min(c.width(accessibleName, fontSize),
+                                               std::max(0.f, box.width - iconW - gap)) : 0.f;
+        const float group = iconW + gap + textW;
+        const float start = box.x + std::max(0.f, (box.width - group) * 0.5f);
+        const float side = std::min(iconW, bounds.height);
+        if (auto* icon = mask())
+            icon->draw(p, c, {start, bounds.y + (bounds.height - side) * 0.5f, iconW, side}, fg);
+        const RectF textBox{start + iconW + gap, box.y, textW, box.height};
+        textTruncated = hasText && c.text(p, textBox, accessibleName, fg, fontSize, false);
+    }
+
+    void paintContent(Painter& p, UiContext& c, bool compact, Color fg) {
+        const float fontSize = compact ? 12.5f : 14.f;
+        const auto box = contentBounds(compact);
+        if (iconOnly_) return paintIconOnly(p, c, box, fg, fontSize);
+        if (!hasMask()) {
+            textTruncated = c.text(p, box, accessibleName, fg, fontSize, true);
+            return;
+        }
+        paintIconText(p, c, box, fg, fontSize);
+    }
+
+    void paintCloseMark(Painter& p, UiContext& c, RectF box, float markInset, Color markColor) const {
+        const auto r = c.physical(inset(box, markInset, markInset));
+        const auto color = UiContext::rgba(markColor);
+        p.drawCapsule({r.x, r.y}, {r.right(), r.bottom()}, c.scale, color);
+        p.drawCapsule({r.right(), r.y}, {r.x, r.bottom()}, c.scale, color);
+    }
+
+    void paintCloseMark(Painter& p, UiContext& c, RectF box, float markInset) const {
+        paintCloseMark(p, c, box, markInset, closeHovered_ ? c.theme.text : c.theme.textSecondary);
+    }
+
+    Color closeBadgeFill(const ThemeTokens& t) const {
+        if (closePressed_) return blend(Color{0, 0, 0, 36}, t.danger);
+        if (closeHovered_) return t.danger;
+        if (states.selected) return blend(Color{t.danger.r, t.danger.g, t.danger.b, 210}, t.surface);
+        return t.surfaceRaised;
+    }
+
+    void paintCloseBadge(Painter& p, UiContext& c, RectF box) const {
+        const RectF badge{box.x + 1.f, box.y + 1.f, 14.f, 14.f};
+        const bool emphasized = states.selected || closeHovered_ || closePressed_;
+        const Color fill = closeBadgeFill(c.theme);
+        const Color rim = emphasized ? blend(Color{0, 0, 0, 30}, fill) : c.theme.border;
+        const Color mark = emphasized ? ensureContrast(c.theme.onDanger, fill, 4.5)
+                                      : ensureContrast(c.theme.textSecondary, fill, 3.0);
+        c.surface(p, badge, fill, 2.5f, rim, 1.f);
+        paintCloseMark(p, c, badge, 4.f, mark);
+    }
+
     std::function<void()> close_;
     bool closable_{};
+    bool pinned_{};
+    bool iconOnly_{};
     bool closePressed_{}, closeHovered_{};
 };
 
@@ -472,13 +630,20 @@ TabBar::TabBar() : FlexBox(Direction::Row, 4.f, 0.f) {
 }
 
 Button& TabBar::addTab(std::string key, std::string label, bool closable) {
+    TabOptions opts;
+    opts.closable = closable;
+    return addTab(std::move(key), std::move(label), std::move(opts));
+}
+
+Button& TabBar::addTab(std::string key, std::string label, TabOptions opts) {
     auto close = [owner = WeakRef<TabBar>(*this), key] {
         owner.invoke([&](TabBar& bar) { bar.closeRequested.emit(key); });
     };
-    auto& item = emplace<TabItem>(key, std::move(label), closable, std::move(close));
+    auto& item = emplace<TabItem>(key, std::move(label), opts, std::move(close));
     item.semanticId = semanticId.empty() ? key : semanticId + "/" + key;
     item.keep(item.clicked.connect(WeakRef<TabBar>(*this), [key](TabBar& bar) { bar.selectKey(key); }));
     keys_.push_back(std::move(key));
+    options_.push_back(std::move(opts));
     tabs_.push_back(WeakRef<Button>(item));
     if (current_ == kNone) {
         current_ = 0;
@@ -509,9 +674,11 @@ bool TabBar::removeTab(std::string_view key) {
     const auto it = std::ranges::find(keys_, key);
     if (it == keys_.end()) return false;
     const std::size_t index = std::size_t(it - keys_.begin());
+    if (options_[index].pinned) return false;
     Button* button = resolveTabButton(tabs_[index]);
     const bool wasCurrent = index == current_;
     keys_.erase(it);
+    options_.erase(options_.begin() + static_cast<std::ptrdiff_t>(index));
     tabs_.erase(tabs_.begin() + static_cast<std::ptrdiff_t>(index));
     if (keys_.empty()) {
         current_ = kNone;
@@ -530,6 +697,7 @@ void TabBar::clearTabs() {
     std::vector<Button*> buttons;
     for (const auto& ref : tabs_) buttons.push_back(resolveTabButton(ref));
     keys_.clear();
+    options_.clear();
     tabs_.clear();
     current_ = kNone;
     Widget::value.clear();
@@ -574,6 +742,31 @@ std::size_t TabBar::focusedTabIndex(const UiContext& c) const {
 
 Widget* TabBar::tabWidget(std::size_t index) const {
     return index < tabs_.size() ? resolveTabButton(tabs_[index]) : nullptr;
+}
+
+SizeF TabBar::measure(float availW, float availH) {
+    const float savedGap = gap;
+    const Align savedAlign = align;
+    if (style == TabStyle::Document) {
+        gap = 0.f;
+        align = Align::Stretch;
+    }
+    const auto result = FlexBox::measure(availW, availH);
+    gap = savedGap;
+    align = savedAlign;
+    return result;
+}
+
+void TabBar::arrange(RectF box) {
+    const float savedGap = gap;
+    const Align savedAlign = align;
+    if (style == TabStyle::Document) {
+        gap = 0.f;
+        align = Align::Stretch;
+    }
+    FlexBox::arrange(box);
+    gap = savedGap;
+    align = savedAlign;
 }
 
 void TabBar::paint(Painter& p, UiContext& c) {

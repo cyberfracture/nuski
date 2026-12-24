@@ -1380,6 +1380,7 @@ void UiContext::focusInitial(Widget& scope) {
 }
 
 void UiContext::focusFromPointer(Widget* hit) {
+    setFocusVisible(false);
     if (preservesPointerFocus(hit)) return;
     // Resolve the nearest control before applying its policy, including None.
     auto* target = hit;

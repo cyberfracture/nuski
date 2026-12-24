@@ -34,6 +34,21 @@ bool validStrokeBox(RectF r) {
     return !r.empty() && std::isfinite(r.x) && std::isfinite(r.y) &&
            std::isfinite(r.right()) && std::isfinite(r.bottom());
 }
+
+void specularLine(Painter& p, const UiContext& c, RectF box, float radius, float width, Color top) {
+    if (!top.a || box.empty()) return;
+    const auto physical = snapped(c.physical(box), c.physical(box));
+    const float border = std::max(0.f, std::floor(width * c.scale));
+    const float corner = std::max(0.f, radius * c.scale - border);
+    const float insetX = border + corner * 0.65f;
+    const float x0 = physical.x + insetX;
+    const float x1 = physical.right() - insetX;
+    const float y = physical.y + border;
+    if (x1 <= x0 || y >= physical.bottom()) return;
+    const bool dark = relativeLuminance(top) < 0.5;
+    const float height = std::min(1.f, physical.bottom() - y);
+    p.fillRoundedRect({x0, y, x1 - x0, height}, {}, UiContext::rgba(tint(top, white, dark ? 18 : 28)));
+}
 } // namespace
 
 ChromePalette::ChromePalette(const ThemeTokens& t)
@@ -53,8 +68,8 @@ ControlSurface styledTonalSurface(const ChromePalette& palette, const ThemeToken
     if (mode == InterfaceStyle::HighContrast)
         return {base, ensureContrastOnAll(t.borderStrong, std::array{base, t.window}, 3.0), base, base};
     if (mode == InterfaceStyle::Sculpted) {
-        const Color top = tint(base, white, palette.dark ? 34 : 22);
-        const Color bottom = tint(base, {}, palette.dark ? 30 : 16);
+        const Color top = tint(base, white, palette.dark ? 14 : 18);
+        const Color bottom = tint(base, {}, palette.dark ? 16 : 10);
         return {base, rim, top, bottom};
     }
     if (palette.dark) return {base, rim, tint(base, white, 15), base};
@@ -151,6 +166,11 @@ void paintButtonDecorations(Painter& p, const UiContext& c, const Button& b,
         c.fill(p, {b.bounds.x + 2, b.bounds.y + 7, 3, b.bounds.height - 14}, c.theme.accent,
                c.controlRadius(1.5f));
 }
+
+bool hasSculptedRestHighlight(const UiContext& c, const Button& b, const ButtonAppearance& a) {
+    return c.style.interfaceStyle == InterfaceStyle::Sculpted && b.interactive() &&
+           !b.states.pressed && !b.states.expanded && a.gradientTop != a.fill;
+}
 } // namespace
 
 void paintButton(Painter& p, const UiContext& c, const Button& b, const ButtonAppearance& a) {
@@ -164,6 +184,7 @@ void paintButton(Painter& p, const UiContext& c, const Button& b, const ButtonAp
     if (a.borderSeparator.a && a.borderWidth > 0 && !focusVisible(b, c))
         c.outline(p, inset(box, a.borderWidth, a.borderWidth), a.borderSeparator,
                   std::max(0.f, radius - a.borderWidth));
+    if (hasSculptedRestHighlight(c, b, a)) specularLine(p, c, box, radius, a.borderWidth, a.gradientTop);
     paintButtonDecorations(p, c, b, a);
 }
 
@@ -177,8 +198,11 @@ void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radi
     const auto r = snapped(bounds, bounds);
     box = {r.x / c.scale, r.y / c.scale, r.width / c.scale, r.height / c.scale};
     c.surface(p, box, fill, radius, rim, width);
-    if (top != bottom)
-        c.gradientFill(p, inset(box, width, width), top, bottom, std::max(0.f, radius - width));
+    if (top == bottom) return;
+    const float insetPx = width > 0.f ? std::floor(width * c.scale) : 0.f;
+    const RectF inner{r.x + insetPx, r.y + insetPx, r.width - 2 * insetPx, r.height - 2 * insetPx};
+    const RectF logical{inner.x / c.scale, inner.y / c.scale, inner.width / c.scale, inner.height / c.scale};
+    c.gradientFill(p, logical, top, bottom, std::max(0.f, radius - width));
 }
 
 bool buttonText(Painter& p, UiContext& c, RectF box, std::string_view text, Color ink, bool centered) {

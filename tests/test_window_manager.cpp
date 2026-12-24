@@ -199,6 +199,58 @@ void replacementDuringClose() {
     require(manager.topLevelCount() == 1 && loop.post([] {}), "replacement prevents early quit");
 }
 
+void notificationToastExclusion() {
+    HeadlessEventLoop loop;
+    WindowManager manager(loop);
+    WindowConfig config;
+    config.role = WindowRole::NotificationToast;
+    auto toast = manager.createHeadless(config);
+    auto root = manager.createHeadless();
+    require(toast && root && manager.topLevelCount() == 1, "toast excluded from roots");
+    require(manager.state(toast) == WindowState::Visible, "toast configured");
+    require(manager.close(toast), "close toast");
+    loop.run();
+    require(manager.state(toast) == WindowState::Retired && !manager.get(toast), "toast retired");
+    require(manager.get(root) && manager.topLevelCount() == 1, "root unaffected by toast");
+}
+
+void notificationToastQuitPolicy() {
+    HeadlessEventLoop loop;
+    WindowManager manager(loop);
+    manager.quitOnLastWindowClosed(true);
+    WindowConfig config;
+    config.role = WindowRole::NotificationToast;
+    auto loneToast = manager.createHeadless(config);
+    manager.close(loneToast);
+    loop.run();
+    require(loop.post([] {}), "toast alone never triggers auto quit");
+    auto root = manager.createHeadless();
+    auto transient = manager.createHeadless(config);
+    require(root && transient && manager.topLevelCount() == 1, "mixed root accounting");
+    manager.close(root);
+    loop.run();
+    require(manager.get(transient) && !manager.get(root), "toast survives root retirement");
+    require(!loop.post([] {}), "toast does not keep quit policy alive");
+}
+
+void roleSupportQuery() {
+    HeadlessEventLoop loop;
+    WindowManager manager(loop);
+    require(manager.supportsRole(WindowRole::TopLevel), "top-level support query");
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    const char* x11 = std::getenv("DISPLAY");
+    const bool headlessOnly = (!wayland || !*wayland) && (!x11 || !*x11);
+    if (headlessOnly) {
+        require(manager.supportsRole(WindowRole::NotificationToast), "headless toast support query");
+    } else {
+        (void)manager.supportsRole(WindowRole::NotificationToast);
+    }
+#else
+    require(!manager.supportsRole(WindowRole::NotificationToast), "non-unix toast unsupported");
+#endif
+}
+
 void quitPolicy() {
     HeadlessEventLoop loop;
     WindowManager manager(loop);
@@ -232,5 +284,8 @@ int main() {
     directPopups();
     retiredCallbacks();
     replacementDuringClose();
+    notificationToastExclusion();
+    notificationToastQuitPolicy();
+    roleSupportQuery();
     quitPolicy();
 }

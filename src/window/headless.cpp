@@ -71,7 +71,9 @@ gfx::RectF placePopup(const PopupConfig& config, gfx::RectF area) {
 
 WindowBase::WindowBase(const WindowConfig& config, EventLoop* loop)
     : config_(config), loop_(loop),
-      decorationMode_(config.decorated ? WindowDecorationMode::Client : WindowDecorationMode::None) {
+      decorationMode_(config.role == WindowRole::NotificationToast || !config.decorated
+                          ? WindowDecorationMode::None
+                          : WindowDecorationMode::Client) {
     resize({config.width, config.height, 0, 0, config.scale});
 }
 
@@ -307,6 +309,11 @@ class HeadlessWindow final : public MimeWindow {
 public:
     using MimeWindow::MimeWindow;
     ~HeadlessWindow() override { wipeData(selection_); }
+    bool requestSize(std::uint32_t width, std::uint32_t height) override {
+        if (isClosed() || width == 0 || height == 0) return false;
+        injectEvent(ResizeEvent{width, height, 0, 0, scale()});
+        return logicalWidth() == width && logicalHeight() == height;
+    }
     bool setClipboardData(ClipboardMimeData data) override {
         if (isClosed() || !data.valid()) return false;
         wipeData(selection_);

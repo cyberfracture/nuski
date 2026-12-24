@@ -225,6 +225,40 @@ void windowStateControls() {
     require(!states[4].fullscreen && !states[4].minimized, "unfullscreen state");
 }
 
+void notificationToast() {
+    static_assert(std::is_same_v<std::underlying_type_t<WindowRole>, std::uint8_t>);
+    static_assert(std::is_same_v<std::underlying_type_t<ToastAnchor>, std::uint8_t>);
+    WindowConfig config;
+    config.width = 120;
+    config.height = 60;
+    config.scale = 2.0f;
+    config.role = WindowRole::NotificationToast;
+    config.toastAnchor = ToastAnchor::TopLeft;
+    config.toastMarginX = 24;
+    config.toastMarginY = 12;
+    auto window = Window::createHeadless(config);
+    require(window && window->logicalWidth() == 120 && window->physicalWidth() == 240,
+            "headless notification toast creation");
+    require(window->requestSize(180, 90), "toast resize accepted");
+    require(window->logicalWidth() == 180 && window->logicalHeight() == 90,
+            "toast logical resize");
+    require(window->physicalWidth() == 360 && window->physicalHeight() == 180,
+            "toast physical resize");
+
+    std::vector<InputEvent> events;
+    window->setEventCallback([&](const InputEvent& event) { events.push_back(event); });
+    require(window->requestSize(150, 75), "second toast resize accepted");
+    require(events.size() == 1, "resize event emitted");
+    const auto& resized = std::get<ResizeEvent>(events.front());
+    require(resized.logicalWidth == 150 && resized.physicalWidth == 300 && resized.scale == 2.0f,
+            "resize event dimensions");
+    window->activate("token");
+    require(events.size() == 1, "toast activation never focuses");
+    require(!window->requestSize(0, 75) && !window->requestSize(150, 0), "reject empty resize");
+    window->close();
+    require(!window->requestSize(150, 75), "closed toast rejects resize");
+}
+
 void multiClick() {
     MultiClickTracker tracker;
     require(tracker.recordPress(MouseButton::Left, 10.f, 20.f, 0) == 1, "first click");
@@ -2421,6 +2455,7 @@ int main(int argc, [[maybe_unused]] char** argv) {
     callbackState(true);
     synchronousFrameWake();
     windowStateControls();
+    notificationToast();
     multiClick();
     incrementalDamage();
     software();

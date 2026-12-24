@@ -28,6 +28,10 @@ namespace nuski::window {
 // Who owns the top-level frame. A window manager may hide its frame, e.g. in tiling mode.
 enum class WindowDecorationMode : std::uint8_t { None, System, Client };
 
+// NotificationToast is a transient passive surface. It must never receive keyboard focus.
+enum class WindowRole : std::uint8_t { TopLevel, NotificationToast };
+enum class ToastAnchor : std::uint8_t { BottomRight, TopRight, BottomLeft, TopLeft };
+
 struct WindowConfig {
     std::string title = "Nuski";
     std::string appId = "nuski";
@@ -40,6 +44,10 @@ struct WindowConfig {
     bool decorated = true;  // Prefer a system title bar. Set false for a frameless window.
     bool visible = true;
     RendererPolicy renderer = RendererPolicy::HybridAuto;
+    WindowRole role = WindowRole::TopLevel;
+    ToastAnchor toastAnchor = ToastAnchor::BottomRight;
+    std::uint32_t toastMarginX = 16;
+    std::uint32_t toastMarginY = 16;
 };
 
 struct PopupConfig {
@@ -102,6 +110,13 @@ public:
     virtual std::uint32_t physicalWidth() const noexcept = 0;
     virtual std::uint32_t physicalHeight() const noexcept = 0;
     virtual float scale() const noexcept = 0;
+
+    // Programmatic resize request. Native backends may reject roles they cannot resize.
+    virtual bool requestSize(std::uint32_t width, std::uint32_t height) {
+        (void)width;
+        (void)height;
+        return false;
+    }
 
     // Wayland updates this at configure time and requests a frame when ownership changes.
     virtual WindowDecorationMode decorationMode() const noexcept { return WindowDecorationMode::Client; }

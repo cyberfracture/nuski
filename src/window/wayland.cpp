@@ -127,6 +127,19 @@ constexpr Message topEvents[] = {{"configure","iia",emptyTypes}, {"close","",emp
     {"configure_bounds","4ii",emptyTypes}, {"wm_capabilities","5a",emptyTypes}};
 constexpr Interface toplevel{"xdg_toplevel",6,14,topOps,4,topEvents};
 
+// Inline zwlr-layer-shell-unstable-v1 metadata (versions 1..4), avoiding any
+// external protocol or generated-code dependency.
+constexpr Message layerShellOps[] = {{"get_layer_surface","no?ous",emptyTypes},
+    {"destroy","3",emptyTypes}};
+constexpr Interface layerShellType{"zwlr_layer_shell_v1",4,2,layerShellOps,0,nullptr};
+constexpr Message layerSurfaceOps[] = {{"set_size","uu",emptyTypes},
+    {"set_anchor","u",emptyTypes}, {"set_exclusive_zone","i",emptyTypes},
+    {"set_margin","iiii",emptyTypes}, {"set_keyboard_interactivity","u",emptyTypes},
+    {"get_popup","o",emptyTypes}, {"ack_configure","u",emptyTypes},
+    destroy, {"set_layer","2u",emptyTypes}};
+constexpr Message layerSurfaceEvents[] = {{"configure","uuu",emptyTypes}, {"closed","",emptyTypes}};
+constexpr Interface layerSurfaceType{"zwlr_layer_surface_v1",4,9,layerSurfaceOps,2,layerSurfaceEvents};
+
 constexpr Message fractionalOps[] = {destroy, {"get_fractional_scale","no",emptyTypes}};
 constexpr Interface fractionalManager{"wp_fractional_scale_manager_v1",1,2,fractionalOps,0,nullptr};
 constexpr Message preferred{"preferred_scale","u",emptyTypes};
@@ -389,6 +402,7 @@ struct WaylandTarget : detail::MimeWindow {
     MultiClickTracker clicks;
     void restoreCursor() { setCursor(cursor_); }
     void restoreIme() { setImeCursorRect(ime_); }
+    virtual void layerShellRemoved() {}
 };
 
 struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay> {
@@ -411,7 +425,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     const Interface textType{"zwp_text_input_v3",1,8,textOps,6,textEvents};
     detail::XkbHelper keys;
     Proxy *display{}, *registry{}, *compositor{}, *shm{}, *wm{};
-    Proxy *fractionMgr{}, *views{}, *activationMgr{}, *decorMgr{}, *kdeDecorMgr{};
+    Proxy *fractionMgr{}, *views{}, *activationMgr{}, *decorMgr{}, *kdeDecorMgr{}, *layerShell{};
     Proxy *seat{}, *pointer{}, *keyboard{}, *inputMgr{}, *input{}, *cursorMgr{}, *cursor{};
     Proxy *dataMgr{}, *device{}, *source{}, *selection{}, *dragOffer_{};
     std::map<Proxy*, detail::WaylandOffer> offers;
@@ -466,7 +480,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         const Binding bindings[] = {
             {api.compositor,&compositor,4}, {api.shm,&shm}, {&shell,&wm,6},
             {&fractionalManager,&fractionMgr}, {&viewporter,&views}, {&activation,&activationMgr},
-            {&exporterType,&exporter},
+            {&exporterType,&exporter}, {&layerShellType,&layerShell,4},
             {&decoManager,&decorMgr}, {&kdeDecorManager,&kdeDecorMgr},
             {api.seat,&seat,5}, {&inputManager,&inputMgr},
             {api.dataManager,&dataMgr,3}, {&cursorManager,&cursorMgr}};
@@ -529,6 +543,12 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
 
     void handleGlobalRemoved(Proxy** slot) {
         if (slot == &seat) return releaseSeat();
+        if (slot == &layerShell) {
+            for (const auto& target : snapshotTargets()) {
+                target.invoke([](WaylandTarget& w) { w.layerShellRemoved(); });
+            }
+            return releaseInput(layerShell, 1, 3);
+        }
         if (slot == &cursorMgr) {
             api.release(cursor);
             return api.release(cursorMgr);
@@ -1096,7 +1116,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (!display) return false;
         registry = api.marshal(display, 1, api.registry, 1, 0, nullptr);
         listen<&WaylandDisplay::global, &WaylandDisplay::globalRemove>(registry);
-        return registry && api.roundtrip(display) >= 0 && compositor && shm && wm;
+        return registry && api.roundtrip(display) >= 0 && compositor && shm;
     }
 
     bool flushSelectionRequest() const {
@@ -1217,6 +1237,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         removeDisplayWatches();
         if (!display) return;
         releaseSeat();
+        releaseInput(layerShell, 1, 3);
         for (auto p : {exporter, cursorMgr, inputMgr, decorMgr, kdeDecorMgr, activationMgr, fractionMgr,
                        views, wm, dataMgr, shm, compositor, registry})
             if (p) api.drop(p);
@@ -1227,9 +1248,10 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
 class WaylandWindow final : public WaylandTarget {
     std::shared_ptr<WaylandDisplay> session;
     Api& api;
-    Proxy *surface{}, *xdg{}, *top{}, *popup{}, *decor{}, *fraction{}, *view{};
+    Proxy *surface{}, *xdg{}, *top{}, *popup{}, *decor{}, *fraction{}, *view{}, *layerSurface{};
     U nextWidth{}, nextHeight{}, scale120_{};
-    bool mapped{}, grabbed{};
+    U toastWidth_{}, toastHeight_{};
+    bool mapped{}, grabbed{}, pendingResize_{};
     bool suspended_{};
     bool usingKdeDecoration_{};
     WindowDecorationMode nextDecorationMode_;
@@ -1241,6 +1263,48 @@ class WaylandWindow final : public WaylandTarget {
     template<WaylandHandler<WaylandWindow>... handlers>
     void listen(Proxy* object) {
         if (object) api.listen(object, dispatchWaylandEvent<WaylandWindow, handlers...>, this, nullptr);
+    }
+
+    bool isToast() const noexcept { return config_.role == WindowRole::NotificationToast; }
+    static U toastAnchorMask(ToastAnchor anchor) noexcept {
+        switch (anchor) {
+        case ToastAnchor::TopRight: return 1u | 8u;
+        case ToastAnchor::BottomLeft: return 2u | 4u;
+        case ToastAnchor::TopLeft: return 1u | 4u;
+        case ToastAnchor::BottomRight: return 2u | 8u;
+        }
+        return 2u | 8u;
+    }
+    static int toastMargin(U margin) noexcept {
+        return int(std::min(margin, U(INT32_MAX)));
+    }
+    void layerConfigure(Proxy*, Arg* args) {
+        if (isClosed() || !layerSurface) return;
+        api.send(layerSurface, 6, args[0].u);
+        const bool first = !ready_;
+        const U w = args[1].u ? args[1].u : toastWidth_;
+        const U h = args[2].u ? args[2].u : toastHeight_;
+        pendingResize_ = false;
+        ready_ = true;
+        if (first && onConfigured) onConfigured();
+        updateSize(w, h, scale());
+        if (config_.visible) submitPending();
+        requestFrame();
+    }
+    void destroyLayerSurface() {
+        if (!layerSurface) return;
+        session->remove(surface);
+        api.release(layerSurface, 7);
+        mapped = ready_ = pendingResize_ = false;
+    }
+    void layerClosed(Proxy*, Arg*) {
+        destroyLayerSurface();
+        finishClose();
+    }
+    void layerShellRemoved() override {
+        if (!isToast()) return;
+        destroyLayerSurface();
+        if (!isClosed()) finishClose();
     }
 
     void configureBounds(Proxy*, Arg* args) {
@@ -1366,7 +1430,7 @@ class WaylandWindow final : public WaylandTarget {
         for (const auto& r : buffer.pendingDamage) detail::copyPixelRect(dst, bytes.data(), w * 4, r);
     }
     CommitState commitToFreeBuffer(std::span<const std::uint8_t> bytes, U w, U h) {
-        if (!ready_ || !config_.visible) return CommitState::Deferred;
+        if (!ready_ || !config_.visible || pendingResize_) return CommitState::Deferred;
         for (auto& buffer : buffers) {
             if (buffer.busy) continue;
             if (!prepare(buffer, w, h)) return CommitState::Failed;
@@ -1463,6 +1527,22 @@ class WaylandWindow final : public WaylandTarget {
     std::string parentHandle_;
     void handleExport(Proxy*, Arg* args) { parentHandle_ = detail::waylandParent(args[0].s); }
 
+    bool setupToast() {
+        if (!session->layerShell || !logicalWidth() || !logicalHeight()) return false;
+        const std::string ns = config_.appId + ".notification";
+        layerSurface = api.make(session->layerShell, 0, &layerSurfaceType, surface,
+                                static_cast<Proxy*>(nullptr), 2u, ns.c_str());
+        if (!layerSurface) return false;
+        listen<&WaylandWindow::layerConfigure, &WaylandWindow::layerClosed>(layerSurface);
+        api.send(layerSurface, 0, logicalWidth(), logicalHeight());
+        api.send(layerSurface, 1, toastAnchorMask(config_.toastAnchor));
+        api.send(layerSurface, 2, 0);
+        api.send(layerSurface, 3, toastMargin(config_.toastMarginY), toastMargin(config_.toastMarginX),
+                 toastMargin(config_.toastMarginY), toastMargin(config_.toastMarginX));
+        api.send(layerSurface, 4, 0u);
+        return true;
+    }
+
     bool setupTop() {
         top = api.make(xdg, 1, &toplevel);
         if (!top) return false;
@@ -1491,7 +1571,7 @@ class WaylandWindow final : public WaylandTarget {
 
     std::unique_ptr<WindowBase> makePopup(const WindowConfig& c, const PopupConfig& config,
                                               EventLoop& loop) const override {
-        if (!logicalWidth() || !logicalHeight()) return {};
+        if (isToast() || !logicalWidth() || !logicalHeight()) return {};
         auto child = std::make_unique<WaylandWindow>(c, loop, session);
         if (!child->init(this, &config)) return {};
         return child;
@@ -1502,6 +1582,8 @@ public:
         : WaylandTarget(c, &loop), session(std::move(display)), api(session->api),
           nextDecorationMode_(decorationMode_) {
         ready_ = false;
+        toastWidth_ = c.width;
+        toastHeight_ = c.height;
     }
     ~WaylandWindow() override {
         dismissChildren();
@@ -1518,6 +1600,7 @@ public:
         api.release(view);
         api.release(popup);
         api.release(top);
+        api.release(layerSurface, 7);
         api.release(xdg);
         api.release(surface);
         flush();
@@ -1526,10 +1609,14 @@ public:
     bool init(const WaylandWindow* parent = nullptr, const PopupConfig* config = nullptr) {
         surface = api.make(session->compositor, 0, api.surface);
         if (!surface) return false;
-        xdg = api.make(session->wm, 2, &xdgSurface, surface);
-        if (!xdg) return false;
-        listen<&WaylandWindow::acknowledge>(xdg);
-        if (!(parent ? setupPopup(*parent, *config) : setupTop())) return false;
+        if (isToast()) {
+            if (parent || !setupToast()) return false;
+        } else {
+            xdg = api.make(session->wm, 2, &xdgSurface, surface);
+            if (!xdg) return false;
+            listen<&WaylandWindow::acknowledge>(xdg);
+            if (!(parent ? setupPopup(*parent, *config) : setupTop())) return false;
+        }
         setupScale();
         session->windows.emplace(surface, this);
         attach(SurfaceKind::Wayland, session->display, surface);
@@ -1582,6 +1669,12 @@ public:
             flush();
             return;
         }
+        if (isClosed() && layerSurface) {
+            api.release(layerSurface, 7);
+            mapped = ready_ = pendingResize_ = false;
+            flush();
+            return;
+        }
         // A GPU presenter may have mapped the surface without using SHM.
         if (!mapped && !(isClosed() && ready_)) return;
         api.send(surface, 1, nullptr, 0, 0);
@@ -1629,9 +1722,23 @@ public:
         flush();
     }
     void activate(std::string_view token) override {
-        if (token.empty()) return;
+        if (isToast() || token.empty()) return;
         api.send(session->activationMgr, 2, std::string(token).c_str(), surface);
         flush();
+    }
+    bool canResizeToast(U width, U height) const noexcept {
+        const bool validDims = width > 0 && height > 0 && width <= U(INT32_MAX) && height <= U(INT32_MAX);
+        return isToast() && !isClosed() && layerSurface != nullptr && validDims;
+    }
+    bool requestSize(U width, U height) override {
+        if (!canResizeToast(width, height)) return false;
+        if (!pendingResize_ && width == logicalWidth() && height == logicalHeight()) return true;
+        toastWidth_ = width;
+        toastHeight_ = height;
+        pendingResize_ = true;
+        api.send(layerSurface, 0, width, height);
+        api.send(surface, 6);
+        return flush();
     }
     void requestActivationToken(std::string_view id, std::function<void(std::string)> cb) override {
         if (!cb) return;
@@ -1694,6 +1801,33 @@ public:
 };
 } // namespace
 
+namespace detail {
+bool xcbNativeRoleSupport(EventLoop& loop, WindowRole role);
+
+static bool envNonEmpty(const char* name) noexcept {
+    const char* value = std::getenv(name);
+    return value && *value;
+}
+
+static bool waylandRoleSupport(EventLoop& loop, WindowRole role) {
+    auto session = sessionFor<WaylandDisplay>(loop);
+    if (!session) return false;
+    return role == WindowRole::NotificationToast ? (session->layerShell != nullptr)
+                                                 : (session->wm != nullptr);
+}
+
+std::optional<bool> nativeBackendRoleSupport(EventLoop& loop, WindowRole role) {
+    const bool hasWayland = envNonEmpty("WAYLAND_DISPLAY");
+    const bool hasX11 = envNonEmpty("DISPLAY");
+    if (hasWayland) {
+        if (waylandRoleSupport(loop, role)) return true;
+        if (role == WindowRole::NotificationToast || !hasX11) return false;
+    }
+    if (hasX11) return xcbNativeRoleSupport(loop, role);
+    return std::nullopt;
+}
+} // namespace detail
+
 std::unique_ptr<Window> createXcb(const WindowConfig&, EventLoop&, bool requireWindowManager);
 
 static std::unique_ptr<Window> createWayland(const WindowConfig& config, EventLoop& loop, bool hasX11) {
@@ -1701,18 +1835,19 @@ static std::unique_ptr<Window> createWayland(const WindowConfig& config, EventLo
     if (!session) return {};
     auto window = std::make_unique<WaylandWindow>(config, loop, std::move(session));
     if (!window->init()) return {};
-    if (config.decorated && hasX11 && !window->negotiateSystemDecoration()) {
+    if (config.role != WindowRole::NotificationToast && config.decorated && hasX11 &&
+        !window->negotiateSystemDecoration()) {
         if (auto managed = createXcb(config, loop, true)) return managed;
     }
     return window;
 }
 
 std::unique_ptr<Window> Window::createNative(const WindowConfig& config, EventLoop& loop) {
-    auto* wayland = std::getenv("WAYLAND_DISPLAY");
-    auto* x11 = std::getenv("DISPLAY");
-    const bool hasX11 = x11 && *x11;
-    if (wayland && *wayland) {
+    const bool hasWayland = detail::envNonEmpty("WAYLAND_DISPLAY");
+    const bool hasX11 = detail::envNonEmpty("DISPLAY");
+    if (hasWayland) {
         if (auto window = createWayland(config, loop, hasX11)) return window;
+        if (config.role == WindowRole::NotificationToast) return {};
     }
     if (hasX11) return createXcb(config, loop, false);
     return {};

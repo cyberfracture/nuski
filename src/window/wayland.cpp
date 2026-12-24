@@ -1750,8 +1750,8 @@ public:
     }
 
     bool isExposed() const noexcept override {
-        // GPU presenters can attach buffers independently of the SHM path.
-        return WindowBase::isExposed() && !suspended_;
+        // Wait for the compositor configure on initial map and after hide()/show() remap.
+        return WindowBase::isExposed() && ready_ && !suspended_;
     }
     gfx::RectF availableWorkArea() const noexcept override {
         // Wayland reports recommended bounds but no global screen origin.

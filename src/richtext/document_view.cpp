@@ -279,7 +279,7 @@ DocumentView::DocumentView(RichDocument doc, DocumentImageCache* images)
 void DocumentView::setDocument(RichDocument doc) {
     auto plain = doc.plainText();
     onCancel();
-    detail::clearRichLayoutCache(*layoutCache_);
+    detail::clearRichLayoutCache(*layoutCache_, true);
     document_ = std::move(doc);
     value = std::move(plain);
     layout_ = {};
@@ -296,7 +296,7 @@ void DocumentView::setDocument(RichDocument doc) {
 
 void DocumentView::updateDocumentWithoutRepaint(RichDocument doc) {
     auto plain = doc.plainText();
-    detail::clearRichLayoutCache(*layoutCache_);
+    detail::clearRichLayoutCache(*layoutCache_, false);
     document_ = std::move(doc);
     value = std::move(plain);
     width_ = 0;
@@ -315,7 +315,7 @@ void DocumentView::updateDocument(RichDocument doc) {
 }
 
 void DocumentView::setImageCache(DocumentImageCache* images) {
-    detail::clearRichLayoutCache(*layoutCache_);
+    detail::clearRichLayoutCache(*layoutCache_, false);
     images_ = images;
     width_ = 0;
     repaint(contextPtr());

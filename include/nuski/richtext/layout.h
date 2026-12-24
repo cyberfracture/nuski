@@ -105,7 +105,7 @@ public:
 namespace detail {
 struct RichLayoutCache;
 std::shared_ptr<RichLayoutCache> createRichLayoutCache();
-void clearRichLayoutCache(RichLayoutCache&) noexcept;
+void clearRichLayoutCache(RichLayoutCache&, bool clearShapedText = true) noexcept;
 RichLayout layoutCached(const RichDocument&, const gfx::FontCollection&, float viewportWidth,
                         float baseFontSize, float scale, gfx::DocumentImageCache* images,
                         const gfx::FontCollection* monospace, RichLayoutCache& cache);

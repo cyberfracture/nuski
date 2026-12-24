@@ -27,7 +27,93 @@ struct Widths {
     float minimum{}, preferred{};
 };
 
+struct SpanKey {
+    std::size_t start{}, length{};
+    InlineStyle style;
+};
+
+bool sameOptionalColor(const std::optional<Color>& a, const std::optional<Color>& b) noexcept {
+    if (a.has_value() != b.has_value()) return false;
+    return !a || (a->r == b->r && a->g == b->g && a->b == b->b && a->a == b->a);
+}
+
+bool sameInlineFlags(const InlineStyle& a, const InlineStyle& b) noexcept {
+    return a.bold == b.bold && a.italic == b.italic && a.underline == b.underline &&
+           a.strike == b.strike && a.monospace == b.monospace && a.verticalAlign == b.verticalAlign;
+}
+
+bool sameInlineStyle(const InlineStyle& a, const InlineStyle& b) noexcept {
+    return sameInlineFlags(a, b) && a.fontSizePx == b.fontSizePx && a.href == b.href &&
+           a.fontFamily == b.fontFamily && sameOptionalColor(a.foreground, b.foreground) &&
+           sameOptionalColor(a.background, b.background);
+}
+
+bool operator==(const SpanKey& a, const SpanKey& b) noexcept {
+    return a.start == b.start && a.length == b.length && sameInlineStyle(a.style, b.style);
+}
+
+void mixHash(std::size_t& h, std::size_t v) noexcept {
+    h ^= v + 0x9e3779b9u + (h << 6) + (h >> 2);
+}
+
+void hashOptColor(std::size_t& h, const std::optional<Color>& c) noexcept {
+    mixHash(h, c ? std::size_t(c->rgba8()) + 1u : 0u);
+}
+
+void hashSpanKey(std::size_t& h, const SpanKey& s) noexcept {
+    mixHash(h, s.start);
+    mixHash(h, s.length);
+    const std::size_t bits = (s.style.bold ? 1u : 0u) | (s.style.italic ? 2u : 0u) |
+                             (s.style.underline ? 4u : 0u) | (s.style.strike ? 8u : 0u) |
+                             (s.style.monospace ? 16u : 0u) |
+                             (static_cast<std::size_t>(s.style.verticalAlign) << 5);
+    mixHash(h, bits);
+    mixHash(h, std::hash<float>{}(s.style.fontSizePx));
+    mixHash(h, std::hash<std::string_view>{}(s.style.href));
+    mixHash(h, std::hash<std::string_view>{}(s.style.fontFamily));
+    hashOptColor(h, s.style.foreground);
+    hashOptColor(h, s.style.background);
+}
+
+bool hasImageSpan(const Block& b) noexcept {
+    for (const auto& s : b.spans)
+        if (s.isImage) return true;
+    return false;
+}
+
+struct TextShapeKey {
+    BlockKind kind{BlockKind::Paragraph};
+    int headingLevel{};
+    gfx::BidiDirection dir{gfx::BidiDirection::Auto};
+    std::string text;
+    std::vector<SpanKey> spans;
+    bool operator==(const TextShapeKey&) const = default;
+};
+
+struct TextShapeKeyHash {
+    std::size_t operator()(const TextShapeKey& k) const noexcept {
+        std::size_t h = std::hash<std::string_view>{}(k.text);
+        mixHash(h, static_cast<std::size_t>(k.kind));
+        mixHash(h, static_cast<std::size_t>(k.headingLevel));
+        mixHash(h, static_cast<std::size_t>(k.dir));
+        for (const auto& s : k.spans) hashSpanKey(h, s);
+        return h;
+    }
+};
+
+TextShapeKey makeTextShapeKey(const Block& b, gfx::BidiDirection dir) {
+    TextShapeKey key;
+    key.kind = b.kind;
+    key.headingLevel = b.kind == BlockKind::Heading ? b.style.headingLevel : 0;
+    key.dir = dir;
+    key.text = b.text;
+    key.spans.reserve(b.spans.size());
+    for (const auto& s : b.spans) key.spans.push_back({s.start, s.length, s.style});
+    return key;
+}
+
 struct RichLayoutCache {
+    static constexpr std::size_t kMaxShapedEntries = 4096;
     struct Key {
         const Block* block{};
         gfx::BidiDirection dir{gfx::BidiDirection::Auto};
@@ -50,12 +136,16 @@ struct RichLayoutCache {
     std::size_t imageCount{};
     float base{};
     float scale{};
-    std::unordered_map<Key, std::vector<Piece>, KeyHash> pieces;
+    std::unordered_map<Key, std::vector<Piece>, KeyHash> imagePieces;
+    std::unordered_map<Key, const std::vector<Piece>*, KeyHash> blockPieces;
+    std::unordered_map<TextShapeKey, std::vector<Piece>, TextShapeKeyHash> shapedText;
     std::unordered_map<Key, Widths, KeyHash> intrinsics;
 
-    void clear() noexcept {
-        pieces.clear();
+    void clear(bool clearShaped) noexcept {
+        imagePieces.clear();
+        blockPieces.clear();
         intrinsics.clear();
+        if (clearShaped) shapedText.clear();
         document = nullptr;
     }
 
@@ -72,8 +162,14 @@ struct RichLayoutCache {
 
     void sync(const RichDocument& doc, const gfx::FontCollection& f, const gfx::FontCollection* m,
               gfx::DocumentImageCache* img, float b, float s) {
-        if (matchesDoc(doc, img) && matchesFonts(f, m, b, s)) return;
-        pieces.clear();
+        const bool sameFonts = matchesFonts(f, m, b, s);
+        if (!sameFonts || shapedText.size() > kMaxShapedEntries) {
+            blockPieces.clear();
+            shapedText.clear();
+        }
+        if (sameFonts && matchesDoc(doc, img)) return;
+        imagePieces.clear();
+        blockPieces.clear();
         intrinsics.clear();
         document = &doc;
         generation = doc.generation;
@@ -92,8 +188,8 @@ std::shared_ptr<RichLayoutCache> createRichLayoutCache() {
     return std::make_shared<RichLayoutCache>();
 }
 
-void clearRichLayoutCache(RichLayoutCache& cache) noexcept {
-    cache.clear();
+void clearRichLayoutCache(RichLayoutCache& cache, bool clearShapedText) noexcept {
+    cache.clear(clearShapedText);
 }
 } // namespace detail
 
@@ -266,9 +362,19 @@ struct Shaper {
     std::vector<Piece> pieces(const Block& b, std::size_t index) const;
     const std::vector<Piece>& cachedPieces(const Block& b) const {
         const RichLayoutCache::Key key{&b, inherited};
-        auto& map = layoutCache->pieces;
-        if (auto it = map.find(key); it != map.end()) return it->second;
-        return map.emplace(key, pieces(b, 0)).first->second;
+        if (auto it = layoutCache->blockPieces.find(key); it != layoutCache->blockPieces.end())
+            return *it->second;
+        if (detail::hasImageSpan(b)) {
+            auto& stored = layoutCache->imagePieces.emplace(key, pieces(b, 0)).first->second;
+            layoutCache->blockPieces.emplace(key, &stored);
+            return stored;
+        }
+        auto textKey = detail::makeTextShapeKey(b, inherited);
+        auto it = layoutCache->shapedText.find(textKey);
+        if (it == layoutCache->shapedText.end())
+            it = layoutCache->shapedText.emplace(std::move(textKey), pieces(b, 0)).first;
+        layoutCache->blockPieces.emplace(key, &it->second);
+        return it->second;
     }
 };
 

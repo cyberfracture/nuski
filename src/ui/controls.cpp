@@ -376,12 +376,15 @@ void drawToggleTrack(Painter& p, UiContext& c, RectF box, SemanticRole role, boo
     c.outline(p, box, hot && !checked ? t.accent : t.borderStrong, radius);
     drawToggleIndicator(p, c, box, role, checked);
 }
+bool usesDesktopChrome(const UiContext& c) noexcept {
+    return c.compactDesktop() || c.style.interfaceStyle == InterfaceStyle::Desktop;
+}
 } // namespace
 
 void ToggleSwitch::paint(Painter& p, UiContext& c) {
     if (paintLoading(p, c)) return;
     auto& t = c.theme;
-    if (c.compactDesktop() && role == SemanticRole::CheckBox) return chrome::desktopCheck(p, c, *this);
+    if (usesDesktopChrome(c) && role == SemanticRole::CheckBox) return chrome::desktopCheck(p, c, *this);
     bool hot = hovered && states.enabled;
     if (hot || states.pressed) c.fill(p, bounds, states.pressed ? t.surfacePressed : t.surfaceHover, c.itemRadius(6));
     float width = role == SemanticRole::Toggle ? 36.f : 18.f;
@@ -539,7 +542,7 @@ SizeF ComboBox::measure(float, float) {
 }
 
 void ComboBox::paint(Painter& p, UiContext& c) {
-    if (c.compactDesktop()) return chrome::desktopCombo(p, c, *this);
+    if (usesDesktopChrome(c)) return chrome::desktopCombo(p, c, *this);
     chrome::tonal(*this, c.theme, c.style).paint(p, c, bounds, c.fieldRadius(6.f, bounds.height));
     const auto color = states.enabled ? c.theme.text : c.theme.textDisabled;
     auto label = inset(bounds, 10, 0);

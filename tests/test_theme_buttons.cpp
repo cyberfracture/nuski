@@ -712,6 +712,46 @@ void buttonMasks(const gfx::FontFace& font) {
     check(menu.bounds.width == menu.bounds.height);
     check(std::ranges::count_if(s.list.prims(), [](const gfx::DrawPrim& p) { return squareMask(p, 14); }) >= 2);
 }
+
+void verifyDesktopPresets(const ThemeTokens& t, const ThemeStyle& classic) {
+    check(resolveButtonAppearance(t, {Preset::Square, InterfaceStyle::Desktop}, {}, 25).radius == 0.f);
+    check(resolveButtonAppearance(t, {Preset::Pill, InterfaceStyle::Desktop}, {}, 24).radius == 12.f);
+    const auto outlined = resolveButtonAppearance(t, {Preset::Outline, InterfaceStyle::Desktop}, {}, 25);
+    check(outlined.fill.a == 0 && outlined.borderWidth == 1.f);
+    const auto ghost = resolveButtonAppearance(t, classic, {.variant = ButtonVariant::Ghost}, 25);
+    const auto ghostHot = resolveButtonAppearance(t, classic, {.variant = ButtonVariant::Ghost, .hovered = true}, 25);
+    check(ghost.fill.a == 0 && ghost.borderWidth == 0.f && ghostHot.fill.a > 0 && ghostHot.borderWidth == 1.f);
+}
+
+void verifyDesktopTheme(const ThemeTokens& t) {
+    const ThemeStyle classic{Preset::Classic, InterfaceStyle::Desktop, UiDensity::Compact};
+    const auto rest = resolveButtonAppearance(t, classic, {}, 25);
+    const auto hover = resolveButtonAppearance(t, classic, {.hovered = true}, 25);
+    const auto press = resolveButtonAppearance(t, classic, {.pressed = true}, 25);
+    const auto checked = resolveButtonAppearance(t, classic, {.checked = true}, 25);
+    check(rest.radius == 6.f && rest.gradientTop != rest.fill && rest.borderWidth == 1.f);
+    check(hover.fill != rest.fill && hover.border != rest.border);
+    check(press.fill != rest.fill && press.gradientTop != rest.gradientTop);
+    check(checked.fill != rest.fill && contrast(checked.text, checked.fill) >= 4.5);
+    check(contrast(rest.text, rest.fill) >= 4.5 && contrast(rest.text, rest.gradientTop) >= 4.5);
+    verifyDesktopPresets(t, classic);
+}
+
+void desktopInterface(const gfx::FontFace& font) {
+    verifyDesktopTheme(themeTokens(Theme::Daylight));
+    verifyDesktopTheme(themeTokens(Theme::Midnight));
+    Scene s(font);
+    s.ctx.setThemeStyle({Preset::Classic, InterfaceStyle::Desktop, UiDensity::Compact});
+    auto& combo = s.row.emplace<ComboBox>(std::vector<std::string>{"One", "Two"});
+    combo.semanticId = "desktopCombo";
+    auto& box = s.row.emplace<CheckBox>("Desktop", true);
+    box.semanticId = "desktopCheck";
+    s.frame();
+    checkFace(s.list, s.b, 6.f);
+    s.ctx.setButtonStyle(Preset::Square);
+    s.frame();
+    checkFace(s.list, s.b, 0.f);
+}
 } // namespace
 
 int main() {
@@ -734,6 +774,7 @@ int main() {
         controlCorners(*face);
         sculptedDigests(*face);
         buttonMasks(*face);
+        desktopInterface(*face);
         Scene scene(*face);
         colors(scene);
         liveStyles(scene);

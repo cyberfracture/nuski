@@ -290,7 +290,8 @@ const A11yNode& referencedNode(const SemanticSnapshot& snapshot, const RefEntry&
     auto node = snapshot.find(r.nodeId);
     if (!r.rowKey.empty() && (!node || node->rowKey != r.rowKey)) {
         for (const auto& n : snapshot.nodes)
-            if (n.rowKey == r.rowKey && owner(snapshot, n) == r.ownerNodeId) moved(r, n.id);
+            if (n.role != SemanticRole::TableCell && n.rowKey == r.rowKey && owner(snapshot, n) == r.ownerNodeId)
+                moved(r, n.id);
         unavailable("row_not_visible");
     }
     if (!node) unavailable("not_found");
@@ -837,7 +838,7 @@ struct Destination {
         if (n && n->rowKey == key && owner(s, *n) == widget) return n;
         const A11yNode* match{};
         for (const auto& row : s.nodes) {
-            if (row.rowKey != key || owner(s, row) != widget) continue;
+            if (row.role == SemanticRole::TableCell || row.rowKey != key || owner(s, row) != widget) continue;
             if (match) unavailable("ambiguous_row_key");
             match = &row;
         }

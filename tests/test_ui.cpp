@@ -481,14 +481,14 @@ void selectedGhostFeedback(gfx::FontFace face) {
         const ButtonVisualState state{.variant = ButtonVariant::Ghost, .hovered = hovered, .checked = true};
         return resolveButtonAppearance(s.c.theme, s.c.style, state, button.bounds.height).fill;
     };
-    check(rectFillAt(s, button.bounds) == checkedFill(false));
+    check(rectFillAt(s, button.bounds).premultipliedRgba8() == checkedFill(false).premultipliedRgba8());
     s.send(PointerMoveEvent{40, 16});
     for (auto role : {SemanticRole::Button, SemanticRole::MenuItem, SemanticRole::NavItem}) {
         button.role = role;
         s.frame(160, 32);
         check(button.hovered);
         const auto expected = role == SemanticRole::Button ? checkedFill(true) : s.c.theme.selection;
-        check(rectFillAt(s, button.bounds) == expected);
+        check(rectFillAt(s, button.bounds).premultipliedRgba8() == expected.premultipliedRgba8());
         const auto stripe = rectFillAt(s, {2, 7, 3, 18});
         check(!stripe.a);
     }
@@ -530,13 +530,14 @@ void selectionContrast(gfx::FontFace face) {
         s.frame();
         check(hasColorRect(s.list, s.c.theme.selection));
         const auto toolFill = rectFillAt(s, tool.bounds);
-        check(toolFill.a == 255);
+        check(toolFill.a > 0);
+        const auto toolBg = blend(toolFill, s.c.theme.window);
         size_t glyphs = 0;
         for (const auto& p : s.list.prims()) {
             if (p.kind != uint8_t(gfx::PrimKind::GlyphMask)) continue;
             ++glyphs;
             auto ink = Color::fromPremultipliedRgba8(p.fill_rgba);
-            const auto bg = p.semantic_id == semanticHash(tool.semanticId) ? toolFill : s.c.theme.selection;
+            const auto bg = p.semantic_id == semanticHash(tool.semanticId) ? toolBg : s.c.theme.selection;
             check(contrast(ink, bg) >= 4.5);
         }
         check(glyphs > 0);

@@ -1795,7 +1795,7 @@ public:
             return;
         }
         // A GPU presenter may have mapped the surface without using SHM.
-        if (!mapped && !(isClosed() && ready_)) return;
+        if (!mapped && !ready_) return;
         api.send(surface, 1, nullptr, 0, 0);
         api.send(surface, 6);
         mapped = ready_ = false;

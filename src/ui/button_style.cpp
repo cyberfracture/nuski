@@ -543,6 +543,163 @@ void applyHighContrast(ButtonAppearance& a, const ThemeTokens& t, const ThemeSty
     resolveFocus(a, t, solidLike);
 }
 
+Color desktopRestEdge(Color base, const ThemeTokens& t, bool dark) noexcept {
+    if (dark) return tint(base, white, 38);
+    if (contrast(t.border, base) >= 1.35 || contrast(t.border, t.window) >= 1.35) return t.border;
+    return tint(base, black, 52);
+}
+
+Color desktopHighlightRim(Color edge, const ThemeTokens& t, bool dark, bool active) noexcept {
+    Color accent = t.accent;
+    if (dark && relativeLuminance(accent) <= relativeLuminance(edge))
+        accent = tint(accent, t.text, 128);
+    const auto strength = static_cast<std::uint8_t>(active ? 165 : 210);
+    const Color blended = blend(withAlpha(accent, strength), edge);
+    return visiblyDistinct(blended, edge) ? blended : tint(edge, dark ? white : black, 48);
+}
+
+Color desktopTonalBase(const ThemeTokens& t, bool dark, bool hot, bool active) noexcept {
+    if (active) return tint(tint(t.button, t.accent, 18), black, dark ? 26 : 20);
+    if (!hot) return t.button;
+    return tint(tint(t.button, white, dark ? 16 : 20), t.accent, 26);
+}
+
+Color desktopSolidFill(Color brand, Color ink, bool hot, bool active) noexcept {
+    if (active) {
+        const Color pressed = ensureContrast(tint(brand, black, 44), ink);
+        return visiblyDistinct(pressed, brand) ? pressed : ensureContrast(tint(brand, white, 38), ink);
+    }
+    if (!hot) return brand;
+    const Color lifted = ensureContrast(tint(brand, white, relativeLuminance(brand) > 0.55 ? 42 : 34), ink);
+    return visiblyDistinct(lifted, brand) ? lifted : ensureContrast(tint(brand, black, 26), ink);
+}
+
+void applyDesktopFocus(ButtonAppearance& a, const ThemeTokens& t) noexcept {
+    const std::array hosts{t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase};
+    if (a.fill.a < 255) {
+        a.focusRing = focusRingOverTranslucent(t.focusRing, a.fill, hosts);
+        return;
+    }
+    a.focusRing = ensureContrastOnAll(t.focusRing, hosts, 3.0);
+    if (contrast(a.focusRing, a.fill) >= 3.0 && contrast(a.focusRing, a.gradientTop) >= 3.0) return;
+    const Color sep = ensureContrastOnAll(t.surface, std::array{a.focusRing, a.fill, a.gradientTop}, 3.0);
+    if (validFocusSeparator(sep, a)) a.focusSeparator = sep;
+}
+
+void desktopSolidBevel(ButtonAppearance& a, Color base, Color ink, bool pressed) noexcept {
+    const Color top = tint(base, pressed ? black : white, pressed ? 18 : 20);
+    const Color bottom = tint(base, black, pressed ? 6 : 12);
+    a.text = ensureContrastOnAll(ink, std::array{base, top, bottom}, 4.5);
+    a.gradientTop = contrast(top, a.text) >= 4.5 ? top : base;
+    a.fill = contrast(bottom, a.text) >= 4.5 ? bottom : base;
+}
+
+Color desktopSolidBorder(Color base, const ThemeTokens& t) noexcept {
+    if (contrast(base, t.window) < 3.0)
+        return ensureContrastOnAll(t.borderStrong, std::array{base, t.window}, 3.0);
+    return tint(base, black, darkTheme(t) ? 52 : 42);
+}
+
+void applyDesktopSolid(ButtonAppearance& a, const ThemeTokens& t, const ButtonVisualState& s,
+                       bool danger) noexcept {
+    a.borderWidth = 1.f;
+    if (!s.enabled) {
+        a.fill = a.gradientTop = t.surfaceSunken;
+        a.border = t.divider;
+        a.text = t.textDisabled;
+        applyDesktopFocus(a, t);
+        return;
+    }
+    const Color brand = danger ? t.danger : t.accent;
+    const Color ink = brandInk(t, danger);
+    const Color base = desktopSolidFill(brand, ink, s.hovered && !s.pressed, s.pressed);
+    desktopSolidBevel(a, base, ink, s.pressed);
+    a.border = desktopSolidBorder(base, t);
+    applyDesktopFocus(a, t);
+}
+
+Color desktopPlainFill(const ThemeTokens& t, bool dark, const ButtonVisualState& s) noexcept {
+    const Color veil = dark ? white : t.text;
+    if (s.pressed) return withAlpha(veil, dark ? 44 : 34);
+    if (s.checked) return blend(withAlpha(t.accent, s.hovered ? 52 : 34), withAlpha(veil, dark ? 32 : 24));
+    return s.hovered ? withAlpha(veil, dark ? 26 : 20) : clear;
+}
+
+Color desktopOutlineRim(const ThemeTokens& t, bool dark, bool active, bool pressed) noexcept {
+    const Color rest = desktopRestEdge(t.window, t, dark);
+    return active ? desktopHighlightRim(rest, t, dark, pressed) : rest;
+}
+
+Color desktopPlainRim(const ThemeTokens& t, bool dark, bool outline,
+                      const ButtonVisualState& s) noexcept {
+    if (s.checked) return withAlpha(t.accent, s.pressed ? 190 : 155);
+    if (outline) return desktopOutlineRim(t, dark, s.hovered || s.pressed, s.pressed);
+    const Color veil = dark ? white : t.text;
+    if (s.pressed) return withAlpha(veil, dark ? 70 : 62);
+    return s.hovered ? withAlpha(veil, dark ? 50 : 44) : clear;
+}
+
+void applyDesktopPlain(ButtonAppearance& a, const ThemeTokens& t, const ButtonVisualState& s,
+                       bool outline) noexcept {
+    if (!s.enabled) {
+        a.fill = a.gradientTop = clear;
+        a.border = outline ? t.divider : clear;
+        a.borderWidth = outline ? 1.f : 0.f;
+        a.text = t.textDisabled;
+        applyDesktopFocus(a, t);
+        return;
+    }
+    const bool dark = darkTheme(t);
+    a.fill = a.gradientTop = desktopPlainFill(t, dark, s);
+    a.border = desktopPlainRim(t, dark, outline, s);
+    a.borderWidth = a.border.a ? 1.f : 0.f;
+    Color ink = t.text;
+    if (s.variant == ButtonVariant::AccentText) ink = s.hovered ? t.linkHover : t.link;
+    else if (s.checked) ink = t.link;
+    a.text = readableOverHosts(ink, a.fill, a.fill, t);
+    applyDesktopFocus(a, t);
+}
+
+void desktopTonalGradient(ButtonAppearance& a, Color base, bool dark, bool pressed) noexcept {
+    if (pressed) {
+        a.gradientTop = tint(base, black, dark ? 24 : 20);
+        a.fill = tint(base, dark ? black : white, dark ? 4 : 8);
+        return;
+    }
+    a.gradientTop = tint(base, white, dark ? 18 : 42);
+    a.fill = tint(base, black, dark ? 14 : 10);
+}
+
+void applyDesktopTonal(ButtonAppearance& a, const ThemeTokens& t,
+                       const ButtonVisualState& s) noexcept {
+    a.borderWidth = 1.f;
+    if (!s.enabled) {
+        a.fill = a.gradientTop = blend(withAlpha(t.window, 100), t.button);
+        a.border = t.divider;
+        a.text = t.textDisabled;
+        applyDesktopFocus(a, t);
+        return;
+    }
+    const bool dark = relativeLuminance(t.button) < 0.32;
+    const Color base = desktopTonalBase(t, dark, s.hovered && !s.pressed, s.pressed);
+    desktopTonalGradient(a, base, dark, s.pressed);
+    const Color edge = desktopRestEdge(base, t, dark);
+    a.border = (s.hovered || s.pressed) ? desktopHighlightRim(edge, t, dark, s.pressed) : edge;
+    a.text = ensureContrastOnAll(t.buttonText, std::array{a.gradientTop, a.fill}, 4.5);
+    applyDesktopFocus(a, t);
+}
+
+void applyDesktop(ButtonAppearance& a, const ThemeTokens& t, const ThemeStyle& style,
+                  const ButtonVisualState& s, bool danger) noexcept {
+    a.dottedFocus = a.checkedIndicator = false;
+    const bool outlinePreset = style.buttonStyle == ButtonStylePreset::Outline;
+    if (!outlinePreset && (solidVariant(s.variant) || accentChecked(s)))
+        return applyDesktopSolid(a, t, s, danger);
+    if (s.variant != ButtonVariant::Tonal || outlinePreset)
+        return applyDesktopPlain(a, t, s, outlinePreset || s.variant == ButtonVariant::Outline);
+    applyDesktopTonal(a, t, s);
+}
+
 void applyInterfaceStyle(ButtonAppearance& a, const ThemeTokens& t, const ThemeStyle& style,
                          const ButtonVisualState& s) noexcept {
     const auto& preset = presetFor(style.buttonStyle);
@@ -552,6 +709,7 @@ void applyInterfaceStyle(ButtonAppearance& a, const ThemeTokens& t, const ThemeS
     else if (style.interfaceStyle == InterfaceStyle::Flat) applyFlat(a, t, style, preset, s, danger);
     else if (style.interfaceStyle == InterfaceStyle::Minimal) applyMinimal(a, t, style, preset, s, danger);
     else if (style.interfaceStyle == InterfaceStyle::HighContrast) applyHighContrast(a, t, style, preset, s, danger);
+    else if (style.interfaceStyle == InterfaceStyle::Desktop) applyDesktop(a, t, style, s, danger);
 }
 } // namespace
 

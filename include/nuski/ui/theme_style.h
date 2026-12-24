@@ -8,7 +8,7 @@
 namespace nuski::ui {
 
 enum class ButtonStylePreset : std::uint8_t { Classic, ModernFlat, Soft, Pill, Square, Outline, Compact };
-enum class InterfaceStyle : std::uint8_t { Standard, Sculpted, Flat, Minimal, HighContrast };
+enum class InterfaceStyle : std::uint8_t { Standard, Sculpted, Flat, Minimal, HighContrast, Desktop };
 enum class UiDensity : std::uint8_t { Standard, Compact, Comfortable };
 
 // Control geometry and rendering are independent of the color palette.

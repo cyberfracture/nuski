@@ -83,6 +83,7 @@ ControlSurface styledTonalSurface(const ChromePalette& palette, const ThemeToken
 } // namespace
 
 ControlSurface tonal(const Widget& w, const ThemeTokens& t, ThemeStyle style) {
+    if (style.interfaceStyle == InterfaceStyle::Desktop) return desktopFace(w, t);
     if (!w.interactive()) return flat(t.surfaceSunken, t.divider);
     if (w.states.pressed || w.states.expanded) return flat(t.surfacePressed, t.border);
     const ChromePalette palette(t);
@@ -137,8 +138,6 @@ ButtonAppearance itemAppearance(const Button& b, const UiContext& c) {
 ButtonAppearance button(const Button& b, const UiContext& c) {
     if (!isPushButton(b)) return itemAppearance(b, c);
     if (c.compactDesktop()) return desktopButton(b, c);
-    if (b.variant == ButtonVariant::Ghost && b.states.selected && !b.states.checked)
-        return itemAppearance(b, c);
     const bool enabled = b.interactive();
     const auto variant = !enabled && dynamic_cast<const ToolButton*>(&b) ? ButtonVariant::Ghost : b.variant;
     const ButtonVisualState state{variant, b.buttonSize, enabled, b.hovered,
@@ -226,7 +225,6 @@ void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
 }
 
 namespace {
-<<<<<<< HEAD
 gfx::CornerRadii focusRadii(const Widget& owner, float radius) {
     const auto* split = dynamic_cast<const SplitButton*>(owner.parent());
     if (!split || radius <= 0.f) return gfx::CornerRadii::uniform(radius);

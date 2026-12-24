@@ -35,7 +35,6 @@ void UiContext::drawChevron(Painter& p, RectF slot, Color ink, Chevron direction
 
 namespace chrome {
 namespace {
-constexpr Color clear{0, 0, 0, 0};
 constexpr Color white{255, 255, 255};
 constexpr Color black{};
 
@@ -86,132 +85,6 @@ Color desktopTonalBase(const ThemeTokens& t, bool dark, bool hot, bool active) {
     const Color lifted = tint(t.button, white, dark ? 16 : 20);
     return tint(lifted, t.accent, 26);
 }
-
-Color desktopSolidFill(Color brand, Color ink, bool hot, bool active) {
-    if (active) {
-        const Color pressed = ensureContrast(tint(brand, black, 44), ink);
-        return distinct(pressed, brand) ? pressed : ensureContrast(tint(brand, white, 38), ink);
-    }
-    if (!hot) return brand;
-    const Color lifted = ensureContrast(tint(brand, white, relativeLuminance(brand) > 0.55 ? 42 : 34), ink);
-    return distinct(lifted, brand) ? lifted : ensureContrast(tint(brand, black, 26), ink);
-}
-
-Color desktopFocusRing(const ThemeTokens& t, Color fill) {
-    const std::array hosts{t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase};
-    if (fill.a < 255) return ensureContrastOnAll(t.focusRing, hosts, 3.0);
-    return ensureContrastOnAll(t.focusRing, hosts, 3.0);
-}
-
-void attachFocusSeparator(ButtonAppearance& a, const ThemeTokens& t) {
-    if (a.fill.a < 255) return;
-    if (contrast(a.focusRing, a.fill) >= 3.0 && contrast(a.focusRing, a.gradientTop) >= 3.0) return;
-    const Color sep = ensureContrastOnAll(t.surface, std::array{a.focusRing, a.fill, a.gradientTop}, 3.0);
-    if (contrast(sep, a.focusRing) >= 3.0 && contrast(sep, a.fill) >= 3.0 &&
-        contrast(sep, a.gradientTop) >= 3.0)
-        a.focusSeparator = sep;
-}
-
-Color desktopSolidRim(Color base, const ThemeTokens& t) {
-    if (contrast(base, t.window) < 3.0)
-        return ensureContrastOnAll(t.borderStrong, std::array{base, t.window}, 3.0);
-    return tint(base, black, relativeLuminance(t.window) < 0.5 ? 52 : 42);
-}
-
-ButtonAppearance desktopDisabledSolid(const ThemeTokens& t) {
-    ButtonAppearance a{};
-    a.borderWidth = 1.f;
-    a.fill = a.gradientTop = t.surfaceSunken;
-    a.border = t.divider;
-    a.text = t.textDisabled;
-    a.focusRing = desktopFocusRing(t, a.fill);
-    return a;
-}
-
-void applySolidBevel(ButtonAppearance& a, Color base, Color ink, bool active) {
-    const Color top = tint(base, active ? black : white, active ? 18 : 20);
-    const Color bottom = tint(base, black, active ? 6 : 12);
-    a.text = ensureContrastOnAll(ink, std::array{base, top, bottom}, 4.5);
-    a.gradientTop = contrast(top, a.text) >= 4.5 ? top : base;
-    a.fill = contrast(bottom, a.text) >= 4.5 ? bottom : base;
-}
-
-ButtonAppearance desktopSolidButton(const Button& b, const ThemeTokens& t, bool danger) {
-    if (!b.interactive()) return desktopDisabledSolid(t);
-    const bool active = b.states.pressed || b.states.expanded;
-    const Color brand = danger ? t.danger : t.accent;
-    const Color ink = danger ? t.onDanger : t.onAccent;
-    const Color base = desktopSolidFill(brand, ink, b.hovered && !active, active);
-    ButtonAppearance a{};
-    a.borderWidth = 1.f;
-    applySolidBevel(a, base, ink, active);
-    a.border = desktopSolidRim(base, t);
-    a.focusRing = desktopFocusRing(t, a.fill);
-    attachFocusSeparator(a, t);
-    return a;
-}
-
-Color desktopPlainFill(const ThemeTokens& t, bool dark, bool hot, bool active, bool checked) {
-    const Color veil = dark ? white : t.text;
-    if (active) return withAlpha(veil, dark ? 44 : 34);
-    if (checked) return blend(withAlpha(t.accent, hot ? 52 : 34), withAlpha(veil, dark ? 32 : 24));
-    return hot ? withAlpha(veil, dark ? 26 : 20) : clear;
-}
-
-Color desktopOutlineRim(const ThemeTokens& t, bool dark, bool hot, bool active) {
-    const Color rest = desktopRestEdge(t.window, t, dark);
-    return (hot || active) ? desktopHighlightRim(rest, t, dark, active) : rest;
-}
-
-Color desktopPlainRim(const ThemeTokens& t, bool dark, bool outline, bool hot, bool active, bool checked) {
-    if (checked) return withAlpha(t.accent, active ? 190 : 155);
-    if (outline) return desktopOutlineRim(t, dark, hot, active);
-    const Color veil = dark ? white : t.text;
-    if (active) return withAlpha(veil, dark ? 70 : 62);
-    return hot ? withAlpha(veil, dark ? 50 : 44) : clear;
-}
-
-Color desktopPlainText(const Button& b, const ThemeTokens& t, Color fill) {
-    if (!b.interactive()) return t.textDisabled;
-    Color ink = t.text;
-    if (b.variant == ButtonVariant::AccentText) ink = b.hovered ? t.linkHover : t.link;
-    else if (b.states.checked || b.states.selected) ink = t.link;
-    const std::array hosts{t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase};
-    std::array<Color, 5> blended{};
-    for (std::size_t i = 0; i < hosts.size(); ++i) blended[i] = blend(fill, hosts[i]);
-    return ensureContrastOnAll(ink, blended, 4.5);
-}
-
-ButtonAppearance desktopDisabledPlain(const Button& b, const ThemeTokens& t) {
-    ButtonAppearance a{};
-    a.fill = clear;
-    a.gradientTop = clear;
-    a.border = clear;
-    if (b.variant == ButtonVariant::Outline) {
-        a.border = t.divider;
-        a.borderWidth = 1.f;
-    }
-    a.text = t.textDisabled;
-    a.focusRing = desktopFocusRing(t, a.fill);
-    return a;
-}
-
-ButtonAppearance desktopPlainButton(const Button& b, const ThemeTokens& t) {
-    if (!b.interactive()) return desktopDisabledPlain(b, t);
-    const bool active = b.states.pressed || b.states.expanded;
-    const bool hot = b.hovered && !active;
-    const bool checked = b.states.checked || b.states.selected;
-    const bool outline = b.variant == ButtonVariant::Outline;
-    const bool dark = relativeLuminance(t.window) < 0.5;
-    ButtonAppearance a{};
-    a.fill = desktopPlainFill(t, dark, hot, active, checked);
-    a.gradientTop = a.fill;
-    a.border = desktopPlainRim(t, dark, outline, hot, active, checked);
-    a.borderWidth = a.border.a ? 1.f : 0.f;
-    a.text = desktopPlainText(b, t, a.fill);
-    a.focusRing = desktopFocusRing(t, a.fill);
-    return a;
-}
 } // namespace
 
 ControlSurface desktopFace(const Widget& w, const ThemeTokens& t) {
@@ -230,40 +103,34 @@ ControlSurface desktopFace(const Widget& w, const ThemeTokens& t) {
 }
 
 ButtonAppearance desktopButton(const Button& b, const UiContext& c) {
-    const auto& t = c.theme;
-    const bool checked = b.interactive() && (b.states.checked || b.states.selected);
-    if (b.variant == ButtonVariant::Primary || b.variant == ButtonVariant::Danger ||
-        (b.variant == ButtonVariant::Tonal && checked))
-        return desktopSolidButton(b, t, b.variant == ButtonVariant::Danger);
-    if (b.variant != ButtonVariant::Tonal) return desktopPlainButton(b, t);
-    const auto face = desktopFace(b, t);
-    ButtonAppearance a{};
-    a.fill = face.bottom;
-    a.gradientTop = face.top;
-    a.border = face.rim;
-    a.borderWidth = 1.f;
-    a.text = b.interactive() ? ensureContrastOnAll(t.buttonText, std::array{face.top, face.bottom}, 4.5)
-                             : t.textDisabled;
-    a.focusRing = desktopFocusRing(t, a.fill);
-    attachFocusSeparator(a, t);
+    const ThemeStyle style{ButtonStylePreset::Square, InterfaceStyle::Desktop, c.style.density};
+    const ButtonVisualState state{b.variant, b.buttonSize, b.interactive(), b.hovered,
+                                  b.states.pressed || b.states.expanded,
+                                  b.states.checked || b.states.selected,
+                                  false, b.isDefault, b.loading()};
+    auto a = resolveButtonAppearance(c.theme, style, state, b.bounds.height);
+    a.radius = 0.f;
     return a;
 }
 
 void desktopCombo(Painter& p, UiContext& c, ComboBox& w) {
     const auto& t = c.theme;
     const auto b = w.bounds;
+    const float radius = c.fieldRadius(4.f, b.height);
     const bool rtl = w.resolvedDirection() == LayoutDirection::Rtl;
     const float width = std::min(21.f, b.width);
     const RectF slot{rtl ? b.x : b.right() - width, b.y, width, b.height};
-    auto label = inset(b, 4, 0);
+    auto label = inset(b, 6, 0);
     if (rtl) label.x += width;
     label.width = std::max(0.f, label.width - width);
     const auto ink = w.interactive() ? t.text : t.textDisabled;
     const auto face = desktopFace(w, t);
-    c.fill(p, b, t.surface);
+    c.fill(p, b, t.surface, radius);
+    if (radius > 0.f) p.pushClip(c.physical(b), gfx::CornerRadii::uniform(radius * c.scale));
     c.gradientFill(p, slot, face.top, face.bottom);
     c.fill(p, {rtl ? slot.right() - 1 : slot.x, b.y, 1, b.height}, face.rim);
-    c.outline(p, b, face.rim);
+    if (radius > 0.f) p.popClip();
+    c.outline(p, b, face.rim, radius);
     w.textTruncated = buttonText(p, c, label, w.value, ink);
     c.drawChevron(p, slot, ensureContrastOnAll(ink, std::array{face.top, face.bottom}, 3.0));
 }
@@ -271,10 +138,11 @@ void desktopCombo(Painter& p, UiContext& c, ComboBox& w) {
 void desktopCheck(Painter& p, UiContext& c, ToggleSwitch& w) {
     const auto& t = c.theme;
     const auto b = w.bounds;
+    const float radius = c.controlRadius(2.f);
     const bool rtl = w.resolvedDirection() == LayoutDirection::Rtl;
     const RectF check{rtl ? b.right() - 16 : b.x + 2, b.y + (b.height - 14) / 2, 14, 14};
     const auto accent = w.interactive() ? t.accent : t.textDisabled;
-    c.surface(p, check, w.states.checked ? accent : t.surface, 0, w.hovered ? accent : t.border);
+    c.surface(p, check, w.states.checked ? accent : t.surface, radius, w.hovered ? accent : t.border);
     if (w.states.checked) {
         const auto r = c.physical(check);
         const auto ink = c.rgba(ensureContrast(t.onAccent, accent));

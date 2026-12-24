@@ -790,8 +790,9 @@ void TableView::paintHeader(Painter& p, UiContext& c) {
     float hdrH = std::min(headerHeight_, bounds.height);
     if (hdrH <= 0.f) return;
     RectF hdr{bounds.x, bounds.y, bounds.width, hdrH};
-    const bool sculpted =
-        gradientHeader_ || c.compactDesktop() || c.style.interfaceStyle == InterfaceStyle::Sculpted;
+    const bool sculpted = gradientHeader_ || c.compactDesktop() ||
+                          c.style.interfaceStyle == InterfaceStyle::Sculpted ||
+                          c.style.interfaceStyle == InterfaceStyle::Desktop;
     if (sculpted)
         c.gradientFill(p, hdr, lightenedSurface(c.theme.surfaceRaised), c.theme.surfaceRaised);
     else c.fill(p, hdr, c.theme.surfaceRaised);

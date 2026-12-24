@@ -41,6 +41,27 @@ Color tint(Color base, Color ink, std::uint8_t alpha) noexcept {
     return blend(ink, base);
 }
 
+Color withAlpha(Color color, std::uint8_t alpha) noexcept {
+    color.a = alpha;
+    return color;
+}
+
+bool darkTheme(const ThemeTokens& t) noexcept {
+    return relativeLuminance(t.window) < 0.5;
+}
+
+Color surfaceWash(const ThemeTokens& t, bool pressed) noexcept {
+    const bool dark = darkTheme(t);
+    const Color veil = dark ? white : t.text;
+    const std::uint8_t alpha = dark ? (pressed ? 42 : 24) : (pressed ? 34 : 18);
+    return withAlpha(veil, alpha);
+}
+
+bool visiblyDistinct(Color a, Color b) noexcept {
+    return std::abs(int(a.r) - int(b.r)) + std::abs(int(a.g) - int(b.g)) +
+           std::abs(int(a.b) - int(b.b)) >= 18;
+}
+
 double boundaryScore(Color color, Color fill, Color window) noexcept {
     return std::min(contrast(color, fill), contrast(color, window));
 }
@@ -62,7 +83,7 @@ Color boundary(Color preferred, Color fill, const ThemeTokens& t) noexcept {
 }
 
 bool emphasized(const ButtonVisualState& s) noexcept {
-    return s.checked || s.focused || s.isDefault;
+    return s.focused || s.isDefault;
 }
 
 bool solidVariant(ButtonVariant variant) noexcept {
@@ -74,17 +95,37 @@ bool solidButton(const Preset& preset, const ButtonVisualState& s) noexcept {
            preset.treatment != Treatment::Outline;
 }
 
+Color solidHoverFill(Color brand, Color ink) noexcept {
+    const std::uint8_t lift = relativeLuminance(brand) > 0.55 ? 42 : 30;
+    const auto lightened = ensureContrast(tint(brand, white, lift), ink);
+    if (visiblyDistinct(lightened, brand)) return lightened;
+    const auto darkened = ensureContrast(tint(brand, black, 26), ink);
+    if (visiblyDistinct(darkened, brand)) return darkened;
+    return ensureContrast(tint(brand, ink, 30), ink);
+}
+
+Color solidPressFill(Color brand, Color ink) noexcept {
+    const auto darkened = ensureContrast(tint(brand, black, 46), ink);
+    if (visiblyDistinct(darkened, brand)) return darkened;
+    return ensureContrast(tint(brand, white, 42), ink);
+}
+
 Color solidFill(const ButtonVisualState& s, Color brand, Color ink) noexcept {
     if (!s.hovered && !s.pressed) return brand;
-    const auto tinted = tint(brand, ink, s.pressed ? 36 : 18);
-    return ensureContrast(tinted, ink);
+    return s.pressed ? solidPressFill(brand, ink) : solidHoverFill(brand, ink);
 }
 
 Color classicTonalFill(const ThemeTokens& t, Color base, Color tinted, bool pressed) noexcept {
-    const auto shade = static_cast<std::uint8_t>(relativeLuminance(t.window) < 0.5 ? 14 : 8);
+    const auto shade = static_cast<std::uint8_t>(darkTheme(t) ? 22 : 14);
     if (pressed) tinted = tint(tinted, black, shade);
     if (contrast(t.buttonText, tinted) >= 4.5) return tinted;
     return pressed ? tint(base, black, shade) : base;
+}
+
+std::uint8_t tonalTintAlpha(const Preset& preset, const ButtonVisualState& s) noexcept {
+    if (s.pressed) return preset.pressTint;
+    if (s.checked) return std::max<std::uint8_t>(preset.pressTint, 44);
+    return preset.hoverTint;
 }
 
 Color tonalFill(const ThemeTokens& t, const Preset& preset, const ButtonVisualState& s,
@@ -93,21 +134,23 @@ Color tonalFill(const ThemeTokens& t, const Preset& preset, const ButtonVisualSt
     const bool active = s.checked || s.pressed;
     if (!active && !s.hovered)
         return preset.treatment == Treatment::Soft ? tint(base, brand, 22) : base;
-    const auto tinted = tint(base, brand, active ? preset.pressTint : preset.hoverTint);
+    const auto tinted = tint(base, brand, tonalTintAlpha(preset, s));
     if (preset.treatment != Treatment::Classic) return tinted;
     return classicTonalFill(t, base, tinted, s.pressed);
 }
 
 Color outlineFill(const ThemeTokens& t, const Preset& preset, const ButtonVisualState& s,
                   Color brand) noexcept {
-    if (s.pressed || s.checked) return tint(t.surface, brand, preset.pressTint);
-    return s.hovered ? tint(t.surface, brand, preset.hoverTint) : clear;
+    const bool dark = darkTheme(t);
+    if (s.pressed) return withAlpha(brand, std::max<std::uint8_t>(preset.pressTint, dark ? 56 : 44));
+    if (s.checked) return withAlpha(brand, dark ? 44 : 34);
+    return s.hovered ? withAlpha(brand, std::max<std::uint8_t>(preset.hoverTint, dark ? 30 : 22)) : clear;
 }
 
 Color ghostFill(const ThemeTokens& t, const ButtonVisualState& s, Color brand) noexcept {
-    if (s.pressed) return t.surfacePressed;
-    if (s.checked) return tint(t.surfacePressed, brand, s.hovered ? 42 : 24);
-    return s.hovered ? t.surfaceHover : clear;
+    if (s.pressed) return surfaceWash(t, true);
+    if (s.checked) return blend(withAlpha(brand, s.hovered ? 42 : 24), surfaceWash(t, true));
+    return s.hovered ? surfaceWash(t, false) : clear;
 }
 
 Color surfaceFill(const ThemeTokens& t, const Preset& preset, const ButtonVisualState& s,
@@ -128,10 +171,22 @@ Color surfaceInk(const ThemeTokens& t, const ButtonVisualState& s) noexcept {
     return t.text;
 }
 
+Color readableOverHosts(Color ink, Color fill, Color top, const ThemeTokens& t) noexcept {
+    const std::array hosts{t.window, t.surface, t.surfaceRaised, t.surfaceSunken,
+                           t.surfaceHover, t.surfacePressed, t.alternateBase};
+    if (fill.a == 255 && top.a == 255)
+        return ensureContrastOnAll(ink, std::array{fill, top}, 4.5);
+    std::array<Color, 14> blended{};
+    for (std::size_t i = 0; i < hosts.size(); ++i) {
+        blended[i] = blend(fill, hosts[i]);
+        blended[i + hosts.size()] = blend(top, hosts[i]);
+    }
+    return ensureContrastOnAll(ink, blended, 4.5);
+}
+
 Color readableInk(Color ink, Color fill, const ThemeTokens& t) noexcept {
-    if (fill.a) return ensureContrast(blend(ink, fill), fill);
-    return ensureContrastOnAll(ink, std::array{t.window, t.surface, t.surfaceRaised, t.surfaceSunken,
-                                              t.surfaceHover, t.surfacePressed, t.alternateBase});
+    if (fill.a == 255) return ensureContrast(blend(ink, fill), fill);
+    return readableOverHosts(ink, fill, fill, t);
 }
 
 float strokeWidth(const ButtonVisualState& s) noexcept {
@@ -144,55 +199,97 @@ float strokeWidth(const ButtonVisualState& s) noexcept {
 Color preferredBoundaryColor(const ThemeTokens& t, const Preset& preset,
                              const ButtonVisualState& s, Color brand) noexcept {
     const bool outlined = preset.treatment == Treatment::Outline && s.variant != ButtonVariant::Tonal;
-    const bool branded = outlined || (s.enabled && (s.focused || s.isDefault));
-    return branded ? brand : t.borderStrong;
+    if (outlined || (s.enabled && (s.focused || s.isDefault || s.checked))) return brand;
+    if (s.enabled && s.hovered) return blend(withAlpha(brand, 140), t.borderStrong);
+    return t.borderStrong;
+}
+
+bool selfBoundedSolid(const ButtonAppearance& a, const ThemeTokens& t, bool solidLike,
+                      bool highContrast) noexcept {
+    return !highContrast && solidLike && a.fill.a == 255 && contrast(a.fill, t.window) >= 3.0;
+}
+
+Color solidHarmonizedRim(Color fill, bool dark) noexcept {
+    const Color darkened = tint(fill, black, dark ? 48 : 40);
+    return visiblyDistinct(darkened, fill) ? darkened : tint(fill, white, 34);
+}
+
+Color translucentBoundary(Color preferred, Color fill, const ThemeTokens& t) noexcept {
+    const std::array hosts{t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase};
+    if (!fill.a) return ensureContrastOnAll(preferred, hosts, 3);
+    std::array<Color, 5> blended{};
+    for (std::size_t i = 0; i < hosts.size(); ++i) blended[i] = blend(fill, hosts[i]);
+    return ensureContrastOnAll(preferred, blended, 3);
 }
 
 void resolveBoundary(ButtonAppearance& a, const ThemeTokens& t, const Preset& preset,
-                     const ButtonVisualState& s, Color brand, float forcedWidth = -1.f) noexcept {
+                     const ButtonVisualState& s, Color brand, float forcedWidth = -1.f,
+                     bool solidLike = false, bool highContrast = false) noexcept {
     a.borderWidth = forcedWidth >= 0.f ? forcedWidth : strokeWidth(s);
     if (!s.enabled && !a.fill.a) {
         a.border = t.border;
         return;
     }
+    if (selfBoundedSolid(a, t, solidLike, highContrast) && !s.focused) {
+        a.border = solidHarmonizedRim(a.fill, darkTheme(t));
+        return;
+    }
     const auto preferred = preferredBoundaryColor(t, preset, s, brand);
-    if (a.fill.a && needsSeparator(a.fill, t.window)) {
+    if (a.fill.a == 255 && needsSeparator(a.fill, t.window)) {
         a.border = readableText(t.window);
         a.borderSeparator = readableText(a.fill);
-    } else if (a.fill.a) {
+    } else if (a.fill.a == 255) {
         a.border = boundary(preferred, a.fill, t);
     } else {
-        a.border = ensureContrastOnAll(preferred, std::array{t.window, t.surface, t.surfaceRaised,
-                                                            t.surfaceSunken, t.alternateBase}, 3);
+        a.border = translucentBoundary(preferred, a.fill, t);
     }
+}
+
+Color focusRingOverTranslucent(Color preferred, Color fill, std::span<const Color> hosts) noexcept {
+    if (!fill.a) return ensureContrastOnAll(preferred, hosts, 3);
+    std::array<Color, 5> blended{};
+    for (std::size_t i = 0; i < hosts.size(); ++i) blended[i] = blend(fill, hosts[i]);
+    return ensureContrastOnAll(preferred, blended, 3);
+}
+
+bool validFocusSeparator(Color sep, const ButtonAppearance& a) noexcept {
+    return sep.a != 0 && contrast(sep, a.focusRing) >= 3 &&
+           contrast(sep, a.fill) >= 3 && contrast(sep, a.gradientTop) >= 3;
+}
+
+bool attachSeparator(ButtonAppearance& a, const ThemeTokens& t, std::span<const Color> hosts) noexcept {
+    a.focusRing = ensureContrastOnAll(t.focusRing, hosts, 3);
+    a.focusSeparator = ensureContrastOnAll(t.surface, std::array{a.focusRing, a.fill, a.gradientTop}, 3);
+    if (validFocusSeparator(a.focusSeparator, a)) return true;
+    a.focusSeparator = clear;
+    return false;
 }
 
 void resolveFocus(ButtonAppearance& a, const ThemeTokens& t, bool solid) noexcept {
     const std::array surfaces{t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase, a.fill};
     const auto hosts = std::span(surfaces).first<5>();
-    if (!a.fill.a) {
-        a.focusRing = ensureContrastOnAll(t.focusRing, hosts, 3);
+    if (a.fill.a < 255) {
+        a.focusRing = focusRingOverTranslucent(t.focusRing, a.fill, hosts);
         return;
     }
-    bool separate = std::ranges::any_of(hosts, [&](Color host) {
+    const bool separate = solid || std::ranges::any_of(hosts, [&](Color host) {
         return needsSeparator(a.fill, host);
     });
-    if (!separate) {
-        a.focusRing = ensureContrastOnAll(t.focusRing, surfaces, 3);
-        // A mixed light/dark palette can pass each pair but lack a common stroke.
-        separate = std::ranges::any_of(surfaces, [&](Color bg) { return contrast(a.focusRing, bg) < 3; });
-    }
-    if (separate) a.focusRing = ensureContrastOnAll(t.focusRing, hosts, 3);
-    if (solid || separate)
-        a.focusSeparator = ensureContrastOnAll(t.surface, std::array{a.focusRing, a.fill, a.gradientTop}, 3);
-    if (a.focusSeparator.a && (contrast(a.focusSeparator, a.focusRing) < 3 ||
-                               contrast(a.focusSeparator, a.fill) < 3 ||
-                               contrast(a.focusSeparator, a.gradientTop) < 3))
-        a.focusSeparator = clear;
+    if (separate && attachSeparator(a, t, hosts)) return;
+    a.focusRing = ensureContrastOnAll(t.focusRing, surfaces, 3);
+    if (std::ranges::any_of(surfaces, [&](Color bg) { return contrast(a.focusRing, bg) < 3; }))
+        attachSeparator(a, t, hosts);
 }
 
 Color gradientTop(const ButtonAppearance& a, Treatment treatment, bool solid, bool pressed) noexcept {
     if (!solid || treatment != Treatment::Classic) return a.fill;
+    const Color toward = pressed ? black : white;
+    const std::array<std::uint8_t, 4> steps = pressed ? std::array<std::uint8_t, 4>{16, 12, 8, 4}
+                                                      : std::array<std::uint8_t, 4>{18, 12, 6, 3};
+    for (const std::uint8_t step : steps) {
+        const Color candidate = tint(a.fill, toward, step);
+        if (candidate != a.fill && contrast(candidate, a.text) >= 4.5) return candidate;
+    }
     return ensureContrast(tint(a.fill, a.text, pressed ? 4 : 13), a.text);
 }
 
@@ -223,7 +320,7 @@ ButtonAppearance standardAppearance(const ThemeTokens& t, const ThemeStyle& styl
     a.radius = radiusFor(style.buttonStyle, s.size, arrangedHeight);
     a.fill = solid ? solidFill(s, brand, ink) : surfaceFill(t, preset, s, brand);
     a.text = s.enabled ? readableInk(ink, a.fill, t) : t.textDisabled;
-    resolveBoundary(a, t, preset, s, brand);
+    resolveBoundary(a, t, preset, s, brand, -1.f, solid);
     a.dottedFocus = preset.treatment == Treatment::Classic;
     a.gradientTop = gradientTop(a, preset.treatment, solid, s.pressed);
     a.checkedIndicator = s.enabled && s.checked;
@@ -239,7 +336,7 @@ std::uint8_t presetTint(ButtonStylePreset type, const ButtonVisualState& s) noex
 
 Color mattePresetFill(ButtonStylePreset type, Color current, const ThemeTokens& t,
                       Color brand, const ButtonVisualState& s) noexcept {
-    if (!current.a) return current;
+    if (current.a < 255) return current;
     if (type == ButtonStylePreset::Soft) return tint(t.surface, brand, presetTint(type, s));
     if (type == ButtonStylePreset::ModernFlat) return tint(current, t.text, 5);
     if (type == ButtonStylePreset::Pill) return tint(current, brand, 10);
@@ -249,8 +346,10 @@ Color mattePresetFill(ButtonStylePreset type, Color current, const ThemeTokens& 
 }
 
 Color outlinePresetFill(const ThemeTokens& t, const ButtonVisualState& s, Color brand) noexcept {
-    if (s.pressed || s.checked) return tint(t.surface, brand, 72);
-    if (s.hovered) return tint(t.surface, brand, 36);
+    const bool dark = darkTheme(t);
+    if (s.pressed) return withAlpha(brand, dark ? 64 : 52);
+    if (s.checked) return withAlpha(brand, dark ? 52 : 40);
+    if (s.hovered) return withAlpha(brand, dark ? 34 : 26);
     return clear;
 }
 
@@ -272,8 +371,7 @@ Color styledFill(ButtonStylePreset type, const ThemeTokens& t, const ButtonVisua
 }
 
 Color readableStyledInk(Color ink, const ButtonAppearance& a, const ThemeTokens& t) noexcept {
-    if (!a.fill.a) return readableInk(ink, a.fill, t);
-    return ensureContrastOnAll(ink, std::array{a.fill, a.gradientTop}, 4.5);
+    return readableOverHosts(ink, a.fill, a.gradientTop, t);
 }
 
 struct GradientAlphas {
@@ -326,8 +424,8 @@ void finalizeSculptedInk(ButtonAppearance& a, const ThemeTokens& t, Color ink, b
 
 bool usesSculptedPressSheen(const ThemeStyle& style, const ButtonVisualState& s,
                             bool solidLike) noexcept {
-    return s.enabled && sculptedGradient(style.buttonStyle, solidLike) &&
-           (s.variant == ButtonVariant::Tonal || solidLike);
+    return s.enabled && !solidLike && sculptedGradient(style.buttonStyle, false) &&
+           s.variant == ButtonVariant::Tonal;
 }
 
 void applySculpted(ButtonAppearance& a, const ThemeTokens& t, const ThemeStyle& style,
@@ -342,11 +440,19 @@ void applySculpted(ButtonAppearance& a, const ThemeTokens& t, const ThemeStyle& 
     a.gradientTop = a.fill;
     finalizeSculptedInk(a, t, solidLike ? brandInk(t, danger) : surfaceInk(t, s), s.enabled);
     if (s.enabled && sculptedGradient(style.buttonStyle, solidLike))
-        applySculptedGradient(a, s.pressed, relativeLuminance(t.window) < 0.5, a.text);
+        applySculptedGradient(a, s.pressed, darkTheme(t), a.text);
     const float width = style.buttonStyle == ButtonStylePreset::Outline ? 1.5f : -1.f;
-    resolveBoundary(a, t, preset, s, brand, width);
+    resolveBoundary(a, t, preset, s, brand, width, solidLike);
     a.dottedFocus = a.checkedIndicator = false;
     resolveFocus(a, t, solidLike);
+}
+
+float flatStrokeWidth(const ButtonAppearance& a, const ThemeTokens& t, ButtonStylePreset style,
+                      const ButtonVisualState& s, bool solidLike) noexcept {
+    if (selfBoundedSolid(a, t, solidLike, false) && !s.focused) return 0.f;
+    if (style == ButtonStylePreset::Outline) return 1.f;
+    if (solidLike && s.variant != ButtonVariant::Ghost && s.variant != ButtonVariant::AccentText) return 1.f;
+    return strokeWidth(s);
 }
 
 void applyFlat(ButtonAppearance& a, const ThemeTokens& t, const ThemeStyle& style,
@@ -356,9 +462,8 @@ void applyFlat(ButtonAppearance& a, const ThemeTokens& t, const ThemeStyle& styl
     a.gradientTop = a.fill;
     const auto ink = solidLike ? brandInk(t, danger) : surfaceInk(t, s);
     a.text = s.enabled ? readableStyledInk(ink, a, t) : t.textDisabled;
-    float width = style.buttonStyle == ButtonStylePreset::Outline ? 1.f : strokeWidth(s);
-    if (solidLike && s.variant != ButtonVariant::Ghost && s.variant != ButtonVariant::AccentText) width = 1.f;
-    resolveBoundary(a, t, preset, s, danger ? t.danger : t.accent, width);
+    const float width = flatStrokeWidth(a, t, style.buttonStyle, s, solidLike);
+    resolveBoundary(a, t, preset, s, danger ? t.danger : t.accent, width, solidLike);
     a.dottedFocus = false;
     a.checkedIndicator = false;
     resolveFocus(a, t, solidLike);
@@ -378,10 +483,13 @@ bool plainVariant(ButtonVariant variant) noexcept {
 
 Color minimalStateFill(const ThemeTokens& t, const ButtonVisualState& s, Color brand,
                        ButtonStylePreset type) noexcept {
-    if (s.pressed) return t.surfacePressed;
-    if (s.hovered) return t.surfaceHover;
-    if (s.checked) return tint(t.surface, brand, 18);
-    return plainVariant(s.variant) ? clear : minimalRestFill(type, t, brand);
+    if (plainVariant(s.variant)) return ghostFill(t, s, brand);
+    const bool dark = darkTheme(t);
+    const Color veil = dark ? white : t.text;
+    if (s.pressed) return tint(t.surface, veil, dark ? 38 : 30);
+    if (s.checked) return tint(t.surface, brand, dark ? 44 : 28);
+    if (s.hovered) return tint(t.surface, veil, dark ? 22 : 16);
+    return minimalRestFill(type, t, brand);
 }
 
 Color minimalFill(ButtonStylePreset type, const ThemeTokens& t, const ButtonVisualState& s,
@@ -393,7 +501,9 @@ Color minimalFill(ButtonStylePreset type, const ThemeTokens& t, const ButtonVisu
     return minimalStateFill(t, s, brand, type);
 }
 
-float minimalStrokeWidth(ButtonStylePreset type, const ButtonVisualState& s) noexcept {
+float minimalStrokeWidth(ButtonStylePreset type, const ButtonVisualState& s,
+                         bool selfBounded) noexcept {
+    if (selfBounded && !s.focused) return 0.f;
     if (plainVariant(s.variant) && !(s.enabled && emphasized(s))) return 0.f;
     const bool hairline = type == ButtonStylePreset::Outline || s.variant == ButtonVariant::Outline;
     return hairline ? 1.f : 0.75f;
@@ -407,7 +517,8 @@ void applyMinimal(ButtonAppearance& a, const ThemeTokens& t, const ThemeStyle& s
     a.gradientTop = a.fill;
     const auto ink = solid ? brandInk(t, danger) : surfaceInk(t, s);
     a.text = s.enabled ? readableStyledInk(ink, a, t) : t.textDisabled;
-    resolveBoundary(a, t, preset, s, brand, minimalStrokeWidth(style.buttonStyle, s));
+    const bool selfBounded = selfBoundedSolid(a, t, solid, false);
+    resolveBoundary(a, t, preset, s, brand, minimalStrokeWidth(style.buttonStyle, s, selfBounded), solid);
     a.dottedFocus = false;
     a.checkedIndicator = s.enabled && s.checked;
     resolveFocus(a, t, solid);
@@ -426,7 +537,7 @@ void applyHighContrast(ButtonAppearance& a, const ThemeTokens& t, const ThemeSty
     a.gradientTop = a.fill;
     const auto ink = solidLike ? brandInk(t, danger) : surfaceInk(t, s);
     a.text = s.enabled ? readableStyledInk(ink, a, t) : t.textDisabled;
-    resolveBoundary(a, t, preset, s, brand, highContrastStrokeWidth(s));
+    resolveBoundary(a, t, preset, s, brand, highContrastStrokeWidth(s), solidLike, true);
     a.dottedFocus = true;
     a.checkedIndicator = false;
     resolveFocus(a, t, solidLike);

@@ -17,6 +17,7 @@ struct ControlSurface {
 };
 
 ControlSurface desktopFace(const Widget&, const ThemeTokens&);
+ButtonAppearance desktopButton(const Button&, const UiContext&);
 void desktopCombo(Painter&, UiContext&, ComboBox&);
 void desktopCheck(Painter&, UiContext&, ToggleSwitch&);
 ControlSurface tonal(const Widget&, const ThemeTokens&, ThemeStyle = {});

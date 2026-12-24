@@ -42,6 +42,42 @@ Block paragraph(std::string text) {
     return b;
 }
 
+void keyText(RichTextEditor& e, ui::UiContext& ctx, Key code, std::string text,
+             std::uint8_t mods = 0, bool repeat = false) {
+    window::KeyEvent event{};
+    event.pressed = true;
+    event.repeat = repeat;
+    event.key = code;
+    event.mods = mods;
+    event.text = std::move(text);
+    CHECK(e.onKey(event, ctx));
+}
+
+void keyEventTyping(ui::UiContext& ctx) {
+    RichTextEditor e;
+    // Linux Wayland/X11 backends commit printable key presses via KeyEvent::text.
+    keyText(e, ctx, Key::H, "H", ModShift);
+    keyText(e, ctx, Key::I, "i");
+    keyText(e, ctx, Key::Space, " ");
+    keyText(e, ctx, Key::Unknown, "-");
+    keyText(e, ctx, Key::Unknown, "é");
+    keyText(e, ctx, Key::Digit2, "@", ModCtrl | window::ModAlt);
+    keyText(e, ctx, Key::A, "a", 0, true);
+    CHECK(e.plainText() == "Hi -é@a");
+    // Ctrl shortcuts must not insert text even if a synthetic event carries text.
+    keyText(e, ctx, Key::B, "b", ModCtrl);
+    CHECK(e.typingStyle().bold && e.plainText() == "Hi -é@a");
+    keyText(e, ctx, Key::B, "b");
+    CHECK(e.plainText() == "Hi -é@ab" && e.document().blocks.front().spans.size() == 1);
+    // Win32/macOS send empty KeyEvent::text followed by TextInputEvent; must return false.
+    window::KeyEvent emptyText{};
+    emptyText.pressed = true;
+    emptyText.key = Key::A;
+    CHECK(!e.onKey(emptyText, ctx));
+    CHECK(e.plainText() == "Hi -é@ab");
+    CHECK(e.undo() && e.plainText() == "Hi -é@a");
+}
+
 void typing(ui::UiContext& ctx) {
     RichTextEditor e;
     CHECK(e.onText({"hi "}, ctx));
@@ -828,6 +864,7 @@ int main() {
     CHECK(font.has_value());
     ui::UiContext ctx(*font);
     typing(ctx);
+    keyEventTyping(ctx);
     history(ctx);
     formatting(ctx);
     backwardsSelection();

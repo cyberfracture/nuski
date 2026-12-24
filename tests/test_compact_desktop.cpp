@@ -43,6 +43,16 @@ void checkChevron(const gfx::DrawList& list, RectF slot, float scale) {
     check(false);
 }
 
+void checkTransparentControl(const gfx::DrawList& list, RectF box) {
+    const bool paintedFill = std::ranges::any_of(list.prims(), [&](const gfx::DrawPrim& p) {
+        if (gfx::PrimKind(p.kind) != gfx::PrimKind::RoundedRect || (p.fill_rgba & 0xffu) == 0) return false;
+        const bool sameX = std::abs(p.x0 - box.x) <= 1.5f && std::abs(p.x1 - box.right()) <= 1.5f;
+        const bool sameY = std::abs(p.y0 - box.y) <= 1.5f && std::abs(p.y1 - box.bottom()) <= 1.5f;
+        return sameX && sameY;
+    });
+    check(!paintedFill);
+}
+
 void controls(gfx::FontFace face, Theme theme, float scale) {
     UiContext c(std::move(face), themeTokens(theme));
     gfx::DrawList list;
@@ -54,24 +64,36 @@ void controls(gfx::FontFace face, Theme theme, float scale) {
         popup.addItem("b", "Two");
     });
     auto& tool = page.emplace<ToolButton>("+", "Add");
+    auto& disabledTool = page.emplace<ToolButton>("-", "Remove");
+    disabledTool.states.enabled = false;
     page.emplace<CheckBox>("Preview", true);
     page.emplace<ToggleSwitch>("Enable", true);
     auto& entry = page.emplace<LineEdit>("Example");
-    page.emplace<Button>("Save");
-    auto render = [&] { c.RenderFrame(root, list, 350, 300, scale); };
+    auto& primary = page.emplace<Button>("Save", ButtonVariant::Primary);
+    auto& danger = page.emplace<Button>("Delete", ButtonVariant::Danger);
+    auto& outline = page.emplace<Button>("Browse", ButtonVariant::Outline);
+    auto render = [&] { c.RenderFrame(root, list, 350, 420, scale); };
     render();
     check(std::ranges::any_of(list.prims(), rounded));
     c.setCompactDesktop(true);
     render();
     checkSquare(list);
+    checkTransparentControl(list, c.physical(disabledTool.bounds));
     check(combo.bounds.height == 25 && menu.bounds.height == 25 && entry.bounds.height == 25);
     checkChevron(list, {combo.bounds.right() - 21, combo.bounds.y, 21, 25}, scale);
     checkChevron(list, {menu.bounds.right() - 22, menu.bounds.y, 20, 25}, scale);
-    c.focus(&combo);
+    c.focus(&primary);
     c.setFocusVisible(true);
-    tool.hovered = combo.hovered = menu.states.pressed = true;
+    tool.hovered = combo.hovered = primary.hovered = danger.hovered = outline.hovered = true;
+    menu.states.pressed = true;
     render();
     checkSquare(list);
+    // Compact desktop buttons use clean focus rings without cramped inner focus dots.
+    const auto focusDots = std::ranges::count_if(list.prims(), [](const gfx::DrawPrim& p) {
+        return p.kind == std::uint8_t(gfx::PrimKind::RoundedRect) && p.x1 - p.x0 == 1 && p.y1 - p.y0 == 1;
+    });
+    check(focusDots == 0);
+    c.focus(&combo);
     menu.states.pressed = false;
     check(combo.open(c));
     render();

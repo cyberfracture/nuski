@@ -725,6 +725,7 @@ struct RichTextEditor::Impl {
     }
 
     bool shortcut(Key, ui::UiContext&);
+    bool editKey(const window::KeyEvent&, ui::UiContext&, bool control, bool shift);
 };
 
 RichTextEditor::RichTextEditor(RichDocument doc, gfx::DocumentImageCache* images)
@@ -1628,24 +1629,30 @@ namespace {
 Key shiftedKey(Key key, bool shift) { return shift && key == Key::Z ? Key::Y : key; }
 } // namespace
 
+bool RichTextEditor::Impl::editKey(const window::KeyEvent& e, ui::UiContext& ctx,
+                                   bool control, bool shift) {
+    if (e.key == Key::Tab) return tab(e.mods);
+    if (e.key == Key::Backspace || e.key == Key::Delete) {
+        erase(e.key == Key::Delete, control);
+        return true;
+    }
+    if (e.key == Key::Return) {
+        enter(shift);
+        return true;
+    }
+    if (control) return shortcut(shiftedKey(e.key, shift), ctx);
+    return !e.text.empty() && owner.onText(window::TextInputEvent{e.text}, ctx);
+}
+
 bool RichTextEditor::onKey(const window::KeyEvent& e, ui::UiContext& ctx) {
     if (!e.pressed) return false;
-    bool control = !(e.mods & window::ModAlt) && (e.mods & (window::ModCtrl | window::ModSuper));
-    bool shift = e.mods & window::ModShift;
+    const bool control = !(e.mods & window::ModAlt) && (e.mods & (window::ModCtrl | window::ModSuper));
+    const bool shift = e.mods & window::ModShift;
     if (e.key >= Key::Left && e.key <= Key::End) {
         impl_->navigate(e.key, control, shift, ctx);
         return true;
     }
-    if (e.key == Key::Tab) return impl_->tab(e.mods);
-    if (e.key == Key::Backspace || e.key == Key::Delete) {
-        impl_->erase(e.key == Key::Delete, control);
-        return true;
-    }
-    if (e.key == Key::Return) {
-        impl_->enter(shift);
-        return true;
-    }
-    return control && impl_->shortcut(shiftedKey(e.key, shift), ctx);
+    return impl_->editKey(e, ctx, control, shift);
 }
 
 void RichTextEditor::Impl::selectWord(DocPos pos) {

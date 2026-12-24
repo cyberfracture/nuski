@@ -44,28 +44,47 @@ void exactContrast() {
     check(ensureContrastOnAll(result, {}) == result);
 }
 
+bool isSelfBoundedSolid(const ThemeTokens& t, const ButtonAppearance& a, const ButtonVisualState& state,
+                        bool interfaceStyled, bool highContrast) {
+    if (highContrast || state.focused || a.fill.a != 255 || contrast(a.fill, t.window) < 3.0) return false;
+    if (state.variant == ButtonVariant::Primary || state.variant == ButtonVariant::Danger) return true;
+    return interfaceStyled && state.checked && state.variant == ButtonVariant::Tonal;
+}
+
+void verifyBorderContrast(const ThemeTokens& t, const ButtonAppearance& a) {
+    check(contrast(a.border, t.window) >= 3);
+    if (a.borderSeparator.a) {
+        check(contrast(a.border, a.borderSeparator) >= 3);
+        check(contrast(a.borderSeparator, a.fill) >= 3);
+        check(contrast(a.borderSeparator, a.gradientTop) >= 3);
+        return;
+    }
+    if (a.fill.a == 255) {
+        check(contrast(a.border, a.fill) >= 3);
+        return;
+    }
+    for (auto host : {t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase})
+        check(contrast(a.border, blend(a.fill, host)) >= 3);
+}
+
 void verifyBoundary(const ThemeTokens& t, const ButtonAppearance& a, const ButtonVisualState& state,
-                    bool interfaceStyled = false) {
+                    bool interfaceStyled = false, bool highContrast = false) {
     if (!state.enabled && !a.fill.a) {
         if (interfaceStyled) return;
         const bool plain = state.variant == ButtonVariant::Ghost || state.variant == ButtonVariant::AccentText;
         check(a.border == t.border && a.borderWidth == (plain ? 0 : 1));
         return;
     }
-    check(contrast(a.border, t.window) >= 3);
-    if (a.borderSeparator.a) {
-        check(contrast(a.border, a.borderSeparator) >= 3);
-        check(contrast(a.borderSeparator, a.fill) >= 3);
-        check(contrast(a.borderSeparator, a.gradientTop) >= 3);
-    } else {
-        for (auto host : {t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase})
-            check(contrast(a.border, blend(a.fill, host)) >= 3);
+    if (isSelfBoundedSolid(t, a, state, interfaceStyled, highContrast)) {
+        check(a.borderSeparator.a == 0);
+        return;
     }
+    verifyBorderContrast(t, a);
 }
 
 void verifyAppearance(const ThemeTokens& t, const ButtonAppearance& a, const ButtonVisualState& state,
-                      bool interfaceStyled = false) {
-    verifyBoundary(t, a, state, interfaceStyled);
+                      bool interfaceStyled = false, bool highContrast = false) {
+    verifyBoundary(t, a, state, interfaceStyled, highContrast);
     for (auto host : {t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase}) {
         const auto fill = blend(a.fill, host);
         check(contrast(a.text, fill) >= 4.5);
@@ -76,8 +95,11 @@ void verifyAppearance(const ThemeTokens& t, const ButtonAppearance& a, const But
         check(contrast(a.focusSeparator, a.focusRing) >= 3);
         check(contrast(a.focusSeparator, a.fill) >= 3);
         check(contrast(a.focusSeparator, a.gradientTop) >= 3);
-    } else if (a.fill.a) {
+    } else if (a.fill.a == 255) {
         check(contrast(a.focusRing, a.fill) >= 3);
+    } else if (a.fill.a > 0) {
+        for (auto host : {t.window, t.surface, t.surfaceRaised, t.surfaceSunken, t.alternateBase})
+            check(contrast(a.focusRing, blend(a.fill, host)) >= 3);
     }
 }
 
@@ -151,6 +173,23 @@ void allThemes() {
                                    {145, 151, 160}, {91, 101, 120}}));
 }
 
+void classicSolidAndGhostHighlights(const ThemeTokens& t) {
+    // Solid buttons keep top-down lighting at rest even on dark themes with dark text.
+    const auto dark = themeTokens(Theme::Midnight);
+    const auto darkPrim = resolveButtonAppearance(dark, {}, {.variant = ButtonVariant::Primary}, 34);
+    check(relativeLuminance(darkPrim.gradientTop) >= relativeLuminance(darkPrim.fill));
+    const auto darkHover = resolveButtonAppearance(
+        dark, {}, {.variant = ButtonVariant::Primary, .hovered = true}, 34);
+    const auto darkPress = resolveButtonAppearance(
+        dark, {}, {.variant = ButtonVariant::Primary, .pressed = true}, 34);
+    check(darkHover.fill != darkPrim.fill && darkPress.fill != darkPrim.fill && darkPress.fill != darkHover.fill);
+    // Ghost hover/press fills stay translucent so highlights adapt to any host surface.
+    const auto ghostHover = resolveButtonAppearance(t, {}, {.variant = ButtonVariant::Ghost, .hovered = true}, 34);
+    const auto ghostPress = resolveButtonAppearance(t, {}, {.variant = ButtonVariant::Ghost, .pressed = true}, 34);
+    check(ghostHover.fill.a > 0 && ghostHover.fill.a < 255);
+    check(ghostPress.fill.a > ghostHover.fill.a && ghostPress.fill.a < 255);
+}
+
 void classic() {
     auto t = themeTokens();
     const auto resolve = [&](ButtonVisualState state) { return resolveButtonAppearance(t, {}, state, 34); };
@@ -162,14 +201,15 @@ void classic() {
     const auto tinted = blend(accent, t.button);
     check(resolve({.hovered = true}).fill == tinted);
     const auto checked = resolve({.checked = true});
-    check(checked.fill == tinted && checked.borderWidth == 2 && checked.border != t.accent);
+    check(checked.fill != rest.fill && checked.fill != tinted && checked.borderWidth == 1);
     const auto pressed = resolve({.pressed = true});
-    const Color shade{0, 0, 0, 8};
+    const Color shade{0, 0, 0, 14};
     check(pressed.fill == blend(shade, tinted));
     check(pressed.borderWidth == 1 && pressed.border != t.accent && contrast(pressed.border, t.window) >= 3);
     const auto focus = resolve({.focused = true});
     check(focus.dottedFocus && focus.borderWidth == 2 && focus.border == t.accent);
     check(resolve({.isDefault = true}).borderWidth == 2);
+    classicSolidAndGhostHighlights(t);
     t.accent = {};
     t.buttonText = {118, 118, 118};
     t.borderStrong = t.window;
@@ -387,7 +427,8 @@ void interfaceMatrix() {
                                 state.size = size;
                                 const auto appearance = resolveButtonAppearance(t, style, state, height);
                                 try {
-                                    verifyAppearance(t, appearance, state, true);
+                                    verifyAppearance(t, appearance, state, true,
+                                                     interface == InterfaceStyle::HighContrast);
                                 } catch (...) {
                                     std::cerr << "interface " << int(interface) << " density " << int(density)
                                               << " preset " << int(preset) << " variant " << int(variant)

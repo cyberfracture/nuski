@@ -76,10 +76,16 @@ void verifyContrast(std::span<const gfx::DrawPrim> prims, const ThemeTokens& t, 
             check(contrast(ink, surface) >= 4.5);
         return;
     }
-    check(contrast(ink, Color::fromRgba8(prims.front().fill_rgba)) >= 4.5);
+    const auto base = Color::fromPremultipliedRgba8(prims.front().fill_rgba);
+    if (base.a < 255) {
+        for (auto surface : {t.window, t.surface, t.surfaceRaised})
+            check(contrast(ink, blend(base, surface)) >= 4.5);
+    } else {
+        check(contrast(ink, base) >= 4.5);
+    }
     if (prims[1].flags & gfx::VerticalGradient) {
-        check(contrast(ink, Color::fromRgba8(prims[1].fill_rgba)) >= 4.5);
-        check(contrast(ink, Color::fromRgba8(prims[1].aux_rgba)) >= 4.5);
+        check(contrast(ink, Color::fromPremultipliedRgba8(prims[1].fill_rgba)) >= 4.5);
+        check(contrast(ink, Color::fromPremultipliedRgba8(prims[1].aux_rgba)) >= 4.5);
     }
 }
 
@@ -299,15 +305,36 @@ void solidEdges(const gfx::FontFace& face) {
     s.frame(120, 34);
     const auto ps = s.list.prims();
     check(ps.size() > 3 && ps[1].fill_rgba == s.ctx.theme.accent.rgba8());
-    check(stroke(ps[3]));
-    const auto outer = Color::fromRgba8(ps[1].aux_rgba);
-    const auto inner = Color::fromRgba8(ps[3].aux_rgba);
-    check(contrast(outer, s.ctx.theme.window) >= 3 && contrast(outer, inner) >= 3);
-    check(contrast(inner, s.ctx.theme.accent) >= 3);
+    check(contrast(s.ctx.theme.accent, s.ctx.theme.window) >= 3);
+    // Self-bounded solid accents use a harmonized single rim, not a double zebra cage.
+    check(glyph(ps[3]));
     s.ctx.focus(&b, FocusReason::Keyboard);
     s.frame(120, 34);
-    check(glyph(s.list.prims()[3]));
     verifyRing(s.list.prims(), s.ctx.theme);
+}
+
+void splitFocusFit(const gfx::FontFace& face, LayoutDirection direction) {
+    Scene s(face);
+    s.ctx.baseDirection = direction;
+    s.ctx.setButtonStyle(ButtonStylePreset::Pill);
+    auto& row = s.root.emplace<FlexBox>(Direction::Row, 8.f, 10.f);
+    row.align = Align::Start;
+    auto& split = row.emplace<SplitButton>("Export", [](PopupMenu& m) { m.addItem("a", "A"); },
+                                           ButtonVariant::Primary);
+    split.semanticId = "split";
+    s.frame();
+    const bool rtl = direction == LayoutDirection::Rtl;
+    auto verifyHalf = [&](Button& half, bool expectLeading) {
+        s.ctx.focus(&half, FocusReason::Keyboard);
+        s.frame();
+        const auto ps = primitives(s, half);
+        const auto ring = std::find_if(ps.rbegin(), ps.rend(), stroke);
+        check(ring != ps.rend());
+        if (expectLeading) check(ring->p0 > 0 && ring->p3 > 0 && ring->p1 == 0 && ring->p2 == 0);
+        else check(ring->p1 > 0 && ring->p2 > 0 && ring->p0 == 0 && ring->p3 == 0);
+    };
+    verifyHalf(split.primary, !rtl);
+    verifyHalf(split.menu, rtl);
 }
 
 void fractionalOutline(const gfx::FontFace& face, float scale, bool focus) {
@@ -492,7 +519,7 @@ void verifyCheckedAppearance(Scene& s, ToggleButton& pin) {
     state.focused = pin.states.focused;
     state.checked = true;
     const auto expected = resolveButtonAppearance(s.ctx.theme, s.ctx.style, state, pin.bounds.height);
-    check(expected.fill.a > 0 && s.list.prims()[1].fill_rgba == expected.fill.rgba8());
+    check(expected.fill.a > 0 && s.list.prims()[1].fill_rgba == expected.fill.premultipliedRgba8());
 }
 
 void toggleInteraction(const gfx::FontFace& face) {
@@ -815,6 +842,8 @@ int main() {
         controlFocus(*face);
         customBackground(*face);
         solidEdges(*face);
+        splitFocusFit(*face, LayoutDirection::Ltr);
+        splitFocusFit(*face, LayoutDirection::Rtl);
         pillInsets(*face, LayoutDirection::Ltr);
         pillInsets(*face, LayoutDirection::Rtl);
         for (float scale : {1.f, 1.25f, 1.5f, 2.f})

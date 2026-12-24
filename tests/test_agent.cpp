@@ -322,7 +322,14 @@ void contrastAudit(gfx::FontFace font) {
     context.theme.text = {0, 0, 0, 32};
     violation(bridge.audit(), "DrawListWcagContrast", "contrast");
 
-    ToolButton icon("*", "Favorite");
+    class RawToolButton final : public ToolButton {
+    public:
+        using ToolButton::ToolButton;
+        void paint(Painter& p, UiContext& c) override {
+            if (auto* m = mask()) m->draw(p, c, inset(bounds, 7.f, 7.f), c.theme.text);
+        }
+    };
+    RawToolButton icon("*", "Favorite");
     icon.semanticId = "star";
     icon.setMask("star", gfx::MaskImage{2, 2, {255, 255, 255, 255}});
     AgentBridge tool(icon, context, 34, 34);

@@ -38,16 +38,21 @@ bool validStrokeBox(RectF r) {
 void specularLine(Painter& p, const UiContext& c, RectF box, float radius, float width, Color top) {
     if (!top.a || box.empty()) return;
     const auto physical = snapped(c.physical(box), c.physical(box));
-    const float border = std::max(0.f, std::floor(width * c.scale));
-    const float corner = std::max(0.f, radius * c.scale - border);
-    const float insetX = border + corner * 0.65f;
-    const float x0 = physical.x + insetX;
-    const float x1 = physical.right() - insetX;
-    const float y = physical.y + border;
-    if (x1 <= x0 || y >= physical.bottom()) return;
+    const float border = width > 0.f ? width * c.scale : 0.f;
+    const RectF inner = inset(physical, border, border);
+    if (inner.width <= 1.f || inner.height <= 1.f) return;
+    const float corner = std::min({std::max(0.f, radius * c.scale - border),
+                                   inner.width * 0.5f, inner.height * 0.5f});
     const bool dark = relativeLuminance(top) < 0.5;
-    const float height = std::min(1.f, physical.bottom() - y);
-    p.fillRoundedRect({x0, y, x1 - x0, height}, {}, UiContext::rgba(tint(top, white, dark ? 18 : 28)));
+    const float height = std::min(std::max(1.f, std::round(c.scale)), inner.height);
+    const auto sheen = UiContext::rgba(tint(top, white, dark ? 22 : 34));
+    if (corner > 0.5f) {
+        p.pushClip(inner, gfx::CornerRadii::uniform(corner));
+        p.fillRoundedRect({inner.x, inner.y, inner.width, height}, {}, sheen);
+        p.popClip();
+        return;
+    }
+    p.fillRoundedRect({inner.x, inner.y, inner.width, height}, {}, sheen);
 }
 } // namespace
 
@@ -128,26 +133,11 @@ ButtonAppearance itemAppearance(const Button& b, const ThemeTokens& t) {
 }
 } // namespace
 
-ButtonAppearance desktopButton(const Button& b, const UiContext& c) {
-    const auto face = desktopFace(b, c.theme);
-    ButtonAppearance a{};
-    a.fill = face.bottom;
-    a.gradientTop = face.top;
-    a.border = face.rim;
-    a.borderWidth = 1;
-    a.text = b.interactive() ? c.theme.buttonText : c.theme.textDisabled;
-    a.focusRing = face.ring(c.theme.focusRing);
-    return a;
-}
-
-static bool desktopFaceEnabled(const Button& b, const UiContext& c) {
-    return c.compactDesktop() && b.variant == ButtonVariant::Tonal &&
-           !b.states.checked && !b.states.selected;
-}
-
 ButtonAppearance button(const Button& b, const UiContext& c) {
     if (!isPushButton(b)) return itemAppearance(b, c.theme);
-    if (desktopFaceEnabled(b, c)) return desktopButton(b, c);
+    if (c.compactDesktop()) return desktopButton(b, c);
+    if (b.variant == ButtonVariant::Ghost && b.states.selected && !b.states.checked)
+        return itemAppearance(b, c.theme);
     const bool enabled = b.interactive();
     const auto variant = !enabled && dynamic_cast<const ToolButton*>(&b) ? ButtonVariant::Ghost : b.variant;
     const ButtonVisualState state{variant, b.buttonSize, enabled, b.hovered,
@@ -157,10 +147,15 @@ ButtonAppearance button(const Button& b, const UiContext& c) {
 }
 
 namespace {
+bool showCheckedBar(const Button& b, const ButtonAppearance& a) {
+    return a.checkedIndicator && !b.states.expanded && b.bounds.height >= 28.f &&
+           (!dynamic_cast<const ToolButton*>(&b) || b.bounds.width >= 44.f);
+}
+
 void paintButtonDecorations(Painter& p, const UiContext& c, const Button& b,
                             const ButtonAppearance& a) {
-    if (a.checkedIndicator && !b.states.expanded)
-        c.fill(p, {b.bounds.x + b.bounds.width / 2 - 6, b.bounds.bottom() - 6, 12, 2}, a.text,
+    if (showCheckedBar(b, a))
+        c.fill(p, {b.bounds.x + b.bounds.width / 2 - 7, b.bounds.bottom() - 4, 14, 2}, a.text,
                c.controlRadius(1));
     if (b.role == SemanticRole::NavItem && b.states.selected)
         c.fill(p, {b.bounds.x + 2, b.bounds.y + 7, 3, b.bounds.height - 14}, c.theme.accent,
@@ -176,15 +171,16 @@ bool hasSculptedRestHighlight(const UiContext& c, const Button& b, const ButtonA
 void paintButton(Painter& p, const UiContext& c, const Button& b, const ButtonAppearance& a) {
     // Clip both halves of a split button against one shared outer shape.
     const auto* split = dynamic_cast<const SplitButton*>(b.parent());
-    const ControlSurface surface{a.fill, a.borderWidth > 0 ? a.border : clear, a.gradientTop, a.fill};
+    const float borderW = focusVisible(b, c) ? std::min(a.borderWidth, 1.f) : a.borderWidth;
+    const ControlSurface surface{a.fill, borderW > 0 ? a.border : clear, a.gradientTop, a.fill};
     const auto box = split ? split->bounds : b.bounds;
     const float radius = c.compactDesktop() ? 0.f : a.radius;
-    surface.paint(p, c, box, radius, a.borderWidth);
+    surface.paint(p, c, box, radius, borderW);
     // A visible focus ring supplies its own inner stroke over this same edge.
-    if (a.borderSeparator.a && a.borderWidth > 0 && !focusVisible(b, c))
-        c.outline(p, inset(box, a.borderWidth, a.borderWidth), a.borderSeparator,
-                  std::max(0.f, radius - a.borderWidth));
-    if (hasSculptedRestHighlight(c, b, a)) specularLine(p, c, box, radius, a.borderWidth, a.gradientTop);
+    if (a.borderSeparator.a && borderW > 0 && !focusVisible(b, c))
+        c.outline(p, inset(box, borderW, borderW), a.borderSeparator,
+                  std::max(0.f, radius - borderW));
+    if (hasSculptedRestHighlight(c, b, a)) specularLine(p, c, box, radius, borderW, a.gradientTop);
     paintButtonDecorations(p, c, b, a);
 }
 
@@ -199,10 +195,12 @@ void ControlSurface::paint(Painter& p, const UiContext& c, RectF box, float radi
     box = {r.x / c.scale, r.y / c.scale, r.width / c.scale, r.height / c.scale};
     c.surface(p, box, fill, radius, rim, width);
     if (top == bottom) return;
-    const float insetPx = width > 0.f ? std::floor(width * c.scale) : 0.f;
+    const float insetPx = (rim.a && width > 0.f) ? width * c.scale : 0.f;
     const RectF inner{r.x + insetPx, r.y + insetPx, r.width - 2 * insetPx, r.height - 2 * insetPx};
+    if (inner.empty()) return;
     const RectF logical{inner.x / c.scale, inner.y / c.scale, inner.width / c.scale, inner.height / c.scale};
-    c.gradientFill(p, logical, top, bottom, std::max(0.f, radius - width));
+    const float innerRadius = std::max(0.f, radius * c.scale - insetPx) / c.scale;
+    c.gradientFill(p, logical, top, bottom, innerRadius);
 }
 
 bool buttonText(Painter& p, UiContext& c, RectF box, std::string_view text, Color ink, bool centered) {
@@ -228,6 +226,71 @@ void chevronDown(Painter& p, UiContext& c, RectF box, Color color) {
     p.drawCapsule({cx, cy + dy}, {cx + dx, cy - dy}, stroke, col);
 }
 
+namespace {
+gfx::CornerRadii focusRadii(const Widget& owner, float radius) {
+    const auto* split = dynamic_cast<const SplitButton*>(owner.parent());
+    if (!split || radius <= 0.f) return gfx::CornerRadii::uniform(radius);
+    const bool rtl = split->resolvedDirection() == LayoutDirection::Rtl;
+    const bool leading = (&owner == &split->primary) != rtl;
+    return leading ? gfx::CornerRadii{radius, 0.f, 0.f, radius}
+                   : gfx::CornerRadii{0.f, radius, radius, 0.f};
+}
+
+gfx::CornerRadii insetCornerRadii(gfx::CornerRadii r, float amount) {
+    return {r.tl > 0.f ? std::max(0.f, r.tl - amount) : 0.f,
+            r.tr > 0.f ? std::max(0.f, r.tr - amount) : 0.f,
+            r.br > 0.f ? std::max(0.f, r.br - amount) : 0.f,
+            r.bl > 0.f ? std::max(0.f, r.bl - amount) : 0.f};
+}
+
+void dotArc(Painter& p, float cx, float cy, float r, float startAngle, float step,
+            float dot, gfx::Rgba8 color) {
+    const int count = std::max(1, static_cast<int>(std::floor(1.5707963f * r / step)));
+    for (int i = 1; i < count; ++i) {
+        const float angle = startAngle + 1.5707963f * float(i) / float(count);
+        const float x = std::round(cx + std::cos(angle) * r - dot * 0.5f);
+        const float y = std::round(cy + std::sin(angle) * r - dot * 0.5f);
+        p.fillRoundedRect({x, y, dot, dot}, {}, color);
+    }
+}
+
+void dotEdges(Painter& p, RectF box, float corner, float step, float dot, gfx::Rgba8 color) {
+    const auto mark = [&](float x, float y) { p.fillRoundedRect({x, y, dot, dot}, {}, color); };
+    const float insetX = std::min(corner, box.width * 0.5f);
+    const float insetY = std::min(corner, box.height * 0.5f);
+    for (float dx = insetX; dx <= box.width - dot - insetX; dx += step) {
+        mark(box.x + dx, box.y);
+        mark(box.x + dx, box.bottom() - dot);
+    }
+    const float startY = insetY > 0.f ? insetY : step;
+    for (float dy = startY; dy <= box.height - dot - insetY; dy += step) {
+        mark(box.x, box.y + dy);
+        mark(box.right() - dot, box.y + dy);
+    }
+}
+
+void dottedFocus(Painter& p, const UiContext& c, const Button& b, Color ink, float radius,
+                 bool hasSeparator) {
+    if (b.bounds.height < 28.f || b.bounds.width < 34.f) return;
+    const float pad = std::round((hasSeparator ? 4.5f : 3.5f) * c.scale);
+    const auto box = inset(snapped(c.physical(b.bounds), c.physical(b.clippedBounds)), pad, pad);
+    if (!validStrokeBox(box)) return;
+    const float dot = std::max(1.f, std::round(c.scale));
+    const float step = std::max(2 * dot, std::ceil(std::max(box.width, box.height) / 2048));
+    ink.a = 190;
+    const auto color = UiContext::rgba(ink);
+    const float corner = std::min({std::max(0.f, radius * c.scale - pad),
+                                   box.width * 0.5f, box.height * 0.5f});
+    dotEdges(p, box, corner, step, dot, color);
+    if (corner < step) return;
+    const float r = corner - dot * 0.5f;
+    dotArc(p, box.x + corner, box.y + corner, r, 3.1415926f, step, dot, color);
+    dotArc(p, box.right() - corner, box.y + corner, r, -1.5707963f, step, dot, color);
+    dotArc(p, box.right() - corner, box.bottom() - corner, r, 0.f, step, dot, color);
+    dotArc(p, box.x + corner, box.bottom() - corner, r, 1.5707963f, step, dot, color);
+}
+} // namespace
+
 void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF bounds,
                  float cornerRadius, Color color, Color separator) {
     const float width = std::max(1.f, std::round(1.5f * c.scale));
@@ -235,34 +298,13 @@ void focusStroke(Painter& p, const UiContext& c, const Widget& owner, RectF boun
     const float radius = std::round(logicalRadius * c.scale);
     const auto box = snapped(c.physical(bounds), c.physical(owner.clippedBounds));
     if (!validStrokeBox(box)) return;
-    p.strokeRoundedRect(box, gfx::CornerRadii::uniform(radius), width, UiContext::rgba(color));
+    const auto radii = focusRadii(owner, radius);
+    p.strokeRoundedRect(box, radii, width, UiContext::rgba(color));
     if (!separator.a) return;
     const auto inner = inset(box, width, width);
-    p.strokeRoundedRect(inner, gfx::CornerRadii::uniform(std::max(0.f, radius - width)),
+    p.strokeRoundedRect(inner, insetCornerRadii(radii, width),
                         std::max(1.f, std::round(c.scale)), UiContext::rgba(separator));
 }
-
-namespace {
-void dottedFocus(Painter& p, const UiContext& c, const Button& b, Color ink) {
-    const float pad = std::round(5.f * c.scale);
-    const auto box = inset(snapped(c.physical(b.bounds), c.physical(b.clippedBounds)), pad, pad);
-    if (!validStrokeBox(box)) return;
-    const float dot = std::max(1.f, std::round(c.scale));
-    const auto mark = [&](float x, float y) {
-        p.fillRoundedRect({x, y, dot, dot}, {}, UiContext::rgba(ink));
-    };
-    // Keep pathological off-screen bounds from generating unbounded draw lists.
-    const float step = std::max(2 * dot, std::ceil(std::max(box.width, box.height) / 2048));
-    for (float dx = 0; dx <= box.width - dot; dx += step) {
-        mark(box.x + dx, box.y);
-        mark(box.x + dx, box.bottom() - dot);
-    }
-    for (float dy = step; dy < box.height - dot; dy += step) {
-        mark(box.x, box.y + dy);
-        mark(box.right() - dot, box.y + dy);
-    }
-}
-} // namespace
 
 void focusRing(Painter& p, const UiContext& c, const Widget& w, Color color,
                std::optional<float> paintedRadius) {
@@ -273,7 +315,8 @@ void focusRing(Painter& p, const UiContext& c, const Widget& w, Color color,
         if (w.focusCornerRadius == 6) radius = *paintedRadius;
         if (isPushButton(*b)) {
             const auto a = button(*b, c);
-            if (a.dottedFocus) dottedFocus(p, c, *b, a.text);
+            if (a.dottedFocus && !c.compactDesktop())
+                dottedFocus(p, c, *b, a.text, radius, a.focusSeparator.a != 0);
             separator = a.focusSeparator;
         }
     }

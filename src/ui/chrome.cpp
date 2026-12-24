@@ -128,7 +128,7 @@ ButtonAppearance itemAppearance(const Button& b, const ThemeTokens& t) {
 }
 } // namespace
 
-static ButtonAppearance desktopButton(const Button& b, const UiContext& c) {
+ButtonAppearance desktopButton(const Button& b, const UiContext& c) {
     const auto face = desktopFace(b, c.theme);
     ButtonAppearance a{};
     a.fill = face.bottom;

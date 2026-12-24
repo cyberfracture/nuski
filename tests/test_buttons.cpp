@@ -484,7 +484,15 @@ void verifyCheckedAppearance(Scene& s, ToggleButton& pin) {
     s.frame(80, 30);
     const auto node = s.ctx.semanticSnapshot()->find(pin.nodeId());
     check(node && node->role == SemanticRole::Toggle && node->states.checked);
-    check(s.list.prims()[1].fill_rgba == s.ctx.theme.selection.rgba8());
+    ButtonVisualState state{};
+    state.variant = ButtonVariant::Ghost;
+    state.size = ButtonSize::Compact;
+    state.enabled = true;
+    state.hovered = pin.hovered;
+    state.focused = pin.states.focused;
+    state.checked = true;
+    const auto expected = resolveButtonAppearance(s.ctx.theme, s.ctx.style, state, pin.bounds.height);
+    check(expected.fill.a > 0 && s.list.prims()[1].fill_rgba == expected.fill.rgba8());
 }
 
 void toggleInteraction(const gfx::FontFace& face) {

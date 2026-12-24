@@ -104,6 +104,12 @@ Color outlineFill(const ThemeTokens& t, const Preset& preset, const ButtonVisual
     return s.hovered ? tint(t.surface, brand, preset.hoverTint) : clear;
 }
 
+Color ghostFill(const ThemeTokens& t, const ButtonVisualState& s, Color brand) noexcept {
+    if (s.pressed) return t.surfacePressed;
+    if (s.checked) return tint(t.surfacePressed, brand, s.hovered ? 42 : 24);
+    return s.hovered ? t.surfaceHover : clear;
+}
+
 Color surfaceFill(const ThemeTokens& t, const Preset& preset, const ButtonVisualState& s,
                   Color brand) noexcept {
     const bool filled = s.variant == ButtonVariant::Tonal || solidVariant(s.variant);
@@ -111,9 +117,7 @@ Color surfaceFill(const ThemeTokens& t, const Preset& preset, const ButtonVisual
     if (!s.enabled) return filled && !outline ? t.surfaceSunken : clear;
     if (outline) return outlineFill(t, preset, s, brand);
     if (filled) return tonalFill(t, preset, s, brand);
-    if (s.pressed) return t.surfacePressed;
-    if (s.checked) return t.selection;
-    return s.hovered ? t.surfaceHover : clear;
+    return ghostFill(t, s, brand);
 }
 
 Color surfaceInk(const ThemeTokens& t, const ButtonVisualState& s) noexcept {

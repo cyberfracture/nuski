@@ -6,6 +6,11 @@ target_compile_definitions(test_ui PRIVATE
   NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_ui COMMAND test_ui)
 
+add_executable(test_composition tests/test_composition.cpp)
+target_link_libraries(test_composition PRIVATE Nuski::ui nuski_warnings)
+target_compile_definitions(test_composition PRIVATE NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_composition COMMAND test_composition)
+
 add_executable(test_buttons tests/test_buttons.cpp)
 target_link_libraries(test_buttons PRIVATE Nuski::ui nuski_warnings)
 target_compile_definitions(test_buttons PRIVATE

@@ -9,4 +9,6 @@
 
 `nuski-v0.3.0.json.gz` preserves the corresponding API spec from v0.3.0. Its separate review list lives in `api-reviewed-v0.3.0.json`. The installed SDK test compiles and runs `starter-v0.3.0.cpp.in`, an unchanged copy of that tag’s MIT-0 starter. Keep released fixtures unchanged when updating the current template or API.
 
+The v0.4.0 files use the same convention. The frozen starter exercises managed applications. The separate `window-v0.4.0.cpp.in` consumer implements the required window overrides and visits every input alternative from that release. Keep it unchanged when extending the framework.
+
 The three gzip files under `unicode/` contain the original Unicode 17.0.0 [BidiCharacterTest](https://www.unicode.org/Public/17.0.0/ucd/BidiCharacterTest.txt), [GraphemeBreakTest](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt) and [LineBreakTest](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/LineBreakTest.txt) files. © 2025 Unicode, Inc. See [Unicode-3.0](../../LICENSES/Unicode-3.0.txt). The original comments and line endings are preserved so diagnostics use upstream line numbers.

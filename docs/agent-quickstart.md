@@ -27,7 +27,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
-  GIT_TAG        v0.4.0
+  GIT_TAG        v0.4.1
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
@@ -48,7 +48,7 @@ cmake --install build/release --prefix ./nuski-sdk
 Then configure your app with `-DCMAKE_PREFIX_PATH=/path/to/nuski-sdk` and:
 
 ```cmake
-find_package(Nuski 0.4.0 REQUIRED COMPONENTS app agent)
+find_package(Nuski 0.4.1 REQUIRED COMPONENTS app agent)
 target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
 

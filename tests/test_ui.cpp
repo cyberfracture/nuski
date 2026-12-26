@@ -1202,7 +1202,28 @@ float findCaretX(const gfx::DrawList& list, Color caretColor) {
     return -1.f;
 }
 
+void previewCaret(gfx::FontFace face) {
+    ImeSpyWindow spy;
+    Scene s(face);
+    s.c.window = &spy;
+    auto& edit = s.root.emplace<TextEdit>("abc first\nsecond end");
+    edit.wordWrap = true;
+    s.frame(120, 72, 1.5f);
+    s.c.focus(&edit);
+    edit.select(16, 4);
+    const auto before = spy.lastIme;
+    check(s.send(window::ImePreeditEvent{"wide words\nmore", 0, 15}));
+    const auto preview = spy.lastIme;
+    check(preview.y != before.y);
+    s.key(Key::Escape);
+    check(spy.lastIme.x == before.x && spy.lastIme.y == before.y);
+    check(s.send(window::ImePreeditEvent{"wide words\nmore", 0, 15}));
+    check(s.send(window::TextInputEvent{"wide words\nmore"}));
+    check(spy.lastIme.x == preview.x && spy.lastIme.y == preview.y);
+}
+
 void editRedoKerningAndIme(gfx::FontFace face) {
+    previewCaret(face);
     ImeSpyWindow spy;
     Scene s(face);
     s.c.window = &spy;

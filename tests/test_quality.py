@@ -27,6 +27,7 @@ import quality
 import test_apex_sweep as apex
 import test_benchmarks as benchmarks
 import test_gallery as gallery
+import test_installed_sdk as sdk
 
 
 class QualityTests(unittest.TestCase):
@@ -69,6 +70,28 @@ class QualityTests(unittest.TestCase):
         for mode in ("private", "1"):
             with patch.dict(os.environ, {"NUSKI_ISOLATED_CLIPBOARD": mode}):
                 self.assertIn("native_transfer", quality.required_tests("portable", "win32", False))
+
+    def test_distribution_rejects_test_hooks_and_lto(self):
+        release = {"configuration": "Release", "gallery": "ON", "tests": "OFF", "lto": "OFF"}
+        sdk.check_metadata(release, "OFF")
+        for key, value in (("tests", "ON"), ("lto", "ON"), ("configuration", "Debug"), ("gallery", "OFF")):
+            with self.assertRaises(ValueError):
+                sdk.check_metadata({**release, key: value}, "OFF")
+
+    def test_sdk_checksum_binds_name_and_contents(self):
+        with tempfile.TemporaryDirectory() as folder:
+            artifact = Path(folder) / "release.zip"
+            artifact.write_bytes(b"example")
+            digest = package_sdk.checksum(artifact)
+            sums = artifact.with_suffix(".zip.sha256")
+            sums.write_text(f"{digest}  other.zip\n")
+            with self.assertRaises(ValueError):
+                sdk.check_digest(artifact)
+            sums.write_text(f"{digest}  release.zip\n")
+            sdk.check_digest(artifact)
+            artifact.write_bytes(b"other")
+            with self.assertRaises(ValueError):
+                sdk.check_digest(artifact)
 
     def test_unregistered_tests(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -260,7 +283,7 @@ class QualityTests(unittest.TestCase):
         skipped = ET.fromstring('<testcase name="test_gpu_parity" status="notrun"><skipped/></testcase>')
         self.assertTrue(quality.skipped_case(skipped))
         with patch.object(sys, "platform", "linux"):
-            for name in ("test_gpu_parity", "wayland_input", "wayland_decorations", "x11_decorations"):
+            for name in ("test_gpu_parity", "wayland_input", "wayland_composition", "wayland_decorations", "x11_decorations"):
                 quality.check_skips({name}, False)
                 with self.assertRaises(ValueError):
                     quality.check_skips({name}, True)

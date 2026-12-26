@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone source-compatibility probe. Only use installed public headers.
+#include <nuski/window/window.h>
+
+#include <type_traits>
+
+namespace nuski_sdk_v040 {
+using namespace nuski::window;
+
+class CustomWindow final : public Window {
+public:
+    NativeSurfaceHandle surfaceHandle() const noexcept override { return {}; }
+    std::uint32_t logicalWidth() const noexcept override { return 1; }
+    std::uint32_t logicalHeight() const noexcept override { return 1; }
+    std::uint32_t physicalWidth() const noexcept override { return 1; }
+    std::uint32_t physicalHeight() const noexcept override { return 1; }
+    float scale() const noexcept override { return 1; }
+    void setTitle(std::string_view) override {}
+    void setCursor(CursorShape) override {}
+    void setImeCursorRect(nuski::gfx::RectF) override {}
+    void show() override {}
+    void hide() override {}
+    void close() override {}
+    bool isClosed() const noexcept override { return false; }
+    void requestFrame() override {}
+    void activate(std::string_view) override {}
+    void requestActivationToken(std::string_view, std::function<void(std::string)>) override {}
+    void setClipboardText(std::string_view) override {}
+    std::string clipboardText() const override { return {}; }
+    void setEventCallback(EventCallback) override {}
+    void injectEvent(const InputEvent&) override {}
+    using Window::commitSoftwarePixels;
+    bool commitSoftwarePixels(std::span<const std::uint8_t>, std::uint32_t, std::uint32_t) override {
+        return true;
+    }
+};
+static_assert(!std::is_abstract_v<CustomWindow>);
+
+struct Visitor {
+    void operator()(const PointerMoveEvent&) const {}
+    void operator()(const PointerButtonEvent&) const {}
+    void operator()(const ScrollEvent&) const {}
+    void operator()(const KeyEvent&) const {}
+    void operator()(const TextInputEvent&) const {}
+    void operator()(const ImePreeditEvent&) const {}
+    void operator()(const ResizeEvent&) const {}
+    void operator()(const FocusEvent&) const {}
+    void operator()(const CloseEvent&) const {}
+    void operator()(const PaintEvent&) const {}
+};
+
+void dispatch(const InputEvent& event) { std::visit(Visitor{}, event); }
+} // namespace nuski_sdk_v040

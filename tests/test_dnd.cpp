@@ -560,7 +560,10 @@ void internalAndExternal(const gfx::FontFace& font) {
     check(win.request.allowedActions == DragAction::Copy);
     int requests = 0;
     win.request.provideDeferred("text/plain", [&](auto bytes) { check(!bytes); ++requests; });
-    win.request.provideDeferred("text/uri-list", [&](auto bytes) { check(bytes->at(0) == 42); ++requests; });
+    win.request.provideDeferred("text/uri-list", [&](const auto& bytes) {
+        check(bytes == std::vector<std::uint8_t>{42});
+        ++requests;
+    });
     check(requests == 2);
     f.ctx.dispatch(f.views, window::FocusEvent{false});
     f.move(-1e9f, -1e9f);

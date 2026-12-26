@@ -510,7 +510,7 @@ bool detail::WinImeState::invalidate() {
     // rejecting the old IME's characters until a new composition or key.
     const bool cancel = active_;
     if (active_ || !echo.empty()) invalid_ = true;
-    end(true);
+    end(invalid_);
     return cancel;
 }
 
@@ -523,7 +523,12 @@ void detail::WinImeState::begin() {
 void detail::WinImeState::end(bool cancelled) {
     high_ = imeHigh_ = 0;
     active_ = false;
-    if (cancelled) echo.reset();
+    if (cancelled) {
+        echo.reset();
+        // An explicit cancellation must also reject WM_IME_CHAR delivered
+        // after the native END, even if the editor's revision never changed.
+        if (target_) invalid_ = true;
+    }
 }
 
 void detail::WinImeState::keyDown() {
@@ -1096,8 +1101,9 @@ class WinWindow final : public detail::MimeWindow {
         textInputChanged();
         if (msg == WM_IME_STARTCOMPOSITION) inputMethod_.begin();
         else if (msg == WM_IME_ENDCOMPOSITION || !(flags & compositionFlags)) {
-            inputMethod_.end(msg != WM_IME_ENDCOMPOSITION);
-            if (!inputMethod_.invalid()) deliverComposition(inputMethod_.update({}, ImePreeditEvent{}));
+            const bool clearPreview = !inputMethod_.invalid();
+            inputMethod_.end(msg == WM_IME_COMPOSITION);
+            if (clearPreview) deliverComposition(inputMethod_.update({}, ImePreeditEvent{}));
         } else if (inputMethod_.invalid()) return 0;
         else if (auto context = ImmGetContext(hwnd)) {
             if (!inputMethod_.active()) inputMethod_.begin();

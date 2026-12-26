@@ -163,6 +163,30 @@ void resultAndPreview(window::detail::WindowBase& window, ui::LineEdit& edit, Ev
     require(!state.active() && state.invalid(), "external single revision cancels");
 }
 
+void cancelledSelection(Window& window, HWND hwnd, ui::LineEdit& edit, EventLoop& loop) {
+    edit.setText("seed");
+    edit.select(4, 0);
+    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    window.injectEvent(ImePreeditEvent{"n", 1, 1});
+    loop.pumpNonBlocking();
+    require(edit.preedit() == "n", "active preview");
+    SendMessageW(hwnd, WM_IME_COMPOSITION, 0, CS_NOMOVECARET);
+    SendMessageW(hwnd, WM_IME_CHAR, L'名', 0);
+    loop.pumpNonBlocking();
+    require(edit.preedit().empty() && edit.selectedText() == "seed", "cancel without GCS flags");
+    SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_IME_CHAR, L'名', 0);
+    loop.pumpNonBlocking();
+    require(edit.text() == "seed" && edit.selectedText() == "seed", "late character after cancelled end");
+
+    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_IME_CHAR, L'名', 0);
+    SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_IME_CHAR, L'前', 0);
+    loop.pumpNonBlocking();
+    require(edit.text() == "名前", "new composition and ordinary end accept input");
+}
+
 void editorInput(Window& window, HWND hwnd, EventLoop& loop) {
     auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
     require(bool(font), "font");
@@ -209,14 +233,8 @@ void editorInput(Window& window, HWND hwnd, EventLoop& loop) {
     SendMessageW(hwnd, WM_IME_CHAR, L'名', 0);
     loop.pumpNonBlocking();
     require(escapes == 2 && first.text() == "名名", "command and repeated input after cancellation");
+    cancelledSelection(window, hwnd, first, loop);
     first.setText("seed");
-    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
-    window.injectEvent(ImePreeditEvent{"n", 1, 1});
-    loop.pumpNonBlocking();
-    require(first.preedit() == "n", "active preview");
-    SendMessageW(hwnd, WM_IME_COMPOSITION, 0, CS_NOMOVECARET);
-    loop.pumpNonBlocking();
-    require(first.preedit().empty() && first.text() == "seed", "cancel without GCS flags");
     resultAndPreview(static_cast<window::detail::WindowBase&>(window), first, loop);
     ctx.focus(nullptr);
     window.setEventCallback({});

@@ -73,6 +73,8 @@ public:
     const auto& fills() const { return fills_; }
     const auto& borders() const { return borders_; }
     const auto& tables() const { return tables_; }
+    // Border boxes, one per top-level RichDocument::blocks entry in source order.
+    const auto& blockBounds() const { return blockBounds_; }
     std::string_view text(std::size_t index) const;
     DocPos end() const;
     DocPos hitTest(gfx::PointF point) const;
@@ -92,6 +94,7 @@ private:
     std::vector<Fill> fills_;
     std::vector<BorderLine> borders_;
     std::vector<TableBox> tables_;
+    std::vector<gfx::RectF> blockBounds_;
 };
 
 class RichLayoutEngine {

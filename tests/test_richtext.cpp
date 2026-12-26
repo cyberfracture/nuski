@@ -830,6 +830,119 @@ void viewStyle(ui::UiContext& ctx) {
     CHECK(changes.back().empty());
 }
 
+RichDocument longDocument() {
+    RichDocument doc;
+    doc.blocks.push_back(table());
+    Block group;
+    group.kind = BlockKind::Container;
+    group.children = {paragraph("A short introduction"), linked()};
+    doc.blocks.push_back(std::move(group));
+    for (int i = 0; i < 120; ++i)
+        doc.blocks.push_back(paragraph("Long paragraphs change height when wrapped to a narrow column."));
+    doc.blocks.at(94) = paragraph("Target");
+    doc.blocks.at(94).kind = BlockKind::Heading;
+    return doc;
+}
+
+void blockNavigation(ui::UiContext& ctx) {
+    DocumentView v(longDocument());
+    gfx::DrawList list;
+    v.selectAll();
+    v.setFindQuery("HEADER");
+    CHECK(v.scrollToBlock(94));
+    CHECK(!v.scrollToBlock(v.document().blocks.size()));
+    auto checkAnchor = [&](float width) {
+        ctx.RenderFrame(v, list, width, 100);
+        const auto& layout = v.layout();
+        CHECK(layout.blockBounds().size() == v.document().blocks.size());
+        CHECK(layout.blockBounds()[0].y == layout.tables().at(0).rect.y);
+        CHECK(layout.blockBounds()[94].y == layout.findText("Target").at(0).rects.at(0).y);
+        CHECK(v.scrollOffset().y == layout.blockBounds()[94].y);
+        CHECK(v.selectedPlainText() == v.document().plainText());
+        CHECK(v.findMatches().size() == 1);
+    };
+    checkAnchor(800);
+    auto initial = v.scrollOffset().y;
+    checkAnchor(180);
+    CHECK(v.scrollOffset().y > initial);
+    v.setZoom(1.25f);
+    checkAnchor(180);
+    auto updated = longDocument();
+    updated.blocks.front().style.padding.top = 23;
+    v.updateDocument(std::move(updated));
+    checkAnchor(180);
+    CHECK(v.nextFindMatch());
+    ctx.RenderFrame(v, list, 180, 100);
+    const auto match = v.findMatches().front().rects.front();
+    CHECK(match.y >= v.scrollOffset().y);
+    CHECK(match.bottom() <= v.scrollOffset().y + 100 / v.zoom());
+}
+
+void restoreReadingPosition(ui::UiContext& ctx) {
+    DocumentView v(longDocument());
+    gfx::DrawList list;
+    v.setScrollOffset({-5, 134.5f});
+    ctx.RenderFrame(v, list, 350, 80);
+    CHECK(v.scrollOffset().x == 0);
+    CHECK(v.scrollOffset().y == 134.5f);
+    CHECK(v.scrollToBlock(94));
+    const auto target = v.layout().blockBounds()[94].y;
+    CHECK(v.scrollOffset().y == target);
+    CHECK(v.onScroll({0, 0, 0, 30}, ctx));
+    ctx.RenderFrame(v, list, 350, 80);
+    CHECK(v.scrollOffset().y == target + 30);
+    CHECK(v.scrollToBlock(v.document().blocks.size() - 1));
+    CHECK(v.scrollOffset().y == v.layout().height() - 80);
+    v.setScrollOffset({0, 150});
+    ctx.RenderFrame(v, list, 350, 80);
+    CHECK(v.scrollOffset().y == 150);
+    v.setScrollOffset({0, std::numeric_limits<float>::infinity()});
+    CHECK(v.scrollOffset().y == 0);
+    CHECK(v.scrollToBlock(94));
+    v.setDocument(longDocument());
+    ctx.RenderFrame(v, list, 350, 80);
+    CHECK(v.scrollOffset().y == 0);
+    v.setDocument({});
+    CHECK(!v.scrollToBlock(0));
+}
+
+void keyboardNavigation(ui::UiContext& ctx) {
+    using window::Key;
+    auto doc = longDocument();
+    doc.blocks.front() = paragraph(std::string(200, 'm'));
+    doc.blocks.front().kind = BlockKind::Pre;
+    DocumentView v(std::move(doc));
+    gfx::DrawList list;
+    ctx.RenderFrame(v, list, 250, 100);
+    window::KeyEvent key;
+    auto press = [&](Key k) {
+        key.key = k;
+        return v.onKey(key, ctx);
+    };
+    CHECK(!press(Key::PageDown));
+    key.pressed = true;
+    key.mods = window::ModAlt;
+    CHECK(!press(Key::Right));
+    key.mods = window::ModNone;
+    CHECK(!press(Key::Home));
+    CHECK(press(Key::Right));
+    CHECK(v.scrollOffset().x > 0);
+    CHECK(press(Key::Left));
+    CHECK(!press(Key::Left));
+    CHECK(press(Key::Down));
+    CHECK(press(Key::Up));
+    CHECK(v.scrollOffset().y == 0);
+    CHECK(press(Key::PageDown));
+    CHECK(v.scrollOffset().y == 90);
+    CHECK(press(Key::PageUp));
+    CHECK(v.scrollOffset().y == 0);
+    CHECK(press(Key::End));
+    CHECK(v.scrollOffset().y == v.layout().height() - 100);
+    CHECK(!press(Key::PageDown));
+    CHECK(press(Key::Home));
+    CHECK(v.scrollOffset().y == 0);
+}
+
 void transitions(ui::UiContext& ctx) {
     DocumentView v({{linked(), linked(), linked()}});
     gfx::DrawList list;
@@ -898,5 +1011,8 @@ int main() {
     tileShelves(*face, true, 0);
     rejectTable(ctx);
     viewStyle(ctx);
+    blockNavigation(ctx);
+    restoreReadingPosition(ctx);
+    keyboardNavigation(ctx);
     transitions(ctx);
 }

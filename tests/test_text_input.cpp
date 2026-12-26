@@ -124,17 +124,34 @@ void focusOwnership(const gfx::FontFace& font) {
 void detachedOwnership(const gfx::FontFace& font) {
     Scene s(font);
     s.root.sensitiveData = true;
+    s.submit({s.state().token, {}, {}, ImePreeditEvent{"p", 1, 1}});
     s.window.submitTextInput({s.state().token, {}, "late"});
     auto held = s.root.take(s.first);
     check(held && !s.window.textInputContext(TextInputQuery::Surrounding));
+    check(!s.ctx.focused() && s.first.preedit().empty() && !s.first.states.focused);
     s.loop.run();
     check(s.first.text() == "A😀BéC");
     Scene other(font);
     auto& moved = other.root.add(std::move(held));
     other.render();
     other.ctx.focus(&moved);
+    other.submit({other.state().token, {}, {}, ImePreeditEvent{"new", 3, 3}});
+    s.ctx.focus(&s.second);
+    check(moved.states.focused && s.first.preedit() == "new");
+    s.ctx.focus(nullptr);
     check(!s.window.textInputContext());
     check(other.state().surrounding->text == "A😀BéC");
+}
+
+void immediateReattachment(const gfx::FontFace& font) {
+    Scene s(font);
+    const auto original = s.state().token;
+    s.window.submitTextInput({original, {}, "late"});
+    s.root.add(s.root.take(s.first));
+    s.ctx.focus(&s.first);
+    s.loop.run();
+    check(s.state().token.focusEpoch != original.focusEpoch);
+    check(s.first.text() == "A😀BéC");
 }
 
 void orderedTyping(const gfx::FontFace& font) {
@@ -494,6 +511,7 @@ int main() {
     check(bool(font));
     focusOwnership(*font);
     detachedOwnership(*font);
+    immediateReattachment(*font);
     reentrantPreview(*font);
     orderedTyping(*font);
     legacyEditor(*font);

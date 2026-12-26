@@ -433,6 +433,7 @@ private:
     void changeFocus(Widget* target);
     struct TextInputBinding;
     void syncTextInputClient();
+    void releaseTextFocus(const Widget& subtree);
     window::Window* textInputWindow_{};
     std::uint64_t textInputEpoch_{};
     bool dispatchKey(Widget& scope, const KeyEvent&);

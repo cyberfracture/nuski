@@ -162,6 +162,12 @@ struct UiContext::TextInputBinding {
         return handled;
     }
 };
+
+void UiContext::releaseTextFocus(const Widget& subtree) {
+    auto* w = focused();
+    if (acceptsText(w) && w->within(subtree)) focus(nullptr);
+}
+
 void UiContext::syncTextInputClient() {
     auto* editor = focused();
     // A weak focus can expire without an explicit focus transition.

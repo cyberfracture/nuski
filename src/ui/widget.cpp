@@ -150,6 +150,9 @@ std::unique_ptr<Widget> Widget::take(Widget& child) {
     ++structureVersion_;
     result->parent_ = nullptr;
     result->bind({});
+    // End the old input session even if the application immediately adopts
+    // this subtree again. A later blur must not reach its new editor owner.
+    if (auto* ctx = contextPtr()) ctx->releaseTextFocus(*result);
     return result;
 }
 

@@ -256,12 +256,14 @@ def chord(sock, *keys):
 
 
 def exercise_ime(proc, home, kwin_log, trace):
-    # IBus runs out of process. Wait for its Wayland keyboard, then wait
-    # for the editor's preedit receipt before entering the code point.
+    # IBus receives the keyboard before its engine is ready. During this
+    # interval it forwards Ctrl+Shift+U as ordinary keys. Wait for its
+    # initial empty preedit before sending the first chord.
     deadline = time.monotonic() + 15
-    while ".keymap(" not in kwin_log.read_text():
+    while not re.search(r'zwp_input_method_context_v1[#@]\d+\.preedit_string\(\d+, "", ""\)',
+                        kwin_log.read_text()):
         if time.monotonic() > deadline:
-            raise RuntimeError("IBus did not receive its keyboard from KWin")
+            raise RuntimeError("IBus did not initialize its input context")
         time.sleep(0.05)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(5)

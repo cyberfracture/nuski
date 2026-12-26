@@ -869,7 +869,7 @@ TextInputDocument LineEdit::textInputDocument() const {
 }
 
 bool LineEdit::setTextInputSelection(std::size_t anchor, std::size_t cursor) {
-    if (std::max(anchor, cursor) > value.size()) return false;
+    if (boundary(value, anchor) != anchor || boundary(value, cursor) != cursor) return false;
     select(anchor, cursor);
     return true;
 }
@@ -902,7 +902,7 @@ bool LineEdit::applyTextInput(const window::TextInputEdit& edit, UiContext& ctx)
     if (edit.preedit && !passwordMode)
         updatePreview(*edit.preedit, range, edit.hideCursor);
     else
-        clearPreview();
+        clearPreview(!edit.changesDocument());
     syncIme(&ctx);
     return true;
 }

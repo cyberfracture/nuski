@@ -270,7 +270,13 @@ void WindowBase::injectEvent(const InputEvent& event) {
     if (closed_) return;
     if (orderedTextEvent(event, *this)) {
         return enqueueText([event](WindowBase& w, const TextInputToken*) {
-            if (auto current = w.callback_) (*current)(event);
+            auto current = w.callback_;
+            if (!current) return false;
+            (*current)(event);
+            // Escape can end a composition. Its revision invalidates an IME
+            // result that was already queued in the same native event pump.
+            auto* key = std::get_if<KeyEvent>(&event);
+            return !key || key->key != Key::Escape;
         });
     }
     if (auto* move = std::get_if<PointerMoveEvent>(&event); move && isCoalescableMove(*move)) {

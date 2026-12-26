@@ -352,6 +352,14 @@ struct RichTextEditor::Impl {
     struct Composition {
         DocPos start, end, cursor, replacedEnd;
         bool hidden{};
+
+        DocPos documentPosition(DocPos hit) const {
+            if (hit <= start) return hit;
+            if (hit < end) return start;
+            if (hit.blockIndex == end.blockIndex)
+                return {replacedEnd.blockIndex, replacedEnd.utf8Offset + (hit.utf8Offset - end.utf8Offset)};
+            return {replacedEnd.blockIndex + (hit.blockIndex - end.blockIndex), hit.utf8Offset};
+        }
     };
     std::optional<Composition> preview;
     bool isolateCommit{};
@@ -716,6 +724,15 @@ struct RichTextEditor::Impl {
     bool commitInput(const window::TextInputEdit&, InputRange);
     void showDocument(RichDocument doc);
     void clearPreview();
+    DocPos pointerPosition(gfx::PointF point, bool pressed) {
+        const auto hit = view.layout().hitTest(point);
+        if (!preview || !pressed) return hit;
+        const auto pos = preview->documentPosition(hit);
+        ++revision;
+        isolateCommit = false;
+        clearPreview();
+        return pos;
+    }
     bool showPreview(const window::ImePreeditEvent&, InputRange, bool hidden);
     void paintPreview(gfx::Painter&, ui::UiContext&);
     void paintCaret(gfx::Painter&, ui::UiContext&);
@@ -1878,17 +1895,16 @@ window::CursorShape RichTextEditor::cursorShape() const { return window::CursorS
 
 bool RichTextEditor::onPointer(const window::PointerButtonEvent& e, ui::UiContext& ctx) {
     auto& d = *impl_;
-    d.clearPreview();
     d.prepare(ctx);
     if (d.scrollPointer(e, ctx)) return true;
     auto local = d.local(e.x, e.y);
-    auto pos = layout().hitTest(local);
+    auto link = ui::contains(clippedBounds, e.x, e.y) ? layout().linkAt(local) : std::string{};
+    const auto pos = d.pointerPosition(local, e.pressed);
     if (e.button == window::MouseButton::Right && e.pressed) {
         contextMenuRequested.emit({e.x, e.y}, pos);
         return true;
     }
     if (e.button != window::MouseButton::Left) return false;
-    auto link = ui::contains(clippedBounds, e.x, e.y) ? layout().linkAt(local) : std::string{};
     if (e.pressed) {
         states.pressed = true;
         d.pressedLink = link;

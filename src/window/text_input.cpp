@@ -43,7 +43,7 @@ void WindowBase::dispatchText(const std::shared_ptr<TextQueue>& queue, const Tex
     if (closed_ || queue->binding != textBinding_ || queue->expected != identity(*this)) return;
     WeakRef<WindowBase> self(*this);
     const auto before = queue->expected;
-    deliver(*this, before ? &*before : nullptr);
+    if (!deliver(*this, before ? &*before : nullptr)) return;
     if (!self.alive() || !before || queue->binding != textBinding_) return;
     // Several characters may have arrived in the same native pump. Advance
     // only across this input's own single mutation, never a reentrant edit.
@@ -56,10 +56,10 @@ void WindowBase::submitTextInput(TextInputEdit edit) {
     if (closed_ || !textClient_ || identity(*this) != edit.target) return;
     enqueueText([edit = std::move(edit)](WindowBase& w, const TextInputToken* current) mutable {
         auto client = w.textClient_;
-        if (!client || !current) return;
+        if (!client || !current) return false;
         // Absolute byte ranges are valid only against the exact document
         // supplied to the input method. Relative typing can follow a commit.
-        if (edit.replacement && edit.target != *current) return;
+        if (edit.replacement && edit.target != *current) return false;
         edit.target = *current;
         struct Restore {
             WeakRef<WindowBase> window;
@@ -68,7 +68,7 @@ void WindowBase::submitTextInput(TextInputEdit edit) {
                 window.invoke([&](WindowBase& live) { live.activeInput_ = previous; });
             }
         } restore{WeakRef<WindowBase>(w), std::exchange(w.activeInput_, *current)};
-        client->apply(edit);
+        return client->apply(edit);
     });
 }
 } // namespace nuski::window::detail

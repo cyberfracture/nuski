@@ -167,6 +167,52 @@ void orderedTyping(const gfx::FontFace& font) {
     check(s.first.text() == "abcYd");
 }
 
+void cancelBeforeQueuedResult(const gfx::FontFace& font) {
+    Scene s(font);
+    auto cancel = [&] {
+        const auto token = s.state().token;
+        s.submit({token, {}, {}, ImePreeditEvent{"x", 1, 1}});
+        s.window.injectEvent(pressed(Key::Escape));
+        s.window.submitTextInput({token, {}, "late"});
+        s.loop.run();
+        check(s.state().token != token);
+    };
+    s.first.select(5, 1);
+    cancel();
+    check(s.first.selectedText() == "😀" && s.first.preedit().empty());
+    auto& rich = s.root.emplace<richtext::RichTextEditor>();
+    rich.setPlainText("value");
+    s.render();
+    s.ctx.focus(&rich);
+    rich.selectAll();
+    cancel();
+    check(rich.selectedPlainText() == "value" && !rich.canUndo());
+    s.submit({s.state().token, {}, "new"});
+    check(rich.plainText() == "new");
+}
+
+void unmarkBeforeCommit(const gfx::FontFace& font) {
+    Scene s(font);
+    s.first.setText("");
+    s.window.injectEvent(TextInputEvent{"a"});
+    s.loop.run();
+    const auto token = s.state().token;
+    s.submit({token, {}, {}, ImePreeditEvent{"z", 1, 1}});
+    s.submit({token});
+    s.window.injectEvent(TextInputEvent{"文"});
+    s.window.injectEvent(TextInputEvent{"b"});
+    s.loop.run();
+    check(s.first.text() == "a文b");
+    for (const auto* expected : {"a文", "a", ""}) {
+        s.first.undo();
+        check(s.first.text() == expected);
+    }
+    for (const auto* expected : {"a", "a文", "a文b"}) {
+        s.first.redo();
+        check(s.first.text() == expected);
+    }
+}
+
 void reentrantPreview(const gfx::FontFace& font) {
     Scene s(font);
     auto conn = s.first.changed.connect([&](const std::string&) {
@@ -413,6 +459,34 @@ void richCancel(const gfx::FontFace& font) {
     check(edit.undo() && edit.selectedPlainText() == "value");
 }
 
+void richPreviewHitTest(const gfx::FontFace& font) {
+    using richtext::DocPos;
+    Scene s(font);
+    auto& edit = s.root.emplace<richtext::RichTextEditor>();
+    s.render();
+    s.ctx.focus(&edit);
+    auto hit = [&](const char* text, DocPos end, const char* preview, DocPos displayed, DocPos expected) {
+        edit.setPlainText(text);
+        edit.setSelection(end, {0, 2});
+        s.submit({s.state().token, {}, {}, ImePreeditEvent{preview}});
+        s.render();
+        const auto rects = edit.layout().selectionRects(displayed, {displayed.blockIndex, displayed.utf8Offset + 1});
+        check(!rects.empty());
+        const auto& r = rects.front();
+        const gfx::PointF point{r.x + r.width * .2f, r.y + r.height * .5f};
+        check(edit.layout().hitTest(point) == displayed);
+        PointerButtonEvent click{edit.bounds.x + point.x, edit.bounds.y + point.y, MouseButton::Left, true};
+        check(edit.onPointer(click, s.ctx));
+        check(edit.caret() == expected && edit.plainText() == text);
+        click.pressed = false;
+        check(edit.onPointer(click, s.ctx));
+    };
+    hit("ab0123456789cd", {0, 12}, "x", {0, 4}, {0, 13});
+    hit("ab0123\n456789cd", {1, 6}, "x", {0, 4}, {1, 7});
+    hit("ab0123456789cd", {0, 12}, "x\ny", {1, 2}, {0, 13});
+    hit("ab0123456789cd\nef", {0, 12}, "x\ny", {2, 1}, {1, 1});
+}
+
 void richAccessibility(const gfx::FontFace& font) {
     Scene s(font);
     auto& edit = s.root.emplace<richtext::RichTextEditor>();
@@ -445,6 +519,26 @@ void richAccessibility(const gfx::FontFace& font) {
     s.render();
     check(edit.layout().text(1) == "😀two");
     check(!s.ctx.dispatchSemanticAction(s.root, request)); // Old snapshot.
+}
+
+void plainAccessibility(const gfx::FontFace& font) {
+    Scene s(font);
+    s.first.select(5, 1);
+    s.submit({s.state().token, {}, {}, ImePreeditEvent{"n", 1, 1}});
+    s.render();
+    auto snapshot = s.ctx.semanticSnapshot();
+    SemanticActionRequest request;
+    request.action = SemanticAction::SetTextSelection;
+    request.windowGeneration = snapshot->windowGeneration;
+    request.expectedRevision = snapshot->revision;
+    request.targetId = s.first.nodeId();
+    request.selAnchor = 2;
+    request.selCaret = 5;
+    check(!s.ctx.dispatchSemanticAction(s.root, request));
+    check(s.first.anchor() == 5 && s.first.cursor() == 1 && s.first.preedit() == "n");
+    request.selAnchor = 1;
+    check(s.ctx.dispatchSemanticAction(s.root, request));
+    check(s.first.anchor() == 1 && s.first.cursor() == 5 && s.first.preedit().empty());
 }
 
 void deleteAroundSelection(const gfx::FontFace& font) {
@@ -514,6 +608,8 @@ int main() {
     immediateReattachment(*font);
     reentrantPreview(*font);
     orderedTyping(*font);
+    cancelBeforeQueuedResult(*font);
+    unmarkBeforeCommit(*font);
     legacyEditor(*font);
     staleModel(*font);
     privateContext(*font);
@@ -524,7 +620,9 @@ int main() {
     replacement(*font);
     richComposition(*font);
     richAccessibility(*font);
+    plainAccessibility(*font);
     richCancel(*font);
+    richPreviewHitTest(*font);
     deleteAroundSelection(*font);
     richDeleteAroundSelection(*font);
 }

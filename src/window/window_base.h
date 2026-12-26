@@ -148,7 +148,8 @@ private:
     std::weak_ptr<TextQueue> textQueue_;
     std::uint64_t textBinding_{};
     std::optional<TextInputToken> activeInput_;
-    using TextDelivery = std::function<void(WindowBase&, const TextInputToken*)>;
+    // Return true only when subsequent input can follow this edit.
+    using TextDelivery = std::function<bool(WindowBase&, const TextInputToken*)>;
     void enqueueText(TextDelivery deliver);
     void dispatchText(const std::shared_ptr<TextQueue>& queue, const TextDelivery& deliver);
     struct CoalescedMove {

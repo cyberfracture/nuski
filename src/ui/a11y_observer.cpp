@@ -123,11 +123,9 @@ void populateRichText(const RichText& rich, A11yNode& n, bool sensitive) {
     n.text = std::move(info);
 }
 
-A11yNode snapshotWidget(const Widget& w, std::string path, bool inheritedSensitive) {
-    A11yNode n;
+void snapshotWidget(const Widget& w, A11yNode& n, bool inheritedSensitive) {
     n.id = w.nodeId();
-    if (w.semanticId.empty()) n.semanticId = std::move(path);
-    else n.semanticId = w.semanticId;
+    n.semanticId = w.semanticId;
     n.role = w.role;
     n.name = w.accessibleName;
     n.description = w.semanticDescription();
@@ -152,7 +150,6 @@ A11yNode snapshotWidget(const Widget& w, std::string path, bool inheritedSensiti
     if (const auto* rich = dynamic_cast<const RichText*>(&w)) {
         populateRichText(*rich, n, n.sensitive);
     }
-    return n;
 }
 
 std::uint32_t oneBasedPosition(std::size_t index) {
@@ -181,13 +178,18 @@ A11yNode virtualRow(const Widget& owner, std::size_t index, std::size_t count, R
 
 using Nodes = std::vector<A11yNode>;
 
-std::size_t appendNode(Nodes& nodes, std::size_t parent, A11yNode node) {
+std::size_t linkLastNode(Nodes& nodes, std::size_t parent) {
     if (parent != std::string::npos) {
+        auto& node = nodes.back();
         node.parentId = nodes[parent].id;
         nodes[parent].children.push_back(node.id);
     }
-    nodes.push_back(std::move(node));
     return nodes.size() - 1;
+}
+
+std::size_t appendNode(Nodes& nodes, std::size_t parent, A11yNode node) {
+    nodes.push_back(std::move(node));
+    return linkLastNode(nodes, parent);
 }
 
 void collectList(const VirtualList& list, Nodes& nodes, std::size_t parent, bool inheritedSensitive) {
@@ -359,12 +361,16 @@ void collectWidget(const Widget& w, Collection& out, std::size_t parent, std::si
     if (!w.visible || w.isDevToolsOverlay) return;
     const bool inheritedSensitive = parentSensitive || w.sensitiveData;
     auto& nodes = out.nodes;
-    std::string path;
-    if (w.semanticId.empty()) {
-        if (parent != std::string::npos) path = nodes[parent].semanticId;
-        path += "/@" + std::to_string(index);
+    // Build directly in the snapshot. Moving a temporary node copies all
+    // of its inline strings and optional text metadata for every widget.
+    auto& node = nodes.emplace_back();
+    snapshotWidget(w, node, inheritedSensitive);
+    if (node.semanticId.empty()) {
+        if (parent != std::string::npos) node.semanticId = nodes[parent].semanticId;
+        node.semanticId += "/@";
+        node.semanticId += std::to_string(index);
     }
-    const auto here = appendNode(nodes, parent, snapshotWidget(w, std::move(path), inheritedSensitive));
+    const auto here = linkLastNode(nodes, parent);
     if (here < out.recycled.size()) nodes[here].children.swap(out.recycled[here].children);
     nodes[here].children.reserve(std::min<std::size_t>(w.children().size(), 8192));
     collectRows(w, out, here, inheritedSensitive);

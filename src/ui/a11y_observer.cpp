@@ -309,6 +309,7 @@ struct Collection {
     bool observed;
     Models models{};
     bool modelChanged{};
+    bool hasRichText{};
 
     template<class View>
     detail::VirtualModel& model(const View& view) {
@@ -379,6 +380,7 @@ void collectWidget(const Widget& w, Collection& out, std::size_t parent, std::si
     const bool inheritedSensitive = parentSensitive || w.sensitiveData;
     auto& node = out.nodes.next();
     snapshotWidget(w, node, inheritedSensitive);
+    if (node.role == SemanticRole::RichText) out.hasRichText = true;
     if (node.semanticId.empty()) {
         if (parent != std::string::npos) node.semanticId = out.nodes.slots[parent].semanticId;
         node.semanticId += "/@";
@@ -505,9 +507,28 @@ void buildLegacyInitial(Batch& batch) {
     appendAnnouncements(batch.delta, batch.initUpdates);
 }
 
-bool changed(const SemanticDelta& delta, bool modelChanged, bool layoutChanged) {
-    return modelChanged || layoutChanged || delta.focusedId || !delta.upserts.empty() ||
-           !delta.removed.empty() || !delta.announcements.empty();
+bool sameSnapshotContent(const SemanticSnapshot& a, const SemanticSnapshot& b) {
+    const auto equal = [](const A11yNode& left, const A11yNode& right) {
+        return left.id == right.id && sameNode(left, right);
+    };
+    return a.focusedId == b.focusedId &&
+           std::equal(a.nodes.begin(), a.nodes.end(), b.nodes.begin(), b.nodes.end(), equal);
+}
+
+bool updateDelta(const SemanticSnapshot& prev, SemanticSnapshot& next, Batch& batch,
+                 const Collection& out, bool legacy) {
+    const bool changed = out.modelChanged || next.layoutRevision != prev.layoutRevision ||
+                         !batch.delta.announcements.empty();
+    // With no subscribers, only the snapshot revision is needed. RichText
+    // still needs the full comparison to carry its accessible selection.
+    if (!out.observed && !out.hasRichText) return changed || !sameSnapshotContent(prev, next);
+    diffNodes(prev, next, batch, legacy);
+    if (prev.focusedId != next.focusedId) {
+        batch.delta.focusedId = next.focusedId;
+        if (legacy) appendFocus(next, batch.diffUpdates);
+        return true;
+    }
+    return changed || !batch.delta.upserts.empty() || !batch.delta.removed.empty();
 }
 
 std::shared_ptr<const SemanticSnapshot> advanceSnapshot(
@@ -528,12 +549,7 @@ std::shared_ptr<const SemanticSnapshot> advanceSnapshot(
         next->focusedId = focus->nodeId();
     next->revision = batch.delta.baseRevision + 1;
     if (!prev || prev->windowGeneration != next->windowGeneration) return next;
-    diffNodes(*prev, *next, batch, legacy);
-    if (prev->focusedId != next->focusedId) {
-        batch.delta.focusedId = next->focusedId;
-        if (legacy) appendFocus(*next, batch.diffUpdates);
-    }
-    if (!changed(batch.delta, out.modelChanged, next->layoutRevision != prev->layoutRevision)) return prev;
+    if (!updateDelta(*prev, *next, batch, out, legacy)) return prev;
     return next;
 }
 

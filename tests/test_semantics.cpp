@@ -746,6 +746,34 @@ void virtualTableCells(gfx::FontFace font) {
     check(observer.latest->find(table.nodeId())->children.empty());
 }
 
+void unobservedSnapshots(gfx::FontFace font) {
+    Scene s(font);
+    auto& first = s.root.emplace<Label>("Stable");
+    s.render();
+    const auto original = s.ctx.semanticSnapshot();
+    s.render();
+    check(s.ctx.semanticSnapshot() == original);
+    const auto old = first.nodeId();
+    s.root.take(first).reset();
+    auto& next = s.root.emplace<Label>("Stable");
+    s.render();
+    const auto replacement = s.ctx.semanticSnapshot();
+    check(replacement->revision > original->revision && !replacement->find(old));
+    check(replacement->find(next.nodeId()));
+    auto& rich = s.root.emplace<RichText>();
+    rich.setSpans({{"Text", false, false, false, false, std::nullopt, {}}});
+    s.render();
+    auto request = s.request(rich.nodeId(), SemanticAction::SetTextSelection);
+    request.selCaret = 3;
+    check(s.perform(request));
+    next.accessibleName = "Changed";
+    s.render();
+    check(s.ctx.semanticSnapshot()->find(rich.nodeId())->text->caretByte == 3);
+    s.root.take(rich).reset();
+    s.render();
+    check(s.ctx.semanticSnapshot()->nodes.size() == 2);
+}
+
 void documentSelection(gfx::FontFace font) {
     Scene s(font);
     Observer observer;
@@ -838,6 +866,7 @@ int main() {
         tableCellSemantics(*font);
         virtualTableCells(*font);
         documentSelection(*font);
+        unobservedSnapshots(*font);
         richTextSemantics(*font);
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';

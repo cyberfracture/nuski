@@ -42,6 +42,44 @@ std::string stringBytes(NSString* value) {
 NSString* plainString(id value) {
     return [value isKindOfClass:[NSAttributedString class]] ? [value string] : value;
 }
+constexpr NSRange noTextRange{NSNotFound, 0};
+
+bool scalarBoundary(NSString* text, NSUInteger pos) {
+    if (pos >= text.length) return pos == text.length;
+    return !CFStringIsSurrogateLowCharacter([text characterAtIndex:pos]);
+}
+
+bool validTextRange(NSString* text, NSRange range) {
+    if (range.location > text.length || range.length > text.length - range.location) return false;
+    return scalarBoundary(text, range.location) && scalarBoundary(text, NSMaxRange(range));
+}
+
+NSRange selectionRange(const SurroundingText& context) {
+    const auto [first, last] = std::minmax(context.cursor, context.anchor);
+    const std::string_view text(context.text);
+    return NSMakeRange(context.baseUtf16 + cocoaString(text.substr(0, first)).length,
+                       cocoaString(text.substr(first, last - first)).length);
+}
+
+std::optional<TextInputRange> documentRange(const SurroundingText& context, NSRange requested) {
+    if (requested.location < context.baseUtf16) return {};
+    requested.location -= context.baseUtf16;
+    NSString* text = cocoaString(context.text);
+    if (!validTextRange(text, requested)) return {};
+    auto start = context.baseByte + stringBytes([text substringToIndex:requested.location]).size();
+    return TextInputRange{start, start + stringBytes([text substringWithRange:requested]).size()};
+}
+
+NSAttributedString* substring(NSString* text, NSUInteger base, NSRange requested, NSRangePointer actual) {
+    if (actual) *actual = noTextRange;
+    if (requested.location == NSNotFound || requested.length > NSUIntegerMax - requested.location) return nil;
+    auto overlap = NSIntersectionRange(requested, NSMakeRange(base, text.length));
+    if (!overlap.length) return nil;
+    auto local = NSMakeRange(overlap.location - base, overlap.length);
+    if (!validTextRange(text, local)) return nil;
+    if (actual) *actual = overlap;
+    return [[NSAttributedString alloc] initWithString:[text substringWithRange:local]];
+}
 std::uint8_t modifiers(NSEvent* event) {
     constexpr NSEventModifierFlags masks[]{NSEventModifierFlagShift, NSEventModifierFlagControl,
                                           NSEventModifierFlagOption, NSEventModifierFlagCommand};
@@ -431,7 +469,12 @@ void readCocoaThemeForAppearance(SystemThemeInfo& info, NSAppearance* appearance
 }
 } // namespace
 
-@interface NuskiView : NSView <NSTextInputClient, NSWindowDelegate, NSDraggingDestination, NSDraggingSource>
+@interface NuskiView : NSView <NSTextInputClient, NSWindowDelegate, NSDraggingDestination, NSDraggingSource> {
+    std::optional<TextInputToken> _markedTarget;
+    std::optional<TextInputRange> _replacementBytes;
+    NSRange _originalRange;
+    BOOL _discardedMark;
+}
 @property(nonatomic, assign) nuski::window::detail::CocoaWindow* owner;
 @property(nonatomic, strong) CAMetalLayer* metal;
 @property(nonatomic, strong) NSEvent* press;
@@ -442,6 +485,7 @@ void readCocoaThemeForAppearance(SystemThemeInfo& info, NSAppearance* appearance
 @property(nonatomic) BOOL imeMarked;
 @property(nonatomic) std::uint8_t lastMods;
 - (void)updateSize;
+- (void)validateMarkedText;
 @end
 
 namespace nuski::window::detail {
@@ -627,6 +671,7 @@ public:
         view.caret = NSMakeRect(r.x,r.y,r.width,r.height);
         [view.inputContext invalidateCharacterCoordinates];
     }
+    void textInputChanged() override { [view validateMarkedText]; }
     TransferCapabilities transferCapabilities() const noexcept override {
         const bool ready = isVisible() && view.press && !dragging_ && !isLocalDragActive();
         return {true, !isClosed(), true, true, ready, false};
@@ -948,6 +993,7 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
 }
 - (void)keyDown:(NSEvent*)event {
     if (!_owner) return;
+    _discardedMark = NO;
     const auto mods = modifiers(event);
     const BOOL hadMarked = (_marked.length != 0);
     _imeMarked = NO;
@@ -962,37 +1008,138 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     if (_owner) _owner->injectEvent(KeyEvent{keyName(event),event.keyCode,false,false,modifiers(event),{}});
 }
 - (void)doCommandBySelector:(SEL)selector { (void)selector; }
+- (void)resetMark {
+    self.marked = nil;
+    _markedTarget.reset();
+    _replacementBytes.reset();
+    _originalRange = noTextRange;
+    _selection = noTextRange;
+}
+- (void)validateMarkedText {
+    if (!_owner || !_markedTarget) return;
+    auto state = _owner->textInputContext();
+    if (state && state->token == *_markedTarget) return;
+    _discardedMark = YES;
+    [self resetMark];
+    [self.inputContext discardMarkedText];
+}
+- (BOOL)replaceRange:(NSRange)range withText:(NSString*)text
+            inState:(const TextInputContext&)state edit:(TextInputEdit&)edit {
+    if (!state.surrounding) return NO;
+    auto marked = [self markedRange];
+    if (_marked.length && range.location >= marked.location && range.location < NSMaxRange(marked)) {
+        NSRange local = NSMakeRange(range.location - marked.location, range.length);
+        if (!validTextRange(_marked, local)) return NO;
+        NSString* merged = [_marked stringByReplacingCharactersInRange:local withString:text];
+        edit.commit = filterCocoaText(merged);
+        return YES;
+    }
+    if (_marked.length && range.location >= NSMaxRange(marked))
+        range.location = range.location - marked.length + _originalRange.length;
+    edit.replacement = documentRange(*state.surrounding, range);
+    return edit.replacement.has_value();
+}
 - (void)insertText:(id)value replacementRange:(NSRange)range {
-    (void)range;
-    [self unmarkText];
-    auto utf8 = filterCocoaText(plainString(value));
-    if (_owner && !utf8.empty()) _owner->injectEvent(TextInputEvent{std::move(utf8)});
+    if (!_owner) return;
+    [self validateMarkedText];
+    if (_discardedMark) return;
+    NSString* text = plainString(value);
+    auto utf8 = filterCocoaText(text);
+    if (utf8.empty()) return [self unmarkText];
+    if (!_owner->managesTextInput() || (!_markedTarget && range.location == NSNotFound)) {
+        [self unmarkText];
+        _owner->injectEvent(TextInputEvent{std::move(utf8)});
+        return;
+    }
+    auto state = _owner->textInputContext(TextInputQuery::Utf16);
+    if (!state) return [self unmarkText];
+    TextInputEdit edit{state->token, _replacementBytes, std::move(utf8)};
+    if (range.location != NSNotFound && ![self replaceRange:range withText:text inState:*state edit:edit])
+        return [self unmarkText];
+    [self resetMark];
+    _owner->submitTextInput(std::move(edit));
+}
+- (BOOL)startMark:(NSRange)replacement {
+    auto state = _owner->textInputContext(TextInputQuery::Utf16);
+    _originalRange = NSMakeRange(0, 0);
+    if (!state) return !_owner->managesTextInput();
+    if (state->token.password || state->token.readOnly) return NO;
+    if (replacement.location != NSNotFound) {
+        if (!state->surrounding) return NO;
+        _replacementBytes = documentRange(*state->surrounding, replacement);
+        if (!_replacementBytes) return NO;
+        _originalRange = replacement;
+    } else if (state->surrounding) {
+        _originalRange = selectionRange(*state->surrounding);
+    }
+    _markedTarget = state->token;
+    return YES;
+}
+- (void)sendPreview:(NSRange)selection {
+    _selection = NSMakeRange(_originalRange.location + selection.location, selection.length);
+    auto start = stringBytes([_marked substringToIndex:selection.location]).size();
+    auto end = stringBytes([_marked substringToIndex:NSMaxRange(selection)]).size();
+    ImePreeditEvent event{stringBytes(_marked), unsigned(start), unsigned(end)};
+    if (_markedTarget)
+        _owner->submitTextInput({*_markedTarget, _replacementBytes, {}, std::move(event)});
+    else
+        _owner->injectEvent(event);
 }
 - (void)setMarkedText:(id)value selectedRange:(NSRange)range replacementRange:(NSRange)replacement {
-    (void)replacement;
+    if (!_owner) return;
     _imeMarked = YES;
-    self.marked = plainString(value);
-    NSUInteger start = std::min(range.location, _marked.length);
-    NSUInteger end = start + std::min(range.length, _marked.length - start);
-    _selection = NSMakeRange(start, end - start);
-    auto a = stringBytes([_marked substringToIndex:start]).size();
-    auto b = stringBytes([_marked substringToIndex:end]).size();
-    if (_owner) _owner->injectEvent(ImePreeditEvent{stringBytes(_marked),unsigned(a),unsigned(b)});
+    [self validateMarkedText];
+    _discardedMark = NO;
+    NSString* text = plainString(value);
+    if (!text.length) return [self unmarkText];
+    if (range.location == NSNotFound) range = NSMakeRange(text.length, 0);
+    if (!validTextRange(text, range)) return;
+    if (!_marked.length) {
+        if (![self startMark:replacement]) return;
+    } else if (replacement.location != NSNotFound) {
+        if (!validTextRange(_marked, replacement)) return;
+        text = [_marked stringByReplacingCharactersInRange:replacement withString:text];
+        range.location += replacement.location;
+    }
+    self.marked = text;
+    [self sendPreview:range];
 }
 - (void)unmarkText {
-    if (_marked.length && _owner) _owner->injectEvent(ImePreeditEvent{});
-    self.marked = nil;
-    _selection = NSMakeRange(0,0);
+    if (_marked.length && _owner) {
+        if (_markedTarget) _owner->submitTextInput({*_markedTarget});
+        else _owner->injectEvent(ImePreeditEvent{});
+    }
+    [self resetMark];
 }
-- (BOOL)hasMarkedText { return _marked.length != 0; }
-- (NSRange)markedRange { return NSMakeRange(_marked.length ? 0 : NSNotFound, _marked.length); }
-- (NSRange)selectedRange { return _selection; }
+- (BOOL)hasMarkedText {
+    [self validateMarkedText];
+    return _marked.length != 0;
+}
+- (NSRange)markedRange {
+    return [self hasMarkedText] ? NSMakeRange(_originalRange.location, _marked.length) : noTextRange;
+}
+- (NSRange)selectedRange {
+    if ([self hasMarkedText]) return _selection;
+    if (!_owner) return noTextRange;
+    auto state = _owner->textInputContext(TextInputQuery::Utf16);
+    if (!state || !state->surrounding) return noTextRange;
+    return selectionRange(*state->surrounding);
+}
 - (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText { return @[]; }
 - (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)outRange {
-    if (!_marked.length) return nil;
-    auto actual = NSIntersectionRange(range, [self markedRange]);
-    if (outRange) *outRange = actual;
-    return [[NSAttributedString alloc] initWithString:[_marked substringWithRange:actual]];
+    if (outRange) *outRange = noTextRange;
+    if (!_owner) return nil;
+    [self validateMarkedText];
+    auto state = _owner->textInputContext(TextInputQuery::Utf16);
+    if (!state || !state->surrounding) return nil;
+    const auto& context = *state->surrounding;
+    NSString* text = cocoaString(context.text);
+    if (_marked.length) {
+        auto local = NSMakeRange(_originalRange.location - context.baseUtf16, _originalRange.length);
+        if (!validTextRange(text, local)) return nil;
+        text = [text stringByReplacingCharactersInRange:local withString:_marked];
+    }
+    return substring(text, context.baseUtf16, range, outRange);
 }
 - (NSUInteger)characterIndexForPoint:(NSPoint)point { return NSNotFound; }
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)outRange {

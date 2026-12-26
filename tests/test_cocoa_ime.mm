@@ -17,6 +17,54 @@ void require(bool success, const char* step) {
     std::exit(1);
 }
 
+void explicitRanges(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop& loop) {
+    const auto current = NSMakeRange(NSNotFound, 0);
+    edit.setText("A😀BéC");
+    edit.select(8, 6);
+    require(NSEqualRanges([client selectedRange], NSMakeRange(4, 1)), "UTF-16 selection");
+    [client setMarkedText:@"abc" selectedRange:NSMakeRange(1, 1) replacementRange:NSMakeRange(1, 2)];
+    loop.pumpNonBlocking();
+    require(NSEqualRanges([client markedRange], NSMakeRange(1, 3)), "absolute marked range");
+    require(NSEqualRanges([client selectedRange], NSMakeRange(2, 1)), "absolute preview selection");
+    NSRange actual;
+    auto text = [client attributedSubstringForProposedRange:NSMakeRange(0, 100) actualRange:&actual];
+    require([text.string isEqualToString:@"AabcBéC"] && actual.length == 7, "projected surrounding");
+    [client setMarkedText:@"名" selectedRange:NSMakeRange(1, 0) replacementRange:NSMakeRange(1, 1)];
+    loop.pumpNonBlocking();
+    require(edit.preedit() == "a名c" && edit.selectedText() == "é", "partial mark replacement");
+    [client insertText:@"X" replacementRange:current];
+    loop.pumpNonBlocking();
+    require(edit.text() == "AXBéC", "commit replaces original range");
+    edit.undo();
+    require(edit.text() == "A😀BéC" && edit.selectedText() == "é", "undo explicit replacement");
+    [client insertText:@"invalid" replacementRange:NSMakeRange(2, 1)];
+    [client insertText:@"invalid" replacementRange:NSMakeRange(400, 8)];
+    loop.pumpNonBlocking();
+    require(edit.text() == "A😀BéC", "reject surrogate splits and out of bounds");
+    [client insertText:@"!" replacementRange:NSMakeRange(1, 2)];
+    loop.pumpNonBlocking();
+    require(edit.text() == "A!BéC", "direct UTF-16 replacement");
+}
+
+void privateRanges(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop& loop) {
+    edit.sensitiveData = true;
+    NSRange actual;
+    auto text = [client attributedSubstringForProposedRange:NSMakeRange(0, 1) actualRange:&actual];
+    require(!text && actual.location == NSNotFound, "protected context");
+    require([client selectedRange].location == NSNotFound, "protected selection");
+    [client insertText:@"x" replacementRange:NSMakeRange(0, 1)];
+    loop.pumpNonBlocking();
+    require(edit.text() == "A!BéC", "protected replacement");
+    edit.sensitiveData = false;
+    const auto current = NSMakeRange(NSNotFound, 0);
+    [client setMarkedText:@"test" selectedRange:NSMakeRange(4, 0) replacementRange:current];
+    loop.pumpNonBlocking();
+    edit.setText("model");
+    [client insertText:@"late" replacementRange:current];
+    loop.pumpNonBlocking();
+    require(![client hasMarkedText] && edit.text() == "model", "discard stale composition");
+}
+
 void exercise() {
     auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
     require(bool(font), "font");
@@ -50,6 +98,8 @@ void exercise() {
     require(![client hasMarkedText] && edit.text() == "New 名" && changes == 1, "commit once");
     edit.undo();
     require(edit.text() == "New name" && edit.anchor() == 8 && edit.cursor() == 4, "undo");
+    explicitRanges(client, edit, loop);
+    privateRanges(client, edit, loop);
     window->setEventCallback({});
 }
 } // namespace

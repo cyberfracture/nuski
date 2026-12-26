@@ -431,6 +431,7 @@ private:
     void focusInitial(Widget& scope);
     void focusFromPointer(Widget* hit);
     void changeFocus(Widget* target);
+    struct TextInputBinding;
     void syncTextInputClient();
     window::Window* textInputWindow_{};
     std::uint64_t textInputEpoch_{};

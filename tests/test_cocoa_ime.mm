@@ -46,6 +46,19 @@ void explicitRanges(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop&
     require(edit.text() == "A!BéC", "direct UTF-16 replacement");
 }
 
+void overlappingMark(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop& loop) {
+    edit.setText("AXBCDE");
+    [client setMarkedText:@"abcd" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(1, 1)];
+    [client insertText:@"!" replacementRange:NSMakeRange(0, 5)];
+    loop.pumpNonBlocking();
+    require(edit.text() == "!BCDE", "replacement spanning the mark");
+    [client insertText:@"" replacementRange:NSMakeRange(1, 2)];
+    loop.pumpNonBlocking();
+    require(edit.text() == "!DE", "explicit range deletion");
+    edit.undo();
+    require(edit.text() == "!BCDE", "undo explicit deletion");
+}
+
 void privateRanges(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop& loop) {
     edit.sensitiveData = true;
     NSRange actual;
@@ -100,6 +113,7 @@ void exercise() {
     require(edit.text() == "New name" && edit.anchor() == 8 && edit.cursor() == 4, "undo");
     explicitRanges(client, edit, loop);
     privateRanges(client, edit, loop);
+    overlappingMark(client, edit, loop);
     window->setEventCallback({});
 }
 } // namespace

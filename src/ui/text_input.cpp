@@ -94,18 +94,19 @@ bool legacyEdit(Widget& w, UiContext& ctx, const TextInputEdit& edit) {
     return w.onPreedit(edit.preedit.value_or(ImePreeditEvent{}), ctx);
 }
 
-struct Binding {
+} // namespace
+
+struct UiContext::TextInputBinding {
     WeakRef<UiContext> context;
     Window* window;
     std::uint64_t epoch;
-    const std::uint64_t& currentEpoch;
     WeakRef<Widget> target;
     NodeId rootId;
     bool attached;
     bool legacy;
 
     bool active(UiContext& ctx, Widget& w) const {
-        if (ctx.window != window || currentEpoch != epoch || ctx.focused() != &w || !w.interactive()) return false;
+        if (ctx.window != window || ctx.focusEpoch() != epoch || ctx.focused() != &w || !w.interactive()) return false;
         if ((attached || w.contextPtr()) && w.contextPtr() != &ctx) return false;
         auto& root = inputRoot(w);
         return root.nodeId() == rootId && w.within(*root.focusScope());
@@ -161,8 +162,6 @@ struct Binding {
         return handled;
     }
 };
-} // namespace
-
 void UiContext::syncTextInputClient() {
     if (textInputWindow_ == window && textInputEpoch_ == focusEpoch_) {
         if (window && focused()) window->textInputChanged();
@@ -176,9 +175,9 @@ void UiContext::syncTextInputClient() {
         window->setTextInputClient({});
         return;
     }
-    Binding binding{WeakRef<UiContext>(*this), window, focusEpoch_, focusEpoch_, focus_,
-                    inputRoot(*editor).nodeId(), editor->contextPtr() != nullptr,
-                    !dynamic_cast<TextInputTarget*>(editor)};
+    TextInputBinding binding{WeakRef<UiContext>(*this), window, focusEpoch_, focus_,
+                             inputRoot(*editor).nodeId(), editor->contextPtr() != nullptr,
+                             !dynamic_cast<TextInputTarget*>(editor)};
     window->setTextInputClient({
         [binding](TextInputQuery q) { return binding.query(q); },
         [binding](const TextInputEdit& e) { return binding.apply(e); }

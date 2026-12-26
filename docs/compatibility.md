@@ -32,3 +32,7 @@ python3 scripts/package_sdk.py build/sdk
 The `sdk` preset builds Release libraries and demos without test hooks, local font fixture paths or link-time optimization. Consumers still need a compatible C++ toolchain and runtime. To ship a separate LTO build for a matching toolchain, configure a fresh directory with `cmake --preset release -B build/sdk-lto -DNUSKI_BUILD_TESTS=OFF -DNUSKI_REQUIRE_LTO=ON`. Build and package that directory separately. The archive's `nuski-sdk.json` records the compiler, version, build configuration, LTO and test settings.
 
 The package command stages local files only. Publish a release candidate after the automated checks pass. Promote it to 1.0 only after all desktop evidence is collected and regressions are resolved.
+
+The `installed_sdk` test builds the `sdk` preset in a separate directory and tests the extracted distribution, including the frozen v0.3.0 and v0.4.0 applications. The Linux, macOS and Windows jobs retain the verified ZIP and matching checksum. To recheck the same artifact with another compatible toolchain, run `python3 tests/test_installed_sdk.py path/to/nuski.zip c++` with its adjacent `.zip.sha256` file. Pass `--lto` only for a separately packaged LTO build.
+
+For 0.4.x maintenance tags run `python3 scripts/check_api_compat.py --exact v0.4.0` to catch additions as well as removals.

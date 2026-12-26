@@ -14,7 +14,7 @@ if(NUSKI_INSTALL)
   add_test(NAME installed_sdk COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_SOURCE_DIR}/tests/test_installed_sdk.py" "${CMAKE_BINARY_DIR}"
     "${CMAKE_CXX_COMPILER}" "${CMAKE_GENERATOR}")
-  set_tests_properties(installed_sdk PROPERTIES RUN_SERIAL TRUE TIMEOUT 900)
+  set_tests_properties(installed_sdk PROPERTIES RUN_SERIAL TRUE TIMEOUT 1800)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

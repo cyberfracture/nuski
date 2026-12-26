@@ -3,6 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 """Guard the public source declarations from each supported Nuski release."""
 
+import argparse
 import gzip
 import json
 from pathlib import Path
@@ -10,7 +11,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
-BASELINES = {"v0.2.2": "api-reviewed.json", "v0.3.0": "api-reviewed-v0.3.0.json"}
+BASELINES = {"v0.2.2": "api-reviewed.json", "v0.3.0": "api-reviewed-v0.3.0.json",
+             "v0.4.0": "api-reviewed-v0.4.0.json"}
 CURRENT = ROOT / "docs/nuski_api_spec.json"
 GROUPS = ("classes", "structs", "functions", "aliases", "concepts", "enums")
 
@@ -53,8 +55,16 @@ def compare_baseline(version, current):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--exact", choices=BASELINES, help="Require the same public API for a patch release")
+    args = parser.parse_args()
     current = json.loads(CURRENT.read_bytes())
     failed = False
+    if args.exact:
+        reference = FIXTURES / f"nuski-{args.exact}.json.gz"
+        if gzip.decompress(reference.read_bytes()) != CURRENT.read_bytes():
+            print(f"Expected the exact {args.exact} API specification", file=sys.stderr)
+            failed = True
     for version in BASELINES:
         issues = compare_baseline(version, current)
         for group, symbol, field, before in issues:

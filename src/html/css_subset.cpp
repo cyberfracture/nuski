@@ -416,8 +416,8 @@ std::optional<Color> parseCssColor(View value, Color current) {
 std::optional<float> parseCssLength(View value, float em, float percentBase) {
     auto s = lower(value);
     const std::pair<View, float> units[] = {
-        {"rem", 14}, {"em", em},      {"ex", em / 2},          {"ch", em / 2},
-        {"px", 1},   {"pt", 4.f / 3}, {"%", percentBase / 100}};
+        {"rem", 14.f}, {"em", em},      {"ex", em / 2},          {"ch", em / 2},
+        {"px", 1.f},   {"pt", 4.f / 3}, {"%", percentBase / 100}};
     for (auto [suffix, factor] : units) {
         if (!s.ends_with(suffix)) continue;
         auto n = number(View(s).substr(0, s.size() - suffix.size()));

@@ -465,7 +465,7 @@ void borderValue(Border& b, View v, const Style& s) {
     else if (auto width = parseCssLength(v, s.size()))
         b.width = *width;
     else if (oneOf(v, {"thin", "medium", "thick"}))
-        b.width = v == "thin" ? 1 : v == "medium" ? 3 : 5;
+        b.width = v == "thin" ? 1.f : v == "medium" ? 3.f : 5.f;
     else
         b.style = keyword(v,
                           {{"none", BorderStyle::None},

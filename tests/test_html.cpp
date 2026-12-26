@@ -226,6 +226,7 @@ void css() {
     CHECK(parseCssLength("12pt") == 16);
     CHECK(parseCssLength("50%", 14, 80) == 40);
     CHECK(parseCssLength("2rem", 22) == 28);
+    CHECK(parseCssLength("0.5px") == 0.5f);
     CHECK(parseCssLength("3ch", 10) == 15);
     CHECK(!parseCssLength("12"));
     auto v = parseInlineCss(
@@ -242,6 +243,11 @@ void css() {
     HtmlDocument malformed;
     malformed.body.style = {{"gap", ""}, {"column-gap", "("}, {"border-spacing", ""}};
     CHECK(malformed.toRichDocument().blocks.at(0).style.flexGap == 0);
+    auto doc = parseHtml("<div style='border:thin solid;border-right:medium solid;border-bottom:thick solid'>x</div>");
+    const auto& borders = doc.blocks.at(0).children.at(0).style.borders;
+    CHECK(borders.top.thickness() == 1.f);
+    CHECK(borders.right.thickness() == 3.f);
+    CHECK(borders.bottom.thickness() == 5.f);
 }
 
 void presentation() {

@@ -187,8 +187,10 @@ void WindowBase::setClipboardText(std::string_view text) {
 void WindowBase::setClipboardImage(const gfx::Image& image) {
     if (!image.width || !image.height || image.width > SIZE_MAX / 4 / image.height ||
         image.pixels.size() != std::size_t(image.width) * image.height * 4) return;
+    // Allocate first so a failed copy leaves the previous offer intact.
+    auto copy = image;
     wipeClipboard();
-    clipboardImage_.emplace(image);
+    clipboardImage_ = std::move(copy);
     ownsClipboard_ = true;
     advanceClipboardToken(clipboardToken_);
 }
@@ -503,11 +505,9 @@ void WindowBase::emitWindowState(WindowStateEvent next) {
 void WindowBase::wipeClipboard() noexcept {
     ownsClipboard_ = false;
     wipeString(clipboard_);
-    if (clipboardImage_) {
-        auto& pixels = clipboardImage_->pixels;
-        wipeBytes(pixels.data(), pixels.size());
-        clipboardImage_.reset();
-    }
+    auto& pixels = clipboardImage_.pixels;
+    wipeBytes(pixels.data(), pixels.size());
+    clipboardImage_ = {};
 }
 
 void WindowBase::requestClose() {

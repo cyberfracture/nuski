@@ -97,7 +97,10 @@ public:
 
     void setClipboardText(std::string_view text) override;
     std::string clipboardText() const override { return clipboard_; }
-    std::optional<gfx::Image> clipboardImage() const override { return clipboardImage_; }
+    std::optional<gfx::Image> clipboardImage() const override {
+        if (clipboardImage_.pixels.empty()) return {};
+        return clipboardImage_;
+    }
     void setClipboardImage(const gfx::Image& image) override;
     std::uint64_t clipboardChangeToken() const override { return clipboardToken_; }
     bool ownsClipboard(std::uint64_t expectedToken) const override;
@@ -163,7 +166,7 @@ private:
 
     std::shared_ptr<CloseInterceptor> interceptor_;
     bool checkingClose_{};
-    std::optional<gfx::Image> clipboardImage_;
+    gfx::Image clipboardImage_;
     mutable std::vector<WeakRef<WindowBase>> children_;
     std::shared_ptr<EventCallback> callback_;
     std::shared_ptr<PlatformEventCallback> platformCallback_;

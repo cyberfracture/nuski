@@ -314,6 +314,15 @@ class QualityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 quality.check_skips({name}, False)
 
+    def test_job_limit_applies_to_hook_runs_and_can_be_overridden(self):
+        with patch.dict(os.environ, NUSKI_JOBS="1"), patch.object(quality, "suite") as suite:
+            with patch.object(sys, "argv", ["quality.py", "smoke"]):
+                self.assertEqual(quality.main(), 0)
+                suite.assert_called_once_with("smoke", 1, False)
+            with patch.object(sys, "argv", ["quality.py", "smoke", "--jobs", "3"]):
+                self.assertEqual(quality.main(), 0)
+                suite.assert_called_with("smoke", 3, False)
+
     def test_missing_and_skipped_tests(self):
         root = ET.Element("testsuite")
         with tempfile.TemporaryDirectory() as folder:

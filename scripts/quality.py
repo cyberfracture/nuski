@@ -155,7 +155,9 @@ def suite(profile, jobs, strict):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=("quick", "smoke", "sanitize", "portable", "release", "desktop", "all"))
-    parser.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1))
+    parser.add_argument("--jobs", "-j", type=int,
+                        default=os.environ.get("NUSKI_JOBS", min(4, os.cpu_count() or 1)),
+                        help="Build and test concurrency (default NUSKI_JOBS or up to 4 jobs)")
     parser.add_argument("--strict", action="store_true", help="Require Linux GPU, Wayland, X11 and shader checks")
     args = parser.parse_args()
     if args.jobs < 1:

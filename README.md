@@ -46,6 +46,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 - **Built for both humans and autonomous agents**: native F12 live inspector HUD, read-only passive audits, and deterministic NDJSON-RPC 2.0 automation with headless virtual clocks.
 - **[Application guide](docs/application.md)** shows how to open a GPU-first window, share resources across windows, and run the same widget tree headlessly. The [settings example](examples/settings/main.cpp) demonstrates keyboard navigation, live previews and close confirmation.
 - **[Desktop state and background work](docs/desktop-foundations.md)** covers shared selection, asynchronous loading, scoped commands and undo history.
+- **[Text input](docs/text-input.md)** explains composition, undo, privacy and native range handling for plain and rich editors.
 - **[Quality checks](docs/testing.md)** treat compiler warnings as errors, run ASan, UBSan and LSan, compare GPU and CPU rendering, and exercise 432 Gallery and 432 Apex configurations. The complexity limit is 10 per function.
 
 ---

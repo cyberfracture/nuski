@@ -2,6 +2,8 @@
 
 Run `python3 scripts/quality.py quick` while editing, then `python3 scripts/quality.py smoke` to exercise the main runtime paths. Run `python3 scripts/quality.py all` before a release. Use `-j 2` to limit build and test concurrency on a smaller machine.
 
+Set `NUSKI_JOBS=2` to limit the main build and CTest runs launched by the pre-push hook too. An explicit `--jobs` overrides that default. The standalone SDK and source consumer tests each use their own two-job build. Reserve timing comparisons for idle physical hosts.
+
 ## One-time setup
 
 Use Git, Python 3.10 or later, CMake 3.24 or later, Ninja and a C++20 toolchain. Install the pinned complexity linter into a local virtual environment. Nuski's Python tools otherwise use the standard library.
@@ -19,7 +21,8 @@ For a clean Ubuntu 24.04 host, install the following packages before setup. The 
 sudo apt-get update
 sudo apt-get install --no-install-recommends git python3-venv cmake ninja-build make \
   g++ clang binutils glslc spirv-tools libvulkan1 mesa-vulkan-drivers \
-  libwayland-client0 libxkbcommon0 libxcb1 fonts-dejavu-core xvfb xauth openbox x11-utils
+  libwayland-client0 libxkbcommon0 libxcb1 fonts-dejavu-core xvfb xauth openbox x11-utils \
+  at-spi2-core libglib2.0-bin dbus-daemon
 ```
 
 ## Pick a suite
@@ -32,10 +35,11 @@ sudo apt-get install --no-install-recommends git python3-venv cmake ninja-build 
 | `portable` | Full native RelWithDebInfo suite, including Windows, macOS and Linux Clang |
 | `release` | Full Release LTO suite, source and installed SDK consumers and public header checks. Linux also checks ELF dependencies, size and performance |
 | `all` | Quick checks, then the native suite (`sanitize` on Linux, `portable` elsewhere), then Release |
+| `desktop` | Separate Linux qualification with Kate, Dolphin, Openbox, KWin and IBus. All three cases must run |
 
 Build profiles treat warnings as errors. They use independent directories below `build/quality/`. Smoke shares its native build directory. Select a compiler before the first configure, for example `CXX=clang++ python3 scripts/quality.py portable`. Use a fresh build directory when switching compilers.
 
-Linux CI uses `--strict` to require Wayland, X11, Vulkan parity and shader validation in full profiles. The display tests use private Wayland sockets and a virtual X server. Local runs report unavailable GPU and display tests as skips. Shader validation is registered when `glslc` and `spirv-val` are installed. Missing required tests, disabled tests and other skips fail the runner.
+Linux CI uses `--strict` to require Wayland, X11, AT-SPI, Vulkan parity and shader validation in full profiles. The display tests use private Wayland sockets and a virtual X server. Local runs report unavailable GPU, registry and display tests as skips. Shader validation is registered when `glslc` and `spirv-val` are installed. Missing required tests, disabled tests and other skips fail the runner.
 
 After a full build, use [CTest labels](https://cmake.org/cmake/help/v3.24/manual/ctest.1.html) to repeat a group. CTest runs the last compiled binaries. Rebuild first after code changes.
 
@@ -67,6 +71,22 @@ Use `python3 -m unittest discover` for the Python unit tests. The MCP integratio
 ### Text input
 
 `test_composition` sends queued input to single-line and multiline editors, a modal dialog and a command palette. It checks selection replacement, cancellation, undo boundaries, two-way binding and wrapped preview geometry. The same program runs against the extracted distribution SDK. On Linux `wayland_composition` connects the native client to a private protocol peer. On macOS `cocoa_ime` calls the native text input client on a hidden window. The Windows frame test checks cancellation messages and surrogate pairs. These checks exercise the adapters. Record actual keyboard and candidate-window behavior separately during desktop qualification.
+
+The [text input guide](text-input.md) describes the behavior under test. `test_text_input` checks focus and window lifetimes, queue ordering, UTF-8 and UTF-16 positions, privacy transitions, editor structure and undo. It also exercises the Wayland state machine without a compositor. `wayland_privacy` observes the actual protocol requests while switching from public to inherited sensitive, password and read-only fields.
+
+### Native desktop qualification
+
+The normal suites drive two native accessibility windows on each platform. `test_atspi_desktop` starts a private X server, D-Bus and AT-SPI registry. `test_win32_accessibility` exercises UI Automation. `test_cocoa_accessibility` calls the native accessibility objects. The tests verify action results, protected fields and the surviving window after either close order.
+
+On Windows and macOS, `native_peer` exchanges text, HTML, PNG and two Unicode file paths with a standalone platform client that links no Nuski code. It uses a private, noninteractive Windows station or a named macOS pasteboard. The Windows test also obtains the OS data object for OLE drop callbacks. `test_cocoa_drop` presents a simulated sender to a real Cocoa destination view. Both checks avoid moving the desktop pointer. Keep a hands-on check of outbound system drag sessions on the [release checklist](compatibility.md#candidate-checklist).
+
+Run the following command on a Linux desktop equipped with the tools in the [XCB](../tests/desktop_interop/README-linux-xcb.md) and [Wayland](../tests/desktop_interop/wayland/README.md) guides.
+
+```sh
+python3 scripts/quality.py desktop --jobs 2
+```
+
+This opt-in profile creates isolated sessions, each with its own home and bus. `xcb_desktop` checks system decorations, exchange with Kate, and both directions of file dragging with Dolphin. `kwin_scale` checks four scale states over two virtual outputs. `kwin_ime` composes a character through IBus and verifies one edit and one undo. The runner treats missing tools or skipped cases as incomplete qualification. Find the JUnit report and synthetic Wayland traces in `build/quality/desktop/`. To enable the `interop` label in an existing Linux build, configure with `-DNUSKI_DESKTOP_INTEROP=ON`.
 
 ## Replay generated desktop tests
 
@@ -117,7 +137,7 @@ build/sanitize/test_foundations soak
 
 ## Public API and Unicode conformance
 
-`scripts/check_api_compat.py` compares the generated declarations with the compressed v0.2.2 and v0.3.0 release specs. It checks names, headers, bases, members, signatures, aliases, enum positions and struct field order. The nine differences predating this gate are listed in `tests/fixtures/api-reviewed.json`. The v0.3.0 baseline uses its own `api-reviewed-v0.3.0.json`. Each record names the exact replacement declaration. Further changes to that replacement fail the check. This is a source declaration check. The installed SDK consumer tests also compile representative programs. Neither promises binary compatibility.
+`scripts/check_api_compat.py` compares the generated declarations with the compressed release specs in [the fixtures](../tests/fixtures/README.md). It checks names, headers, bases, members, signatures, aliases, enum positions and struct field order. The nine differences predating this gate are listed in `tests/fixtures/api-reviewed.json`. Later baselines have separate review files. Each record names the exact replacement declaration. Further changes to that replacement fail the check. The installed SDK test also compiles the published starters and a window subclass that visits every v0.4.0 input event. Rebuild static consumers with a matching SDK and compiler.
 
 The Unicode tests run all 91,707 bidirectional character cases, 766 grapheme cases and 19,338 line-breaking cases from the pinned [Unicode 17 UCD](https://www.unicode.org/Public/17.0.0/ucd/). They require zero failures and the expected number of cases. A failure reports the original UCD line number. The Python driver decompresses the local data and feeds the C++ binary without network access. For example, run `python3 scripts/unicode_conformance.py build/sanitize/test_conformance line`.
 

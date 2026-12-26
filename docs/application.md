@@ -42,6 +42,12 @@ Use `requestFrame()` to invalidate the window. Paint runs when exposed and reque
 
 For deterministic tests, borrow a `HeadlessEventLoop`, supply a fixed font and pass the same widget factory to `createHeadless`. It uses a software presenter and skips the platform accessibility bridge. Semantic snapshots remain available. Use the starter's `--headless-audit` as a working example.
 
+## Input and system frames
+
+The window session binds native text input to the current editor. Use the editor's committed change signal for validation and dirty tracking. The [text input guide](text-input.md) explains preview handling, protected fields and custom editors.
+
+Leave `WindowConfig::decorated` enabled for a normal desktop window. On Linux, a decorated window requests compositor decorations on Wayland and can use a managed X11 window when the compositor declines and X11 is available. Inspect `Window::decorationMode()` before adding client chrome. A frameless window is an explicit application choice.
+
 ## Clipboard and drag data
 
 Check `Window::transferCapabilities()` on the event loop thread. The support flags describe the backend. The readiness flags describe the current press, focus or clipboard state. Always handle failure of the actual operation.

@@ -16,6 +16,10 @@
 namespace nuski::window::detail {
 void selectTestPasteboard(Window&, std::string_view, bool);
 }
+#elif defined(_WIN32)
+namespace nuski::window::detail {
+bool verifyNativeDrop(Window&, EventLoop&);
+}
 #endif
 
 namespace {
@@ -65,20 +69,31 @@ bool failed(const char* stage) {
     return false;
 }
 
+bool awaitReply(Window& window, nuski::EventLoop& loop, std::uint64_t token) {
+    std::ofstream("ready") << "ready";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!std::filesystem::exists("done")) {
+        if (std::chrono::steady_clock::now() > deadline) return failed("waiting for reply");
+        loop.runOnce(10);
+    }
+    if (window.ownsClipboard(token) || window.clearClipboard(token)) return failed("stale ownership");
+    return true;
+}
+
 bool write(Window& window, nuski::EventLoop& loop, bool peer) {
     if (!window.setClipboardData(sample())) return failed("multi-format publication");
     const auto token = window.clipboardChangeToken();
     if (!window.ownsClipboard(token)) return failed("initial ownership check");
     if (window.setClipboardData({})) return failed("empty payload rejection");
     if (!window.ownsClipboard(token)) return failed("retaining the previous offer");
-    std::ofstream("ready") << "ready";
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (!std::filesystem::exists("done")) {
-        if (std::chrono::steady_clock::now() > deadline) return false;
-        loop.runOnce(10);
-    }
-    if (window.ownsClipboard(token) || window.clearClipboard(token)) return failed("stale ownership");
-    return !peer || verify(window, true);
+    if (!awaitReply(window, loop, token)) return false;
+    if (!peer) return true;
+    if (!verify(window, true)) return failed("native reply");
+#ifdef _WIN32
+    return detail::verifyNativeDrop(window, loop);
+#else
+    return true;
+#endif
 }
 
 #ifdef _WIN32

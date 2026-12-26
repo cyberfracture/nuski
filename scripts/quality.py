@@ -74,7 +74,7 @@ def required_tests(profile, platform, strict):
     if platform == "win32":
         names.update(("win32_frame", "test_win32_accessibility", "native_peer"))
     if platform == "darwin":
-        names.update(("cocoa_ime", "test_cocoa_accessibility", "native_peer"))
+        names.update(("cocoa_ime", "test_cocoa_accessibility", "test_cocoa_drop", "native_peer"))
     if needs_sdk_tests(profile, platform):
         names.update(("installed_sdk", "fetchcontent_sdk"))
     return names

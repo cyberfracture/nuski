@@ -291,7 +291,7 @@ class QualityTests(unittest.TestCase):
 
     def test_native_accessibility_and_input_are_required(self):
         platform_cases = {"linux": {"test_atspi_desktop", "wayland_composition", "wayland_privacy"},
-                          "darwin": {"test_cocoa_accessibility", "cocoa_ime"},
+                          "darwin": {"test_cocoa_accessibility", "cocoa_ime", "test_cocoa_drop"},
                           "win32": {"test_win32_accessibility", "win32_frame"}}
         for platform, cases in platform_cases.items():
             required = quality.required_tests("portable", platform, False)

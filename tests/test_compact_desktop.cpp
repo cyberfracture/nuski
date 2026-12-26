@@ -57,7 +57,7 @@ void controls(gfx::FontFace face, Theme theme, float scale) {
     UiContext c(std::move(face), themeTokens(theme));
     gfx::DrawList list;
     OverlayStack root;
-    auto& page = root.emplace<FlexBox>(Direction::Column, 3);
+    auto& page = root.emplace<FlexBox>(Direction::Column, 3.0f);
     auto& combo = page.emplace<ComboBox>(std::vector<std::string>{"All", "One"});
     auto& menu = page.emplace<MenuButton>("Actions", [](PopupMenu& popup) {
         popup.addItem("a", "One");

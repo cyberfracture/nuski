@@ -38,11 +38,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_window>")
     add_test(NAME wayland_composition COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_composition>" --ime)
+    add_test(NAME wayland_privacy COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_composition>" --privacy)
     add_test(NAME wayland_decorations COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_window>" --frames)
     add_test(NAME x11_decorations COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/tests/test_x11_frames.py" "$<TARGET_FILE:test_window>")
-    set_tests_properties(wayland_input wayland_composition wayland_decorations x11_decorations
+    set_tests_properties(wayland_input wayland_composition wayland_privacy wayland_decorations x11_decorations
       PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   endif()
   # The legacy fallback tests use fake zenity and kdialog executables.

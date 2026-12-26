@@ -64,7 +64,7 @@ def required_tests(profile, platform, strict):
     names = REQUIRED.copy()
     if platform == "linux":
         names.update(("test_dbus_fd", "test_atspi_desktop", "wayland_input", "wayland_composition",
-                      "wayland_decorations", "x11_decorations", "portal_dialog"))
+                      "wayland_privacy", "wayland_decorations", "x11_decorations", "portal_dialog"))
         if strict:
             names.add("shader_spv_check")
         if profile == "release":
@@ -83,7 +83,8 @@ def required_tests(profile, platform, strict):
 def check_skips(skipped, strict):
     if skipped:
         print("Skipped tests:", ", ".join(sorted(skipped)), flush=True)
-    optional = {"test_gpu_parity", "wayland_input", "wayland_composition", "wayland_decorations", "x11_decorations"}
+    optional = {"test_gpu_parity", "wayland_input", "wayland_composition", "wayland_privacy",
+                "wayland_decorations", "x11_decorations"}
     if sys.platform == "linux":
         optional.update(("native_transfer", "test_atspi_desktop"))
     if strict and sys.platform == "linux":

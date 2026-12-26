@@ -218,7 +218,7 @@ def frames(binary):
     return 0
 
 
-def composition(display):
+def enter_editor(display):
     display.until("wl_surface", 6)
     display.send("xdg_toplevel", 0, words(320, 100, 0))
     display.send("xdg_surface", 0, words(1))
@@ -232,6 +232,46 @@ def composition(display):
     display.send("text", 0, words(display.ids["wl_surface"]))  # enter
     display.until("text", 7)
 
+
+def privacy(display):
+    enter_editor(display)
+    if display.text_state.get(3) != string("public") + words(6, 6):
+        raise AssertionError("Expected initial public context")
+
+    def send_commit(value, offset=0):
+        display.send("text", 3, string(value))
+        display.send("text", 5, words(display.counts["text", 7] + offset))
+
+    def switch(value, expected):
+        send_commit(value)
+        display.until("text", 2)  # disable the old editor
+        display.until("text", 7)
+        if expected:
+            display.until("text", 1)
+            if display.until("text", 5) != expected:
+                raise AssertionError("Missing native privacy hints")
+            display.until("text", 7)
+        display.sync()
+        if display.counts["text", 3] != 1:
+            raise AssertionError("Published protected surrounding text or selection")
+
+    switch("A", words(0x80, 0))  # inherited sensitivity
+    send_commit("stale", -2)
+    display.send("text", 4, words(1, 0))
+    send_commit("invalid")
+    switch("B", words(0xc0, 8))  # password purpose and hidden text
+    display.send("text", 2, string("preview") + words(7, 7))
+    display.send("text", 5, words(display.counts["text", 7]))
+    switch("C", None)  # read-only
+    send_commit("ignored")
+    display.sync()
+    if display.counts["text", 1] != 3 or display.counts["text", 3] != 1:
+        raise AssertionError("Read-only editor enabled the input method")
+    display.send("xdg_toplevel", 1)
+
+
+def composition(display):
+    enter_editor(display)
     if display.text_state.get(3) != string("New name") + words(4, 8):
         raise AssertionError("Expected a reversed byte selection in the initial context")
 
@@ -273,6 +313,8 @@ def main(binary, mode="--input"):
         return frames(binary)
     if mode == "--ime":
         return run_client(binary, "--wayland-ime", composition)
+    if mode == "--privacy":
+        return run_client(binary, "--wayland-private", privacy)
     return run_client(binary, "--wayland-input", exercise)
 
 

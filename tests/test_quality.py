@@ -284,13 +284,13 @@ class QualityTests(unittest.TestCase):
         self.assertTrue(quality.skipped_case(skipped))
         with patch.object(sys, "platform", "linux"):
             for name in ("test_gpu_parity", "wayland_input", "wayland_composition", "wayland_decorations",
-                         "x11_decorations", "test_atspi_desktop", "native_transfer"):
+                         "wayland_privacy", "x11_decorations", "test_atspi_desktop", "native_transfer"):
                 quality.check_skips({name}, False)
                 with self.assertRaises(ValueError):
                     quality.check_skips({name}, True)
 
     def test_native_accessibility_and_input_are_required(self):
-        platform_cases = {"linux": {"test_atspi_desktop", "wayland_composition"},
+        platform_cases = {"linux": {"test_atspi_desktop", "wayland_composition", "wayland_privacy"},
                           "darwin": {"test_cocoa_accessibility", "cocoa_ime"},
                           "win32": {"test_win32_accessibility", "win32_frame"}}
         for platform, cases in platform_cases.items():

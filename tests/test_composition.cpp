@@ -236,6 +236,42 @@ bool privateDisplay() {
     return display && std::string_view(display) == "nuski-virt-input" && std::getenv("WAYLAND_SOCKET");
 }
 
+// Ask the independent peer to advance focus with commits. No receipt containing
+// a field value is sent in this scenario, even for these synthetic secrets.
+int waylandPrivacy(const gfx::FontFace& face) {
+    if (!privateDisplay()) return 2;
+    EventLoop loop;
+    WindowConfig config;
+    config.decorated = false;
+    auto window = Window::createNative(config, loop);
+    check(window && window->surfaceHandle().kind == SurfaceKind::Wayland);
+    UiContext ctx(face, themeTokens(), &loop);
+    ctx.window = window.get();
+    Widget root;
+    auto& visible = root.emplace<LineEdit>("public");
+    auto& panel = root.emplace<Widget>();
+    panel.sensitiveData = true;
+    auto& hidden = panel.emplace<LineEdit>("private");
+    auto& password = root.emplace<LineEdit>("password");
+    auto& locked = root.emplace<LineEdit>("locked");
+    password.passwordMode = true;
+    locked.readOnly = true;
+    visible.keep(visible.changed.connect([&](const std::string&) { ctx.focus(&hidden); }));
+    hidden.keep(hidden.changed.connect([&](const std::string&) { ctx.focus(&password); }));
+    password.keep(password.changed.connect([&](const std::string&) { ctx.focus(&locked); }));
+    gfx::DrawList list;
+    ctx.RenderFrame(root, list, 320, 100);
+    ctx.focus(&visible);
+    window->setEventCallback([&](const InputEvent& event) { ctx.dispatch(root, event); });
+    window->setTitle("ready");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!window->isClosed() && std::chrono::steady_clock::now() < deadline) loop.runOnce(20);
+    check(window->isClosed());
+    check(visible.text() == "publicA" && hidden.text() == "privateB");
+    check(password.text() == "passwordC" && locked.text() == "locked");
+    return 0;
+}
+
 // Run against the private protocol fixture. Send a receipt back on the same
 // socket only after the queued event has been applied to the focused editor.
 int wayland(const gfx::FontFace& face) {
@@ -282,6 +318,7 @@ int main(int argc, char** argv) {
     if (!font) return 2;
 #ifdef __linux__
     if (argc == 2 && std::string_view(argv[1]) == "--wayland-ime") return wayland(*font);
+    if (argc == 2 && std::string_view(argv[1]) == "--wayland-private") return waylandPrivacy(*font);
 #else
     (void)argc;
     (void)argv;

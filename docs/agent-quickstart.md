@@ -39,12 +39,12 @@ target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 
 ### Option B · Installed SDK (`find_package`)
 
-Extract a matching SDK ZIP into `./nuski-sdk`. To build the same distribution from a checkout, run these commands at the repository root.
+Extract a matching SDK ZIP into `./nuski-sdk`. To make your own ZIP from a checkout, run these commands at the repository root and extract the archive from `build/sdk/packages` into `./nuski-sdk`.
 
 ```sh
 cmake --preset sdk
 cmake --build --preset sdk --parallel 2
-cmake --install build/sdk --prefix ./nuski-sdk
+python3 scripts/package_sdk.py build/sdk
 ```
 
 Pass the SDK prefix to CMake as shown below. In an existing CMake project, link the application and agent targets with these lines.
@@ -58,7 +58,7 @@ target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 
 ## 3. Scaffold a Clean `MIT-0` Starter App
 
-After installing or extracting the SDK, run these commands from the directory containing `nuski-sdk`. The generated sources carry `SPDX-License-Identifier: MIT-0`. The final command checks the app without a display server or GPU.
+After extracting the SDK, run these commands from the directory containing `nuski-sdk`. The generated sources carry `SPDX-License-Identifier: MIT-0`. The final command checks the app without a display server or GPU.
 
 ```sh
 python3 nuski-sdk/share/nuski/scripts/nuski_scaffold.py new-app notes_app --out ./notes_app

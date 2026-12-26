@@ -70,28 +70,6 @@ std::optional<TextInputRange> documentRange(const SurroundingText& context, NSRa
     return TextInputRange{start, start + stringBytes([text substringWithRange:requested]).size()};
 }
 
-// Translate a range in visible storage to committed storage. Any portion
-// of the mark outside an overlapping replacement is committed with it.
-bool mapMarkedRange(NSString* marked, NSRange original, NSRange& range, NSString* text,
-                    TextInputEdit& edit) {
-    if (range.length > NSUIntegerMax - range.location) return false;
-    const auto first = range.location, last = NSMaxRange(range);
-    const auto start = original.location, end = start + marked.length;
-    if (last <= start) return true;
-    if (first >= end) {
-        range.location = first - marked.length + original.length;
-        return true;
-    }
-    auto local = NSMakeRange(std::max(first, start) - start, std::min(last, end) - std::max(first, start));
-    if (!validTextRange(marked, local)) return false;
-    const auto begin = std::min(first, start);
-    const auto finish = NSMaxRange(original) + (std::max(last, end) - end);
-    if (finish < begin) return false;
-    range = NSMakeRange(begin, finish - begin);
-    edit.commit = filterCocoaText([marked stringByReplacingCharactersInRange:local withString:text]);
-    return true;
-}
-
 NSAttributedString* substring(NSString* text, NSUInteger base, NSRange requested, NSRangePointer actual) {
     if (actual) *actual = noTextRange;
     if (requested.location == NSNotFound || requested.length > NSUIntegerMax - requested.location) return nil;
@@ -163,6 +141,30 @@ std::string filterCocoaText(NSString* text) {
     NSString* clean = [[NSString alloc] initWithCharacters:units.data() length:units.size()];
     return stringBytes(clean);
 }
+
+// Translate a range in visible storage to committed storage. Any portion
+// of the mark outside an overlapping replacement is committed with it.
+bool mapMarkedRange(NSString* marked, NSRange original, NSRange& range, NSString* text,
+                    TextInputEdit& edit) {
+    if (range.length > NSUIntegerMax - range.location) return false;
+    const auto first = range.location, last = NSMaxRange(range);
+    const auto start = original.location, end = start + marked.length;
+    if (last <= start) return true;
+    if (first >= end) {
+        range.location = first - marked.length + original.length;
+        return true;
+    }
+    auto local = NSMakeRange(std::max(first, start) - start, std::min(last, end) - std::max(first, start));
+    if (!validTextRange(marked, local)) return false;
+    const auto begin = std::min(first, start);
+    const auto suffix = std::max(last, end) - end;
+    if (suffix > NSUIntegerMax - NSMaxRange(original)) return false;
+    const auto finish = NSMaxRange(original) + suffix;
+    range = NSMakeRange(begin, finish - begin);
+    edit.commit = filterCocoaText([marked stringByReplacingCharactersInRange:local withString:text]);
+    return true;
+}
+
 bool validCocoaSize(NSSize size) noexcept {
     return std::isfinite(size.width) && std::isfinite(size.height) &&
            size.width > 0.0 && size.height > 0.0;

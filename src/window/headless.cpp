@@ -188,7 +188,7 @@ void WindowBase::setClipboardImage(const gfx::Image& image) {
     if (!image.width || !image.height || image.width > SIZE_MAX / 4 / image.height ||
         image.pixels.size() != std::size_t(image.width) * image.height * 4) return;
     wipeClipboard();
-    clipboardImage_ = image;
+    clipboardImage_.emplace(image);
     ownsClipboard_ = true;
     advanceClipboardToken(clipboardToken_);
 }

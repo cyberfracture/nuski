@@ -2,6 +2,42 @@
 
 A settings dialog, a document window and a toolbar can share one data model and command set. All the examples use the event loop thread for UI state. Include the headers shown in each example and link `Nuski::ui`.
 
+## Show an external image through a dock panel
+
+When your application already renders a video or canvas, you can composite Nuski on top of it. Link `Nuski::dock` and opt in at both layers. `UiContext::setTransparentRoot()` skips the implicit window fill. `DockWorkspace::setPanelTransparent(id)` skips the dock background in the content area whenever that panel is visible. The rest of the workspace keeps its theme.
+
+```cpp
+#include <nuski/dock/dock_workspace.h>
+#include <nuski/gfx/software_backend.h>
+#include <nuski/ui/layout.h>
+
+struct Preview {
+    nuski::ui::OverlayStack root;
+    nuski::dock::DockWorkspace& dock = root.emplace<nuski::dock::DockWorkspace>();
+
+    bool configure(nuski::ui::UiContext& ctx) {
+        if (!dock.addPanel("preview", "Preview", std::make_unique<nuski::ui::Widget>()))
+            return false;
+        ctx.setTransparentRoot();
+        return dock.setPanelTransparent("preview");
+    }
+
+    nuski::gfx::RectF imageArea(const nuski::ui::UiContext& ctx) const {
+        auto* widget = dock.panelWidget("preview");
+        if (!widget || !widget->visible) return {};
+        return ctx.physical(widget->clippedBounds);
+    }
+};
+```
+
+Use a panel widget that leaves the image area unpainted. It can still draw controls, take focus and handle input. The tab strip, borders, splitter handles and modal overlays paint normally. Avoid an opaque fill on an ancestor of the dock.
+
+Call `preview.configure(ctx)` once. After each `ctx.RenderFrame(preview.root, list, width, height, scale)`, use `preview.imageArea(ctx)` for the content rectangle in physical pixels. It excludes the tab strip and follows layout changes. Skip the external image when the rectangle is empty.
+
+For a software overlay, resize a `nuski::gfx::SoftwareBackend` to the physical target size using `nuski::gfx::FramebufferFormat::RGBA8`. Clear to transparent with `sw.renderIncremental(list, ctx.glyphs.atlas, ctx.sprites.atlas, {0, 0, 0, 0})`. Composite the premultiplied sRGB pixels over the image. The root option controls the draw list only. It does not configure a transparent desktop window.
+
+Register or add the panel before setting transparency. An unknown ID returns `false`. The setting stays with the registered panel across moves and layout restores. Layout JSON stores placement, so set transparency again when registering the panel at startup. Both options default to opaque backgrounds. Pass `false` to either setter to restore its default.
+
 ## Share selection across views
 
 Use an `ItemModel` for an ordered collection of rows with unique, nonempty keys. Keep one `ItemBinding` alive per view, for as long as the view uses the model. The binding owns a shared reference to the model and a weak reference to its view.

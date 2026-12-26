@@ -2426,6 +2426,13 @@ void retainedPaintAndStateMutations(gfx::FontFace face) {
 void retainedContextAtlasAndSubclassSoundness(gfx::FontFace face) {
     {
         RetainedFixture f(face);
+        assertRetainedInvalidatedBy(f.c, f.root, 360.f, 180.f, 1.f,
+                                    [&] { f.c.setTransparentRoot(); });
+        assertRetainedInvalidatedBy(f.c, f.root, 360.f, 180.f, 1.f,
+                                    [&] { f.c.setTransparentRoot(false); });
+    }
+    {
+        RetainedFixture f(face);
         assertMutationMatchesRebuild(f.c, f.root, 360.f, 180.f, 1.f,
                                      [&] { f.c.theme = themeTokens(Theme::Midnight); });
     }

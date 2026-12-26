@@ -85,6 +85,8 @@ The minimal starter defaults to `SoftwarePresenter` so it runs reliably everywhe
 2. Include `<nuski/gpu/gpu_presenter.h>`.
 3. Set `config.renderer = nuski::window::RendererPolicy::Auto;` and create the presenter with `nuski::gpu::createPresenter(window->surfaceHandle())`.
 
+For a custom compositor, see [how to show an external image through a dock panel](desktop-foundations.md#show-an-external-image-through-a-dock-panel).
+
 ---
 
 ## 4. Zero-Hallucination API Discovery & MCP Loop

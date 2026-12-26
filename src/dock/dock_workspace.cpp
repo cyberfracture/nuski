@@ -667,6 +667,13 @@ bool DockWorkspace::hasPanel(std::string_view id) const noexcept {
     return panels_.contains(id);
 }
 
+bool DockWorkspace::setPanelTransparent(std::string_view id, bool transparent) {
+    const auto it = panels_.find(id);
+    if (it == panels_.end()) return false;
+    if (std::exchange(it->second.transparent, transparent) != transparent) requestFrame();
+    return true;
+}
+
 bool DockWorkspace::isPanelDocked(std::string_view id) const noexcept {
     return findTabsContaining(root_.get(), id) != nullptr;
 }
@@ -1035,16 +1042,32 @@ window::CursorShape DockWorkspace::cursorShape() const {
     return window::CursorShape::Default;
 }
 
+bool DockWorkspace::transparentContent(const CommittedLeaf& leaf) const noexcept {
+    const auto it = panels_.find(leaf.activePanelId);
+    return it != panels_.end() && it->second.transparent;
+}
+
 void DockWorkspace::paint(gfx::Painter& p, ui::UiContext& c) {
-    c.fill(p, bounds, c.theme.window);
-    for (const auto& leaf : committedLeaves_) paintLeafChrome(p, c, leaf);
-    for (const auto& s : committedSplitters_) paintSplitter(p, c, s);
+    // Keep the single workspace fill for ordinary layouts, including an empty dock.
+    const bool perLeaf = std::ranges::any_of(committedLeaves_, [this](const auto& leaf) {
+        return transparentContent(leaf);
+    });
+    if (!perLeaf) c.fill(p, bounds, c.theme.window);
+    for (const auto& leaf : committedLeaves_) {
+        const auto background = perLeaf && transparentContent(leaf) ? leaf.tabStripBounds : leaf.bounds;
+        if (perLeaf) c.fill(p, background, c.theme.window);
+        c.fill(p, background, c.theme.surface);
+        paintLeafChrome(p, c, leaf);
+    }
+    for (const auto& s : committedSplitters_) {
+        if (perLeaf) c.fill(p, s.handleBounds, c.theme.window);
+        paintSplitter(p, c, s);
+    }
 }
 
 void DockWorkspace::paintLeafChrome(gfx::Painter& p, ui::UiContext& c,
                                     const CommittedLeaf& leaf) const {
     const auto& t = c.theme;
-    c.fill(p, leaf.bounds, t.surface);
     c.fill(p, leaf.tabStripBounds, t.surfaceSunken);
     c.fill(p, {leaf.tabStripBounds.x, leaf.tabStripBounds.bottom() - 1.f,
                leaf.tabStripBounds.width, 1.f}, t.divider);

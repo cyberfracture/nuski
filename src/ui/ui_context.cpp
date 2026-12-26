@@ -1594,6 +1594,17 @@ bool UiContext::retryPartial(bool recording, std::uint64_t before) const {
     return recording && retainedSubtreeHits != before && !retainedFrame_->mixed;
 }
 
+void UiContext::setTransparentRoot(bool enabled) noexcept {
+    if (transparentRoot_ == enabled) return;
+    transparentRoot_ = enabled;
+    invalidateRetained();
+    if (window) window->requestFrame();
+}
+
+void UiContext::paintRootBackground(Painter& p, RectF bounds) const {
+    if (!transparentRoot_) fill(p, bounds, theme.window);
+}
+
 bool UiContext::paintRoot(Widget& root, Painter& p, float w, float h, bool cleared) {
     const bool recording = prepareRetained(root, p, w, h, !cleared);
     if (!recording || !retainedFrame_->reuse) {
@@ -1601,7 +1612,7 @@ bool UiContext::paintRoot(Widget& root, Painter& p, float w, float h, bool clear
         frameKeys_.clear();
         nextFrameId_ = 1;
     }
-    fill(p, root.bounds, theme.window);
+    paintRootBackground(p, root.bounds);
     if (recording) {
         ScopedFlag guard(retaining_);
         root.paintTree(p, *this);
@@ -1660,7 +1671,7 @@ void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h,
             glyphs.missingGlyphs = missingBefore;
             list.clear();
             Painter retry(list);
-            fill(retry, root.bounds, theme.window);
+            paintRootBackground(retry, root.bounds);
             root.paintTree(retry, *this);
         }
     } else {

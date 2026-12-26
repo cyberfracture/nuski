@@ -3,6 +3,7 @@
 #include <nuski/app/application.h>
 #include <nuski/ui/controls.h>
 #include <nuski/ui/layout.h>
+#include <nuski/ui/semantics.h>
 #include <nuski/ui/text_controls.h>
 
 #ifndef NOMINMAX
@@ -77,6 +78,9 @@ void openWindow(app::Application& application, Target& target) {
     // Hidden windows receive no paint. Publish through the managed session's observer.
     gfx::DrawList frame;
     ctx.RenderFrame(session->root(), frame, float(config.width), float(config.height), ctx.window->scale());
+    const auto snapshot = ctx.semanticSnapshot();
+    const auto* node = snapshot ? snapshot->find(button.nodeId()) : nullptr;
+    check(node && node->semanticId == target.id && !node->sensitive, "public button in managed snapshot");
 }
 
 void closeWindow(app::Application& application, const Target& target) {
@@ -89,19 +93,45 @@ struct Text {
     BSTR data{};
     ~Text() { SysFreeString(data); }
     std::wstring_view view() const { return {data ? data : L"", SysStringLen(data)}; }
+    std::string utf8() const {
+        if (view().empty()) return {};
+        const int size = static_cast<int>(view().size());
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, data, size, nullptr, 0, nullptr, nullptr);
+        std::string result(static_cast<std::size_t>(bytes), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, data, size, result.data(), bytes, nullptr, nullptr);
+        return result;
+    }
 };
 
 ComPtr<IUIAutomationElement> findControl(IUIAutomation& client, IUIAutomationElement& root,
-                                        CONTROLTYPEID type) {
+                                        CONTROLTYPEID type, const Target& target) {
     VARIANT value{};
     value.vt = VT_I4;
     value.lVal = type;
     ComPtr<IUIAutomationCondition> condition;
     checked(client.CreatePropertyCondition(UIA_ControlTypePropertyId, value, &condition), "control type");
-    ComPtr<IUIAutomationElement> result;
-    checked(root.FindFirst(TreeScope_Descendants, condition.Get(), &result), "FindFirst");
-    check(result.Get() != nullptr, type == UIA_ButtonControlTypeId ? "button discovery" : "edit discovery");
-    return result;
+    ComPtr<IUIAutomationElementArray> matches;
+    checked(root.FindAll(TreeScope_Descendants, condition.Get(), &matches), "FindAll under HWND");
+    int count{};
+    checked(matches->get_Length(&count), "matching control count");
+    std::string observed;
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IUIAutomationElement> candidate;
+        checked(matches->GetElement(i, &candidate), "control candidate");
+        if (type == UIA_EditControlTypeId) return candidate; // Its ID must be redacted.
+        // The decorated HWND also exposes system buttons, possibly before the app's controls.
+        Text id;
+        checked(candidate->get_CurrentAutomationId(&id.data), "button automation ID");
+        const auto actual = id.utf8();
+        if (actual == target.id) return candidate;
+        observed += " [" + actual + "]";
+    }
+    Text provider;
+    root.get_CurrentProviderDescription(&provider.data);
+    std::cerr << "HWND " << target.hwnd << " for " << target.id << ", provider " << provider.utf8()
+              << ", UIA type " << type << ", matches " << count << observed << '\n';
+    check(false, type == UIA_ButtonControlTypeId ? "button automation ID under HWND" : "edit discovery");
+    return {};
 }
 
 template<class T>
@@ -130,13 +160,11 @@ ComPtr<IUIAutomationInvokePattern> discover(IUIAutomation& client, const Target&
     ComPtr<IUIAutomationElement> root;
     checked(client.ElementFromHandle(target.hwnd, &root), "ElementFromHandle");
     check(root.Get() != nullptr, "native root");
-    auto button = findControl(client, *root.Get(), UIA_ButtonControlTypeId);
-    Text id, name;
-    checked(button->get_CurrentAutomationId(&id.data), "button automation ID");
+    auto button = findControl(client, *root.Get(), UIA_ButtonControlTypeId, target);
+    Text name;
     checked(button->get_CurrentName(&name.data), "button name");
-    check(id.view() == std::wstring(target.id.begin(), target.id.end()), "button belongs to this HWND");
     check(name.view() == L"Run", "button caption");
-    auto edit = findControl(client, *root.Get(), UIA_EditControlTypeId);
+    auto edit = findControl(client, *root.Get(), UIA_EditControlTypeId, target);
     checkPrivacy(*edit.Get(), target.password);
     return pattern<IUIAutomationInvokePattern>(*button.Get(), UIA_InvokePatternId);
 }

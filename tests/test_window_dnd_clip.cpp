@@ -284,15 +284,23 @@ void rejectionAndRecovery() {
 }
 
 void filesAndReentrancy() {
+#ifdef _WIN32
+    constexpr auto uri = "file:///C:/Temp/test%20file\r\n";
+    constexpr auto expected = "C:/Temp/test file";
+#else
+    constexpr auto uri = "file:///tmp/test%20file\r\n";
+    constexpr auto expected = "/tmp/test file";
+#endif
     auto window = Window::createHeadless({});
-    int files = 0;
+    std::vector<std::string> files;
     window->setPlatformEventCallback([&](const PlatformEvent& event) {
-        if (auto* drop = std::get_if<FileDropEvent>(&event)) files += int(drop->paths.size());
+        if (auto* drop = std::get_if<FileDropEvent>(&event))
+            files.insert(files.end(), drop->paths.begin(), drop->paths.end());
     });
-    auto data = detail::singleMime("text/uri-list", "file:///tmp/test%20file\r\n");
+    auto data = detail::singleMime("text/uri-list", uri);
     window->startDrag(data, DragAction::Copy);
     window->injectEvent(PointerButtonEvent{});
-    require(files == 1, "legacy file event");
+    require(files.size() == 1 && files.front() == expected, "legacy file event with decoded local path");
     window->setPlatformEventCallback([&](const PlatformEvent& event) {
         if (std::holds_alternative<DragDropEvent>(event)) window.reset();
     });

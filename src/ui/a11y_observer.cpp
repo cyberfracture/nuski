@@ -781,10 +781,8 @@ bool performAction(Widget& w, UiContext& ctx, const SemanticActionRequest& reque
     }
     if (request.action == SemanticAction::SetValue) return setValue(w, request);
     if (request.action == SemanticAction::SetTextSelection) {
-        auto* edit = dynamic_cast<LineEdit*>(&w);
-        if (!edit || std::max(request.selAnchor, request.selCaret) > edit->text().size()) return false;
-        edit->select(request.selAnchor, request.selCaret);
-        return true;
+        auto* edit = dynamic_cast<TextInputTarget*>(&w);
+        return edit && edit->setTextInputSelection(request.selAnchor, request.selCaret);
     }
     return sendActionKey(w, ctx, request.action);
 }

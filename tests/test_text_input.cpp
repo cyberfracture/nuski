@@ -396,6 +396,40 @@ void richCancel(const gfx::FontFace& font) {
     check(edit.undo() && edit.selectedPlainText() == "value");
 }
 
+void richAccessibility(const gfx::FontFace& font) {
+    Scene s(font);
+    auto& edit = s.root.emplace<richtext::RichTextEditor>();
+    edit.setPlainText("one\n😀two");
+    s.render();
+    s.ctx.focus(&edit);
+    edit.setSelection({1, 4}, {1, 0});
+    edit.toggleBold();
+    s.submit({s.state().token, {}, {}, ImePreeditEvent{"preview", 7, 7}});
+    s.render();
+    auto snapshot = s.ctx.semanticSnapshot();
+    const auto* node = snapshot->find(edit.nodeId());
+    check(node && node->text && node->value == "one\n😀two");
+    const auto& info = *node->text;
+    check(info.multiline && !info.readOnly && info.lengthBytes == 11);
+    check(info.anchorByte == 8 && info.caretByte == 4);
+    check(info.ranges.size() == 1 && info.ranges.front().bold);
+    check(info.ranges.front().startByte == 4 && info.ranges.front().endByte == 8);
+    SemanticActionRequest request;
+    request.action = SemanticAction::SetTextSelection;
+    request.windowGeneration = snapshot->windowGeneration;
+    request.expectedRevision = snapshot->revision;
+    request.targetId = edit.nodeId();
+    request.selAnchor = 6;
+    request.selCaret = 1;
+    check(!s.ctx.dispatchSemanticAction(s.root, request)); // Inside the emoji.
+    request.selAnchor = 8;
+    check(s.ctx.dispatchSemanticAction(s.root, request));
+    check(edit.selectedPlainText() == "ne\n😀");
+    s.render();
+    check(edit.layout().text(1) == "😀two");
+    check(!s.ctx.dispatchSemanticAction(s.root, request)); // Old snapshot.
+}
+
 void deleteAroundSelection(const gfx::FontFace& font) {
     Scene s(font);
     s.first.setText("abCDxy");
@@ -471,6 +505,7 @@ int main() {
     boundedContext(*font);
     replacement(*font);
     richComposition(*font);
+    richAccessibility(*font);
     richCancel(*font);
     deleteAroundSelection(*font);
     richDeleteAroundSelection(*font);

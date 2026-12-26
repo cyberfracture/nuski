@@ -87,6 +87,7 @@ private:
     };
     GapBuffer buffer_;
     TextInputDocument textInputDocument() const override;
+    bool setTextInputSelection(std::size_t anchor, std::size_t cursor) override;
     bool applyTextInput(const window::TextInputEdit&, UiContext&) override;
     bool commitTextInput(const window::TextInputEdit&, window::TextInputRange&, UiContext&);
     void updatePreview(const window::ImePreeditEvent&, window::TextInputRange, bool hideCursor);

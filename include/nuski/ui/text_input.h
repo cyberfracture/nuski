@@ -25,5 +25,8 @@ public:
     virtual ~TextInputTarget() = default;
     virtual TextInputDocument textInputDocument() const = 0;
     virtual bool applyTextInput(const window::TextInputEdit& edit, UiContext& ctx) = 0;
+    // Optional for editors advertising SemanticAction::SetTextSelection.
+    // Both offsets refer to the committed document in UTF-8 bytes.
+    virtual bool setTextInputSelection(std::size_t, std::size_t) { return false; }
 };
 } // namespace nuski::ui

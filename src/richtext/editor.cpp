@@ -1657,6 +1657,31 @@ ui::TextInputDocument RichTextEditor::textInputDocument() const {
     return {value, d.flat(anchor()), d.flat(caret()), d.revision, !d.replaceable(), true};
 }
 
+std::uint32_t RichTextEditor::semanticActions() const {
+    return Widget::semanticActions() | ui::actionBit(ui::SemanticAction::SetTextSelection);
+}
+
+std::optional<ui::A11yTextInfo> RichTextEditor::semanticTextInfo() const {
+    const auto doc = textInputDocument();
+    ui::A11yTextInfo info{doc.cursor, doc.anchor, doc.text.size(), false, doc.readOnly, true};
+    for (const auto& location : impl_->locations) {
+        for (const auto& span : location.read().spans) {
+            const auto& style = span.style;
+            const auto start = location.plainOffset + span.start;
+            info.ranges.push_back({start, start + span.length, style.bold, style.italic, style.underline,
+                                   style.monospace, !style.href.empty()});
+        }
+    }
+    return info;
+}
+
+bool RichTextEditor::setTextInputSelection(std::size_t anchor, std::size_t cursor) {
+    const auto a = impl_->position(anchor), b = impl_->position(cursor);
+    if (!a || !b) return false;
+    setSelection(*a, *b);
+    return true;
+}
+
 void RichTextEditor::Impl::eraseInterval(DocPos start, DocPos finish) {
     if (start == finish) return;
     state.anchor = start;

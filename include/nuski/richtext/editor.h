@@ -109,6 +109,8 @@ public:
 
     const RichLayout& layout() const;
     gfx::PointF scrollOffset() const;
+    std::uint32_t semanticActions() const override;
+    std::optional<ui::A11yTextInfo> semanticTextInfo() const override;
     void paint(gfx::Painter&, ui::UiContext&) override;
     window::CursorShape cursorShape() const override;
     bool onPointer(const window::PointerButtonEvent&, ui::UiContext&) override;
@@ -123,6 +125,7 @@ public:
 
 private:
     ui::TextInputDocument textInputDocument() const override;
+    bool setTextInputSelection(std::size_t anchor, std::size_t cursor) override;
     bool applyTextInput(const window::TextInputEdit&, ui::UiContext&) override;
     struct Impl;
     std::unique_ptr<Impl> impl_;

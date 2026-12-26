@@ -868,6 +868,12 @@ TextInputDocument LineEdit::textInputDocument() const {
     return {value, anchor_, cursor_, textRevision_, readOnly, multiline_};
 }
 
+bool LineEdit::setTextInputSelection(std::size_t anchor, std::size_t cursor) {
+    if (std::max(anchor, cursor) > value.size()) return false;
+    select(anchor, cursor);
+    return true;
+}
+
 bool LineEdit::commitTextInput(const window::TextInputEdit& edit, window::TextInputRange& range, UiContext& ctx) {
     const auto input = edit.preserveSelection ? selectedText() : normalize(*edit.commit, multiline_);
     const auto length = range.end - range.start;

@@ -11,4 +11,6 @@
 
 The v0.4.0 files use the same convention. The frozen starter exercises managed applications. The separate `window-v0.4.0.cpp.in` consumer implements the required window overrides and visits every input alternative from that release. Keep it unchanged when extending the framework.
 
+The v0.4.1 maintenance release has its own API snapshot and review list. Its public specification and starter match v0.4.0 byte for byte, so both releases use the same frozen starter and window consumer.
+
 The three gzip files under `unicode/` contain the original Unicode 17.0.0 [BidiCharacterTest](https://www.unicode.org/Public/17.0.0/ucd/BidiCharacterTest.txt), [GraphemeBreakTest](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt) and [LineBreakTest](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/LineBreakTest.txt) files. © 2025 Unicode, Inc. See [Unicode-3.0](../../LICENSES/Unicode-3.0.txt). The original comments and line endings are preserved so diagnostics use upstream line numbers.

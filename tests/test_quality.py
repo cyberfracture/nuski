@@ -305,6 +305,14 @@ class QualityTests(unittest.TestCase):
         for platform in ("darwin", "win32"):
             self.assertNotIn("test_dbus_fd", quality.required_tests("portable", platform, False))
 
+    def test_explicit_desktop_qualification_requires_real_clients(self):
+        names = {"kwin_ime", "kwin_scale", "xcb_desktop"}
+        self.assertEqual(quality.required_tests("desktop", "linux", False), names)
+        self.assertTrue(quality.required_tests("release", "linux", True).isdisjoint(names))
+        for name in names:
+            with self.assertRaises(ValueError):
+                quality.check_skips({name}, False)
+
     def test_missing_and_skipped_tests(self):
         root = ET.Element("testsuite")
         with tempfile.TemporaryDirectory() as folder:

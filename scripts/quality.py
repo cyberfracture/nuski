@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "build/quality"
 SMOKE = {"test_core_runtime", "gfx_core", "window", "test_ui", "test_semantics", "test_visual_diff"}
+DESKTOP = {"xcb_desktop", "kwin_scale", "kwin_ime"}
 REQUIRED = SMOKE | {
     "test_core_data", "test_core_crypto_unicode", "test_store_net", "test_os_edge_cases_core",
     "test_gfx_simd_damage", "test_gfx_font", "test_unicode_bidi", "test_ot_shaper",
@@ -57,8 +58,9 @@ def needs_sdk_tests(profile, platform):
 
 
 def required_tests(profile, platform, strict):
-    if profile == "smoke":
-        return SMOKE
+    subsets = {"smoke": SMOKE, "desktop": DESKTOP}
+    if profile in subsets:
+        return subsets[profile]
     names = REQUIRED.copy()
     if platform == "linux":
         names.update(("test_dbus_fd", "test_atspi_desktop", "wayland_input", "wayland_composition",
@@ -119,7 +121,9 @@ def configure(profile, build):
              f"-DPython3_EXECUTABLE={sys.executable}", f"-DNUSKI_LINT_PYTHON={lint_python()}"]
     if profile == "release":
         flags.append("-DNUSKI_REQUIRE_LTO=ON")
-    if profile == "portable":
+    if profile == "desktop":
+        run("cmake", "--preset", "debug", "-B", build, "-DNUSKI_DESKTOP_INTEROP=ON", *flags)
+    elif profile == "portable":
         run("cmake", "-G", "Ninja", "-S", ROOT, "-B", build, "-DCMAKE_BUILD_TYPE=RelWithDebInfo", *flags)
     else:
         run("cmake", "--preset", profile, "-B", build, *flags)
@@ -130,7 +134,8 @@ def suite(profile, jobs, strict):
     preset = default if profile == "smoke" else profile
     build = OUTPUT / preset
     configure(preset, build)
-    target = ["--target", "nuski_smoke"] if profile == "smoke" else []
+    subset = {"smoke": ("nuski_smoke", "smoke"), "desktop": ("nuski_desktop_interop", "interop")}
+    target = ["--target", subset[profile][0]] if profile in subset else []
     # Let Ninja report independent compiler failures in a single CI run.
     diagnostics = ["--", "-k", "0"] if os.environ.get("CI") == "true" else []
     run("cmake", "--build", build, "--parallel", str(jobs), *target, *diagnostics)
@@ -140,7 +145,7 @@ def suite(profile, jobs, strict):
     if preset == "sanitize":
         env.update(ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
                    UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
-    labels = ["-L", "^smoke$"] if profile == "smoke" else []
+    labels = ["-L", "^" + subset[profile][1] + "$"] if profile in subset else []
     run("ctest", "--test-dir", build, "--output-on-failure", "--no-tests=error",
         "--timeout", "300", "--output-junit", report, "-j", str(min(4, jobs)), *labels, env=env)
     check_results(report, profile, strict)
@@ -148,13 +153,13 @@ def suite(profile, jobs, strict):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=("quick", "smoke", "sanitize", "portable", "release", "all"))
+    parser.add_argument("profile", choices=("quick", "smoke", "sanitize", "portable", "release", "desktop", "all"))
     parser.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1))
     parser.add_argument("--strict", action="store_true", help="Require Linux GPU, Wayland, X11 and shader checks")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("jobs must be positive")
-    if args.profile == "sanitize" and sys.platform != "linux":
+    if args.profile in ("desktop", "sanitize") and sys.platform != "linux":
         parser.error("Use portable for native builds outside Linux")
     default = "sanitize" if sys.platform == "linux" else "portable"
     profiles = ["quick", default, "release"] if args.profile == "all" else [args.profile]

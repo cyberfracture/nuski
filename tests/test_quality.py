@@ -296,6 +296,7 @@ class QualityTests(unittest.TestCase):
         for platform, cases in platform_cases.items():
             required = quality.required_tests("portable", platform, False)
             self.assertLessEqual(cases | {"test_text_input", "test_composition"}, required)
+            self.assertEqual("native_peer" in required, platform in ("win32", "darwin"))
             for other in platform_cases.keys() - {platform}:
                 self.assertTrue(required.isdisjoint(platform_cases[other]))
 

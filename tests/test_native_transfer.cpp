@@ -21,22 +21,26 @@ void selectTestPasteboard(Window&, std::string_view, bool);
 namespace {
 using namespace nuski::window;
 
-ClipboardMimeData sample() {
-    auto data = detail::singleMime(detail::plainMime, "first\ncafé");
-    data.entries.push_back(detail::singleMime(detail::htmlMime, "<b>日本</b>").entries.front());
-    data.entries.push_back(detail::singleMime(detail::richMime, R"({"version":1})").entries.front());
+ClipboardMimeData sample(bool reply = false) {
+    auto data = detail::singleMime(detail::plainMime, reply ? "reply\ncafé 日本" : "first\ncafé");
+    data.entries.push_back(detail::singleMime(detail::htmlMime,
+                                              reply ? "<i>reply 日本</i>" : "<b>日本</b>").entries.front());
+    if (!reply)
+        data.entries.push_back(detail::singleMime(detail::richMime, R"({"version":1})").entries.front());
     data.entries.push_back({"image/png", nuski::gfx::encodePng({1, 1, {55, 128, 90, 175}})});
 #ifdef _WIN32
-    auto files = detail::fileList({R"(C:\Sample #1.txt)", R"(C:\café.txt)"});
+    auto files = reply ? detail::fileList({R"(C:\Reply #1.txt)", R"(C:\日本.txt)"})
+                       : detail::fileList({R"(C:\Sample #1.txt)", R"(C:\café.txt)"});
 #else
-    auto files = detail::fileList({"/tmp/Sample #1.txt", "/tmp/café.txt"});
+    auto files = reply ? detail::fileList({"/tmp/Reply #1.txt", "/tmp/日本.txt"})
+                       : detail::fileList({"/tmp/Sample #1.txt", "/tmp/café.txt"});
 #endif
     data.entries.push_back(files.entries.front());
     return data;
 }
 
-bool read(Window& window) {
-    auto expected = sample();
+bool verify(Window& window, bool reply) {
+    auto expected = sample(reply);
     for (const auto& entry : expected.entries) {
         const std::string_view preference[]{"application/x-none", entry.mimeType, "text/plain"};
         const auto actual = window.clipboardData(preference);
@@ -47,6 +51,11 @@ bool read(Window& window) {
             return false;
         }
     }
+    return true;
+}
+
+bool read(Window& window) {
+    if (!verify(window, false)) return false;
     window.setClipboardText("replacement");
     return window.clipboardText() == "replacement";
 }
@@ -56,7 +65,7 @@ bool failed(const char* stage) {
     return false;
 }
 
-bool write(Window& window, nuski::EventLoop& loop) {
+bool write(Window& window, nuski::EventLoop& loop, bool peer) {
     if (!window.setClipboardData(sample())) return failed("multi-format publication");
     const auto token = window.clipboardChangeToken();
     if (!window.ownsClipboard(token)) return failed("initial ownership check");
@@ -68,7 +77,8 @@ bool write(Window& window, nuski::EventLoop& loop) {
         if (std::chrono::steady_clock::now() > deadline) return false;
         loop.runOnce(10);
     }
-    return !window.ownsClipboard(token) && !window.clearClipboard(token);
+    if (window.ownsClipboard(token) || window.clearClipboard(token)) return failed("stale ownership");
+    return !peer || verify(window, true);
 }
 
 #ifdef _WIN32
@@ -131,11 +141,19 @@ bool useBoard(Window& window, const char* name, bool release) {
 #endif
     return true;
 }
+
+bool transfer(Window& window, nuski::EventLoop& loop, const char* name, bool writer, bool peer) {
+    if (!useBoard(window, name, false)) return false;
+    const bool ok = writer ? write(window, loop, peer) : read(window);
+    if (writer) useBoard(window, name, true);
+    return ok;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc != 3 || !std::string_view(argv[2]).starts_with("nuski-test-")) return 2;
-    const bool writer = std::string_view(argv[1]) == "write";
+    const bool peer = std::string_view(argv[1]) == "peer";
+    const bool writer = peer || std::string_view(argv[1]) == "write";
     if (!isolated(argv[2], writer)) {
         std::cerr << "Could not isolate the test clipboard\n";
         return 2;
@@ -148,8 +166,5 @@ int main(int argc, char** argv) {
         std::cerr << "No native window with multi-format transfer support\n";
         return 1;
     }
-    if (!useBoard(*win, argv[2], false)) return 1;
-    const bool ok = writer ? write(*win, loop) : read(*win);
-    if (writer) useBoard(*win, argv[2], true);
-    return ok ? 0 : 1;
+    return transfer(*win, loop, argv[2], writer, peer) ? 0 : 1;
 }

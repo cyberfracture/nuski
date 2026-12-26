@@ -1,11 +1,19 @@
 # Native Wayland qualification
 
-Build the Linux test client from `probe.cpp` against `Nuski::ui`. Run both
-commands from the source root, substituting the path to the built client.
+From the source root, enable the optional Linux desktop tests and build
+the Wayland client against `Nuski::ui`.
 
 ```sh
-python3 tests/desktop_interop/wayland/run_kwin.py build/release/nuski_interop_kwin --output build/wayland-lab
-python3 tests/desktop_interop/wayland/run_kwin.py build/release/nuski_interop_kwin --output build/wayland-lab --ime
+cmake --preset debug -B build/desktop -DNUSKI_DESKTOP_INTEROP=ON
+cmake --build build/desktop --target nuski_interop_kwin
+ctest --test-dir build/desktop -R '^kwin_(scale|ime)$' --output-on-failure
+```
+
+To choose a log directory, run the same checks directly.
+
+```sh
+python3 tests/desktop_interop/wayland/run_kwin.py build/desktop/nuski_interop_kwin --output build/wayland-lab
+python3 tests/desktop_interop/wayland/run_kwin.py build/desktop/nuski_interop_kwin --output build/wayland-lab --ime
 ```
 
 The runner uses Python's standard library and the system installations of

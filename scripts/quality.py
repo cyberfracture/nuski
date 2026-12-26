@@ -72,9 +72,9 @@ def required_tests(profile, platform, strict):
     if platform in ("linux", "darwin") or os.environ.get("NUSKI_ISOLATED_CLIPBOARD") in ("private", "1"):
         names.add("native_transfer")
     if platform == "win32":
-        names.update(("win32_frame", "test_win32_accessibility"))
+        names.update(("win32_frame", "test_win32_accessibility", "native_peer"))
     if platform == "darwin":
-        names.update(("cocoa_ime", "test_cocoa_accessibility"))
+        names.update(("cocoa_ime", "test_cocoa_accessibility", "native_peer"))
     if needs_sdk_tests(profile, platform):
         names.update(("installed_sdk", "fetchcontent_sdk"))
     return names

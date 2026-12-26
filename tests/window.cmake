@@ -56,6 +56,21 @@ endif()
 if(Python3_FOUND AND (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
   add_executable(test_native_transfer tests/test_native_transfer.cpp)
   target_link_libraries(test_native_transfer PRIVATE Nuski::window nuski_warnings)
+  # These peers use platform formats directly and never link the framework.
+  if(APPLE)
+    add_executable(native_clipboard_peer tests/desktop_interop/macos_peer.mm)
+    target_link_libraries(native_clipboard_peer PRIVATE nuski_warnings "-framework AppKit")
+    target_compile_options(native_clipboard_peer PRIVATE -fobjc-arc)
+  elseif(WIN32)
+    add_executable(native_clipboard_peer tests/desktop_interop/windows_peer.cpp)
+    target_link_libraries(native_clipboard_peer PRIVATE nuski_warnings user32 shell32 windowscodecs ole32)
+  endif()
+  if(TARGET native_clipboard_peer)
+    add_test(NAME native_peer COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_SOURCE_DIR}/tests/test_native_transfer.py" "$<TARGET_FILE:test_native_transfer>"
+      --peer "$<TARGET_FILE:native_clipboard_peer>")
+    set_tests_properties(native_peer PROPERTIES TIMEOUT 60)
+  endif()
   if(NOT WIN32 OR "$ENV{NUSKI_ISOLATED_CLIPBOARD}" MATCHES "^(1|private)$")
     add_test(NAME native_transfer COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/tests/test_native_transfer.py" "$<TARGET_FILE:test_native_transfer>")

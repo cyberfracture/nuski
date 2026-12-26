@@ -12,21 +12,24 @@ import time
 import uuid
 
 
-def exchange(executable):
+def exchange(executable, peer=None):
     name = "nuski-test-" + uuid.uuid4().hex
+    mode = "peer" if peer else "write"
+    reader = [peer, name] if peer else [executable, "read", name]
+    env = dict(os.environ, NUSKI_ISOLATED_CLIPBOARD="private") if peer else None
     with tempfile.TemporaryDirectory() as work:
-        with subprocess.Popen([executable, "write", name], cwd=work) as writer:
+        with subprocess.Popen([executable, mode, name], cwd=work, env=env) as writer:
             try:
                 deadline = time.monotonic() + 15
                 while not (Path(work) / "ready").exists():
                     if writer.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError("The first process could not publish its clipboard")
                     time.sleep(0.025)
-                subprocess.run([executable, "read", name], cwd=work, check=True, timeout=15)
+                subprocess.run(reader, cwd=work, env=env, check=True, timeout=15)
             finally:
                 (Path(work) / "done").touch()
             if writer.wait(timeout=10) != 0:
-                raise RuntimeError("A stale clipboard token survived replacement")
+                raise RuntimeError("The writer failed to verify ownership or the clipboard reply")
 
 
 def main(binary):
@@ -45,5 +48,7 @@ def main(binary):
 if __name__ == "__main__":
     if sys.argv[2:] == ["--private"]:
         exchange(sys.argv[1])
+    elif sys.argv[2:3] == ["--peer"] and sys.platform in ("darwin", "win32"):
+        exchange(sys.argv[1], sys.argv[3])
     else:
         raise SystemExit(main(sys.argv[1]))

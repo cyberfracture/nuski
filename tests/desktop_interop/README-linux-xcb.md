@@ -1,10 +1,12 @@
 # Linux XCB desktop qualification
 
-Run the Python harness with a built copy of the native test client. From the
-source root, substitute your build directory in the command below.
+Run `python3 scripts/quality.py desktop` for all three private desktop tests.
+To run just the XCB scenario, enable the fixtures and build the native client.
 
 ```sh
-python3 tests/desktop_interop/linux_xcb.py build/release/nuski_interop_linux_xcb
+cmake --preset debug -B build/desktop -DNUSKI_DESKTOP_INTEROP=ON
+cmake --build build/desktop --target nuski_interop_linux_xcb
+ctest --test-dir build/desktop -R '^xcb_desktop$' --output-on-failure
 ```
 
 The C++20 client links to `Nuski::window`. The Python runner uses only the

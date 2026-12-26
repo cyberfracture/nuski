@@ -81,6 +81,8 @@ For destructive actions, pass `ConfirmationKind::Destructive` as the fourth argu
 
 The [application layer](application.md) owns the window callbacks, presenter and accessibility bridge. The starter uses `nuski::app::defaultWindowConfig()` for GPU-first presentation and automatic software fallback. Its `--headless-audit` path runs the same tree in software. To force software on a native window, set `config.renderer = nuski::window::RendererPolicy::Software`.
 
+For a custom compositor, see [how to show an external image through a dock panel](desktop-foundations.md#show-an-external-image-through-a-dock-panel).
+
 ---
 
 ## 4. Zero-Hallucination API Discovery & MCP Loop

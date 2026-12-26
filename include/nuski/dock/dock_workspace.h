@@ -111,6 +111,10 @@ public:
     bool splitPanel(std::string_view targetId, std::string_view newPanelId,
                     ui::Direction axis, float ratio = 0.5f);
     bool setActivePanel(std::string_view id);
+    // Omit the dock background behind this panel's content while its tab is
+    // active. The widget still paints. This belongs to the panel, not layout JSON.
+    // Returns false for unknown ids. See UiContext::setTransparentRoot.
+    bool setPanelTransparent(std::string_view id, bool transparent = true);
     bool closePanel(std::string_view id, bool force = false);
     bool movePanel(std::string_view panelId, std::string_view targetPanelId, DockZone zone);
 
@@ -163,6 +167,7 @@ private:
         bool closable{true};
         ui::Widget* widget{nullptr};
         std::unique_ptr<ui::Widget> parked;
+        bool transparent{};
     };
 
     struct CommittedTab {
@@ -228,6 +233,7 @@ private:
     DockDropTarget hitTestLeafBody(const CommittedLeaf& leaf, float x, float y,
                                    std::string_view draggedPanelId) const;
 
+    bool transparentContent(const CommittedLeaf& leaf) const noexcept;
     void paintLeafChrome(gfx::Painter& p, ui::UiContext& c, const CommittedLeaf& leaf) const;
     void paintTab(gfx::Painter& p, ui::UiContext& c, const CommittedTab& tab,
                   bool active, bool isHovered) const;

@@ -4,6 +4,8 @@
 
 #include <nuski/gfx/draw_list.h>
 #include <nuski/gfx/font.h>
+#include <nuski/gfx/software_backend.h>
+#include <nuski/ui/layout.h>
 #include <nuski/ui/ui_context.h>
 #include <nuski/window/window.h>
 
@@ -102,6 +104,113 @@ StatefulPanel* addStateful(DockWorkspace& ws, std::string id, std::string title,
                                 target, zone, closable);
     CHECK(ok);
     return raw;
+}
+
+// Render the same target across tab and layout changes to catch stale opaque tiles.
+struct DockFrame {
+    ui::UiContext ctx{loadTestFont()};
+    ui::OverlayStack root;
+    DockWorkspace& ws = root.emplace<DockWorkspace>();
+    gfx::DrawList list;
+    gfx::SoftwareBackend sw;
+
+    DockFrame() {
+        CHECK(sw.resize(640, 400, gfx::FramebufferFormat::RGBA8));
+    }
+
+    void render() {
+        ctx.RenderFrame(root, list, 320.f, 200.f, 2.f);
+        sw.renderIncremental(list, ctx.glyphs.atlas, ctx.sprites.atlas, {0, 0, 0, 0});
+    }
+
+    Color pixel(float x, float y) const {
+        const auto px = static_cast<unsigned>(x * ctx.scale);
+        const auto py = static_cast<unsigned>(y * ctx.scale);
+        CHECK(px < sw.width() && py < sw.height());
+        const auto i = (py * sw.width() + px) * 4;
+        const auto bytes = sw.pixels();
+        return {bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]};
+    }
+};
+
+void testTransparentTab() {
+    DockFrame f;
+    CHECK(!f.ws.setPanelTransparent("unknown"));
+    addStateful(f.ws, "view", "View");
+    f.render();
+    CHECK(f.pixel(80, 100) == f.ctx.theme.surface);
+    CHECK(f.ws.setPanelTransparent("view"));
+    f.render();
+    CHECK(f.pixel(80, 100) == f.ctx.theme.window);
+    f.ctx.setTransparentRoot();
+    f.render();
+    CHECK(f.pixel(80, 100).rgba8() == 0);
+    CHECK(f.pixel(280, 12) == f.ctx.theme.surfaceSunken);
+    CHECK(f.pixel(0, 100).a > 0);
+
+    addStateful(f.ws, "info", "Info", "view");
+    f.render();
+    CHECK(f.pixel(80, 100) == f.ctx.theme.surface);
+    CHECK(f.ws.setActivePanel("view"));
+    f.render();
+    CHECK(f.pixel(80, 100).a == 0);
+    CHECK(f.ws.setPanelTransparent("view", false));
+    f.render();
+    CHECK(f.pixel(80, 100) == f.ctx.theme.surface);
+}
+
+void testTransparentSplit() {
+    DockFrame f;
+    f.ctx.setTransparentRoot();
+    addStateful(f.ws, "view", "View");
+    addStateful(f.ws, "tools", "Tools", "view", DockZone::East);
+    const auto layout = f.ws.saveLayoutJsonString();
+    CHECK(f.ws.setPanelTransparent("view"));
+    CHECK(f.ws.saveLayoutJsonString() == layout);
+    f.render();
+    CHECK(f.ws.activePanelId() == "tools");
+    CHECK(f.pixel(80, 120).a == 0);
+    CHECK(f.pixel(240, 120) == f.ctx.theme.surface);
+    const auto split = f.ws.splitterHandleBounds().at(0);
+    CHECK(f.pixel(split.x + 1, 60) == f.ctx.theme.window);
+
+    CHECK(f.ws.movePanel("view", "tools", DockZone::South));
+    f.render();
+    CHECK(f.pixel(80, 60) == f.ctx.theme.surface);
+    CHECK(f.pixel(240, 160).a == 0);
+    CHECK(f.ws.restoreLayoutJson(layout));
+    f.render();
+    CHECK(f.pixel(80, 120).a == 0);
+    CHECK(f.pixel(240, 160) == f.ctx.theme.surface);
+    CHECK(f.ws.setPanelTransparent("tools"));
+    f.render();
+    CHECK(f.pixel(80, 120).a == 0);
+    CHECK(f.pixel(240, 160).a == 0);
+    CHECK(f.pixel(split.x + 1, 60) == f.ctx.theme.window);
+}
+
+class MarkedPanel final : public ui::Widget {
+    void paint(gfx::Painter& p, ui::UiContext& c) override {
+        c.fill(p, {bounds.x + 4, bounds.y + 4, 16, 16}, c.theme.accent);
+    }
+};
+
+void testTransparentOverlay() {
+    DockFrame f;
+    f.ctx.setTransparentRoot();
+    CHECK(f.ws.addPanel("view", "View", std::make_unique<MarkedPanel>()));
+    CHECK(f.ws.setPanelTransparent("view"));
+    f.render();
+    CHECK(f.pixel(10, DockWorkspace::kTabStripHeight + 10) == f.ctx.theme.accent);
+    CHECK(f.pixel(30, 80).a == 0);
+    auto dialog = std::make_unique<ui::Widget>();
+    dialog->preferred = {64, 48};
+    f.root.push(std::move(dialog), f.ctx);
+    f.render();
+    CHECK(f.pixel(30, 80).a == f.ctx.theme.scrim.a);
+    CHECK(f.root.close(f.ctx));
+    f.render();
+    CHECK(f.pixel(30, 80).a == 0);
 }
 
 void testRecursiveSplitsAndLayout() {
@@ -650,6 +759,9 @@ void testJsonValidationRejections() {
 } // namespace
 
 int main() {
+    testTransparentTab();
+    testTransparentSplit();
+    testTransparentOverlay();
     testRecursiveSplitsAndLayout();
     testSplitPanelOperation();
     testTabSwitchingPointerAndKeyboard();

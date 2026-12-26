@@ -328,6 +328,9 @@ public:
     mutable std::uint64_t shapeMisses{};
     mutable std::uint64_t ellipsizeMisses{};
     std::uint64_t layoutEpoch() const noexcept { return layoutEpoch_; }
+    // Skip the implicit theme.window fill when compositing over another image.
+    // Widgets keep painting normally. Clear the render target to transparent.
+    void setTransparentRoot(bool enabled = true) noexcept;
     void RenderFrame(Widget& root, gfx::DrawList&, float width, float height, float scale = 1);
     void destroyLater(Widget&);
     void flushDeferred();
@@ -401,6 +404,8 @@ private:
     bool prepareRetained(Widget&, Painter&, float w, float h, bool allowReuse);
     void paintRetained(Widget&, Painter&);
     bool paintRoot(Widget&, Painter&, float w, float h, bool cleared);
+    void paintRootBackground(Painter&, RectF) const;
+    bool transparentRoot_{};
     bool retaining_{}, mixing_{}, arranging_{};
     friend class FlexBox;
     bool planLayout(Widget& root, float w, float h);

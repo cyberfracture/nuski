@@ -95,9 +95,14 @@ void inputMessages(Window& window, HWND hwnd, EventLoop& loop) {
     SendMessageW(hwnd, WM_IME_COMPOSITION, 0, 0);
     SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
     SendMessageW(hwnd, WM_CHAR, 0xd83d, 0);
+    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_IME_COMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_CHAR, 0xde00, 0); // stale surrogate after cancellation
+    SendMessageW(hwnd, WM_IME_CHAR, 0x540d, 0);
+    SendMessageW(hwnd, WM_CHAR, 0xd83d, 0);
     SendMessageW(hwnd, WM_CHAR, 0xde00, 0);
     loop.pumpNonBlocking();
-    require(clears >= 2 && text == "😀", "composition cancel and one UTF-16 result");
+    require(clears >= 3 && text == "名😀", "composition cancel and one UTF-16 result");
     window.setEventCallback({});
 }
 

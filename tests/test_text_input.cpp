@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "../src/window/window_base.h"
+#include "../src/window/win32_ime.h"
 #include <nuski/core/unicode_norm.h>
 #include <nuski/richtext/editor.h>
 #include <nuski/ui/text_controls.h>
@@ -51,6 +52,23 @@ struct Scene {
         loop.run();
     }
 };
+
+void resultEcho() {
+    window::detail::ImeResultEcho echo;
+    const wchar_t result[] = {wchar_t(0xd83d), wchar_t(0xde00), L'X', 0};
+    echo.expect(result);
+    for (wchar_t ch : std::wstring_view(result)) {
+        check(echo.consume(ch, true));
+        check(echo.consume(ch, false));
+    }
+    check(!echo.consume(L'X', false));
+    echo.expect(L"名");
+    check(!echo.consume(L'Y', false));
+    check(!echo.consume(L'名', false));
+    echo.expect(L"名");
+    echo.reset();
+    check(!echo.consume(L'名', true));
+}
 
 void focusOwnership(const gfx::FontFace& font) {
     Scene s(font);
@@ -221,6 +239,7 @@ void replacement(const gfx::FontFace& font) {
 } // namespace
 
 int main() {
+    resultEcho();
     auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
     check(bool(font));
     focusOwnership(*font);

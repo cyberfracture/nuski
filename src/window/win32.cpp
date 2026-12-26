@@ -3,6 +3,7 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include "win32_ole.h"
+#include "win32_ime.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -494,12 +495,22 @@ UINT safeWindowDpi(HWND h) noexcept {
     return raw ? raw : 96u;
 }
 
-std::wstring composition(HIMC context, DWORD kind) {
+std::optional<std::wstring> composition(HIMC context, DWORD kind) {
     LONG length = ImmGetCompositionStringW(context, kind, nullptr, 0);
-    if (length <= 0) return {};
+    if (length < 0 || length % sizeof(wchar_t)) return {};
     std::wstring result(length / sizeof(wchar_t), 0);
-    ImmGetCompositionStringW(context, kind, result.data(), DWORD(result.size() * sizeof(wchar_t)));
+    if (length && ImmGetCompositionStringW(context, kind, result.data(), DWORD(length)) != length) return {};
     return result;
+}
+
+ImePreeditEvent preview(HIMC context) {
+    auto text = composition(context, GCS_COMPSTR);
+    if (!text) return {};
+    const LONG pos = ImmGetCompositionStringW(context, GCS_CURSORPOS, nullptr, 0);
+    auto offset = pos > 0 ? std::min<std::size_t>(std::size_t(pos), text->size()) : 0u;
+    if (offset && offset < text->size() && IS_LOW_SURROGATE((*text)[offset])) --offset;
+    const auto bytes = unsigned(utf8(std::wstring_view(*text).substr(0, offset)).size());
+    return {utf8(*text), bytes, bytes};
 }
 
 void pumpMessages() {
@@ -772,6 +783,9 @@ class WinWindow final : public detail::MimeWindow {
     std::uint64_t ownedClipboardToken_{};
     HCURSOR cursor{};
     wchar_t surrogate{};
+    detail::ImeResultEcho resultEcho_;
+    std::optional<TextInputToken> composing_, expectedCommit_;
+    bool invalidComposition_{};
     MultiClickTracker clicks_;
     std::shared_ptr<WinSession> session_;
     std::uint8_t heldButtons_{};
@@ -973,44 +987,83 @@ class WinWindow final : public detail::MimeWindow {
         WindowBase::requestFrame();
         return 0;
     }
-    void character(wchar_t ch) {
+    void character(wchar_t ch, bool fromIme) {
+        if (resultEcho_.consume(ch, fromIme)) return;
         if (IS_HIGH_SURROGATE(ch)) {
             surrogate = ch;
             return;
         }
         std::wstring text;
-        if (surrogate && IS_LOW_SURROGATE(ch)) text += surrogate;
+        if (IS_LOW_SURROGATE(ch)) {
+            if (!surrogate) return;
+            text += surrogate;
+        }
         surrogate = 0;
         if (ch < 32 || ch == 127) return;
         text += ch;
         injectEvent(TextInputEvent{utf8(text)});
     }
-    LRESULT ime(WPARAM w, LPARAM flags) {
-        if (flags == 0) {
-            injectEvent(ImePreeditEvent{});
-            return DefWindowProcW(hwnd, WM_IME_COMPOSITION, w, 0);
+    void startComposition() {
+        surrogate = 0;
+        resultEcho_.reset();
+        invalidComposition_ = false;
+        composing_.reset();
+        expectedCommit_.reset();
+        if (auto state = textInputContext()) composing_ = state->token;
+    }
+    void endComposition() {
+        surrogate = 0;
+        if (!invalidComposition_) injectEvent(ImePreeditEvent{});
+        composing_.reset();
+        invalidComposition_ = false;
+    }
+    void deliverComposition(TextInputEdit edit) {
+        if (invalidComposition_) return;
+        if (composing_) {
+            edit.target = *composing_;
+            if (edit.changesDocument()) {
+                expectedCommit_ = edit.target;
+                ++expectedCommit_->revision;
+            }
+            submitTextInput(std::move(edit));
+            return;
         }
-        if (auto context = ImmGetContext(hwnd)) {
-            if (flags & GCS_RESULTSTR) {
-                injectEvent(TextInputEvent{utf8(composition(context, GCS_RESULTSTR))});
-            }
-            if (flags & GCS_COMPSTR) {
-                const auto text = composition(context, GCS_COMPSTR);
-                const LONG pos = ImmGetCompositionStringW(context, GCS_CURSORPOS, nullptr, 0);
-                const std::size_t clamped =
-                    pos > 0 ? std::min<std::size_t>(std::size_t(pos), text.size()) : 0u;
-                const auto offset = unsigned(utf8(text.substr(0, clamped)).size());
-                injectEvent(ImePreeditEvent{utf8(text), offset, offset});
-            }
+        if (edit.commit) injectEvent(TextInputEvent{std::move(*edit.commit)});
+        if (edit.preedit) injectEvent(*edit.preedit);
+    }
+    void readComposition(HIMC context, LPARAM flags) {
+        TextInputEdit edit{};
+        if (flags & GCS_RESULTSTR) {
+            auto result = composition(context, GCS_RESULTSTR);
+            if (result && !result->empty()) {
+                resultEcho_.expect(*result);
+                edit.commit = utf8(*result);
+            } else edit.preedit.emplace();
+        }
+        if (flags & (GCS_COMPSTR | GCS_CURSORPOS)) edit.preedit = preview(context);
+        if (edit.commit || edit.preedit) deliverComposition(std::move(edit));
+    }
+    LRESULT ime(UINT msg, WPARAM w, LPARAM flags) {
+        if (msg == WM_IME_STARTCOMPOSITION) startComposition();
+        else if (msg == WM_IME_ENDCOMPOSITION || !flags) endComposition();
+        else if (auto context = ImmGetContext(hwnd)) {
+            if (!composing_ && !invalidComposition_) startComposition();
+            readComposition(context, flags);
             ImmReleaseContext(hwnd, context);
+            flags &= ~LPARAM(GCS_RESULTSTR);
+            if (!flags) return 0;
         }
-        return DefWindowProcW(hwnd, WM_IME_COMPOSITION, w, flags & ~LPARAM(GCS_RESULTSTR));
+        return DefWindowProcW(hwnd, msg, w, flags);
     }
     void handleFocus(bool focused) {
         if (!focused) {
             surrogate = 0;
+            resultEcho_.reset();
+            invalidComposition_ = true;
+            composing_.reset();
             clicks_.reset();
         }
+        if (focused) invalidComposition_ = false;
         injectEvent(FocusEvent{focused});
     }
     LRESULT platformInput(UINT msg, WPARAM w, LPARAM l) {
@@ -1039,18 +1092,16 @@ class WinWindow final : public detail::MimeWindow {
     }
     LRESULT input(UINT msg, WPARAM w, LPARAM l) {
         if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) mouse(msg, w, l);
-        else if (msg == WM_CHAR) character(wchar_t(w));
-        else if (msg == WM_IME_COMPOSITION) return ime(w, l);
-        else if (msg == WM_IME_ENDCOMPOSITION) {
-            injectEvent(ImePreeditEvent{});
-            return DefWindowProcW(hwnd, msg, w, l);
-        } else if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) handleFocus(msg == WM_SETFOCUS);
+        else if (msg == WM_CHAR || msg == WM_IME_CHAR) character(wchar_t(w), msg == WM_IME_CHAR);
+        else if (msg >= WM_IME_STARTCOMPOSITION && msg <= WM_IME_COMPOSITION) return ime(msg, w, l);
+        else if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) handleFocus(msg == WM_SETFOCUS);
         else return platformInput(msg, w, l);
         return 0;
     }
     LRESULT keys(UINT msg, WPARAM w, LPARAM l) {
         if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
             bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            if (down) resultEcho_.reset();
             injectEvent(KeyEvent{keyName(w), unsigned((l >> 16) & 511), down,
                                  down && (l & (1L << 30)), modifiers(), {}});
         }
@@ -1185,6 +1236,21 @@ public:
         auto index = unsigned(shape);
         if (index < std::size(ids)) cursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(ids[index]));
         SetCursor(cursor);
+    }
+    void textInputChanged() override {
+        if (!composing_ || invalidComposition_) return;
+        auto state = textInputContext();
+        if (state && state->token == *composing_) return;
+        if (state && state->token == expectedCommit_) {
+            composing_ = std::exchange(expectedCommit_, {});
+            return;
+        }
+        invalidComposition_ = true;
+        surrogate = 0;
+        if (auto context = ImmGetContext(hwnd)) {
+            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, context);
+        }
     }
     void setImeCursorRect(gfx::RectF rect) override {
         ime_ = rect;

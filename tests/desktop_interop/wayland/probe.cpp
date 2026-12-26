@@ -98,18 +98,23 @@ struct Editor {
         std::cout << "mapped wayland system" << std::endl;
     }
 
+    bool originalSelection() const {
+        return edit.text() == "New name" && edit.selectedText() == "name" &&
+               edit.anchor() == 8 && edit.cursor() == 4;
+    }
+
     void composition() {
         unsigned changes{};
         auto connection = edit.changed.connect([&](const std::string&) { ++changes; });
         wait(loop, window, [&] { return !edit.preedit().empty(); });
-        const bool preserved = !changes && edit.text() == "New name" && edit.selectedText() == "name";
+        const bool preserved = !changes && originalSelection();
         std::cout << "preedit " << edit.preedit() << std::endl;
         wait(loop, window, [&] { return edit.text() == "New 名" && edit.preedit().empty(); });
         std::cout << "committed " << edit.text() << ' ' << changes << std::endl;
         require(preserved, "Preedit changed the document or selection");
         require(changes == 1, "Expected one IME replacement");
         edit.undo();
-        require(edit.text() == "New name" && edit.selectedText() == "name", "IME undo lost selection");
+        require(originalSelection(), "IME undo lost selection");
         std::cout << "undo restored selection" << std::endl;
     }
 

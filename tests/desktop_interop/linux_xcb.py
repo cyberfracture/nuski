@@ -215,6 +215,16 @@ def exercise(d, binary):
     verify_drops(d, client, manager, incoming)
     verify_source(d, client, manager, folder, outgoing)
     close_during_drag(d, client, manager, probe)
+    # Also inspect the completed log so delayed duplicate deliveries fail.
+    verify_received(d.events.read_text().splitlines(), incoming)
+
+
+def verify_received(lines, incoming):
+    paths = [Path(line[5:]) for line in lines if line.startswith("file ")]
+    if sorted(paths) != sorted(incoming) or lines.count("drop copy") != 1 or lines.count("enter") != 2:
+        raise AssertionError("Wrong file paths or action from Dolphin")
+    if lines.count("delivered") != 1 or "unexpected drop" in lines:
+        raise AssertionError("Expected exactly one accepted delivery")
 
 
 def verify_drops(d, client, manager, incoming):
@@ -229,9 +239,7 @@ def verify_drops(d, client, manager, incoming):
     if lines.count("enter") != 1 or {"drop copy", "unexpected drop", "delivered"}.intersection(lines):
         raise AssertionError("Rejected drag delivered files")
     lines = drag_from_dolphin(d, manager, client, True)
-    paths = [Path(line[5:]) for line in lines if line.startswith("file ")]
-    if sorted(paths) != sorted(incoming) or lines.count("drop copy") != 1 or lines.count("enter") != 2:
-        raise AssertionError("Wrong file paths or action from Dolphin")
+    verify_received(lines, incoming)
     print("Dolphin → Nuski rejection and two-file copy passed", flush=True)
 
 

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/a11y/platform_a11y.h>
 #include <nuski/agent/agent_bridge.h>
+#include "gallery_font.h"
 #include <nuski/agent/live_session.h>
 #include <nuski/agent/trace_runner.h>
 #include <nuski/canvas/canvas2d.h>
@@ -919,16 +920,6 @@ private:
     std::unique_ptr<FlipAnimator> flip_;
 };
 
-std::optional<gfx::FontFace> loadFont(bool headless) {
-    if (headless) {
-        if (auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT)) return font;
-    }
-    if (auto font = gfx::defaultSystemFont()) {
-        return gfx::FontFace::loadFile(font->path, font->face_index);
-    }
-    return {};
-}
-
 Json pdfReportToJson(const PdfExportReport& report) {
     return Json::Object{
         {"requested", report.requested},
@@ -1133,7 +1124,7 @@ int printUsage(bool help) {
 int runApp(const CliResult& args) {
     const bool batch = args.has("headless-audit") || args.has("export-pdf") ||
                        args.has("agent-stdio") || args.has("replay-trace");
-    auto font = loadFont(batch);
+    auto font = gallery::loadFont(batch);
     if (!font) {
         std::cerr << "No usable font found\n";
         return 1;

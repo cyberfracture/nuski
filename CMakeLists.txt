@@ -36,7 +36,10 @@ endif()
 
 include(CheckIPOSupported)
 check_ipo_supported(RESULT nuski_ipo_supported OUTPUT nuski_ipo_error)
-if(NUSKI_IS_TOP_LEVEL AND nuski_ipo_supported AND NOT NUSKI_SANITIZERS AND CMAKE_BUILD_TYPE STREQUAL "Release")
+# Retain the optimized default, but allow distributors to ship native object
+# code for consumers without the build compiler's LTO plugin.
+if(NUSKI_IS_TOP_LEVEL AND nuski_ipo_supported AND NOT NUSKI_SANITIZERS AND CMAKE_BUILD_TYPE STREQUAL "Release"
+    AND (NOT DEFINED CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE OR CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE))
   set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 elseif(NUSKI_REQUIRE_LTO)
   message(FATAL_ERROR "Release LTO required for this build. ${nuski_ipo_error}")
@@ -274,9 +277,15 @@ nuski_add_optional_module(nuski_app app NUSKI_APP_SOURCES nuski_ui nuski_gpu nus
 if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
   include(GNUInstallDirs)
   include(CMakePackageConfigHelpers)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" nuski_sdk_config)
+  get_target_property(nuski_sdk_ipo nuski_core INTERPROCEDURAL_OPTIMIZATION_${nuski_sdk_config})
+  if(NOT nuski_sdk_ipo)
+    set(nuski_sdk_ipo OFF)
+  endif()
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/nuski-sdk.json"
     "{\"version\":\"${PROJECT_VERSION}\",\"configuration\":\"${CMAKE_BUILD_TYPE}\","
     "\"compiler\":\"${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}\","
+    "\"lto\":\"${nuski_sdk_ipo}\",\"tests\":\"${NUSKI_BUILD_TESTS}\","
     "\"gallery\":\"${NUSKI_BUILD_GALLERY}\"}\n")
   install(TARGETS ${NUSKI_EXPORT_TARGETS}
     EXPORT NuskiTargets

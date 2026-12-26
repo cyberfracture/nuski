@@ -18,6 +18,20 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
+def check_distribution_preset(work, compiler):
+    build = work / "distribution"
+    subprocess.run(["cmake", "--preset", "sdk", "-B", build, f"-DCMAKE_CXX_COMPILER={compiler}"],
+                   cwd=ROOT, check=True)
+    metadata = json.loads((build / "nuski-sdk.json").read_bytes())
+    expected = {"configuration": "Release", "tests": "OFF", "gallery": "ON", "lto": "OFF"}
+    if any(metadata[key] != value for key, value in expected.items()):
+        raise ValueError(f"Unexpected distribution settings {metadata}")
+    commands = (build / "compile_commands.json").read_bytes()
+    for flag in (b"NUSKI_TEST_FONT", b"NUSKI_TEST_PASTEBOARD", b"-flto", b" /GL "):
+        if flag in commands:
+            raise ValueError(f"Distribution build contains {flag!r}")
+
+
 def install(build, work):
     prefix = work / "install"
     artifact = package_sdk.package(Path(build), Path(build) / "packages")
@@ -54,6 +68,7 @@ def consumer(work, package, compiler, generator):
 def main(build, compiler, generator):
     with tempfile.TemporaryDirectory(prefix="nuski sdk ") as tmp:
         work = Path(tmp)
+        check_distribution_preset(work, compiler)
         consumer(work, install(build, work), compiler, generator)
 
 

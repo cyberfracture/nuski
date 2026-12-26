@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/agent/agent_bridge.h>
+#include "gallery_font.h"
 #include <nuski/core/cli.h>
 #include <nuski/core/reactive.h>
 #include <nuski/app/application.h>
@@ -520,14 +521,6 @@ int auditMatrix(Gallery& gallery, gfx::FontFace face) {
     return stats.failed == 0 ? 0 : 1;
 }
 
-std::optional<gfx::FontFace> loadFont(bool headless) {
-    if (headless)
-        if (auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT)) return font;
-    if (auto font = gfx::defaultSystemFont())
-        return gfx::FontFace::loadFile(font->path, font->face_index);
-    return {};
-}
-
 int native(Gallery& gallery, gfx::FontFace face) {
     app::Application application;
     application.setFont(std::move(face));
@@ -591,7 +584,7 @@ int run(const CliResult& args) {
         std::cout << Json(gallery.catalog).serialize() << std::endl;
         if (!batch) return 0;
     }
-    auto font = loadFont(batch);
+    auto font = gallery::loadFont(batch);
     if (!font) {
         std::cerr << "No usable font found\n";
         return 1;

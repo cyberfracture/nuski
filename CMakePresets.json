@@ -22,6 +22,16 @@
       }
     },
     {
+      "name": "sdk",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/sdk",
+      "cacheVariables": {
+        "CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE": "OFF",
+        "NUSKI_BUILD_TESTS": "OFF",
+        "NUSKI_INSTALL": "ON"
+      }
+    },
+    {
       "name": "native",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/native",
@@ -47,6 +57,7 @@
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
+    { "name": "sdk", "configurePreset": "sdk" },
     { "name": "native", "configurePreset": "native" },
     { "name": "sanitize", "configurePreset": "sanitize" }
   ],

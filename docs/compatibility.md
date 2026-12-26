@@ -19,6 +19,16 @@ Before 1.0, document incompatible changes with a migration example and review ea
 2. Run the starter and settings application through both installed SDK and FetchContent tests. Run both gallery audits and layout sweeps. Record native accessibility discovery and actions for two windows. Close each in turn and verify that the remaining window still responds.
 3. In a dedicated desktop session, test clipboard exchange and drag in both directions with an independent editor and file manager. Include two windows, Escape, source closure, rejection, Unicode paths, multi-file copy and unsupported formats. Verify one terminal notification and no duplicate file delivery. Check focus after modal dismissal, IME composition, scaling across monitors and native title bars.
 4. Compare at least three Release benchmark reports per revision on the same physical machine. Keep CPU, toolchain, power settings and workload fixed. Preserve the allocation and timing gates in [testing](testing.md). Compare the managed probe, settings and galleries separately using `binary-sizes.json`. The 1.5 MiB limit applies only to the stripped low-level probe.
-5. Build a clean Release tree with installation and galleries enabled. Run `python3 scripts/package_sdk.py build/release`. Archive the ZIP, its SHA-256 file, compiler and platform details, corresponding source and test reports. The script normalizes archive metadata for identical build inputs. Compilers may still embed timestamps or build paths in their outputs.
+5. Build a clean distribution SDK as shown below. Archive the ZIP, its SHA-256 file, compiler and platform details, corresponding source and test reports. The script normalizes archive metadata for identical build inputs. Compilers may still embed timestamps or build paths in their outputs.
+
+## Distribution builds
+
+```sh
+cmake --preset sdk
+cmake --build --preset sdk --parallel 2
+python3 scripts/package_sdk.py build/sdk
+```
+
+The `sdk` preset builds Release libraries and demos without test hooks, local font fixture paths or link-time optimization. Consumers still need a compatible C++ toolchain and runtime. To ship a separate LTO build for a matching toolchain, configure a fresh directory with `cmake --preset release -B build/sdk-lto -DNUSKI_BUILD_TESTS=OFF -DNUSKI_REQUIRE_LTO=ON`. Build and package that directory separately. The archive's `nuski-sdk.json` records the compiler, version, build configuration, LTO and test settings.
 
 The package command stages local files only. Publish a release candidate after the automated checks pass. Promote it to 1.0 only after all desktop evidence is collected and regressions are resolved.

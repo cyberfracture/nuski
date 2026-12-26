@@ -77,7 +77,7 @@ void WindowBase::submitTextInput(TextInputEdit edit, SurroundingDeletion deletio
         edit.target = *current;
         // Multiple Wayland done events can arrive before the UI loop runs.
         // Only now does the selection include the preceding accepted commit.
-        if ((deletion.before || deletion.after) && !resolveDeletion(w, edit, deletion)) return false;
+        if (!deletion.empty() && !resolveDeletion(w, edit, deletion)) return false;
         struct Restore {
             WeakRef<WindowBase> window;
             std::optional<TextInputToken> previous;

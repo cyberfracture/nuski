@@ -30,6 +30,7 @@ struct PixelRect {
 // Wayland counts UTF-8 bytes adjacent to the selection at delivery time.
 struct SurroundingDeletion {
     std::uint32_t before{}, after{};
+    bool empty() const noexcept { return !before && !after; }
 };
 
 PixelRect clampDamage(gfx::RectF rect, unsigned width, unsigned height);

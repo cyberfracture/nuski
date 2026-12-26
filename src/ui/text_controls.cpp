@@ -342,6 +342,7 @@ void LineEdit::setText(std::string text) {
 }
 
 void LineEdit::selectWithAffinity(size_t anchor, size_t cursor, gfx::CaretAffinity affinity) {
+    ++textRevision_;
     cursor_ = boundary(value, cursor);
     anchor_ = boundary(value, anchor);
     affinity_ = affinity;
@@ -395,6 +396,7 @@ bool LineEdit::canCoalesce(size_t start, std::string_view input, UiContext* c) c
 
 void LineEdit::apply(size_t start, size_t count, std::string_view input, size_t anchor, size_t cursor,
                      UiContext* c) {
+    ++textRevision_;
     if (passwordMode) {
         undo_.clear();
         redo_.clear();
@@ -785,6 +787,7 @@ bool LineEdit::onKey(const KeyEvent& e, UiContext& c) {
     // an enclosing dialog, command palette, or accelerator.
     if (!preedit_.empty()) {
         if (e.key == Key::Escape) {
+            ++textRevision_;
             clearPreview();
             syncIme(&c);
         }
@@ -836,6 +839,8 @@ void LineEdit::clearPreview(bool beforeCommit) {
     }
     preedit_.clear();
     preeditCursor_ = 0;
+    previewRange_ = {};
+    hidePreviewCursor_ = false;
 }
 
 std::string_view LineEdit::displayText() const {
@@ -845,15 +850,47 @@ std::string_view LineEdit::displayText() const {
 
 size_t LineEdit::displayCursor() const {
     if (preedit_.empty()) return cursor_;
-    return std::min(anchor_, cursor_) + preeditCursor_;
+    return previewRange_.start + preeditCursor_;
 }
 
 size_t LineEdit::documentOffset(size_t pos) const {
     if (preedit_.empty()) return pos;
-    const auto [first, last] = std::minmax(anchor_, cursor_);
+    const auto [first, last] = previewRange_;
     if (pos <= first) return pos;
     if (pos < first + preedit_.size()) return first;
     return pos - preedit_.size() + (last - first);
+}
+
+TextInputDocument LineEdit::textInputDocument() const {
+    return {value, anchor_, cursor_, textRevision_, readOnly, multiline_};
+}
+
+bool LineEdit::commitTextInput(std::string_view text, window::TextInputRange& range, UiContext& ctx) {
+    const auto input = normalize(text, multiline_);
+    const auto length = range.end - range.start;
+    const auto end = range.start + input.size();
+    pushUndo({range.start, anchor_, cursor_, value.substr(range.start, length), input});
+    const auto expected = textRevision_ + 1;
+    WeakRef<LineEdit> self(*this);
+    apply(range.start, length, input, end, end, &ctx);
+    range = {end, end};
+    return self.alive() && textRevision_ == expected && states.focused;
+}
+
+bool LineEdit::applyTextInput(const window::TextInputEdit& edit, UiContext& ctx) {
+    if (readOnly || edit.target.revision != textRevision_) return false;
+    const window::TextInputRange selected{std::min(anchor_, cursor_), std::max(anchor_, cursor_)};
+    auto range = edit.replacement.value_or(preedit_.empty() ? selected : previewRange_);
+    if (range.start > range.end || range.end > value.size()) return false;
+    if (edit.changesDocument()) {
+        if (!commitTextInput(*edit.commit, range, ctx)) return true;
+    }
+    if (edit.preedit && !passwordMode)
+        updatePreview(*edit.preedit, range, edit.hideCursor);
+    else
+        clearPreview();
+    syncIme(&ctx);
+    return true;
 }
 
 bool LineEdit::onText(const window::TextInputEvent& e, UiContext& c) {
@@ -876,12 +913,20 @@ bool LineEdit::onPreedit(const window::ImePreeditEvent& e, UiContext& c) {
         }
         return false;
     }
+    updatePreview(e, {std::min(anchor_, cursor_), std::max(anchor_, cursor_)}, false);
+    syncIme(&c);
+    return true;
+}
+
+void LineEdit::updatePreview(const window::ImePreeditEvent& e, window::TextInputRange range, bool hideCursor) {
     // Cocoa can unmark just before delivering the commit. Keep the undo
     // boundary across an empty preview, without recording or undoing an edit.
     clearPreview(true);
     if (!e.text.empty()) {
         if (!layout_) layout_ = std::make_unique<VisualLayout>();
-        const auto [first, last] = std::minmax(anchor_, cursor_);
+        const auto [first, last] = range;
+        previewRange_ = range;
+        hidePreviewCursor_ = hideCursor;
         preedit_ = normalize(e.text, multiline_);
         const auto end = boundary(e.text, e.cursorEnd);
         preeditCursor_ = normalize(std::string_view(e.text).substr(0, end), multiline_).size();
@@ -890,8 +935,6 @@ bool LineEdit::onPreedit(const window::ImePreeditEvent& e, UiContext& c) {
         layout_->valid = false;
         reveal_ = true;
     }
-    syncIme(&c);
-    return true;
 }
 
 void LineEdit::onFocus(bool focused) {
@@ -1099,7 +1142,9 @@ bool LineEdit::onScroll(const ScrollEvent& e, UiContext&) {
 }
 
 void LineEdit::syncIme(UiContext* c) {
-    if (!states.focused || !c || !c->window || bounds.empty()) return;
+    if (!states.focused || !c || !c->window) return;
+    c->window->textInputChanged();
+    if (bounds.empty()) return;
     updateViewport(*c, textBounds(), visualLines(*c), true);
 }
 
@@ -1142,7 +1187,7 @@ void LineEdit::paintCaret(Painter& p, UiContext& c, RectF box, float lineOriginX
 
 void LineEdit::underlinePreview(Painter& p, UiContext& c, RectF box, float x,
                                 const gfx::ShapedRun& run, const VisualLine& row) {
-    const auto first = std::min(anchor_, cursor_);
+    const auto first = previewRange_.start;
     const auto a = std::max(first, row.start);
     const auto b = std::min(first + preedit_.size(), row.end);
     if (b <= a) return;
@@ -1166,7 +1211,7 @@ void LineEdit::paintLine(Painter& p, UiContext& c, RectF box, const VisualLine& 
     const float baseline = detail::centeredBaseline(c.physical(box), textFonts(c).primary().metrics(), px);
     c.glyphs.draw(p, run, lineOriginX * c.scale, baseline, px, c.theme.text, monospace, selection);
     if (!preedit_.empty()) underlinePreview(p, c, box, lineOriginX, run, row);
-    if (hasCaret) paintCaret(p, c, box, lineOriginX, run, relCursor, line, glyphBytes);
+    if (hasCaret && !hidePreviewCursor_) paintCaret(p, c, box, lineOriginX, run, relCursor, line, glyphBytes);
 }
 
 void LineEdit::paintPlaceholder(Painter& p, UiContext& c, RectF box) {

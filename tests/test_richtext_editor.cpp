@@ -402,6 +402,7 @@ void protectedTable(ui::UiContext& ctx, std::size_t rows, std::size_t cols, std:
     RichTextEditor e({{paragraph("start"), b, paragraph("finish")}});
     e.setCaret({1, 0});
     CHECK(e.isProtectedTableAt(e.caret()));
+    CHECK(!e.onPreedit({"ignored", 2, 2}, ctx));
     CHECK(!e.onText({"ignored"}, ctx));
     CHECK(!e.insertTableRow());
     CHECK(!e.deleteTableColumn());

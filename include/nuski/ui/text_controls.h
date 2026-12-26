@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 #include <nuski/ui/ui_context.h>
+#include <nuski/ui/text_input.h>
 
 #include <memory>
 #include <span>
@@ -24,7 +25,7 @@ private:
     size_t start_{}, end_{};
 };
 
-class LineEdit : public Widget {
+class LineEdit : public Widget, public TextInputTarget {
 public:
     explicit LineEdit(std::string text = {});
     ~LineEdit() override;
@@ -84,6 +85,13 @@ private:
         bool coalesceable{};
     };
     GapBuffer buffer_;
+    TextInputDocument textInputDocument() const override;
+    bool applyTextInput(const window::TextInputEdit&, UiContext&) override;
+    bool commitTextInput(std::string_view, window::TextInputRange&, UiContext&);
+    void updatePreview(const window::ImePreeditEvent&, window::TextInputRange, bool hideCursor);
+    std::uint64_t textRevision_{};
+    window::TextInputRange previewRange_{};
+    bool hidePreviewCursor_{};
     struct VisualLayout;
     mutable std::unique_ptr<VisualLayout> layout_;
     std::vector<Edit> undo_, redo_;

@@ -73,6 +73,12 @@ public:
     void setTitle(std::string_view title) override { config_.title = title; }
     void setCursor(CursorShape shape) override { cursor_ = shape; }
     void setImeCursorRect(gfx::RectF rect) override { ime_ = rect; }
+    void setTextInputClient(TextInputClient client) override;
+    bool hasTextInputClient() const noexcept { return bool(textClient_); }
+    bool managesTextInput() const noexcept { return textBinding_ != 0; }
+    void cancelPendingTextInput() noexcept { ++textBinding_; textQueue_.reset(); }
+    std::optional<TextInputContext> textInputContext(TextInputQuery query = TextInputQuery::Identity) const;
+    void submitTextInput(TextInputEdit edit);
     void show() override;
     void hide() override { config_.visible = false; }
     void setCloseInterceptor(CloseInterceptor callback) override;
@@ -130,6 +136,16 @@ protected:
     WindowStateEvent state_{};
 
 private:
+    struct TextQueue {
+        std::uint64_t binding{};
+        std::optional<TextInputToken> expected;
+    };
+    std::shared_ptr<TextInputClient> textClient_;
+    std::weak_ptr<TextQueue> textQueue_;
+    std::uint64_t textBinding_{};
+    using TextDelivery = std::function<void(WindowBase&, const TextInputToken*)>;
+    void enqueueText(TextDelivery deliver);
+    void dispatchText(const std::shared_ptr<TextQueue>& queue, const TextDelivery& deliver);
     struct CoalescedMove {
         PointerMoveEvent event;
         bool active{true};

@@ -1627,6 +1627,7 @@ bool UiContext::paintRoot(Widget& root, Painter& p, float w, float h, bool clear
 
 void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h, float factor) {
     flushDeferred();
+    syncTextInputClient();
     syncThemeRevisions();
     w = sanitizeDimension(w);
     h = sanitizeDimension(h);
@@ -1836,8 +1837,12 @@ void UiContext::changeFocus(Widget* target) {
             w.onFocus(false);
         });
     }
-    if (focusEpoch_ != epoch || !canReceiveFocus(observe(targetRef))) return;
+    if (focusEpoch_ != epoch || !canReceiveFocus(observe(targetRef))) {
+        syncTextInputClient();
+        return;
+    }
     focus_ = targetRef;
+    syncTextInputClient();
     focus_.invoke([](Widget& w) {
         w.states.focused = true;
         w.onFocus(true);
@@ -2136,6 +2141,7 @@ bool UiContext::handle(Widget& root, const window::ImePreeditEvent& e) {
 
 bool UiContext::handle(Widget&, const window::CloseEvent&) {
     ScopedFlag guard(blurring_);
+    focus(nullptr);
     cancelDrag();
     cancelCapture();
     cancelTooltip();

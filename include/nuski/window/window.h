@@ -10,6 +10,7 @@
 #include "nuski/window/input.h"
 #include "nuski/window/presenter.h"
 #include "nuski/window/surface_handle.h"
+#include "nuski/window/text_input.h"
 
 #include <cstdint>
 #include <functional>
@@ -143,6 +144,9 @@ public:
     virtual void setIcon(std::span<const gfx::Image> icons) { (void)icons; }
     virtual void setCursor(CursorShape shape) = 0;
     virtual void setImeCursorRect(nuski::gfx::RectF logicalRect) = 0;
+    // Optional native composition support. An empty client clears the previous session.
+    virtual void setTextInputClient(TextInputClient) {}
+    virtual void textInputChanged() {}
     virtual void show() = 0;
     virtual void hide() = 0;
     // Called synchronously on a close request. Return false to veto, or

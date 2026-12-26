@@ -1,5 +1,6 @@
 list(APPEND NUSKI_WINDOW_SOURCES
   src/window/headless.cpp
+  src/window/text_input.cpp
   src/window/window_manager.cpp
   src/window/software_presenter.cpp
   src/window/system_theme.cpp)

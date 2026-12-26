@@ -431,6 +431,9 @@ private:
     void focusInitial(Widget& scope);
     void focusFromPointer(Widget* hit);
     void changeFocus(Widget* target);
+    void syncTextInputClient();
+    window::Window* textInputWindow_{};
+    std::uint64_t textInputEpoch_{};
     bool dispatchKey(Widget& scope, const KeyEvent&);
     friend class ActionRegistry;
     struct ActionScope {

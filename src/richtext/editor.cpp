@@ -44,6 +44,7 @@ struct Location {
     std::size_t index;
     Cell cell;
     std::size_t structuralFills{};
+    std::size_t plainOffset{};
 
     const Block& read() const {
         if (parent->empty()) return cell.table->rows[cell.row].cells[cell.col].content().front();
@@ -347,7 +348,13 @@ struct RichTextEditor::Impl {
     std::size_t grouping{}, revision{};
     bool grouped{}, typing{}, reveal{}, multiClick{}, checking{};
     gfx::PointF restoreScroll{};
-    std::string preedit, pressedLink;
+    std::string pressedLink;
+    struct Composition {
+        DocPos start, end, cursor, replacedEnd;
+        bool hidden{};
+    };
+    std::optional<Composition> preview;
+    bool isolateCommit{};
     PasteSanitizer sanitizer;
     SpellChecker* checker{};
     std::vector<std::optional<SpellCache>> cache;
@@ -388,6 +395,11 @@ struct RichTextEditor::Impl {
             index.entries.push_back({&state.doc.blocks, state.doc.blocks.size() - 1, {}});
         }
         locations = std::move(index.entries);
+        std::size_t offset{};
+        for (auto& loc : locations) {
+            loc.plainOffset = offset;
+            offset += loc.read().text.size() + 1; // One separator between adjacent text blocks.
+        }
         state.anchor = clamp(state.anchor);
         state.caret = clamp(state.caret);
     }
@@ -416,7 +428,10 @@ struct RichTextEditor::Impl {
     void notify(bool edited) {
         auto id = ++revision;
         reveal = true;
-        preedit.clear();
+        clearPreview();
+        isolateCommit = false;
+        if (auto* ctx = owner.contextPtr(); owner.states.focused && ctx && ctx->window)
+            ctx->window->textInputChanged();
         repaint();
         if (grouping) return;
         WeakRef<RichTextEditor> alive(owner);
@@ -427,6 +442,7 @@ struct RichTextEditor::Impl {
     }
 
     void sync() {
+        preview.reset();
         owner.onCancel();
         keys.clear();
         cache.resize(locations.size());
@@ -478,13 +494,14 @@ struct RichTextEditor::Impl {
                block(i).children.empty();
     }
 
-    bool replaceable() const {
-        auto a = first().blockIndex, b = last().blockIndex;
+    bool replaceable(std::size_t a, std::size_t b) const {
         // A table can contribute zero or many positions to the flattened index.
         for (auto i = a; i <= b; ++i)
             if (locations[i].cell.locked || !consecutiveLeaf(a, i)) return false;
         return true;
     }
+
+    bool replaceable() const { return replaceable(first().blockIndex, last().blockIndex); }
 
     bool canReplaceSelection() const {
         if (!owner.hasSelection()) return false;
@@ -547,12 +564,18 @@ struct RichTextEditor::Impl {
     struct Replacement {
         bool inherit = true, run = false, enterTable = false;
         std::optional<DocPos> deletion{};
+        std::optional<std::pair<DocPos, DocPos>> inputRange{};
     };
 
     bool replace(Blocks parts, Replacement options) {
         EditTransaction before = state;
+        if (options.inputRange) {
+            state.anchor = options.inputRange->first;
+            state.caret = options.inputRange->second;
+        }
         if (parts.empty() || !prepareReplacement(options.deletion)) {
             state.anchor = before.anchor;
+            state.caret = before.caret;
             return false;
         }
         auto target = first();
@@ -684,6 +707,15 @@ struct RichTextEditor::Impl {
     std::vector<SpellRange> errors(std::size_t i);
     std::vector<std::size_t> visibleBlocks() const;
     bool paintErrors(gfx::Painter&, ui::UiContext&);
+    std::size_t flat(DocPos p) const { return locations[p.blockIndex].plainOffset + p.utf8Offset; }
+    std::optional<DocPos> position(std::size_t offset) const;
+    using InputRange = std::pair<DocPos, DocPos>;
+    std::optional<InputRange> inputRange(std::optional<window::TextInputRange> range) const;
+    void showDocument(RichDocument doc);
+    void clearPreview();
+    bool showPreview(const window::ImePreeditEvent&, InputRange, bool hidden);
+    void paintPreview(gfx::Painter&, ui::UiContext&);
+    void paintCaret(gfx::Painter&, ui::UiContext&);
     void underline(gfx::Painter&, ui::UiContext&, gfx::RectF) const;
     void prepare(ui::UiContext&);
     float scrollGrab{-1};
@@ -1432,7 +1464,7 @@ const InlineRun* caretRun(const RichLayout& layout, DocPos p, const LineBox** ac
 
 gfx::RectF RichTextEditor::Impl::cursor(const LineBox** active) const {
     const auto& layout = view.layout();
-    auto p = state.caret;
+    auto p = preview ? preview->cursor : state.caret;
     auto match = caretRun(layout, p, active);
     if (!match) return structuralCursor();
     const auto& r = *match;
@@ -1521,34 +1553,135 @@ void RichTextEditor::paint(gfx::Painter& p, ui::UiContext& ctx) {
     p.pushClip(ctx.physical(d.view.clippedBounds));
     auto color = ctx.theme.selection;
     color.a = std::min<std::uint8_t>(color.a, 110);
-    for (auto r : layout().selectionRects(anchor(), caret())) ctx.fill(p, d.screen(r), color);
-    if (d.paintErrors(p, ctx) && states.focused) {
-        auto c = d.screen(d.cursor());
-        if (ctx.window) ctx.window->setImeCursorRect(c);
-        ctx.fill(p, c, ctx.theme.text);
-        if (!d.preedit.empty()) {
-            c.width = ctx.width(d.preedit) + 2;
-            ctx.fill(p, c, ctx.theme.surface);
-            ctx.text(p, c, d.preedit, ctx.theme.text);
-            ctx.fill(p, {c.x, c.bottom() - 1, c.width, 1}, ctx.theme.text);
-        }
-    }
+    if (d.preview) d.paintPreview(p, ctx);
+    else for (auto r : layout().selectionRects(anchor(), caret())) ctx.fill(p, d.screen(r), color);
+    if ((d.preview || d.paintErrors(p, ctx)) && states.focused) d.paintCaret(p, ctx);
     p.popClip();
 }
 
-bool RichTextEditor::onPreedit(const window::ImePreeditEvent& e, ui::UiContext&) {
-    impl_->typing = false;
-    impl_->preedit = clean(e.text);
-    impl_->reveal = true;
-    impl_->repaint();
+void RichTextEditor::Impl::paintCaret(gfx::Painter& p, ui::UiContext& ctx) {
+    auto c = screen(cursor());
+    if (ctx.window) ctx.window->setImeCursorRect(c);
+    if (!preview || !preview->hidden) ctx.fill(p, c, ctx.theme.text);
+}
+
+std::optional<DocPos> RichTextEditor::Impl::position(std::size_t offset) const {
+    if (offset > owner.value.size()) return {};
+    auto it = std::upper_bound(locations.begin(), locations.end(), offset,
+                               [](auto byte, const Location& loc) { return byte < loc.plainOffset; });
+    if (it == locations.begin()) return {};
+    --it;
+    DocPos p{std::size_t(it - locations.begin()), offset - it->plainOffset};
+    if (clamp(p) != p) return {};
+    return p;
+}
+
+std::optional<RichTextEditor::Impl::InputRange>
+RichTextEditor::Impl::inputRange(std::optional<window::TextInputRange> range) const {
+    if (!range) {
+        if (!replaceable()) return {};
+        if (preview) return InputRange{preview->start, preview->replacedEnd};
+        return InputRange{first(), last()};
+    }
+    auto a = position(range->start), b = position(range->end);
+    if (!a || !b || *b < *a || !replaceable(a->blockIndex, b->blockIndex)) return {};
+    return InputRange{*a, *b};
+}
+
+void RichTextEditor::Impl::showDocument(RichDocument doc) {
+    if (!view.layout().runs().empty()) restoreScroll = view.scrollOffset();
+    view.setDocument(std::move(doc));
+    reveal = true;
+    repaint();
+}
+
+void RichTextEditor::Impl::clearPreview() {
+    if (!preview) return;
+    preview.reset();
+    showDocument(state.doc);
+}
+
+static DocPos previewPosition(DocPos start, std::string_view text) {
+    for (char c : text) {
+        if (c == '\n') start = {start.blockIndex + 1, 0};
+        else ++start.utf8Offset;
+    }
+    return start;
+}
+
+static bool validInputSize(std::string_view text) {
+    return text.size() <= maxPaste && std::count(text.begin(), text.end(), '\n') < int(maxParts);
+}
+
+bool RichTextEditor::Impl::showPreview(const window::ImePreeditEvent& event, InputRange range, bool hidden) {
+    typing = false;
+    if (event.text.empty()) {
+        clearPreview();
+        return true;
+    }
+    if (!validInputSize(event.text)) return false;
+    auto text = clean(event.text);
+    if (text.empty() || !validInputSize(text)) return false;
+    // Use the editor's own block splice on a copy. The committed document,
+    // history, selection and semantic value stay untouched until a result arrives.
+    Impl projection(owner, nullptr);
+    projection.state = state;
+    projection.state.anchor = range.first;
+    projection.state.caret = range.second;
+    projection.index();
+    const auto end = projection.splice(paragraphs(text, state.style).blocks, true);
+    const auto prefix = clean(std::string_view(event.text).substr(0, event.cursorEnd));
+    auto caret = previewPosition(range.first, prefix);
+    try {
+        showDocument(std::move(projection.state.doc));
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+    preview = Composition{range.first, end, caret, range.second, hidden};
+    isolateCommit = true;
     return true;
 }
 
+void RichTextEditor::Impl::paintPreview(gfx::Painter& p, ui::UiContext& ctx) {
+    for (auto r : view.layout().selectionRects(preview->start, preview->end)) {
+        const auto box = screen(r);
+        ctx.fill(p, {box.x, box.bottom() - 1, box.width, 1}, ctx.theme.accent);
+    }
+}
+
+ui::TextInputDocument RichTextEditor::textInputDocument() const {
+    const auto& d = *impl_;
+    return {value, d.flat(anchor()), d.flat(caret()), d.revision, !d.replaceable(), true};
+}
+
+bool RichTextEditor::applyTextInput(const window::TextInputEdit& edit, ui::UiContext&) {
+    auto& d = *impl_;
+    if (edit.target.revision != d.revision) return false;
+    auto range = d.inputRange(edit.replacement);
+    if (!range) return false;
+    if (edit.changesDocument()) {
+        auto text = clean(*edit.commit);
+        if (!validInputSize(text)) return false;
+        WeakRef<RichTextEditor> self(*this);
+        if (!d.replace(paragraphs(text, d.state.style).blocks, {.inputRange = range})) return false;
+        if (!self.alive() || d.revision != edit.target.revision + 1 || !states.focused) return true;
+        range = Impl::InputRange{d.first(), d.last()};
+    }
+    if (edit.preedit) return d.showPreview(*edit.preedit, *range, edit.hideCursor);
+    d.clearPreview();
+    return true;
+}
+
+bool RichTextEditor::onPreedit(const window::ImePreeditEvent& e, ui::UiContext&) {
+    auto range = impl_->inputRange({});
+    return range && impl_->showPreview(e, *range, false);
+}
+
 bool RichTextEditor::onText(const window::TextInputEvent& e, ui::UiContext&) {
-    impl_->preedit.clear();
+    impl_->clearPreview();
     auto text = clean(e.text);
     if (text.find('\n') != text.npos) return pastePlain(text);
-    return impl_->insert(std::move(text), true);
+    return impl_->insert(std::move(text), !impl_->isolateCommit);
 }
 
 void RichTextEditor::Impl::navigate(Key key, bool control, bool extend, ui::UiContext& ctx) {
@@ -1646,6 +1779,14 @@ bool RichTextEditor::Impl::editKey(const window::KeyEvent& e, ui::UiContext& ctx
 
 bool RichTextEditor::onKey(const window::KeyEvent& e, ui::UiContext& ctx) {
     if (!e.pressed) return false;
+    if (impl_->preview) {
+        if (e.key == Key::Escape) {
+            ++impl_->revision;
+            impl_->clearPreview();
+            impl_->repaint();
+        }
+        return true;
+    }
     const bool control = !(e.mods & window::ModAlt) && (e.mods & (window::ModCtrl | window::ModSuper));
     const bool shift = e.mods & window::ModShift;
     if (e.key >= Key::Left && e.key <= Key::End) {
@@ -1674,6 +1815,7 @@ window::CursorShape RichTextEditor::cursorShape() const { return window::CursorS
 
 bool RichTextEditor::onPointer(const window::PointerButtonEvent& e, ui::UiContext& ctx) {
     auto& d = *impl_;
+    d.clearPreview();
     d.prepare(ctx);
     if (d.scrollPointer(e, ctx)) return true;
     auto local = d.local(e.x, e.y);
@@ -1725,7 +1867,8 @@ void RichTextEditor::onCancel() {
     Widget::onCancel();
     impl_->multiClick = false;
     impl_->pressedLink.clear();
-    impl_->preedit.clear();
+    impl_->clearPreview();
+    impl_->isolateCommit = false;
 }
 
 void RichTextEditor::onFocus(bool focused) {

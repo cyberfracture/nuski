@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 list(APPEND NUSKI_UI_SOURCES
   src/ui/ui_context.cpp
+  src/ui/text_input.cpp
   src/ui/dnd.cpp
   src/ui/chrome.cpp
   src/ui/button_style.cpp

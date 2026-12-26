@@ -120,6 +120,8 @@ void WindowBase::setCloseInterceptor(CloseInterceptor callback) {
 void WindowBase::finishClose() {
     if (closed_) return;
     closed_ = true;
+    textClient_.reset();
+    ++textBinding_;
     stopTasks();
     cancelPendingMove();
     WeakRef<WindowBase> self(*this);
@@ -256,6 +258,11 @@ void WindowBase::deliver(const Event& event, std::shared_ptr<Callback> WindowBas
 
 void WindowBase::injectEvent(const InputEvent& event) {
     if (closed_) return;
+    if (std::holds_alternative<TextInputEvent>(event) || std::holds_alternative<ImePreeditEvent>(event)) {
+        return enqueueText([event](WindowBase& w, const TextInputToken*) {
+            if (auto current = w.callback_) (*current)(event);
+        });
+    }
     if (auto* move = std::get_if<PointerMoveEvent>(&event); move && isCoalescableMove(*move)) {
         return deliverMove(*move);
     }

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #include "window_base.h"
+#include "wayland_text_input.h"
 #include "platform_logic.h"
 #include "xkb_helper.h"
 
@@ -401,7 +402,7 @@ struct WaylandTarget : detail::MimeWindow {
     using MimeWindow::MimeWindow;
     MultiClickTracker clicks;
     void restoreCursor() { setCursor(cursor_); }
-    void restoreIme() { setImeCursorRect(ime_); }
+    gfx::RectF imeRect() const { return ime_; }
     virtual void layerShellRemoved() {}
 };
 
@@ -467,9 +468,8 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     float x{}, y{}, dragX_{}, dragY_{}, scrollX_{}, scrollY_{};
     std::uint8_t pressedButtons_{};
     bool repeatActive_{}, destroying_{false};
-    std::optional<ImePreeditEvent> preedit;
-    bool showingPreedit{};
-    std::string committed;
+    detail::WaylandTextInput text;
+    bool textUpdatePending{};
 #if defined(__linux__)
     detail::LinuxThemeWatcher themeWatcher_;
 #endif
@@ -521,6 +521,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     void releaseTextInput() {
         textLeave(nullptr, nullptr);
         api.release(input);
+        text = {};
     }
 
     void releasePointer() {
@@ -781,35 +782,41 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     void modifiers(Proxy*, Arg* args) {
         keys.modifiers(args[1].u, args[2].u, args[3].u, args[4].u);
     }
+    void updateTextInput() {
+        if (!textFocus || !input) return;
+        text.update(*textFocus, textFocus->imeRect(), [this](U op, auto... values) {
+            api.send(input, op, values...);
+        });
+        flush();
+    }
+    void scheduleTextInput() {
+        if (textUpdatePending || !textFocus) return;
+        textUpdatePending = loop_->post(WeakRef<WaylandDisplay>(*this), [](WaylandDisplay& self) {
+            self.textUpdatePending = false;
+            self.updateTextInput();
+        });
+    }
     void textEnter(Proxy*, Arg* args) {
+        if (textFocus) textLeave(nullptr, nullptr);
         textFocus = find(args[0].object);
-        if (!textFocus) return;
-        api.send(input, 1);
-        textFocus->restoreIme();
+        updateTextInput();
     }
     void textLeave(Proxy*, Arg*) {
-        auto* previous = std::exchange(textFocus, nullptr);
-        showingPreedit = false;
-        committed.clear();
-        preedit.reset();
-        if (previous) previous->injectEvent(ImePreeditEvent{});
+        text.leave(std::exchange(textFocus, nullptr));
     }
     void textPreedit(Proxy*, Arg* args) {
-        preedit = ImePreeditEvent{args[0].s ? args[0].s : "", U(std::max(0, args[1].i)),
-                                  U(std::max(0, args[2].i))};
+        if (textFocus) text.preedit(args[0].s, args[1].i, args[2].i);
     }
     void textCommit(Proxy*, Arg* args) {
-        if (args[0].s) committed += args[0].s;
+        if (textFocus) text.commitString(args[0].s);
     }
-    void textDone(Proxy*, Arg*) {
-        // Each v3 batch starts with an empty pending preedit. A bare done
-        // cancels the previous one. A commit already clears it in the editor.
-        if (showingPreedit && !preedit && committed.empty()) preedit.emplace();
-        showingPreedit = preedit && !preedit->text.empty();
-        if (textFocus && !committed.empty()) textFocus->injectEvent(TextInputEvent{std::exchange(committed, {})});
-        if (textFocus && preedit) textFocus->injectEvent(*preedit);
-        committed.clear();
-        preedit.reset();
+    void textDelete(Proxy*, Arg* args) {
+        if (textFocus) text.deleteSurrounding(args[0].u, args[1].u);
+    }
+    void textDone(Proxy*, Arg* args) {
+        if (!textFocus) return;
+        text.done(*textFocus, args[0].u);
+        scheduleTextInput();
     }
 
     void offer(Proxy*, Arg* args) {
@@ -1218,7 +1225,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (inputMgr && !input) {
             input = api.make(inputMgr, 1, &textType, seat);
             listen<&WaylandDisplay::textEnter, &WaylandDisplay::textLeave, &WaylandDisplay::textPreedit,
-                   &WaylandDisplay::textCommit, nullptr, &WaylandDisplay::textDone>(input);
+                   &WaylandDisplay::textCommit, &WaylandDisplay::textDelete, &WaylandDisplay::textDone>(input);
         }
         if (dataMgr && !device) {
             device = api.make(dataMgr, 1, api.device, seat);
@@ -1841,10 +1848,10 @@ public:
     }
     void setImeCursorRect(gfx::RectF rect) override {
         ime_ = rect;
-        if (session->textFocus != this) return;
-        api.send(session->input, 6, int(rect.x), int(rect.y), int(rect.width), int(rect.height));
-        api.send(session->input, 7);
-        flush();
+        textInputChanged();
+    }
+    void textInputChanged() override {
+        if (session->textFocus == this) session->scheduleTextInput();
     }
     void activate(std::string_view token) override {
         if (isToast() || token.empty()) return;

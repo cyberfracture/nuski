@@ -254,15 +254,20 @@ int wayland(const gfx::FontFace& face) {
     edit.select(8, 4);
     unsigned changes{};
     auto conn = edit.changed.connect([&](const std::string&) { ++changes; });
-    window->setEventCallback([&](const InputEvent& event) {
-        ctx.dispatch(edit, event);
-        if (std::holds_alternative<ImePreeditEvent>(event) || std::holds_alternative<TextInputEvent>(event))
-            window->setTitle(edit.text() + "|" + edit.preedit() + "|" + std::to_string(changes));
-    });
+    window->setEventCallback([&](const InputEvent& event) { ctx.dispatch(edit, event); });
     window->setTitle("ready");
+    std::string previous = "New name||0";
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (!window->isClosed() && std::chrono::steady_clock::now() < deadline) loop.runOnce(20);
-    check(window->isClosed() && changes == 1);
+    while (!window->isClosed() && std::chrono::steady_clock::now() < deadline) {
+        loop.runOnce(20);
+        auto receipt = edit.text() + "|" + edit.preedit() + "|" + std::to_string(changes);
+        if (!window->isClosed() && previous != receipt) window->setTitle(previous = receipt);
+    }
+    check(window->isClosed() && changes == 3);
+    edit.undo();
+    check(edit.text() == "New 山");
+    edit.undo();
+    check(edit.text() == "New 名");
     edit.undo();
     check(edit.text() == "New name" && edit.selectedText() == "name");
     return 0;

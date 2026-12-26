@@ -4,6 +4,7 @@
 
 #include <nuski/richtext/layout.h>
 #include <nuski/ui/widget.h>
+#include <nuski/ui/text_input.h>
 
 #include <functional>
 #include <memory>
@@ -31,7 +32,7 @@ public:
 // Applied to both paste formats before built-in validation. Clear blocks to veto.
 using PasteSanitizer = std::function<void(RichDocument&)>;
 
-class RichTextEditor : public ui::Widget {
+class RichTextEditor : public ui::Widget, public ui::TextInputTarget {
 public:
     explicit RichTextEditor(RichDocument document = {}, gfx::DocumentImageCache* images = nullptr);
     ~RichTextEditor() override;
@@ -121,6 +122,8 @@ public:
     void onFocus(bool focused) override;
 
 private:
+    ui::TextInputDocument textInputDocument() const override;
+    bool applyTextInput(const window::TextInputEdit&, ui::UiContext&) override;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

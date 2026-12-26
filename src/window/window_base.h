@@ -27,6 +27,11 @@ struct PixelRect {
     bool empty() const noexcept { return width == 0 || height == 0; }
 };
 
+// Wayland counts UTF-8 bytes adjacent to the selection at delivery time.
+struct SurroundingDeletion {
+    std::uint32_t before{}, after{};
+};
+
 PixelRect clampDamage(gfx::RectF rect, unsigned width, unsigned height);
 void copyPixelRect(std::uint8_t* dst, const std::uint8_t* src, unsigned strideBytes, PixelRect rect);
 
@@ -78,7 +83,7 @@ public:
     bool managesTextInput() const noexcept { return textBinding_ != 0; }
     void cancelPendingTextInput() noexcept { ++textBinding_; textQueue_.reset(); }
     std::optional<TextInputContext> textInputContext(TextInputQuery query = TextInputQuery::Identity) const;
-    void submitTextInput(TextInputEdit edit);
+    void submitTextInput(TextInputEdit edit, SurroundingDeletion deletion = {});
     bool applyingTextInput(const TextInputToken& original) const noexcept { return activeInput_ == original; }
     void show() override;
     void hide() override { config_.visible = false; }

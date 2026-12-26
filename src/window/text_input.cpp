@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "window_base.h"
+#include <algorithm>
 #include <utility>
 
 namespace nuski::window::detail {
@@ -9,6 +10,19 @@ std::optional<TextInputToken> identity(const WindowBase& window) {
     auto context = window.textInputContext();
     if (!context) return {};
     return context->token;
+}
+
+bool resolveDeletion(const WindowBase& window, TextInputEdit& edit, SurroundingDeletion deletion) {
+    const auto context = window.textInputContext(TextInputQuery::Surrounding);
+    if (!context || context->token != edit.target || !context->surrounding) return false;
+    const auto& s = *context->surrounding;
+    const auto [first, last] = std::minmax(s.cursor, s.anchor);
+    if (last > s.text.size() || deletion.before > first || deletion.after > s.text.size() - last)
+        return false;
+    edit.replacement = TextInputRange{s.baseByte + first - deletion.before, s.baseByte + last + deletion.after};
+    if (!edit.commit) edit.commit.emplace();
+    edit.preserveSelection = first != last && edit.commit->empty();
+    return true;
 }
 } // namespace
 
@@ -52,15 +66,18 @@ void WindowBase::dispatchText(const std::shared_ptr<TextQueue>& queue, const Tex
     if (identity(*this) == next) queue->expected = next;
 }
 
-void WindowBase::submitTextInput(TextInputEdit edit) {
+void WindowBase::submitTextInput(TextInputEdit edit, SurroundingDeletion deletion) {
     if (closed_ || !textClient_ || identity(*this) != edit.target) return;
-    enqueueText([edit = std::move(edit)](WindowBase& w, const TextInputToken* current) mutable {
+    enqueueText([edit = std::move(edit), deletion](WindowBase& w, const TextInputToken* current) mutable {
         auto client = w.textClient_;
         if (!client || !current) return false;
         // Absolute byte ranges are valid only against the exact document
         // supplied to the input method. Relative typing can follow a commit.
         if (edit.replacement && edit.target != *current) return false;
         edit.target = *current;
+        // Multiple Wayland done events can arrive before the UI loop runs.
+        // Only now does the selection include the preceding accepted commit.
+        if ((deletion.before || deletion.after) && !resolveDeletion(w, edit, deletion)) return false;
         struct Restore {
             WeakRef<WindowBase> window;
             std::optional<TextInputToken> previous;

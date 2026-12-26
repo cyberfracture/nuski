@@ -406,6 +406,48 @@ void waylandBatches(const gfx::FontFace& font) {
     check(s.first.preedit().empty());
 }
 
+void queuedWaylandEdits(const gfx::FontFace& font) {
+    Scene s(font);
+    auto& w = s.window;
+    s.first.setText("ab");
+    w.publish({1, 5, 3, 6, 7});
+    w.input.commitString("名");
+    w.input.done(w, 1);
+    w.input.deleteSurrounding(3, 0); // Relative to the preceding commit in this pump.
+    w.input.commitString("X");
+    w.input.preedit("y", 1, 1);
+    w.input.done(w, 1);
+    s.loop.run();
+    check(s.first.text() == "abX" && s.first.preedit() == "y");
+    w.input.commitString("Y");
+    w.input.done(w, 1);
+    w.input.deleteSurrounding(2, 0);
+    w.input.done(w, 1);
+    s.loop.run();
+    check(s.first.text() == "ab" && s.first.preedit().empty());
+    s.first.undo();
+    check(s.first.text() == "abXY");
+}
+
+void queuedRanges(const gfx::FontFace& font) {
+    Scene s(font);
+    s.first.setText("ab");
+    const auto token = s.state().token;
+    s.window.submitTextInput({token, {}, "c"});
+    s.window.submitTextInput({token, TextInputRange{0, 2}, "old"});
+    s.loop.run();
+    check(s.first.text() == "abc"); // Never translate a stale absolute byte range.
+    auto& w = s.window;
+    w.publish({1, 5, 3, 6, 7});
+    w.input.commitString("d");
+    w.input.done(w, 1);
+    w.input.deleteSurrounding(1, 0);
+    w.input.done(w, 1);
+    s.first.setText("new model");
+    s.loop.run();
+    check(s.first.text() == "new model");
+}
+
 void boundedContext(const gfx::FontFace& font) {
     Scene s(font);
     s.first.select(8, 1);
@@ -637,6 +679,8 @@ int main() {
     waylandPrivacy(*font);
     waylandOwnership(*font);
     waylandBatches(*font);
+    queuedWaylandEdits(*font);
+    queuedRanges(*font);
     boundedContext(*font);
     replacement(*font);
     richComposition(*font);

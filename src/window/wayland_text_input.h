@@ -80,25 +80,13 @@ class WaylandTextInput {
         rectangle_ = {};
     }
 
-    static bool deletion(TextInputEdit& edit, const SurroundingText& s, const Batch& batch) {
-        const auto [first, last] = std::minmax(s.cursor, s.anchor);
-        if (batch.before > first || batch.after > s.text.size() - last) return false;
-        edit.replacement = TextInputRange{s.baseByte + first - batch.before, s.baseByte + last + batch.after};
-        if (!edit.commit) edit.commit.emplace();
-        edit.preserveSelection = first != last && edit.commit->empty();
-        return true;
-    }
-
     void submit(WindowBase& window, Batch batch) {
-        auto state = window.textInputContext(batch.deletes() ? TextInputQuery::Surrounding
-                                                             : TextInputQuery::Identity);
+        if (batch.deletes() && !hasContext_) return;
+        auto state = window.textInputContext();
         if (!state || (published_ != state->token && applied_ != state->token)) return;
         TextInputEdit edit{state->token, {}, std::move(batch.commit), std::move(batch.preview), batch.hideCursor};
-        if (batch.deletes()) {
-            if (!state->surrounding || !deletion(edit, *state->surrounding, batch)) return;
-        }
         showing_ = edit.preedit && !edit.preedit->text.empty();
-        window.submitTextInput(std::move(edit));
+        window.submitTextInput(std::move(edit), {batch.before, batch.after});
     }
 
     void legacy(WindowBase& window, const Batch& batch) {

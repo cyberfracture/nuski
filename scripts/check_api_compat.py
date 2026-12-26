@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
-"""Guard the public source declarations published with Nuski v0.2.2."""
+"""Guard the public source declarations from each supported Nuski release."""
 
 import gzip
 import json
@@ -9,8 +9,8 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = ROOT / "tests/fixtures/nuski-v0.2.2.json.gz"
-CHANGES = ROOT / "tests/fixtures/api-reviewed.json"
+FIXTURES = ROOT / "tests/fixtures"
+BASELINES = {"v0.2.2": "api-reviewed.json", "v0.3.0": "api-reviewed-v0.3.0.json"}
 CURRENT = ROOT / "docs/nuski_api_spec.json"
 GROUPS = ("classes", "structs", "functions", "aliases", "concepts", "enums")
 
@@ -45,14 +45,23 @@ def compare(released, current, reviewed=()):
     return sorted(missing)
 
 
+def compare_baseline(version, current):
+    published = FIXTURES / f"nuski-{version}.json.gz"
+    released = json.loads(gzip.decompress(published.read_bytes()))
+    reviewed = json.loads((FIXTURES / BASELINES[version]).read_bytes())
+    return compare(released, current, reviewed)
+
+
 def main():
-    released = json.loads(gzip.decompress(BASE.read_bytes()))
-    reviewed = json.loads(CHANGES.read_bytes())
-    issues = compare(released, json.loads(CURRENT.read_bytes()), reviewed)
-    for group, symbol, field, before in issues:
-        print(f"Removed or changed {group} {symbol} {field} — {before}", file=sys.stderr)
-    print(f"Public API compared with v0.2.2, {len(issues)} unreviewed changes")
-    return int(bool(issues))
+    current = json.loads(CURRENT.read_bytes())
+    failed = False
+    for version in BASELINES:
+        issues = compare_baseline(version, current)
+        for group, symbol, field, before in issues:
+            print(f"{version} changed {group} {symbol} {field} — {before}", file=sys.stderr)
+        print(f"Public API compared with {version}, {len(issues)} unreviewed changes")
+        failed |= bool(issues)
+    return int(failed)
 
 
 if __name__ == "__main__":

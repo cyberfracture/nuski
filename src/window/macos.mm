@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifdef __APPLE__
-#include "window_base.h"
+#include "native_transfer.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -234,18 +234,127 @@ struct CocoaSession {
     }
 };
 
-std::vector<std::string> droppedFilePaths(NSPasteboard* pasteboard) {
-    if (!pasteboard) return {};
-    NSDictionary* opts = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
-    NSArray* items = [pasteboard readObjectsForClasses:@[[NSURL class]] options:opts];
+// Read the individual file-url representations. Asking AppKit to choose
+// objects can prefer another type on mixed-format items or normalize paths.
+ClipboardMimeData readFileItems(NSPasteboard* board) {
     std::vector<std::string> paths;
-    for (NSURL* url in items) {
-        if (paths.size() >= kMaxDropPaths) break;
-        if ([url isKindOfClass:[NSURL class]] && url.isFileURL && url.path.length) {
-            paths.push_back(stringBytes(url.path));
-        }
+    std::size_t remaining = detail::kMaxUriListBytes;
+    for (NSPasteboardItem* item in board.pasteboardItems) {
+        auto value = [item stringForType:NSPasteboardTypeFileURL];
+        if (!value) continue;
+        if (paths.size() >= kMaxDropPaths || value.length > remaining) return {};
+        const auto uri = stringBytes(value);
+        if (uri.size() > remaining) return {};
+        remaining -= uri.size();
+        auto path = detail::parseSingleFileUri(uri);
+        if (!path) return {};
+        paths.push_back(std::move(*path));
     }
-    return paths;
+    return detail::fileList(paths);
+}
+
+NSPasteboardType pasteboardType(std::string_view type) {
+    if (detail::sameMime(type, detail::plainMime)) return NSPasteboardTypeString;
+    if (type == detail::htmlMime) return NSPasteboardTypeHTML;
+    if (type == detail::pngMime) return NSPasteboardTypePNG;
+    if (type == detail::uriMime) return NSPasteboardTypeFileURL;
+    if (type == detail::richMime) return @"com.nuski.richtext-json";
+    return nil;
+}
+
+NSArray<NSPasteboardType>* nativeTypes() {
+    NSMutableArray<NSPasteboardType>* types = [NSMutableArray array];
+    for (auto mime : detail::publicFormats) [types addObject:pasteboardType(mime)];
+    return types;
+}
+
+bool appendFiles(NSMutableArray<NSPasteboardItem*>* items, std::string_view value) {
+    auto paths = detail::localFiles(value);
+    if (paths.empty()) return false;
+    for (const auto& path : paths) {
+        // NSURL fileURLWithPath decomposes Unicode even for non-existent files.
+        // Preserve the exact UTF-8 bytes when publishing an already parsed URI.
+        const auto url = nuski::core::Url::fromLocalPath(path);
+        if (!url) return false;
+        auto item = [[NSPasteboardItem alloc] init];
+        if (![item setString:cocoaString(url->toString()) forType:NSPasteboardTypeFileURL]) return false;
+        [items addObject:item];
+    }
+    return true;
+}
+
+bool encodeItem(NSPasteboardItem* item, const ClipboardMimeData::Entry& entry) {
+    NSPasteboardType type = pasteboardType(entry.mimeType);
+    if (!type) return false;
+    if (entry.mimeType == detail::uriMime) return true;
+    if (entry.mimeType == detail::pngMime && !nuski::gfx::decodePng(entry.bytes)) return false;
+    if ([type isEqualToString:NSPasteboardTypeString]) {
+        NSString* text = [[NSString alloc] initWithBytes:entry.bytes.data() length:entry.bytes.size()
+                                                encoding:NSUTF8StringEncoding];
+        return text && [item setString:text forType:type];
+    }
+    NSData* bytes = [NSData dataWithBytes:entry.bytes.data() length:entry.bytes.size()];
+    return [item setData:bytes forType:type];
+}
+
+NSArray<NSPasteboardItem*>* pasteboardItems(const ClipboardMimeData& data) {
+    if (!data.valid()) return nil;
+    NSMutableArray<NSPasteboardItem*>* items = [NSMutableArray array];
+    if (auto* files = detail::findMime(data, detail::uriMime)) {
+        if (!appendFiles(items, detail::byteView(*files))) return nil;
+    } else {
+        [items addObject:[[NSPasteboardItem alloc] init]];
+    }
+    for (const auto& entry : data.entries)
+        if (!encodeItem(items.firstObject, entry)) return nil;
+    return items;
+}
+
+ClipboardMimeData readPasteboardText(NSPasteboard* board, std::string_view mime) {
+    NSString* value = [board stringForType:NSPasteboardTypeString];
+    if (!value || value.length > ClipboardMimeData::kMaxBytes) return {};
+    return detail::singleMime(mime, stringBytes(value));
+}
+
+ClipboardMimeData pasteboardEntry(NSPasteboard* board, std::string_view mime) {
+    auto type = pasteboardType(mime);
+    if (!type || ![board.types containsObject:type]) return {};
+    if (mime == detail::uriMime) return readFileItems(board);
+    if (detail::sameMime(mime, detail::plainMime)) return readPasteboardText(board, mime);
+    NSData* data = [board dataForType:type];
+    if (!data || data.length > ClipboardMimeData::kMaxBytes) return {};
+    const auto* bytes = static_cast<const std::uint8_t*>(data.bytes);
+    if (mime == detail::pngMime && !nuski::gfx::decodePng({bytes, data.length})) return {};
+    return detail::singleMime(mime, {static_cast<const char*>(data.bytes), data.length});
+}
+
+NSDragOperation nativeOperation(DragAction actions) {
+    NSDragOperation result = NSDragOperationNone;
+    if (hasAction(actions, DragAction::Copy)) result |= NSDragOperationCopy;
+    if (hasAction(actions, DragAction::Move)) result |= NSDragOperationMove;
+    if (hasAction(actions, DragAction::Link)) result |= NSDragOperationLink;
+    return result;
+}
+
+DragAction dragActions(NSDragOperation mask) {
+    DragAction actions{};
+    if (mask & NSDragOperationCopy) actions = actions | DragAction::Copy;
+    if (mask & NSDragOperationMove) actions = actions | DragAction::Move;
+    if (mask & NSDragOperationLink) actions = actions | DragAction::Link;
+    return actions;
+}
+
+NSArray<NSDraggingItem*>* draggingItems(const ClipboardMimeData& data, NSPoint at) {
+    auto items = pasteboardItems(data);
+    if (!items.count) return nil;
+    NSMutableArray<NSDraggingItem*>* result = [NSMutableArray array];
+    NSImage* icon = [NSImage imageNamed:NSImageNameMultipleDocuments];
+    for (NSPasteboardItem* item in items) {
+        auto dragging = [[NSDraggingItem alloc] initWithPasteboardWriter:item];
+        [dragging setDraggingFrame:NSMakeRect(at.x - 12, at.y - 12, 24, 24) contents:icon];
+        [result addObject:dragging];
+    }
+    return result;
 }
 
 std::string_view cocoaExtension(std::string_view ext) {
@@ -322,9 +431,10 @@ void readCocoaThemeForAppearance(SystemThemeInfo& info, NSAppearance* appearance
 }
 } // namespace
 
-@interface NuskiView : NSView <NSTextInputClient, NSWindowDelegate, NSDraggingDestination>
+@interface NuskiView : NSView <NSTextInputClient, NSWindowDelegate, NSDraggingDestination, NSDraggingSource>
 @property(nonatomic, assign) nuski::window::detail::CocoaWindow* owner;
 @property(nonatomic, strong) CAMetalLayer* metal;
+@property(nonatomic, strong) NSEvent* press;
 @property(nonatomic, strong) NSTrackingArea* tracking;
 @property(nonatomic, copy) NSString* marked;
 @property(nonatomic) NSRange selection;
@@ -335,7 +445,13 @@ void readCocoaThemeForAppearance(SystemThemeInfo& info, NSAppearance* appearance
 @end
 
 namespace nuski::window::detail {
-class CocoaWindow final : public WindowBase {
+class CocoaWindow final : public MimeWindow {
+    std::shared_ptr<NativeDrag> drag_;
+    __weak NSDraggingSession* dragging_{};
+    DragChoice choice_;
+    std::vector<std::string> types_;
+    bool local_{};
+    NSPasteboard* board_{};
     NSWindow* window{};
     NuskiView* view{};
     std::shared_ptr<CocoaSession> session_;
@@ -349,11 +465,12 @@ class CocoaWindow final : public WindowBase {
     }
 
 public:
-    CocoaWindow(const WindowConfig& config, EventLoop& loop) : WindowBase(config, &loop) {}
+    CocoaWindow(const WindowConfig& config, EventLoop& loop) : MimeWindow(config, &loop) {}
     ~CocoaWindow() override {
         dismissChildren();
         detachLifetime();
         view.owner = nullptr;
+        cancelDrag();
         window.delegate = nil;
         [window.parentWindow removeChildWindow:window];
         [window close];
@@ -404,7 +521,8 @@ public:
         view.metal = [CAMetalLayer layer];
         view.metal.opaque = NO;
         [view.layer addSublayer:view.metal];
-        [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+        [view registerForDraggedTypes:nativeTypes()];
+        board_ = [NSPasteboard generalPasteboard];
         window.contentView = view;
         window.delegate = view;
         [window makeFirstResponder:view];
@@ -416,6 +534,7 @@ public:
         if (config_.visible) show();
         return true;
     }
+    void* accessibilityHost() const noexcept override { return (__bridge void*)view; }
     void notifyMiniaturized(bool minimized) {
         minimized_ = minimized;
         const bool maximized = !minimized_ && !fullscreen_ && window && window.isZoomed != NO;
@@ -449,9 +568,11 @@ public:
         WindowBase::show();
     }
     void hide() override {
+        view.press = nil;
         WindowBase::hide();
         if (isClosed()) [window.parentWindow removeChildWindow:window];
         [window orderOut:nil];
+        cancelDrag();
     }
     void minimize() override {
         if (isClosed() || !window) return;
@@ -506,16 +627,37 @@ public:
         view.caret = NSMakeRect(r.x,r.y,r.width,r.height);
         [view.inputContext invalidateCharacterCoordinates];
     }
-    void setClipboardText(std::string_view value) override {
+    TransferCapabilities transferCapabilities() const noexcept override {
+        const bool ready = isVisible() && view.press && !dragging_ && !isLocalDragActive();
+        return {true, !isClosed(), true, true, ready, false};
+    }
+    void usePasteboard(NSPasteboard* board) {
+        ownsClipboard_ = false;
+        board_ = board;
+    }
+    bool setClipboardData(ClipboardMimeData data) override {
+        PayloadWipe wipe{data};
         @autoreleasepool {
-            auto board = [NSPasteboard generalPasteboard];
-            [board clearContents];
-            recordClipboardWrite([board setString:cocoaString(value) forType:NSPasteboardTypeString]);
+            auto items = pasteboardItems(data);
+            if (isClosed() || !items.count) return false;
+            [board_ clearContents];
+            recordClipboardWrite([board_ writeObjects:items]);
+            return ownsClipboard_;
+        }
+    }
+    ClipboardMimeData clipboardData(std::span<const std::string_view> preferred) const override {
+        if (isClosed()) return {};
+        @autoreleasepool {
+            for (auto type : preferred) {
+                auto data = pasteboardEntry(board_, type);
+                if (data.valid()) return data;
+            }
+            return {};
         }
     }
     std::uint64_t clipboardChangeToken() const override {
         @autoreleasepool {
-            return static_cast<std::uint64_t>([NSPasteboard generalPasteboard].changeCount) + 1u;
+            return static_cast<std::uint64_t>(board_.changeCount) + 1u;
         }
     }
     bool ownsClipboard(std::uint64_t expectedToken) const override {
@@ -524,36 +666,105 @@ public:
     }
     bool clearClipboard(std::uint64_t expectedToken) override {
         @autoreleasepool {
-            auto board = [NSPasteboard generalPasteboard];
+
             if (!ownsClipboard(expectedToken)) return false;
-            [board clearContents];
+            [board_ clearContents];
             ownsClipboard_ = false;
             return true;
         }
     }
-    std::string clipboardText() const override {
-        @autoreleasepool {
-            return stringBytes([[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString]);
-        }
+    bool startDrag(ClipboardMimeData data, DragAction allowed) override {
+        return startDrag(OutboundDragRequest{std::move(data), {}, allowed});
     }
-    void setClipboardImage(const gfx::Image& image) override {
-        @autoreleasepool {
-            auto png = gfx::encodePng(image);
-            ClipboardWipe wipePng{png};
-            if (png.empty()) return;
-            NSData* data = [NSData dataWithBytes:png.data() length:png.size()];
-            auto board = [NSPasteboard generalPasteboard];
-            [board clearContents];
-            recordClipboardWrite([board setData:data forType:NSPasteboardTypePNG]);
-        }
+    bool startDrag(OutboundDragRequest request) override {
+        if (!transferCapabilities().dragReady || !request.deferredFormats.empty() ||
+            !validOutbound(request)) return false;
+        NSEvent* event = view.press;
+        const auto point = [view convertPoint:event.locationInWindow fromView:nil];
+        auto items = draggingItems(request.immediate, point);
+        if (!items.count) return false;
+        view.press = nil;
+        drag_ = std::make_shared<NativeDrag>(request);
+        dragging_ = [view beginDraggingSessionWithItems:items event:event source:view];
+        if (dragging_) return true;
+        drag_->finish = {};
+        drag_.reset();
+        return false;
     }
-    std::optional<gfx::Image> clipboardImage() const override {
-        @autoreleasepool {
-            constexpr std::size_t kMaxClipboardImageBytes = 16u * 1024u * 1024u;
-            NSData* data = [[NSPasteboard generalPasteboard] dataForType:NSPasteboardTypePNG];
-            if (!data.length || data.length > kMaxClipboardImageBytes) return {};
-            return gfx::decodePng({static_cast<const std::uint8_t*>(data.bytes), data.length});
+    bool isLocalDragActive() const noexcept override { return drag_ && !drag_->done; }
+    void cancelDrag() override {
+        if (auto drag = std::exchange(drag_, {})) drag->complete(false);
+    }
+    NSDragOperation operations() const {
+        return drag_ ? nativeOperation(drag_->allowed) : NSDragOperationNone;
+    }
+    void ended(NSDragOperation operation) {
+        dragging_ = nil;
+        auto state = std::exchange(drag_, {});
+        if (!state) return;
+        const auto chosen = dragActions(operation);
+        const bool dropped = hasAction(state->allowed, chosen) && chosen == firstAction(chosen);
+        // Give the queued local button release precedence over native completion.
+        loop_->post([state, dropped] { state->complete(dropped); });
+    }
+    NSPoint location(id<NSDraggingInfo> sender) const {
+        return [view convertPoint:sender.draggingLocation fromView:nil];
+    }
+    template<class Event>
+    NSDragOperation negotiate(id<NSDraggingInfo> sender) {
+        const auto p = location(sender);
+        const auto allowed = dragActions(sender.draggingSourceOperationMask);
+        if (local_) {
+            injectEvent(PointerMoveEvent{float(p.x), float(p.y), 0});
+            return nativeOperation(firstAction(allowed));
         }
+        WeakRef<CocoaWindow> self(*this);
+        auto next = negotiateDrag<Event>(*this, float(p.x), float(p.y), types_, allowed, choice_);
+        if (!self.alive()) return NSDragOperationNone;
+        choice_ = std::move(next);
+        return nativeOperation(choice_.action);
+    }
+    NSDragOperation enter(id<NSDraggingInfo> sender) {
+        local_ = sender.draggingSource == view && drag_ && drag_->local;
+        types_.clear();
+        for (auto type : publicFormats) {
+            if ([sender.draggingPasteboard.types containsObject:pasteboardType(type)])
+                types_.emplace_back(type);
+        }
+        choice_ = initialChoice(types_, dragActions(sender.draggingSourceOperationMask));
+        return negotiate<DragEnterEvent>(sender);
+    }
+    void leave() {
+        if (!local_ && types_.empty()) return;
+        types_.clear();
+        choice_ = {};
+        if (std::exchange(local_, false)) injectPlatformEvent(PointerLeaveEvent{});
+        else injectPlatformEvent(DragLeaveEvent{});
+    }
+    bool drop(id<NSDraggingInfo> sender) {
+        const auto p = location(sender);
+        if (std::exchange(local_, false)) {
+            types_.clear();
+            choice_ = {};
+            injectEvent(PointerButtonEvent{float(p.x), float(p.y), MouseButton::Left, false});
+            return true;
+        }
+        const auto actions = dragActions(sender.draggingSourceOperationMask);
+        if (!hasAction(actions, choice_.action)) {
+            leave();
+            return false;
+        }
+        WeakRef<CocoaWindow> self(*this);
+        auto data = pasteboardEntry(sender.draggingPasteboard, choice_.mime);
+        PayloadWipe wipe{data};
+        if (!self.alive()) return false;
+        if (!data.valid()) {
+            leave();
+            return false;
+        }
+        types_.clear();
+        return deliverDrop(*this, float(p.x), float(p.y), actions, std::exchange(choice_, {}),
+                           byteView(data.entries.front()));
     }
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsigned w, unsigned h) override {
         if (!validFrame(bytes, w, h)) return false;
@@ -578,6 +789,17 @@ public:
         return commitSoftwarePixels(bytes, w, h);
     }
 };
+
+#ifdef NUSKI_TEST_PASTEBOARD
+// The native integration test uses a unique name shared by its two processes.
+void selectTestPasteboard(Window& window, std::string_view name, bool release) {
+    @autoreleasepool {
+        auto board = [NSPasteboard pasteboardWithName:cocoaString(name)];
+        static_cast<CocoaWindow&>(window).usePasteboard(board);
+        if (release) [board releaseGlobally];
+    }
+}
+#endif
 } // namespace nuski::window::detail
 
 @implementation NuskiView
@@ -665,19 +887,24 @@ public:
     });
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    NSPasteboard* board = [sender draggingPasteboard];
-    NSDictionary* opts = @{NSPasteboardURLReadingFileURLsOnlyKey: @YES};
-    return [board canReadObjectForClasses:@[[NSURL class]] options:opts]
-        ? NSDragOperationCopy
-        : NSDragOperationNone;
+    return _owner ? _owner->enter(sender) : NSDragOperationNone;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)sender {
+    return _owner ? _owner->negotiate<DragMoveEvent>(sender) : NSDragOperationNone;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    if (_owner) _owner->leave();
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    if (!_owner) return NO;
-    auto paths = droppedFilePaths([sender draggingPasteboard]);
-    if (paths.empty()) return NO;
-    NSPoint p = [self convertPoint:[sender draggingLocation] fromView:nil];
-    _owner->injectPlatformEvent(FileDropEvent{float(p.x), float(p.y), std::move(paths)});
-    return YES;
+    return _owner && _owner->drop(sender);
+}
+- (NSDragOperation)draggingSession:(NSDraggingSession*)session
+    sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
+    return _owner ? _owner->operations() : NSDragOperationNone;
+}
+- (void)draggingSession:(NSDraggingSession*)session endedAtPoint:(NSPoint)screenPoint
+    operation:(NSDragOperation)operation {
+    if (_owner) _owner->ended(operation);
 }
 
 - (void)mouseMoved:(NSEvent*)event {
@@ -691,6 +918,7 @@ public:
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     constexpr MouseButton buttons[]{MouseButton::Left,MouseButton::Right,MouseButton::Middle};
     if (!_owner || NSUInteger(event.buttonNumber) >= 3) return;
+    self.press = down ? event : nil;
     _owner->injectEvent(PointerButtonEvent{float(p.x),float(p.y),buttons[event.buttonNumber],
         down != NO,modifiers(event),std::uint8_t(event.clickCount)});
 }

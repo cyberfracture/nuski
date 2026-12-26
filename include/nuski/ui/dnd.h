@@ -18,6 +18,8 @@ struct DragPayload {
     std::vector<std::string> externalDeferredFormats{};
     window::OutboundDragRequest::Provider provideExternal{};
     std::function<void(window::DragOutcome)> onExternalFinished{};
+    // Only explicitly supplied public representations may leave the widget tree.
+    window::ClipboardMimeData externalImmediate{};
 };
 
 enum class DropPosition { OnItem, AboveItem, BelowItem };

@@ -3,6 +3,9 @@
 """Prove regressions fail the quality checks, including incomplete test reports."""
 
 import io
+import json
+import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -19,6 +22,7 @@ import check_api_compat as compat
 import check_contracts as contracts
 import compile_shaders as shaders
 import compare_frames as frames
+import package_sdk
 import quality
 import test_apex_sweep as apex
 import test_benchmarks as benchmarks
@@ -30,6 +34,41 @@ class QualityTests(unittest.TestCase):
         capture = patch("sys.stdout", new_callable=io.StringIO)
         capture.start()
         self.addCleanup(capture.stop)
+
+    def test_module_inventory(self):
+        expected = {p.name for p in (ROOT / "include/nuski").iterdir() if p.is_dir()}
+        for name in ("README.md", "AGENTS.md"):
+            doc = (ROOT / name).read_text(encoding="utf-8")
+            rows = re.findall(r"^\| (?:\*\*)?\x60Nuski::(\w+)\x60", doc, re.MULTILINE)
+            self.assertCountEqual(expected, rows, name)
+        cmake = (ROOT / "tests/sdk/CMakeLists.txt").read_text(encoding="utf-8")
+        components = cmake.split("COMPONENTS", 1)[1].split("NO_DEFAULT_PATH", 1)[0]
+        self.assertCountEqual(expected, components.split())
+
+    def test_sdk_archive_ignores_source_timestamps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first, second = Path(folder) / "first.zip", Path(folder) / "second.zip"
+            prefix = Path(folder) / "stage"
+            (prefix / "bin").mkdir(parents=True)
+            binary = prefix / "bin/demo"
+            binary.write_bytes(b"executable")
+            (prefix / "notice").write_bytes(b"notice")
+            package_sdk.archive(prefix, first)
+            os.utime(binary, (946684800, 946684800))
+            package_sdk.archive(prefix, second)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+            binary.write_bytes(b"modified")
+            package_sdk.archive(prefix, second)
+            self.assertNotEqual(package_sdk.checksum(first), package_sdk.checksum(second))
+
+    def test_native_qualification_suites(self):
+        for platform in ("win32", "darwin"):
+            self.assertTrue({"fetchcontent_sdk", "installed_sdk"} <= quality.required_tests("portable", platform, False))
+        with patch.dict(os.environ, {"NUSKI_ISOLATED_CLIPBOARD": "0"}):
+            self.assertNotIn("native_transfer", quality.required_tests("portable", "win32", False))
+        for mode in ("private", "1"):
+            with patch.dict(os.environ, {"NUSKI_ISOLATED_CLIPBOARD": mode}):
+                self.assertIn("native_transfer", quality.required_tests("portable", "win32", False))
 
     def test_unregistered_tests(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -87,6 +126,19 @@ class QualityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             contracts.check_size(1572865)
 
+    def test_budget_only_applies_to_minimal(self):
+        dynamic = "0x001 (NEEDED)  Shared library: [libc.so.6]\n"
+        paths = [Path("nuski_minimal"), Path("nuski_settings")]
+        sizes = [{"strippedBytes": contracts.SIZE_LIMIT}, {"strippedBytes": 3 * contracts.SIZE_LIMIT}]
+        with tempfile.TemporaryDirectory() as folder:
+            report = Path(folder) / "sizes.json"
+            with patch.object(contracts.subprocess, "check_output", return_value=dynamic), \
+                    patch.object(contracts, "measure_binary", side_effect=sizes):
+                contracts.check_binaries(paths, report, "test")
+            data = json.loads(report.read_bytes())
+            self.assertEqual("test", data["compiler"])
+            self.assertEqual(sizes[1], data["binaries"]["nuski_settings"])
+
     def test_shader_stamp_covers_source_includes_and_binary(self):
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
@@ -138,6 +190,14 @@ class QualityTests(unittest.TestCase):
         for change in [dict(configsEvaluated=0), dict(truncated=True), dict(failures=[1]), dict(passed=False)]:
             with self.assertRaises(ValueError):
                 apex.check_reply(request, dict(response, result={**ok, **change}))
+
+    def test_published_baselines(self):
+        import json
+        current = json.loads(compat.CURRENT.read_bytes())
+        del current["classes"]["nuski::window::Window"]
+        for version in compat.BASELINES:
+            self.assertIn(("classes", "nuski::window::Window", "symbol", "nuski::window::Window"),
+                          compat.compare_baseline(version, current))
 
     def test_api_compatibility(self):
         old = {"classes": {"Widget": {"methods": ["void accept()"], "signals": ["closed"]}},

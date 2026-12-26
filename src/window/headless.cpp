@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
-#include "platform_logic.h"
+#include "native_transfer.h"
 #include <nuski/core/task_scope.h>
 
 #include <algorithm>
@@ -122,8 +122,12 @@ void WindowBase::finishClose() {
     closed_ = true;
     stopTasks();
     cancelPendingMove();
+    WeakRef<WindowBase> self(*this);
     dismissChildren();
+    if (!self.alive()) return;
     hide();
+    // Hiding can synchronously cancel a drag whose callback releases the window.
+    if (!self.alive()) return;
     // Queue retirement behind the final user callback. An immediate
     // callback on a standalone window may destroy the window.
     auto retire = onClosed;
@@ -313,6 +317,7 @@ class HeadlessWindow final : public MimeWindow {
         std::vector<std::string> types;
         DragAction allowed{};
         DragChoice choice;
+        std::shared_ptr<NativeDrag> outcome;
         ~Drag() { wipeData(data); }
     };
     std::shared_ptr<Drag> drag_;
@@ -329,7 +334,8 @@ class HeadlessWindow final : public MimeWindow {
         auto* entry = findMime(drag->data, drag->choice.mime);
         if (!drop || !entry || drag->choice.action == DragAction::None)
             return injectPlatformEvent(DragLeaveEvent{});
-        deliverDrop(*this, x_, y_, drag->allowed, drag->choice, byteView(*entry));
+        const bool accepted = deliverDrop(*this, x_, y_, drag->allowed, drag->choice, byteView(*entry));
+        drag->outcome->complete(accepted);
     }
     void trackDrag(const InputEvent& event) {
         if (auto* move = std::get_if<PointerMoveEvent>(&event)) {
@@ -355,6 +361,9 @@ public:
         injectEvent(ResizeEvent{width, height, 0, 0, scale()});
         return logicalWidth() == width && logicalHeight() == height;
     }
+    TransferCapabilities transferCapabilities() const noexcept override {
+        return {true, !isClosed(), true, true, isVisible() && !drag_, false};
+    }
     bool setClipboardData(ClipboardMimeData data) override {
         if (isClosed() || !data.valid()) return false;
         wipeData(selection_);
@@ -372,12 +381,24 @@ public:
         return true;
     }
     bool startDrag(ClipboardMimeData data, DragAction allowed) override {
-        if (!isVisible() || drag_ || !data.valid() || !validActions(allowed)) return false;
+        OutboundDragRequest request;
+        request.immediate = std::move(data);
+        request.allowedActions = allowed;
+        return startDrag(std::move(request));
+    }
+    void cancelDrag() override { endDrag(false); }
+    bool startDrag(OutboundDragRequest request) override {
+        // Loopback has no external destination. Never feed a widget's own
+        // public representations back to it as a second, inbound drag.
+        if (request.localPointerEvents || !request.deferredFormats.empty()) return false;
+        if (!isVisible() || drag_ || !request.immediate.valid() || !validActions(request.allowedActions))
+            return false;
         drag_ = std::make_shared<Drag>();
-        drag_->data = std::move(data);
-        drag_->allowed = allowed;
+        drag_->outcome = std::make_shared<NativeDrag>(request);
+        drag_->data = std::move(request.immediate);
+        drag_->allowed = request.allowedActions;
         for (const auto& entry : drag_->data.entries) drag_->types.push_back(entry.mimeType);
-        drag_->choice.action = firstAction(allowed);
+        drag_->choice.action = firstAction(drag_->allowed);
         negotiate<DragEnterEvent>();
         return true;
     }
@@ -388,8 +409,10 @@ public:
         if (self.alive()) WindowBase::injectEvent(event);
     }
     void injectPlatformEvent(const PlatformEvent& event) override {
+        // Keep the callback alive until the target has seen the final event.
+        std::shared_ptr<Drag> retired;
         if (std::holds_alternative<DragLeaveEvent>(event) || std::holds_alternative<DragDropEvent>(event))
-            drag_.reset();
+            retired = std::exchange(drag_, {});
         WindowBase::injectPlatformEvent(event);
     }
     void hide() override {

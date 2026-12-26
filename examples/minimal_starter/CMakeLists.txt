@@ -6,13 +6,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(NOT TARGET Nuski::ui OR NOT TARGET Nuski::agent)
-  find_package(Nuski REQUIRED)
+if(NOT TARGET Nuski::app OR NOT TARGET Nuski::agent)
+  find_package(Nuski CONFIG REQUIRED COMPONENTS app agent)
 endif()
 
 add_executable(__APP_TARGET__ main.cpp)
 target_compile_features(__APP_TARGET__ PRIVATE cxx_std_20)
-target_link_libraries(__APP_TARGET__ PRIVATE Nuski::ui Nuski::agent)
+target_link_libraries(__APP_TARGET__ PRIVATE Nuski::app Nuski::agent)
 
 if(MSVC)
   target_compile_options(__APP_TARGET__ PRIVATE /W4 /utf-8 /permissive-)

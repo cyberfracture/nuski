@@ -23,3 +23,6 @@ else()
   add_test(NAME gallery_apex_headless_audit COMMAND nuski_gallery_apex --headless-audit
     --export-pdf "${CMAKE_CURRENT_BINARY_DIR}/apex_showcase_test.pdf")
 endif()
+
+add_test(NAME settings_audit COMMAND nuski_settings --headless-audit)
+set_tests_properties(settings_audit PROPERTIES TIMEOUT 30)

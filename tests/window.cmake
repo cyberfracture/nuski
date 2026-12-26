@@ -42,3 +42,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_test(NAME portal_dialog COMMAND test_portal_dialog)
   set_tests_properties(portal_dialog PROPERTIES TIMEOUT 30)
 endif()
+
+if(Python3_FOUND AND (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+  add_executable(test_native_transfer tests/test_native_transfer.cpp)
+  target_link_libraries(test_native_transfer PRIVATE Nuski::window nuski_warnings)
+  if(NOT WIN32 OR "$ENV{NUSKI_ISOLATED_CLIPBOARD}" MATCHES "^(1|private)$")
+    add_test(NAME native_transfer COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_SOURCE_DIR}/tests/test_native_transfer.py" "$<TARGET_FILE:test_native_transfer>")
+    set_tests_properties(native_transfer PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+  endif()
+endif()

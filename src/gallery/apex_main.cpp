@@ -11,7 +11,7 @@
 #include <nuski/core/reactive.h>
 #include <nuski/devtools/inspector.h>
 #include <nuski/dock/dock_workspace.h>
-#include <nuski/gpu/gpu_presenter.h>
+#include <nuski/app/application.h>
 #include <nuski/i18n/i18n.h>
 #include <nuski/net/net.h>
 #include <nuski/pdf/pdf_writer.h>
@@ -404,7 +404,8 @@ private:
     Observable<std::string> flipStatus_;
 
 public:
-    OverlayStack root;
+    std::unique_ptr<OverlayStack> contents = std::make_unique<OverlayStack>();
+    OverlayStack& root = *contents;
     devtools::DevToolsInspector* devtools_{};
 
     ApexShowcase(store::Store& store, EventLoop& loop)
@@ -1052,48 +1053,6 @@ int runBatch(gfx::FontFace face, const CliResult& args) {
     return exitCode;
 }
 
-void paintNativeFrame(ApexShowcase& app, UiContext& ctx, gfx::DrawList& frame) {
-    if (!ctx.window || !ctx.presenter) return;
-    auto& w = *ctx.window;
-    if (!ctx.presenter->resize(w.physicalWidth(), w.physicalHeight(), w.scale())) return;
-    const auto t0 = std::chrono::steady_clock::now();
-    ctx.RenderFrame(app.root, frame, float(w.logicalWidth()), float(w.logicalHeight()), w.scale());
-    const auto t1 = std::chrono::steady_clock::now();
-    ctx.presenter->present(frame, ctx.glyphs.atlas, ctx.sprites.atlas, ctx.rgba(ctx.theme.window));
-    const auto t2 = std::chrono::steady_clock::now();
-    const double paintUs =
-        std::chrono::duration<double, std::micro>(t1 - t0).count();
-    const double presentUs =
-        std::chrono::duration<double, std::micro>(t2 - t1).count();
-    app.devtools_->recordFrameSample({paintUs * 0.35, paintUs * 0.65, presentUs,
-                                      static_cast<std::uint32_t>(frame.prims().size()),
-                                      ctx.retainedHits, 0});
-}
-
-bool dispatchA11yAction(ApexShowcase& app, UiContext& ctx, const ui::SemanticActionRequest& req) {
-    const bool ok = ctx.dispatchSemanticAction(app.root, req);
-    if (ok && ctx.window) ctx.window->requestFrame();
-    return ok;
-}
-
-void dispatchNativeEvent(const window::InputEvent& event, window::WindowManager& wm,
-                         window::WindowHandle handle,
-                         std::unique_ptr<gpu::HybridPresenter>& presenter, ApexShowcase& app,
-                         UiContext& ctx, gfx::DrawList& frame) {
-    if (std::holds_alternative<window::CloseEvent>(event)) {
-        ctx.window = nullptr;
-        ctx.presenter = nullptr;
-        presenter.reset();
-        wm.close(handle);
-    } else if (std::holds_alternative<window::PaintEvent>(event)) {
-        paintNativeFrame(app, ctx, frame);
-    } else if (std::holds_alternative<window::ResizeEvent>(event)) {
-        if (ctx.window) ctx.window->requestFrame();
-    } else {
-        ctx.dispatch(app.root, event);
-    }
-}
-
 std::unique_ptr<agent::LiveAgentSession> startLiveAgentSession(
     EventLoop& loop, ApexShowcase& app, UiContext& ctx, window::Window* win,
     const CliResult& args, const ScopedTempDir& tempDir, bool& ok) {
@@ -1128,69 +1087,38 @@ std::unique_ptr<agent::LiveAgentSession> startLiveAgentSession(
 int runNative(gfx::FontFace face, const CliResult& args) {
     ScopedTempDir tempDir;
     EventLoop loop;
-    window::WindowManager wm(loop);
-    wm.quitOnLastWindowClosed(true);
-
-    window::WindowConfig config;
+    store::Store store(tempDir.path() / "apex.wal");
+    seedInitialNotes(store);
+    ApexShowcase app(store, loop);
+    std::unique_ptr<agent::LiveAgentSession> live;
+    nuski::app::Application application(loop);
+    application.setFont(std::move(face));
+    auto config = nuski::app::defaultWindowConfig();
     config.title = "Nuski Apex Showcase";
     config.appId = "nuski_gallery_apex";
     config.width = kWidth;
     config.height = kHeight;
     config.minWidth = 960;
     config.minHeight = 640;
-    config.renderer = window::RendererPolicy::GpuFirst;
-
-    const auto handle = wm.createNative(config);
-    auto* win = wm.get(handle);
-    if (!win) return 1;
-    auto presenter = gpu::createPresenter(win->surfaceHandle(), config.renderer, win);
-
-    store::Store store(tempDir.path() / "apex.wal");
-    seedInitialNotes(store);
-
-    UiContext ctx(std::move(face), themeTokens(), &loop);
-    ctx.window = win;
-    ctx.presenter = presenter.get();
-
-    ApexShowcase app(store, loop);
+    config.visible = false;
+    const auto handle = application.createWindow(std::move(app.contents), config);
+    auto* session = application.session(handle);
+    if (!session) return 1;
+    auto& ctx = session->context();
     app.bind(ctx);
-
-    a11y::PlatformA11y a11yBridge(
-        loop,
-        [&](const ui::SemanticActionRequest& req) { return dispatchA11yAction(app, ctx, req); },
-        win->surfaceHandle().surface);
-    ctx.addSemanticSnapshotObserver(&a11yBridge);
-
-    gfx::DrawList frame;
-    win->setEventCallback([&](const window::InputEvent& event) {
-        dispatchNativeEvent(event, wm, handle, presenter, app, ctx, frame);
-    });
-    win->setPlatformEventCallback([&](const window::PlatformEvent& e) {
-        ctx.dispatch(app.root, e);
-    });
-
-    bool liveOk = true;
-    auto liveSession = startLiveAgentSession(loop, app, ctx, win, args, tempDir, liveOk);
-    if (!liveOk) {
-        ctx.removeSemanticSnapshotObserver(&a11yBridge);
+    session->onFrame = [&](const nuski::app::FrameReport& frame) {
+        app.devtools_->recordFrameSample({ctx.lastMeasureArrangeUs, ctx.lastPaintTreeUs, frame.presentUs,
+            static_cast<std::uint32_t>(frame.primitives), ctx.retainedHits, 0});
+    };
+    session->onClosing = [&] {
+        live.reset();
         app.unbind();
-        ctx.window = nullptr;
-        ctx.presenter = nullptr;
-        return 1;
-    }
-
-    win->show();
-    loop.run();
-
-    if (liveSession) liveSession->stop();
-    if (auto* live = wm.get(handle)) {
-        live->setPlatformEventCallback({});
-        live->setEventCallback({});
-    }
-    ctx.removeSemanticSnapshotObserver(&a11yBridge);
-    app.unbind();
-    ctx.window = nullptr;
-    ctx.presenter = nullptr;
+    };
+    bool ok = false;
+    live = startLiveAgentSession(loop, app, ctx, ctx.window, args, tempDir, ok);
+    if (!ok) return 1;
+    session->show();
+    application.run();
     return 0;
 }
 

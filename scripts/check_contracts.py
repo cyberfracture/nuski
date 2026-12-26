@@ -5,7 +5,9 @@
 
 import argparse
 from graphlib import CycleError, TopologicalSorter
+import json
 import os
+import platform
 from pathlib import Path
 import re
 import subprocess
@@ -121,24 +123,38 @@ def check_size(size):
     print(f"Stripped nuski_minimal uses {size} of {SIZE_LIMIT} bytes")
 
 
-def check_binaries(files):
+def measure_binary(path):
+    with tempfile.TemporaryDirectory() as tmp:
+        stripped = Path(tmp) / "probe"
+        subprocess.run(["strip", "-o", stripped, path], check=True)
+        return {"bytes": path.stat().st_size, "strippedBytes": stripped.stat().st_size}
+
+
+def check_binaries(files, report=None, compiler=None):
+    sizes = {}
     for path in files:
         dynamic = subprocess.check_output(["readelf", "-d", path], text=True,
                                           env=dict(os.environ, LC_ALL="C"))
         print(f"{path.name} links {', '.join(check_needed(dynamic))}")
-    with tempfile.TemporaryDirectory() as tmp:
-        stripped = Path(tmp) / "minimal"
-        subprocess.run(["strip", "-o", stripped, files[0]], check=True)
-        check_size(stripped.stat().st_size)
+        sizes[path.name] = measure_binary(path)
+        print(f"{path.name} stripped size {sizes[path.name]['strippedBytes']} bytes")
+    # Only the fixed probe is budgeted. The managed sample, galleries and
+    # non-LTO consumer exercise different module sets and build settings.
+    if report:
+        data = {"machine": platform.machine(), "compiler": compiler, "binaries": sizes}
+        report.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    check_size(sizes[files[0].name]["strippedBytes"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binaries", nargs="+", type=Path, help="Check ELF files, minimal app first")
+    parser.add_argument("--size-report", type=Path, help="Record raw and stripped sizes as JSON")
+    parser.add_argument("--compiler", help="Compiler ID and version for size comparisons")
     args = parser.parse_args()
     try:
         if args.binaries:
-            check_binaries(args.binaries)
+            check_binaries(args.binaries, args.size_report, args.compiler)
         else:
             check_sources()
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

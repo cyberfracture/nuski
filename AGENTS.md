@@ -19,7 +19,7 @@ Nuski is a zero-dependency, GPU-first, pure standard C++20 native desktop applic
   - Runtime `dlopen` allowlist: `libwayland-client.so.0`, `libxcb.so.1`, `libxkbcommon.so.0`, `libvulkan.so.1`.
 - **Cyclomatic complexity <= 10**: Every function across `include/`, `src/`, `tests/`, and `scripts/` (C++, ObjC++, and Python) must have cyclomatic complexity `<= 10` under `lizard==1.24.1` (`scripts/lint_complexity.py`, zero exemptions).
 - **Zero compiler warnings & sanitizer clean**: Clean under `-Wall -Wextra -Wpedantic` (GCC/Clang) and `/W4 /utf-8 /permissive-` (MSVC); 100% ASan + UBSan + LSan clean under the `sanitize` preset.
-- **Minimal binary size budget**: `nuski_minimal` stripped Release LTO binary must stay `<= 1.5 MiB` (baseline ~777 KiB). Do not add unnecessary virtuals or heavy includes to `include/nuski/ui/widget.h`.
+- **Minimal binary size budget**: `nuski_minimal` stripped Release LTO binary must stay `<= 1.5 MiB` (see the Linux Release `binary-sizes.json` report). Do not add unnecessary virtuals or heavy includes to `include/nuski/ui/widget.h`.
 - **Pure Python 3 stdlib tooling**: Scripts in `scripts/` must use Python 3 standard library only (zero pip packages).
 - **API spec parity**: After any public header change in `include/nuski/`, regenerate `docs/nuski_api_spec.json` and ensure `scripts/check_api_spec.py` exits 0.
 
@@ -43,6 +43,10 @@ All targets are acyclic static libraries (`Nuski::window` falls back to `INTERFA
 | `Nuski::pdf` | `nuski/pdf/` | `Nuski::gfx`, `Nuski::core` | `PdfDocument` (`PdfWriter` alias), `PdfOptions`, `PdfMetadata`, `zlibCompress`, `zlibDecompress` |
 | `Nuski::devtools` | `nuski/devtools/` | `Nuski::agent`, `Nuski::ui` | `DevToolsInspector` (F12 live HUD, `isDevToolsOverlay = true`), `FrameProfiler`, `FrameSample` |
 | `Nuski::store` | `nuski/store/` | `Nuski::core` | `Store`, `Snapshot`, `Transaction`, `StoreEntry`, `crc32c`, reactive `watchPrefix`/`watchJsonPrefix` |
+| `Nuski::app` | `nuski/app/` | `Nuski::ui`, `Nuski::gpu`, `Nuski::a11y` | `Application`, `WindowSession`, `FrameReport`, `defaultWindowConfig` |
+| `Nuski::richtext` | `nuski/richtext/` | `Nuski::ui`, `Nuski::gfx`, `Nuski::pdf` | Document layout, editing and pagination |
+| `Nuski::html` | `nuski/html/` | `Nuski::richtext`, `Nuski::core` | HTML parsing and document views |
+| `Nuski::dialogs` | `nuski/dialogs/` | `Nuski::ui` | Color and font pickers |
 | `Nuski::net` | `nuski/net/` | `Nuski::core` | `Client`, `Transport`, `Request`, `Response`, `Limits`, non-blocking HTTP/1.1 & WebSocket |
 
 ## Key API Conventions (vs. Qt / HTML)

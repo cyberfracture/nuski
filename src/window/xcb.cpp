@@ -452,6 +452,7 @@ class XcbWindow final : public detail::MimeWindow {
         bool pending{}, dirty{}, released{}, dropped{}, finished{}, ending{};
     } drag_;
     bool mapped_{}, obscured_{};
+    std::vector<Id> pendingMapIcon_;
     gfx::RectF workAreaPx_{};
     bool icccmIconic_{false}, ewmhHidden_{false};
     Id clipboardOwnerTime_{0u};
@@ -1650,13 +1651,22 @@ class XcbWindow final : public detail::MimeWindow {
         else if (type == 33) client(*static_cast<ClientMessage*>(data));
         else if (type == 34) loadXkbKeymap();
     }
+    void updateMapped(bool mapped) {
+        mapped_ = mapped;
+        if (!mapped_ || pendingMapIcon_.empty()) return;
+        // A window manager can install its default icon between our initial
+        // Replace and Append requests. Replay the whole icon once it maps us.
+        auto words = std::exchange(pendingMapIcon_, {});
+        writePropertyChunks<Id>(atoms_.icon, 6u, words);
+        api.flush(conn);
+    }
     void process(void* data) {
         const int type = *static_cast<Byte*>(data) & 127;
         if (type == 9 || type == 10) handleFocus(*static_cast<FocusEventX11*>(data), type == 9);
         else if (type <= 8) input(*static_cast<Event*>(data), type);
         else if (type == 12) requestFrame();
         else if (type == 15) obscured_ = static_cast<Byte*>(data)[8] == 2; // FullyObscured
-        else if (type == 18 || type == 19) mapped_ = type == 19; // UnmapNotify, MapNotify
+        else if (type == 18 || type == 19) updateMapped(type == 19); // UnmapNotify, MapNotify
         else if (type == 22) configure(*static_cast<Configure*>(data));
         else processMisc(data, type);
     }
@@ -2079,9 +2089,11 @@ public:
         if (isClosed() || !atoms_.icon) return;
         std::vector<Id> words;
         for (const auto& icon : icons) appendIconWords(words, icon);
+        pendingMapIcon_ = {};
         if (words.empty()) return deleteProperty(id, atoms_.icon);
         writePropertyChunks<Id>(atoms_.icon, 6u, words);
         api.flush(conn);
+        if (isVisible() && !mapped_) pendingMapIcon_ = std::move(words);
     }
     void setCursor(CursorShape shape) override {
         WindowBase::setCursor(shape);
@@ -2139,6 +2151,12 @@ public:
         injectEvent(ResizeEvent{width, height, physW, physH, factor});
         requestFrame();
         return true;
+    }
+    TransferCapabilities transferCapabilities() const noexcept override {
+        const bool clipboard = conn && atoms_.clipboard;
+        const bool drag = conn && atoms_.xdndSelection;
+        const bool ready = drag && isVisible() && pressedButton_ && !isLocalDragActive();
+        return {clipboard, clipboard && !isClosed(), drag, drag, ready, drag};
     }
     bool setClipboardData(ClipboardMimeData data) override {
         if (!conn || !atoms_.clipboard || isClosed() || !data.valid()) return false;

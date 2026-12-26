@@ -97,6 +97,16 @@ struct SystemThemeInfo {
     std::optional<nuski::Color> linkVisited{};
 };
 
+// Snapshot on the loop thread. Availability can change before the next request.
+struct TransferCapabilities {
+    bool multiFormatClipboard{};
+    bool clipboardWritable{};
+    bool incomingDrag{};
+    bool outgoingDrag{};
+    bool dragReady{};
+    bool deferredDrag{};
+};
+
 class Window {
 public:
     using EventCallback = std::function<void(const InputEvent&)>;
@@ -112,6 +122,12 @@ public:
     virtual std::uint32_t physicalWidth() const noexcept = 0;
     virtual std::uint32_t physicalHeight() const noexcept = 0;
     virtual float scale() const noexcept = 0;
+
+    // Native host for accessibility, independent of the GPU surface. Borrowed.
+    virtual void* accessibilityHost() const noexcept { return nullptr; }
+    using AccessibilityQuery = std::function<std::intptr_t(void*, std::uintptr_t, std::intptr_t)>;
+    virtual void setAccessibilityQuery(AccessibilityQuery) {}
+    virtual TransferCapabilities transferCapabilities() const noexcept { return {}; }
 
     // Programmatic resize request. Native backends may reject roles they cannot resize.
     virtual bool requestSize(std::uint32_t width, std::uint32_t height) {

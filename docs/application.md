@@ -1,0 +1,61 @@
+# Building an application with Nuski
+
+Use the template and SDK from the same checkout. The managed application target was added after v0.3.0. A standalone application can link only `Nuski::app`. The starter adds `Nuski::agent` for its command-line audit.
+
+```cpp
+#include <nuski/app/application.h>
+#include <nuski/ui/dsl.h>
+#include <iostream>
+
+int main() {
+    nuski::app::Application app;
+    auto config = nuski::app::defaultWindowConfig();
+    config.title = "Notes";
+    config.appId = "notes";
+    auto root = std::make_unique<nuski::ui::OverlayStack>();
+    root->add(nuski::ui::dsl::label("Ready").id("notes/status").build());
+    const auto handle = app.createWindow(std::move(root), config);
+    if (!handle) {
+        std::cerr << app.lastError() << '\n';
+        return 1;
+    }
+    app.run();
+}
+```
+
+## Migrating an existing event loop
+
+1. Keep the model alive until the application has released its widgets. Construct `Application` after the model. Pass an existing `EventLoop&` to borrow a loop that outlives the application.
+2. Move a single widget root into `createWindow`. Call `setFont` before creating windows to supply a bundled face. Otherwise Nuski loads a system font and shares text resources across windows.
+3. Set `config.visible = false` when setup requires a live context. Resolve `app.session(handle)`, connect the hooks and call `show()`. A session is borrowed. Capture the handle in delayed work and resolve it again. Closed or recycled handles return null.
+4. Use `app.run()` for automatic exit after the final top-level window closes. If the host already runs the loop, let it continue to drive the application. Keep the application alive until callbacks have returned.
+
+The session owns the event, platform, close and accessibility callback slots. Access `context()` for widget focus, shortcuts, popups and optional integrations. The context's window and presenter pointers are borrowed. Do not replace their handlers. Use `onClosing` to disconnect tools before the presenter and widget tree go away.
+
+A close request calls `onCloseRequested` synchronously. For asynchronous confirmation, return false, show one dialog and call `app.close(handle)` again after confirmation with the dirty flag cleared. The [settings example](../examples/settings/main.cpp) demonstrates this pattern using in-memory preferences. Ctrl+F focuses the search field and Ctrl+P opens the preview. Use Command on macOS.
+
+## Rendering and testing
+
+The managed default selects `GpuFirst` and uses the hybrid presenter's software fallback. An explicitly supplied `WindowConfig` retains its renderer policy, including the low-level `HybridAuto` default. System title bars remain enabled by default. The session never draws a second title bar.
+
+Use `requestFrame()` to invalidate the window. Paint runs when exposed and requests coalesce. `onFrame` reports the actual presentation result and render and presentation durations. Native windows follow system theme changes unless `context().followSystemTheme` is false.
+
+For deterministic tests, borrow a `HeadlessEventLoop`, supply a fixed font and pass the same widget factory to `createHeadless`. It uses a software presenter and skips the platform accessibility bridge. Semantic snapshots remain available. Use the starter's `--headless-audit` as a working example.
+
+## Clipboard and drag data
+
+Check `Window::transferCapabilities()` on the event loop thread. The support flags describe the backend. The readiness flags describe the current press, focus or clipboard state. Always handle failure of the actual operation.
+
+| Backend | Multi-format clipboard | Outbound data | Conditions |
+| --- | --- | --- | --- |
+| Wayland | Yes | Immediate and deferred | Clipboard ownership requires a valid serial. Drag needs an active press and a compatible data device. |
+| X11 | Yes | Immediate and deferred | Selection ownership and an active press for drag |
+| Windows | Yes | Immediate | OLE on the window thread. File drops remain available through the shell fallback if registration fails. |
+| macOS | Yes | Immediate | A native press starts the AppKit session. |
+| Headless | Per window | Simulated immediate | In-process loopback only. Requests with local pointer handling stay within the widget tree. |
+
+For cross-platform transfers provide UTF-8 `text/plain`, explicit `text/html`, `image/png`, or a `text/uri-list` of absolute local paths. The private `application/x-nuski-richtext+json` format should accompany a plain text fallback. Windows accepts local drive paths. Network shares and promised files are outside this interface. Use `encodeUriList` for escaping. The native list adapters limit file lists to 4 MiB and 4,096 paths. A complete MIME payload allows 64 formats and 16 MiB.
+
+Pass preferred MIME names to `clipboardData` in order. Validate writes before publishing. An ownership token only permits clearing while the window still owns that exact clipboard generation. A competing application can replace it at any time.
+
+`DragPayload::payload` stays local. Set `externalAllowedActions` and populate `externalImmediate` with the public representations. Only provide deferred formats on backends that advertise support. An unsupported external request can leave the in-app drag active. `DropPerformed` is intermediate. Each initiated native request ends once with `Finished` or `Cancelled`. A terminal notification alone does not identify which action the target selected.

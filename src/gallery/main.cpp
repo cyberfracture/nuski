@@ -3,7 +3,7 @@
 #include <nuski/agent/agent_bridge.h>
 #include <nuski/core/cli.h>
 #include <nuski/core/reactive.h>
-#include <nuski/gpu/gpu_presenter.h>
+#include <nuski/app/application.h>
 #include <nuski/ui/app_chrome.h>
 #include <nuski/ui/data_views.h>
 #include <nuski/ui/desktop_controls.h>
@@ -54,7 +54,8 @@ struct Gallery {
     ActionRegistry actions_;
     Observable<int> dataRows_{42};
     std::optional<Computed<std::string>> dataSummary_;
-    OverlayStack root;
+    std::unique_ptr<OverlayStack> contents = std::make_unique<OverlayStack>();
+    OverlayStack& root = *contents;
     Json::Array catalog;
     TabBar* tabs_{};
     StackBox* pages_{};
@@ -527,42 +528,24 @@ std::optional<gfx::FontFace> loadFont(bool headless) {
     return {};
 }
 
-void paint(Widget& root, UiContext& c, gfx::DrawList& frame) {
-    auto& w = *c.window;
-    if (!c.presenter->resize(w.physicalWidth(), w.physicalHeight(), w.scale())) return;
-    c.RenderFrame(root, frame, float(w.logicalWidth()), float(w.logicalHeight()), w.scale());
-    c.presenter->present(frame, c.glyphs.atlas, c.sprites.atlas, c.rgba(c.theme.window));
-}
-
 int native(Gallery& gallery, gfx::FontFace face) {
-    EventLoop loop;
-    window::WindowConfig config;
+    app::Application application;
+    application.setFont(std::move(face));
+    auto config = app::defaultWindowConfig();
     config.title = "Nuski Gallery";
     config.appId = "nuski_gallery";
     config.width = width;
     config.height = height;
     config.minWidth = 940;
     config.minHeight = 620;
-    config.renderer = window::RendererPolicy::GpuFirst;
-    auto window = window::Window::createNative(config, loop);
-    if (!window) return 1;
-    auto presenter = gpu::createPresenter(window->surfaceHandle(), config.renderer, window.get());
-    UiContext c(std::move(face), themeTokens(), &loop);
-    c.window = window.get();
-    c.presenter = presenter.get();
-    gallery.bind(c);
-    gfx::DrawList frame;
-    window->setEventCallback([&](const window::InputEvent& event) {
-        if (std::holds_alternative<window::CloseEvent>(event)) loop.quit();
-        else if (std::holds_alternative<window::PaintEvent>(event)) paint(gallery.root, c, frame);
-        else if (std::holds_alternative<window::ResizeEvent>(event)) window->requestFrame();
-        else c.dispatch(gallery.root, event);
-    });
-    window->setPlatformEventCallback([&](const window::PlatformEvent& e) { c.dispatch(gallery.root, e); });
-    window->show();
-    loop.run();
-    window->setPlatformEventCallback({});
-    window->setEventCallback({});
+    config.visible = false;
+    auto handle = application.createWindow(std::move(gallery.contents), config);
+    auto* session = application.session(handle);
+    if (!session) return 1;
+    gallery.bind(session->context());
+    session->onClosing = [&] { gallery.context_ = nullptr; };
+    session->show();
+    application.run();
     return 0;
 }
 

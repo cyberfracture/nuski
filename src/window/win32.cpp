@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifdef _WIN32
 #define NOMINMAX
-#include "window_base.h"
+#include "win32_ole.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -96,9 +96,12 @@ struct ClipboardGuard {
             if (attempt + 1 < 6) Sleep(8);
         }
     }
-    ~ClipboardGuard() {
-        if (open) CloseClipboard();
+    bool close() noexcept {
+        if (open && !CloseClipboard()) return false;
+        open = false;
+        return true;
     }
+    ~ClipboardGuard() { close(); }
     ClipboardGuard(const ClipboardGuard&) = delete;
     ClipboardGuard& operator=(const ClipboardGuard&) = delete;
     explicit operator bool() const noexcept { return open; }
@@ -122,16 +125,8 @@ using ClipboardBytes = std::span<const std::uint8_t>;
 
 bool publishBytes(UINT format, ClipboardBytes bytes) {
     if (!format || bytes.empty()) return false;
-    HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.size());
+    HGLOBAL block = detail::globalCopy(bytes);
     if (!block) return false;
-    {
-        GlobalLockGuard locked(block);
-        if (!locked) {
-            GlobalFree(block);
-            return false;
-        }
-        std::memcpy(locked.ptr, bytes.data(), bytes.size());
-    }
     if (SetClipboardData(format, block)) return true;
     {
         GlobalLockGuard locked(block);
@@ -220,17 +215,44 @@ std::vector<std::uint8_t> clipboardDib(const gfx::Image& image) {
     return dib;
 }
 
-bool validDibHeader(const BITMAPINFOHEADER& h, std::size_t size) {
-    return h.biSize >= sizeof h && h.biSize <= size && h.biPlanes == 1 &&
-           h.biWidth > 0 && h.biHeight != 0 && h.biHeight != LONG_MIN &&
-           h.biCompression == BI_RGB && (h.biBitCount == 24 || h.biBitCount == 32);
+bool validDibHeader(const BITMAPINFOHEADER& h, ClipboardBytes dib) {
+    if (h.biSize < sizeof h || h.biSize > dib.size() || h.biPlanes != 1) return false;
+    if (h.biWidth <= 0 || !h.biHeight || h.biHeight == LONG_MIN) return false;
+    if (h.biCompression == BI_RGB) return h.biBitCount == 24 || h.biBitCount == 32;
+    return h.biCompression == BI_BITFIELDS && h.biBitCount == 32;
+}
+
+// Accept the documented BGRA layout we publish. Other bit masks require
+// different channel extraction and must not be interpreted as BGRA.
+bool bgraMasks(const BITMAPINFOHEADER& h, ClipboardBytes dib) {
+    BITMAPV5HEADER v5{};
+    if (h.biSize != sizeof v5) return false;
+    std::memcpy(&v5, dib.data(), sizeof v5);
+    return v5.bV5RedMask == 0xff0000 && v5.bV5GreenMask == 0xff00 &&
+           v5.bV5BlueMask == 0xff && v5.bV5AlphaMask == 0xff000000;
+}
+
+void copyDibPixels(gfx::Image& image, ClipboardBytes pixels, std::size_t stride,
+                   unsigned step, bool topDown, bool alpha) {
+    auto* out = image.pixels.data();
+    for (unsigned y = 0; y < image.height; ++y) {
+        const auto* row = pixels.data() + (topDown ? y : image.height - 1 - y) * stride;
+        for (unsigned x = 0; x < image.width; ++x, row += step) {
+            *out++ = row[2];
+            *out++ = row[1];
+            *out++ = row[0];
+            *out++ = alpha ? row[3] : 255;
+        }
+    }
 }
 
 std::optional<gfx::Image> decodeDib(ClipboardBytes dib) {
     BITMAPINFOHEADER h{};
     if (dib.size() < sizeof h) return {};
     std::memcpy(&h, dib.data(), sizeof h);
-    if (!validDibHeader(h, dib.size())) return {};
+    if (!validDibHeader(h, dib)) return {};
+    const bool alpha = h.biCompression == BI_BITFIELDS;
+    if (alpha && !bgraMasks(h, dib)) return {};
     const unsigned width = unsigned(h.biWidth);
     const unsigned height = unsigned(std::abs(h.biHeight));
     if (width > 16u * 1024u * 1024u / height) return {};
@@ -240,16 +262,7 @@ std::optional<gfx::Image> decodeDib(ClipboardBytes dib) {
     const auto pixels = dib.subspan(h.biSize + h.biClrUsed * sizeof(RGBQUAD));
     if (height > pixels.size() / stride) return {};
     gfx::Image image{width, height, std::vector<std::uint8_t>(width * height * 4u)};
-    auto* out = image.pixels.data();
-    for (unsigned y = 0; y < height; ++y) {
-        const auto* row = pixels.data() + (h.biHeight < 0 ? y : height - 1 - y) * stride;
-        for (unsigned x = 0; x < width; ++x, row += step) {
-            *out++ = row[2];
-            *out++ = row[1];
-            *out++ = row[0];
-            *out++ = 255;
-        }
-    }
+    copyDibPixels(image, pixels, stride, step, h.biHeight < 0, alpha);
     return image;
 }
 
@@ -266,18 +279,6 @@ ClipboardBytes pngPayload(ClipboardBytes bytes) {
         if (std::memcmp(p + 4, "IEND", 4) == 0) return bytes.first(offset);
     }
     return {};
-}
-
-std::optional<gfx::Image> readClipboardImage(UINT format) {
-    constexpr std::size_t kMaxClipboardImageBytes = 16u * 1024u * 1024u;
-    if (!format) return {};
-    HGLOBAL block = GetClipboardData(format);
-    GlobalLockGuard locked(block);
-    if (!locked) return {};
-    const std::size_t size = GlobalSize(block);
-    if (size == 0 || size > kMaxClipboardImageBytes) return {};
-    const ClipboardBytes bytes{static_cast<const std::uint8_t*>(locked.ptr), size};
-    return format == CF_DIB ? decodeDib(bytes) : gfx::decodePng(pngPayload(bytes));
 }
 
 std::string normalizeToCrlf(std::string_view text) {
@@ -310,6 +311,184 @@ std::string normalizeToLf(std::string_view text) {
     return out;
 }
 
+UINT clipboardFormat(std::string_view type) {
+    if (detail::sameMime(type, detail::plainMime)) return CF_UNICODETEXT;
+    if (type == detail::uriMime) return CF_HDROP;
+    if (type == detail::pngMime) return RegisterClipboardFormatW(L"PNG");
+    if (type == detail::htmlMime) return RegisterClipboardFormatW(L"HTML Format");
+    if (type == detail::richMime) return RegisterClipboardFormatW(L"application/x-nuski-richtext+json");
+    return 0;
+}
+
+using Bytes = std::vector<std::uint8_t>;
+
+Bytes wideBytes(const std::wstring& text) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(text.c_str());
+    return {bytes, bytes + (text.size() + 1) * sizeof(wchar_t)};
+}
+
+Bytes fileBytes(std::string_view value) {
+    std::wstring paths;
+    for (const auto& path : detail::localFiles(value)) {
+        paths += wide(path);
+        paths += L'\0';
+    }
+    if (paths.empty()) return {};
+    DROPFILES header{};
+    header.pFiles = sizeof header;
+    header.fWide = TRUE;
+    auto data = wideBytes(paths);
+    data.insert(data.begin(), sizeof header, 0);
+    std::memcpy(data.data(), &header, sizeof header);
+    return data;
+}
+
+Bytes encodeEntry(UINT format, const ClipboardMimeData::Entry& entry) {
+    const auto value = detail::byteView(entry);
+    if (format == CF_HDROP) return fileBytes(value);
+    if (entry.mimeType == detail::pngMime) return entry.bytes;
+    if (value.find('\0') != value.npos) return {};
+    if (format == CF_UNICODETEXT) return wideBytes(wide(normalizeToCrlf(value)));
+    const auto text = entry.mimeType == detail::htmlMime ? detail::htmlClipboard(value) : std::string(value);
+    Bytes data(text.begin(), text.end());
+    data.push_back(0);
+    return data;
+}
+
+Bytes dibV5(const gfx::Image& image) {
+    BITMAPV5HEADER h{};
+    h.bV5Size = sizeof h;
+    h.bV5Width = LONG(image.width);
+    h.bV5Height = -LONG(image.height);
+    h.bV5Planes = 1;
+    h.bV5BitCount = 32;
+    h.bV5Compression = BI_BITFIELDS;
+    h.bV5SizeImage = DWORD(image.pixels.size());
+    h.bV5RedMask = 0xff0000;
+    h.bV5GreenMask = 0xff00;
+    h.bV5BlueMask = 0xff;
+    h.bV5AlphaMask = 0xff000000;
+    h.bV5CSType = LCS_sRGB;
+    Bytes bytes(sizeof h + image.pixels.size());
+    std::memcpy(bytes.data(), &h, sizeof h);
+    auto* dst = bytes.data() + sizeof h;
+    std::memcpy(dst, image.pixels.data(), image.pixels.size());
+    for (std::size_t i = 0; i < image.pixels.size(); i += 4) std::swap(dst[i], dst[i + 2]);
+    return bytes;
+}
+
+} // namespace
+
+detail::WinFormats detail::encodeFormats(const ClipboardMimeData& data) {
+    if (!data.valid()) return {};
+    detail::WinFormats result;
+    for (const auto& entry : data.entries) {
+        const auto format = clipboardFormat(entry.mimeType);
+        if (!format || result.contains(format)) return {};
+        auto encoded = encodeEntry(format, entry);
+        if (encoded.empty()) return {};
+        if (entry.mimeType == detail::pngMime) {
+            auto image = gfx::decodePng(encoded);
+            if (!image) return {};
+            result.emplace(CF_DIBV5, dibV5(*image));
+            result.emplace(CF_DIB, clipboardDib(*image));
+        }
+        result.emplace(format, std::move(encoded));
+    }
+    return result;
+}
+
+namespace {
+ClipboardMimeData readFiles(HDROP files) {
+    const auto count = DragQueryFileW(files, 0xffffffff, nullptr, 0);
+    if (!count || count > kMaxDropPaths) return {};
+    std::vector<std::string> paths;
+    std::size_t total{};
+    for (UINT i = 0; i < count; ++i) {
+        auto size = DragQueryFileW(files, i, nullptr, 0);
+        if (!size || size > 32768) return {};
+        std::wstring name(size + 1, L'\0');
+        if (DragQueryFileW(files, i, name.data(), size + 1) != size) return {};
+        name.resize(size);
+        paths.push_back(utf8(name));
+        total += paths.back().size();
+        if (total > detail::kMaxUriListBytes) return {};
+    }
+    return detail::fileList(paths);
+}
+
+ClipboardMimeData decodeImage(UINT format, ClipboardBytes bytes) {
+    if (format == CF_DIB || format == CF_DIBV5) {
+        auto image = decodeDib(bytes);
+        if (image) return {{{"image/png", gfx::encodePng(*image)}}};
+        return {};
+    }
+    auto png = pngPayload(bytes);
+    if (!gfx::decodePng(png)) return {};
+    return {{{"image/png", Bytes(png.begin(), png.end())}}};
+}
+
+ClipboardMimeData decodeFormat(std::string_view type, UINT format, HGLOBAL handle) {
+    if (!handle) return {};
+    if (format == CF_HDROP) return readFiles(reinterpret_cast<HDROP>(handle));
+    const auto size = GlobalSize(handle);
+    if (!size || size > 4 * ClipboardMimeData::kMaxBytes + 512) return {};
+    GlobalLockGuard lock(handle);
+    if (!lock) return {};
+    if (format == CF_UNICODETEXT) {
+        std::wstring_view wideText(static_cast<const wchar_t*>(lock.ptr), size / sizeof(wchar_t));
+        auto text = utf8(wideText.substr(0, wideText.find(L'\0')));
+        detail::ClipboardWipe wipe{text};
+        return detail::singleMime(type, normalizeToLf(text));
+    }
+    if (type == detail::pngMime)
+        return decodeImage(format, {static_cast<const std::uint8_t*>(lock.ptr), size});
+    std::string_view bytes(static_cast<const char*>(lock.ptr), size);
+    if (type == detail::htmlMime) return detail::htmlFragment(bytes);
+    return detail::singleMime(type, bytes.substr(0, bytes.find('\0')));
+}
+
+struct Medium {
+    STGMEDIUM data{};
+    ~Medium() { if (data.tymed) ReleaseStgMedium(&data); }
+};
+
+ClipboardMimeData readFormat(IDataObject* object, std::string_view type, UINT id) {
+    if (!id) return {};
+    if (!object) return decodeFormat(type, id, GetClipboardData(id));
+    auto format = detail::globalFormat(id);
+    Medium result;
+    if (object->GetData(&format, &result.data) != S_OK || result.data.tymed != TYMED_HGLOBAL) return {};
+    return decodeFormat(type, id, result.data.hGlobal);
+}
+
+} // namespace
+
+ClipboardMimeData detail::readEntry(IDataObject* object, std::string_view type) {
+    auto data = readFormat(object, type, clipboardFormat(type));
+    if (data.valid()) return data;
+    if (type != detail::pngMime) return {};
+    data = readFormat(object, type, CF_DIBV5);
+    if (data.valid()) return data;
+    data = readFormat(object, type, CF_DIB);
+    return data.valid() ? std::move(data) : ClipboardMimeData{};
+}
+
+std::vector<std::string> detail::offeredTypes(IDataObject& object) {
+    auto offered = [&](UINT id) {
+        auto format = detail::globalFormat(id);
+        return id && object.QueryGetData(&format) == S_OK;
+    };
+    std::vector<std::string> types;
+    for (auto type : detail::publicFormats) {
+        if (offered(clipboardFormat(type)) ||
+            (type == detail::pngMime && (offered(CF_DIB) || offered(CF_DIBV5))))
+            types.emplace_back(type);
+    }
+    return types;
+}
+
+namespace {
 UINT safeWindowDpi(HWND h) noexcept {
     const UINT raw = h ? GetDpiForWindow(h) : GetDpiForSystem();
     return raw ? raw : 96u;
@@ -383,6 +562,7 @@ struct WinSession {
     nuski::EventLoop& loop;
     std::shared_ptr<WinWakeState> wake = std::make_shared<WinWakeState>();
 
+    bool ole{SUCCEEDED(OleInitialize(nullptr))};
     explicit WinSession(nuski::EventLoop& owner) : loop(owner) {}
     bool init() {
         loop.setWaitHook(
@@ -395,6 +575,7 @@ struct WinSession {
     ~WinSession() {
         loop.setWaitHook({}, {});
         wake->close();
+        if (ole) OleUninitialize();
     }
 };
 
@@ -582,7 +763,10 @@ std::optional<MONITORINFO> windowMonitor(HWND window, DWORD fallback = MONITOR_D
     return monitor;
 }
 
-class WinWindow final : public detail::WindowBase {
+class WinWindow final : public detail::MimeWindow {
+
+    std::shared_ptr<detail::NativeDrag> nativeDrag_;
+    bool registeredDrop_{};
     HWND hwnd{}, owner{};
     HICON smallIcon_{}, largeIcon_{};
     std::uint64_t ownedClipboardToken_{};
@@ -872,7 +1056,15 @@ class WinWindow final : public detail::WindowBase {
         }
         return DefWindowProcW(hwnd, msg, w, l);
     }
+    AccessibilityQuery accessibility_;
+    LRESULT accessibilityObject(WPARAM w, LPARAM l) {
+        if (auto query = accessibility_) {
+            if (const auto result = query(hwnd, w, l)) return result;
+        }
+        return DefWindowProcW(hwnd, WM_GETOBJECT, w, l);
+    }
     LRESULT message(UINT msg, WPARAM w, LPARAM l) {
+        if (msg == WM_GETOBJECT) return accessibilityObject(w, l);
         switch (msg) {
         case WM_CLOSE: close(); return 0; // Never let DefWindowProc destroy a vetoed window.
         case WM_SIZE: handleSize(w); break;
@@ -890,8 +1082,12 @@ class WinWindow final : public detail::WindowBase {
     }
 
 public:
-    WinWindow(const WindowConfig& c, EventLoop& loop) : WindowBase(c, &loop) {}
+    WinWindow(const WindowConfig& c, EventLoop& loop) : MimeWindow(c, &loop) {}
+    void* accessibilityHost() const noexcept override { return hwnd; }
+    void setAccessibilityQuery(AccessibilityQuery query) override { accessibility_ = std::move(query); }
     ~WinWindow() override {
+        if (registeredDrop_) RevokeDragDrop(hwnd);
+        cancelDrag();
         dismissChildren();
         detachLifetime();
         if (hwnd && IsWindow(hwnd)) {
@@ -947,7 +1143,15 @@ public:
         return r;
     }
     void finishCreate(HINSTANCE instance) {
-        DragAcceptFiles(hwnd, TRUE);
+        if (session_->ole) {
+            auto* target = new detail::DropTarget(hwnd, *this, [](WindowBase& base) {
+                const auto& drag = static_cast<WinWindow&>(base).nativeDrag_;
+                return drag && drag->local && !drag->done;
+            });
+            registeredDrop_ = SUCCEEDED(RegisterDragDrop(hwnd, target));
+            target->Release();
+        }
+        if (!registeredDrop_) DragAcceptFiles(hwnd, TRUE);
         applyDarkTitlebar(hwnd, querySystemTheme().dark);
         dimensions();
         if (config_.decorated) decorationMode_ = WindowDecorationMode::System;
@@ -1029,6 +1233,7 @@ public:
     void hide() override {
         WindowBase::hide();
         if (hwnd) ShowWindow(hwnd, SW_HIDE);
+        cancelDrag();
     }
     void requestFrame() override {
         if (!hwnd || isClosed()) return;
@@ -1067,42 +1272,69 @@ public:
         WindowBase::setFullscreen(fullscreen);
     }
 
-    void setClipboardImage(const gfx::Image& image) override {
-        if (!hwnd) return;
-        auto png = gfx::encodePng(image);
-        if (png.empty()) return;
-        detail::ClipboardWipe wipePng{png};
-        auto dib = clipboardDib(image);
-        detail::ClipboardWipe wipeDib{dib};
-        ClipboardGuard clip(hwnd);
-        if (!clip || !EmptyClipboard()) return;
-        ownsClipboard_ = false;
-        const bool sentPng = publishBytes(RegisterClipboardFormatW(L"PNG"), png);
-        const bool sentDib = publishBytes(CF_DIB, dib);
-        if (sentPng || sentDib) recordClipboardWrite();
+    TransferCapabilities transferCapabilities() const noexcept override {
+        const bool ole = session_ && session_->ole;
+        const bool ready = isVisible() && heldButtons_ && !isLocalDragActive();
+        return {true, !isClosed() && !GetOpenClipboardWindow(), registeredDrop_, ole, ole && ready, false};
     }
-    std::optional<gfx::Image> clipboardImage() const override {
-        if (!hwnd) return {};
+    bool setClipboardData(ClipboardMimeData data) override {
+        detail::PayloadWipe wipe{data};
+        if (isClosed()) return false;
+        auto formats = detail::encodeFormats(data);
+        if (formats.empty()) return false;
+        ClipboardGuard clip(hwnd);
+        if (!clip || !EmptyClipboard()) return false;
+        ownsClipboard_ = false;
+        std::size_t sent{};
+        for (auto& [format, bytes] : formats) {
+            if (publishBytes(format, bytes)) ++sent;
+            detail::wipeBytes(bytes.data(), bytes.size());
+        }
+        // Windows can synthesize additional formats and advance the sequence
+        // during CloseClipboard. A token taken before then is already stale.
+        if (!clip.close()) return false;
+        if (sent && GetClipboardOwner() == hwnd) recordClipboardWrite();
+        return sent == formats.size();
+    }
+    ClipboardMimeData clipboardData(std::span<const std::string_view> preferred) const override {
+        if (isClosed()) return {};
         ClipboardGuard clip(hwnd);
         if (!clip) return {};
-        auto image = readClipboardImage(RegisterClipboardFormatW(L"PNG"));
-        if (image) return image;
-        return readClipboardImage(CF_DIB);
+        for (auto type : preferred) {
+            auto data = detail::readEntry(nullptr, type);
+            if (!data.entries.empty()) return data;
+        }
+        return {};
     }
-    void setClipboardText(std::string_view text) override {
-        if (!hwnd || text.size() > INT_MAX) return;
-        auto normalized = normalizeToCrlf(text);
-        detail::ClipboardWipe wipeNormalized{normalized};
-        if (normalized.size() > INT_MAX) return;
-        auto value = wide(normalized);
-        detail::ClipboardWipe wipeValue{value};
-        if (!text.empty() && value.empty()) return;
-        const auto bytes = (value.size() + 1) * sizeof(wchar_t);
-        ClipboardGuard clip(hwnd);
-        if (!clip || !EmptyClipboard()) return;
-        ownsClipboard_ = false;
-        if (publishBytes(CF_UNICODETEXT, {reinterpret_cast<const std::uint8_t*>(value.c_str()), bytes}))
-            recordClipboardWrite();
+    bool startDrag(ClipboardMimeData data, DragAction allowed) override {
+        return startDrag(OutboundDragRequest{std::move(data), {}, allowed});
+    }
+    bool startDrag(OutboundDragRequest request) override {
+        if (!transferCapabilities().dragReady || !request.deferredFormats.empty() ||
+            !detail::validOutbound(request)) return false;
+        auto formats = detail::encodeFormats(request.immediate);
+        if (formats.empty()) return false;
+        auto state = std::make_shared<detail::NativeDrag>(request);
+        nativeDrag_ = state;
+        // Run OLE after the initiating callback has unwound. Its modal loop may
+        // synchronously re-enter either window or destroy the source.
+        const bool queued = loop_->post(WeakRef<WinWindow>(*this),
+            [state, data = std::move(formats)](WinWindow& window) mutable {
+                auto session = window.session_;
+                auto& loop = session->loop;
+                const bool dropped = detail::runOleDrag(state, std::move(data));
+                // Deliver a same-window pointer release before its terminal notification.
+                if (!loop.post([state, dropped] { state->complete(dropped); })) state->complete(false);
+            });
+        if (!queued) {
+            state->finish = {};
+            nativeDrag_.reset();
+        }
+        return queued;
+    }
+    bool isLocalDragActive() const noexcept override { return nativeDrag_ && !nativeDrag_->done; }
+    void cancelDrag() override {
+        if (auto drag = std::exchange(nativeDrag_, {})) drag->complete(false);
     }
     std::uint64_t clipboardChangeToken() const override {
         const auto sequence = GetClipboardSequenceNumber();
@@ -1124,19 +1356,6 @@ public:
         if (!clip || !ownsClipboard(expectedToken) || !EmptyClipboard()) return false;
         ownsClipboard_ = false;
         return true;
-    }
-    std::string clipboardText() const override {
-        if (!hwnd) return {};
-        ClipboardGuard clip(hwnd);
-        if (!clip) return {};
-        HGLOBAL block = GetClipboardData(CF_UNICODETEXT);
-        GlobalLockGuard locked(block);
-        if (!locked) return {};
-        const auto* src = static_cast<const wchar_t*>(locked.ptr);
-        const std::wstring_view view(src, GlobalSize(block) / sizeof(wchar_t));
-        auto text = utf8(view.substr(0, view.find(L'\0')));
-        detail::ClipboardWipe wipeText{text};
-        return normalizeToLf(text);
     }
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsigned w, unsigned h) override {
         return commitSoftwarePixels(bytes, w, h, {});

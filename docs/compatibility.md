@@ -1,0 +1,24 @@
+# Source compatibility and release qualification
+
+## Supported surface
+
+The compatibility checks cover public C++ declarations, headers, CMake target names and compiled consumer examples. The supported surface consists of documented headers under `include/nuski/` and their exported `Nuski::` targets. Internal `detail` namespaces, private members, files under `src/`, fixtures and examples are implementation details. Applications own their generated starter sources.
+
+Before 1.0, document incompatible changes with a migration example and review each affected baseline separately. At 0.9, freeze the documented surface for the release candidate. Keep the 1.0 baseline and subsequent minor-release baselines throughout 1.x. Follow [project governance](../GOVERNANCE.md) for exceptions. Always rebuild static consumers for the target compiler and platform. Binary ABI compatibility is not guaranteed.
+
+### Rules for 1.x maintainers
+
+- Preserve valid documented calls, overload resolution, default arguments, enum values and aggregate initialization. Treat a newly ambiguous call as a break.
+- Preserve documented subclassing of `Widget` and `Window`. Existing overrides must compile. New virtual extension points require defaults and a source-compatibility review.
+- Deprecate with a replacement and compile a migration example. Keep deprecated public APIs available until the next major release, subject to the documented exceptions.
+- Run `scripts/check_api_compat.py` against every registered snapshot. Register a release using the actual tagged API JSON compressed with gzip, an independent reviewed-change file and a frozen consumer. A declaration comparison cannot detect every change in source behavior.
+
+## Candidate checklist
+
+1. Verify the version, migration guide, tagged source, exact API spec, license notices and release notes. Run `python3 scripts/quality.py all` and collect the CI reports on Linux, Windows and macOS.
+2. Run the starter and settings application through both installed SDK and FetchContent tests. Run both gallery audits and layout sweeps. Record native accessibility discovery and actions for two windows. Close each in turn and verify that the remaining window still responds.
+3. In a dedicated desktop session, test clipboard exchange and drag in both directions with an independent editor and file manager. Include two windows, Escape, source closure, rejection, Unicode paths, multi-file copy and unsupported formats. Verify one terminal notification and no duplicate file delivery. Check focus after modal dismissal, IME composition, scaling across monitors and native title bars.
+4. Compare at least three Release benchmark reports per revision on the same physical machine. Keep CPU, toolchain, power settings and workload fixed. Preserve the allocation and timing gates in [testing](testing.md). Compare the managed probe, settings and galleries separately using `binary-sizes.json`. The 1.5 MiB limit applies only to the stripped low-level probe.
+5. Build a clean Release tree with installation and galleries enabled. Run `python3 scripts/package_sdk.py build/release`. Archive the ZIP, its SHA-256 file, compiler and platform details, corresponding source and test reports. The script normalizes archive metadata for identical build inputs. Compilers may still embed timestamps or build paths in their outputs.
+
+The package command stages local files only. Publish a release candidate after the automated checks pass. Promote it to 1.0 only after all desktop evidence is collected and regressions are resolved.

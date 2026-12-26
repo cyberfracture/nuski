@@ -27,8 +27,9 @@ nuski_test_suite(tooling tooling)
 if(NUSKI_BUILD_GALLERY)
   nuski_test_suite(gallery gallery)
 endif()
-if(NUSKI_IS_TOP_LEVEL AND Python3_FOUND AND CMAKE_BUILD_TYPE STREQUAL "Release"
-    AND NOT CMAKE_CROSSCOMPILING AND NOT NUSKI_SANITIZERS)
+if(NUSKI_IS_TOP_LEVEL AND Python3_FOUND AND NOT CMAKE_CROSSCOMPILING AND NOT NUSKI_SANITIZERS
+    AND (CMAKE_BUILD_TYPE STREQUAL "Release" OR
+         ((WIN32 OR APPLE) AND CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")))
   nuski_test_suite(release release)
 endif()
 

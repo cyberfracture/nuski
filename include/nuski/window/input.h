@@ -208,26 +208,47 @@ struct OutboundDragRequest {
     bool localPointerEvents{};
 };
 
-// RFC 2483 text/uri-list of absolute local paths, encoded byte by byte.
-inline std::optional<std::string> encodeUriList(std::span<const std::string_view> paths) {
-    if (paths.empty()) return std::nullopt;
+// Drive paths use the file:///C:/ form. Network shares are outside this local API.
+inline bool localDrivePath(std::string_view path) {
+    if (path.size() < 3 || path[1] != ':') return false;
+    const char c = path.front();
+    const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    return letter && (path[2] == '/' || path[2] == '\\');
+}
+
+namespace detail {
+inline void appendUriPath(std::string& result, std::string_view path, bool drive) {
     constexpr std::string_view literal =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/";
     constexpr char hex[] = "0123456789ABCDEF";
+    for (char ch : path) {
+        if (drive && ch == '\\') ch = '/';
+        const auto byte = static_cast<unsigned char>(ch);
+        if (literal.find(ch) != literal.npos) result += ch;
+        else {
+            result += '%';
+            result += hex[static_cast<std::size_t>(byte >> 4U)];
+            result += hex[static_cast<std::size_t>(byte & 15U)];
+        }
+    }
+}
+} // namespace detail
+
+// RFC 2483 text/uri-list of absolute local paths, encoded byte by byte.
+inline std::optional<std::string> encodeUriList(std::span<const std::string_view> paths) {
+    if (paths.empty()) return std::nullopt;
     std::string result;
     for (auto path : paths) {
-        if (!path.starts_with('/') || path.find_first_of("\0\r\n", 0, 3) != path.npos)
-            return std::nullopt;
+        const bool drive = localDrivePath(path);
+        if (!drive && !path.starts_with('/')) return std::nullopt;
+        if (path.find_first_of("\0\r\n", 0, 3) != path.npos) return std::nullopt;
         result += "file://";
-        for (char ch : path) {
-            const auto byte = static_cast<unsigned char>(ch);
-            if (literal.find(ch) != literal.npos) result += ch;
-            else {
-                result += '%';
-                result += hex[static_cast<std::size_t>(byte >> 4U)];
-                result += hex[static_cast<std::size_t>(byte & 15U)];
-            }
+        if (drive) {
+            result += '/';
+            result += path.substr(0, 2);
+            path.remove_prefix(2);
         }
+        detail::appendUriPath(result, path, drive);
         result += "\r\n";
     }
     return result;

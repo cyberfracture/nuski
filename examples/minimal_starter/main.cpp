@@ -3,35 +3,15 @@
 #include <nuski/agent/audits.h>
 #include <nuski/core/cli.h>
 #include <nuski/core/reactive.h>
-#include <nuski/gfx/font.h>
+#include <nuski/app/application.h>
 #include <nuski/gfx/software_backend.h>
 #include <nuski/ui/dsl.h>
-#include <nuski/window/presenter.h>
-#include <nuski/window/window.h>
 
 #include <iostream>
 #include <memory>
-#include <optional>
 #include <string>
 
 namespace {
-
-constexpr unsigned kAuditWidth = 1280;
-constexpr unsigned kAuditHeight = 720;
-
-std::optional<nuski::gfx::FontFace> loadUiFont() {
-    if (const auto system = nuski::gfx::defaultSystemFont()) {
-        if (auto face = nuski::gfx::FontFace::loadFile(system->path, system->face_index)) {
-            return face;
-        }
-    }
-    for (const auto& candidate : nuski::gfx::discoverSystemFonts()) {
-        if (auto face = nuski::gfx::FontFace::loadFile(candidate.path, candidate.face_index)) {
-            return face;
-        }
-    }
-    return std::nullopt;
-}
 
 std::unique_ptr<nuski::ui::OverlayStack> buildUi(
     nuski::Observable<int>& count,
@@ -69,26 +49,9 @@ std::unique_ptr<nuski::ui::OverlayStack> buildUi(
     return root;
 }
 
-int missingFont() {
-    std::cerr << "__APP_TARGET__: no usable system font found\n";
-    return 2;
-}
-
-int runHeadlessAudit() {
-    auto font = loadUiFont();
-    if (!font) {
-        return missingFont();
-    }
-
-    nuski::Observable<int> count(0);
-    nuski::Observable<bool> enabled(true);
-    auto summary = nuski::makeComputed([&count] {
-        return "Count: " + std::to_string(count.get());
-    }, count);
-    auto root = buildUi(count, enabled, summary);
-    nuski::ui::UiContext context(std::move(*font));
-
-    nuski::agent::AgentBridge bridge(*root, context, kAuditWidth, kAuditHeight);
+int audit(nuski::app::WindowSession& session) {
+    auto& context = session.context();
+    nuski::agent::AgentBridge bridge(session.root(), context, 1280, 720);
     if (!bridge.settle()) {
         std::cerr << "__APP_TARGET__: headless frame did not settle\n";
         return 2;
@@ -106,64 +69,28 @@ int runHeadlessAudit() {
     return report.passed ? 0 : 1;
 }
 
-void paintWindow(nuski::window::Window& window,
-                 nuski::window::Presenter& presenter,
-                 nuski::ui::UiContext& context,
-                 nuski::ui::Widget& root) {
-    context.scale = window.scale();
-    nuski::gfx::DrawList frame;
-    context.RenderFrame(root, frame, static_cast<float>(window.logicalWidth()),
-                        static_cast<float>(window.logicalHeight()), window.scale());
-    (void)presenter.resize(window.physicalWidth(), window.physicalHeight(), window.scale());
-    (void)presenter.present(frame, context.glyphs.atlas, context.sprites.atlas,
-                            nuski::ui::UiContext::rgba(context.theme.window));
-}
-
-int runWindowed() {
-    auto font = loadUiFont();
-    if (!font) {
-        return missingFont();
-    }
-
-    nuski::EventLoop loop;
-    nuski::window::WindowConfig config;
-    config.title = "__APP_NAME__";
-    config.appId = "__APP_TARGET__";
-    config.width = 800;
-    config.height = 520;
-    config.renderer = nuski::window::RendererPolicy::Software;
-    auto window = nuski::window::Window::createNative(config, loop);
-    if (!window) {
-        std::cerr << "__APP_TARGET__: unable to create a native window\n";
-        return 2;
-    }
-    auto presenter = nuski::window::createSoftwarePresenter(window->surfaceHandle());
-    if (!presenter) {
-        std::cerr << "__APP_TARGET__: unable to create a software presenter\n";
-        return 2;
-    }
-
+int run(bool headless) {
     nuski::Observable<int> count(0);
     nuski::Observable<bool> enabled(true);
     auto summary = nuski::makeComputed([&count] {
         return "Count: " + std::to_string(count.get());
     }, count);
+    nuski::app::Application app;
+    auto config = nuski::app::defaultWindowConfig();
+    config.title = "__APP_NAME__";
+    config.appId = "__APP_TARGET__";
+    config.width = headless ? 1280 : 800;
+    config.height = headless ? 720 : 520;
     auto root = buildUi(count, enabled, summary);
-    nuski::ui::UiContext context(std::move(*font), nuski::themeTokens(), &loop);
-    context.window = window.get();
-    context.presenter = presenter.get();
-
-    window->setEventCallback([&](const nuski::window::InputEvent& event) {
-        if (std::holds_alternative<nuski::window::CloseEvent>(event)) {
-            loop.quit();
-            return;
-        }
-        (void)context.dispatch(*root, event);
-        paintWindow(*window, *presenter, context, *root);
-    });
-    window->show();
-    paintWindow(*window, *presenter, context, *root);
-    loop.run();
+    const auto handle = headless ? app.createHeadless(std::move(root), config)
+                                 : app.createWindow(std::move(root), config);
+    auto* session = app.session(handle);
+    if (!session) {
+        std::cerr << "__APP_TARGET__: " << app.lastError() << '\n';
+        return 2;
+    }
+    if (headless) return audit(*session);
+    app.run();
     return 0;
 }
 
@@ -191,8 +118,5 @@ int main(int argc, char** argv) {
         printUsage();
         return 2;
     }
-    if (cli.has("headless-audit")) {
-        return runHeadlessAudit();
-    }
-    return runWindowed();
+    return run(cli.has("headless-audit"));
 }

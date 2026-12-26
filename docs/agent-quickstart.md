@@ -25,16 +25,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
-FetchContent_Declare(Nuski
-  GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
-  GIT_TAG        v0.3.0
-)
+FetchContent_Declare(Nuski SOURCE_DIR "/path/to/nuski")
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(Nuski)
 
 add_executable(my_app main.cpp)
-target_link_libraries(my_app PRIVATE Nuski::ui Nuski::gpu Nuski::agent)
+target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
 
 ### Option B: Installed SDK Prefix (`find_package`)
@@ -48,8 +45,8 @@ cmake --install build/release --prefix ./nuski-sdk
 Then configure your app with `-DCMAKE_PREFIX_PATH=/path/to/nuski-sdk` and:
 
 ```cmake
-find_package(Nuski REQUIRED COMPONENTS ui gpu agent)
-target_link_libraries(my_app PRIVATE Nuski::ui Nuski::gpu Nuski::agent)
+find_package(Nuski REQUIRED COMPONENTS app agent)
+target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
 
 ---
@@ -77,13 +74,9 @@ Set `UiContext::window` to the host window. A `ModalDialog` used as the root or 
 
 For destructive actions, pass `ConfirmationKind::Destructive` as the fourth argument to `ConfirmDialog`. This gives Cancel initial focus and styles the confirmation as dangerous. See [Desktop buttons](buttons.md) for working examples of confirmation handlers, loading states and menu commands.
 
-### Enabling GPU Presentation (`HybridPresenter`)
+### Managed windows and presentation
 
-The minimal starter defaults to `SoftwarePresenter` so it runs reliably everywhere (including cloud sandboxes without GPU drivers). To enable single-draw-call Vulkan/Metal/D3D12 presentation with automatic software fallback:
-
-1. Link `Nuski::gpu` in your `CMakeLists.txt`.
-2. Include `<nuski/gpu/gpu_presenter.h>`.
-3. Set `config.renderer = nuski::window::RendererPolicy::Auto;` and create the presenter with `nuski::gpu::createPresenter(window->surfaceHandle())`.
+The [application layer](application.md) owns the window callbacks, presenter and accessibility bridge. The starter uses `nuski::app::defaultWindowConfig()` for GPU-first presentation and automatic software fallback. Its `--headless-audit` path runs the same tree in software. To force software on a native window, set `config.renderer = nuski::window::RendererPolicy::Software`.
 
 ---
 

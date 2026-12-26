@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
-#include "../src/window/platform_logic.h"
+#include "../src/window/native_transfer.h"
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #include "../src/window/xkb_helper.h"
 #endif
@@ -21,6 +21,43 @@ void require(bool condition, const char* message) {
 ClipboardMimeData sample() {
     return {{{"text/plain", {'a'}}, {"text/html", {'<', 'b', '>'}},
              {"application/x-test", {0, 255, 0}}}};
+}
+
+void nativeFormats() {
+    const std::string fragment = "<b>héllo 日本</b>";
+    auto html = detail::htmlClipboard(fragment);
+    auto data = detail::htmlFragment(html);
+    require(data == detail::singleMime("text/html", fragment), "HTML byte offsets");
+    require(!detail::htmlFragment("StartFragment:10\r\nEndFragment:9999999999").valid(), "out of range");
+    require(!detail::htmlFragment("StartFragment:12\nEndFragment:8").valid(), "reversed");
+    require(!detail::htmlFragment("StartFragment:-2\nEndFragment:4").valid(), "negative");
+    constexpr std::string_view drive[]{R"(C:\My Files\é#%.txt)"};
+    auto uri = encodeUriList(drive);
+    require(uri == "file:///C:/My%20Files/%C3%A9%23%25.txt\r\n", "drive path");
+    require(detail::localFiles("file://remote/share").empty(), "remote host");
+    require(!detail::fileList(std::vector<std::string>(detail::kMaxUriListPaths + 1, "/a")).valid(),
+            "refuse excess native paths");
+    require(!detail::fileList({"/" + std::string(detail::kMaxUriListBytes / 3, '#')}).valid(),
+            "apply URI limit after percent encoding");
+#ifdef _WIN32
+    require(detail::localFiles(*uri) == std::vector<std::string>{std::string(drive[0])}, "drive roundtrip");
+#endif
+}
+
+void nativeCompletions() {
+    std::vector<DragOutcome> events;
+    OutboundDragRequest request;
+    auto state = std::make_shared<detail::NativeDrag>(request);
+    state->finish = [&](DragOutcome outcome) {
+        events.push_back(outcome);
+        state->complete(false);
+    };
+    state->complete(true);
+    state.reset();
+    require(events == std::vector{DragOutcome::DropPerformed, DragOutcome::Finished}, "reentrant finish");
+    request.onFinished = [&](DragOutcome outcome) { events.push_back(outcome); };
+    { detail::NativeDrag cancelled(request); }
+    require(events.size() == 3 && events.back() == DragOutcome::Cancelled, "abandoned drag");
 }
 
 void uriEncoding() {
@@ -241,6 +278,30 @@ void lifecycle() {
     window->injectEvent(PointerButtonEvent{7, 8});
     loop.run();
     require(step == 3 && window->clipboardText() == "unchanged", "synchronous and isolated");
+}
+
+void headlessCompletions() {
+    std::vector<DragOutcome> outcomes;
+    auto window = Window::createHeadless({});
+    OutboundDragRequest request;
+    request.immediate = sample();
+    request.onFinished = [&](DragOutcome event) { outcomes.push_back(event); };
+    require(window->startDrag(request), "immediate loopback");
+    require(!window->transferCapabilities().dragReady, "one loopback at a time");
+    window->injectEvent(PointerButtonEvent{});
+    require(outcomes == std::vector{DragOutcome::DropPerformed, DragOutcome::Finished}, "successful loopback");
+    require(window->startDrag(request), "restart loopback");
+    window->cancelDrag();
+    window->cancelDrag();
+    require(outcomes.size() == 3 && outcomes.back() == DragOutcome::Cancelled, "single cancellation");
+    request.onFinished = [&](DragOutcome event) {
+        outcomes.push_back(event);
+        window.reset();
+    };
+    require(window->startDrag(request), "last loopback");
+    window->close();
+    require(!window && outcomes.size() == 4 && outcomes.back() == DragOutcome::Cancelled,
+            "release window from cancellation");
 }
 
 void cancellation() {
@@ -520,6 +581,8 @@ void cursorsAndCompose() {
 } // namespace
 
 int main() {
+    nativeFormats();
+    nativeCompletions();
     uriEncoding();
     deferredRequests();
     deferredTeardown();
@@ -531,6 +594,7 @@ int main() {
     roundTrip();
     limits();
     lifecycle();
+    headlessCompletions();
     cancellation();
     rejectionAndRecovery();
     filesAndReentrancy();

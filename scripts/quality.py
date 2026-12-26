@@ -17,7 +17,7 @@ REQUIRED = SMOKE | {
     "test_core_data", "test_core_crypto_unicode", "test_store_net", "test_os_edge_cases_core",
     "test_gfx_simd_damage", "test_gfx_font", "test_unicode_bidi", "test_ot_shaper",
     "test_gpu_hybrid", "test_gpu_parity", "test_os_edge_cases_gfx", "test_canvas_charts_codecs",
-    "test_gfx_codecs", "test_pdf", "test_window_close_clipboard", "test_os_edge_cases_window", "test_window_manager",
+    "test_gfx_codecs", "test_pdf", "test_window_close_clipboard", "test_os_edge_cases_window", "test_window_manager", "test_application",
     "test_desktop", "test_buttons", "test_theme_buttons", "test_dialogs",
     "test_window_dnd_clip", "test_dataviews_rich", "test_dnd", "test_richtext",
     "test_richtext_editor", "test_html", "editor_reflow", "test_desktop_controls", "test_data_chrome", "test_spec_probe",
@@ -30,7 +30,7 @@ REQUIRED = SMOKE | {
     "property_docking", "property_drag", "property_reducer",
     "api_spec_check", "api_compatibility", "license_check", "source_contracts", "test_quality", "test_api_spec_tools",
     "test_scaffold", "test_nuski_mcp", "apex_sweep", "gallery_audit_matrix", "gallery_headless_audit",
-    "gallery_apex_headless_audit",
+    "gallery_apex_headless_audit", "settings_audit",
 }
 
 
@@ -52,6 +52,10 @@ def quick():
     run(lint_python(), "scripts/lint_complexity.py", "--json", OUTPUT / "complexity.json")
 
 
+def needs_sdk_tests(profile, platform):
+    return profile == "release" or (profile == "portable" and platform in ("darwin", "win32"))
+
+
 def required_tests(profile, platform, strict):
     if profile == "smoke":
         return SMOKE
@@ -61,10 +65,12 @@ def required_tests(profile, platform, strict):
         if strict:
             names.add("shader_spv_check")
         if profile == "release":
-            names.update(("linux_runtime_contract", "release_benchmarks"))
+            names.update(("linux_runtime_contract", "managed_minimal", "release_benchmarks"))
+    if platform in ("linux", "darwin") or os.environ.get("NUSKI_ISOLATED_CLIPBOARD") in ("private", "1"):
+        names.add("native_transfer")
     if platform == "win32":
         names.add("win32_frame")
-    if profile == "release":
+    if needs_sdk_tests(profile, platform):
         names.update(("installed_sdk", "fetchcontent_sdk"))
     return names
 
@@ -73,6 +79,8 @@ def check_skips(skipped, strict):
     if skipped:
         print("Skipped tests:", ", ".join(sorted(skipped)), flush=True)
     optional = {"test_gpu_parity", "wayland_input", "wayland_decorations", "x11_decorations"}
+    if sys.platform == "linux":
+        optional.add("native_transfer")
     if strict and sys.platform == "linux":
         optional.clear()
     if skipped - optional:

@@ -106,7 +106,7 @@ def check_required_files(root: Path) -> list[str]:
 
 def collect_code_files(root: Path) -> list[Path]:
     files: list[Path] = []
-    for folder in ("include", "src", "tests"):
+    for folder in ("include", "src", "tests", "examples/settings"):
         base = root / folder
         if not base.exists():
             continue

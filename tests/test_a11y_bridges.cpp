@@ -492,6 +492,22 @@ void oversizedMessages(Fixture& f) {
     CHECK(f.get(1, "Accessible", "Name").string == "Demo");
     f.bridge.onSnapshot(f.snap, nullptr);
 }
+void twoWindows() {
+    Fixture first, second;
+    first.connect(first.session, first.access);
+    second.connect(second.session, second.access);
+    CHECK(first.get(1, "Accessible", "Name").string == "Demo");
+    CHECK(second.get(1, "Accessible", "Name").string == "Demo");
+    CHECK(second.call(2, "Component", "GrabFocus").body[0].bits);
+    second.loop.run();
+    CHECK(second.calls.size() == 1 && second.calls.front().action == Action::Focus);
+    CHECK(first.calls.empty());
+    second.bridge.stop();
+    CHECK(first.call(2, "Action", "DoAction", {i(0)}).body[0].bits);
+    first.loop.run();
+    CHECK(first.calls.size() == 1 && first.calls.front().action == Action::Click);
+}
+
 void actions(Fixture& f) {
     CHECK(f.call(2, "Action", "DoAction", {i(0)}).body[0].bits);
     CHECK(f.calls.empty());
@@ -725,6 +741,7 @@ int main(int argc, char** argv) {
 #ifdef __linux__
     Fixture f;
     f.connect(f.session, f.access);
+    twoWindows();
     queries(f);
     hitTesting(f);
     malformedStrings(f);

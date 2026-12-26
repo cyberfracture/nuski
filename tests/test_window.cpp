@@ -2422,6 +2422,11 @@ int x11Frames(bool managed) {
         icons[0].pixels.resize(128u * 128u * 4u);
         icons[0].pixels.back() = 0x7f;
         bare->setIcon(icons);
+        // Drive MapNotify just as an application does before inspecting the
+        // final property. Openbox may also write a fallback icon during mapping.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!bare->isExposed() && std::chrono::steady_clock::now() < deadline) loop.runOnce(20);
+        require(bare->isExposed(), "X11 probe was mapped");
         // Keep both windows alive until the harness checks the real WM frames.
         std::cout << window->surfaceHandle().windowId << ' ' << bare->surfaceHandle().windowId << std::endl;
         require(std::cin.get() == '\n', "missing window manager measurements");

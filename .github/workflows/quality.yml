@@ -76,6 +76,7 @@ jobs:
         shell: cmd
         env:
           CXX: ${{ matrix.cxx }}
+          NUSKI_ISOLATED_CLIPBOARD: '1'
         run: |
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
           where cl || exit /b 1
@@ -89,6 +90,8 @@ jobs:
             build/quality/*/*.xml
             build/quality/*/Testing/Temporary/LastTest.log
             build/quality/*/benchmarks.json
+            build/quality/*/binary-sizes.json
+            build/quality/*/packages/*.sha256
           retention-days: 14
 
   quality:

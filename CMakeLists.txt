@@ -268,10 +268,16 @@ nuski_add_optional_module(nuski_devtools devtools NUSKI_DEVTOOLS_SOURCES nuski_a
 nuski_add_optional_module(nuski_store store NUSKI_STORE_SOURCES nuski_core)
 nuski_add_optional_module(nuski_dialogs dialogs NUSKI_DIALOGS_SOURCES nuski_ui)
 nuski_add_optional_module(nuski_net net NUSKI_NET_SOURCES nuski_core)
+set(NUSKI_APP_SOURCES src/app/application.cpp)
+nuski_add_optional_module(nuski_app app NUSKI_APP_SOURCES nuski_ui nuski_gpu nuski_a11y)
 
 if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
   include(GNUInstallDirs)
   include(CMakePackageConfigHelpers)
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/nuski-sdk.json"
+    "{\"version\":\"${PROJECT_VERSION}\",\"configuration\":\"${CMAKE_BUILD_TYPE}\","
+    "\"compiler\":\"${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}\","
+    "\"gallery\":\"${NUSKI_BUILD_GALLERY}\"}\n")
   install(TARGETS ${NUSKI_EXPORT_TARGETS}
     EXPORT NuskiTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"

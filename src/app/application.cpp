@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/app/application.h>
+#include <nuski/a11y/platform_a11y.h>
+#include <nuski/gpu/gpu_presenter.h>
+
+#include <chrono>
+#include <utility>
+
+namespace nuski::app {
+namespace {
+using namespace window;
+using Clock = std::chrono::steady_clock;
+
+std::shared_ptr<ui::TextResources> systemFont() {
+    if (auto font = gfx::defaultSystemFont()) {
+        if (auto face = gfx::FontFace::loadFile(font->path, font->face_index))
+            return std::make_shared<ui::TextResources>(std::move(*face));
+    }
+    for (const auto& font : gfx::discoverSystemFonts()) {
+        if (auto face = gfx::FontFace::loadFile(font.path, font.face_index))
+            return std::make_shared<ui::TextResources>(std::move(*face));
+    }
+    return {};
+}
+
+ThemeTokens systemTheme() {
+    const auto t = querySystemTheme();
+    return themeTokensFromPalette({t.dark, t.windowBg, t.surfaceBg, t.text, t.muted, t.accent,
+                                   t.windowText, t.button, t.buttonText, t.alternateBase, t.linkVisited});
+}
+
+bool dispatchAction(const std::weak_ptr<WindowSession>& weak, const ui::SemanticActionRequest& action) {
+    auto s = weak.lock();
+    if (!s || !s->context().window || s->context().window->isClosed()) return false;
+    if (!s->context().dispatchSemanticAction(s->root(), action)) return false;
+    s->requestFrame();
+    return true;
+}
+} // namespace
+
+WindowConfig defaultWindowConfig() {
+    WindowConfig config;
+    config.renderer = RendererPolicy::GpuFirst;
+    return config;
+}
+
+WindowSession::WindowSession(Window& window, std::unique_ptr<ui::Widget> root,
+                             std::shared_ptr<ui::TextResources> resources, EventLoop& loop,
+                             RendererPolicy renderer, bool headless)
+    : context_(std::move(resources), headless ? themeTokens() : systemTheme(), &loop),
+      root_(std::move(root)), presenter_(gpu::createPresenter(window.surfaceHandle(), renderer, &window)) {
+    // A failed presenter never acquires callback slots or dispatches a close to the root.
+    if (!presenter_) return;
+    context_.followSystemTheme = !headless;
+    context_.window = &window;
+    context_.presenter = presenter_.get();
+    context_.scale = window.scale();
+}
+
+void WindowSession::attachAccessibility(EventLoop& loop, const std::weak_ptr<WindowSession>& weak) {
+    accessibility_ = std::make_unique<a11y::PlatformA11y>(
+        loop, [weak](const auto& request) { return dispatchAction(weak, request); },
+        context_.window->accessibilityHost());
+    context_.addSemanticSnapshotObserver(accessibility_.get());
+#ifdef _WIN32
+    context_.window->setAccessibilityQuery([weak](void* host, std::uintptr_t w, std::intptr_t l) {
+        auto s = weak.lock();
+        return s && s->accessibility_ ? s->accessibility_->getObject(host, w, l) : std::intptr_t{};
+    });
+#endif
+}
+
+WindowSession::~WindowSession() { detach(); }
+
+void WindowSession::detach() {
+    auto* win = context_.window;
+    if (!win) return;
+    win->setCloseInterceptor({});
+    win->setEventCallback({});
+    win->setPlatformEventCallback({});
+    win->setAccessibilityQuery({});
+    if (accessibility_) context_.removeSemanticSnapshotObserver(accessibility_.get());
+    accessibility_.reset();
+    context_.dispatch(*root_, window::InputEvent{CloseEvent{}});
+    if (auto closing = std::move(onClosing)) closing();
+    context_.window = nullptr;
+    context_.presenter = nullptr;
+    presenter_.reset();
+}
+
+void WindowSession::show() { context_.window->show(); }
+void WindowSession::hide() { context_.window->hide(); }
+void WindowSession::requestFrame() {
+    if (context_.window) context_.window->requestFrame();
+}
+
+FrameReport WindowSession::render() {
+    auto& w = *context_.window;
+    if (!presenter_->resize(w.physicalWidth(), w.physicalHeight(), w.scale())) return {};
+    const auto begin = Clock::now();
+    context_.RenderFrame(*root_, frame_, float(w.logicalWidth()), float(w.logicalHeight()), w.scale());
+    const auto rendered = Clock::now();
+    const auto result = presenter_->present(frame_, context_.glyphs.atlas, context_.sprites.atlas,
+                                            ui::UiContext::rgba(context_.theme.window));
+    using Micros = std::chrono::duration<double, std::micro>;
+    return {result, Micros(rendered - begin).count(), Micros(Clock::now() - rendered).count(),
+            frame_.prims().size()};
+}
+
+void WindowSession::paint() {
+    auto& w = *context_.window;
+    if (painting_ || !w.isExposed() || !w.physicalWidth() || !w.physicalHeight()) return;
+    struct Reset {
+        bool& flag;
+        ~Reset() { flag = false; }
+    } reset{painting_};
+    painting_ = true;
+    const auto report = render();
+    if (auto notify = onFrame) notify(report);
+}
+
+void WindowSession::input(const InputEvent& event) {
+    if (context_.window->isClosed()) return;
+    if (std::holds_alternative<PaintEvent>(event)) return paint();
+    if (std::holds_alternative<ResizeEvent>(event)) return requestFrame();
+    context_.dispatch(*root_, event);
+}
+
+void WindowSession::platform(const PlatformEvent& event) {
+    if (context_.window->isClosed()) return;
+    context_.dispatch(*root_, event);
+    if (std::holds_alternative<ThemeChangedEvent>(event) && context_.followSystemTheme) {
+        if (auto notify = onThemeChanged) notify(context_.theme);
+    }
+    if (std::holds_alternative<WindowStateEvent>(event) && context_.window->isExposed()) requestFrame();
+}
+
+Application::Application() : owned_(std::make_unique<EventLoop>()), loop_(*owned_), windows_(loop_) {}
+Application::Application(EventLoop& borrowed) : loop_(borrowed), windows_(loop_) {}
+Application::~Application() {
+    shuttingDown_ = true;
+    for (auto& s : sessions_)
+        if (auto retiring = std::move(s)) retiring->detach();
+}
+
+bool Application::setFont(gfx::FontFace font) {
+    if (windows_.topLevelCount()) return false;
+    resources_ = std::make_shared<ui::TextResources>(std::move(font));
+    return true;
+}
+
+WindowHandle Application::createWindow(std::unique_ptr<ui::Widget> root, WindowConfig config) {
+    return create(std::move(root), std::move(config), false);
+}
+
+WindowHandle Application::createHeadless(std::unique_ptr<ui::Widget> root, WindowConfig config) {
+    config.renderer = RendererPolicy::Software;
+    return create(std::move(root), std::move(config), true);
+}
+
+WindowHandle Application::create(std::unique_ptr<ui::Widget> root, WindowConfig config, bool headless) {
+    error_.clear();
+    if (shuttingDown_ || !root) {
+        error_ = "A live application and widget root are required";
+        return {};
+    }
+    if (!resources_) resources_ = systemFont();
+    if (!resources_) {
+        error_ = "No usable UI font";
+        return {};
+    }
+    const bool visible = std::exchange(config.visible, false);
+    const auto h = headless ? windows_.createHeadless(config) : windows_.createNative(config);
+    auto* win = windows_.get(h);
+    if (!win) {
+        error_ = "Window creation failed";
+        return {};
+    }
+    auto s = std::shared_ptr<WindowSession>(new WindowSession(
+        *win, std::move(root), resources_, loop_, config.renderer, headless));
+    if (!s->presenter_) {
+        error_ = "Presenter creation failed";
+        windows_.close(h);
+        return {};
+    }
+    connect(h, s);
+    if (!headless) s->attachAccessibility(loop_, s);
+    if (visible) s->show();
+    return h;
+}
+
+void Application::connect(WindowHandle h, const std::shared_ptr<WindowSession>& s) {
+    if (h.index >= sessions_.size()) sessions_.resize(std::size_t(h.index) + 1);
+    s->context_.windowGeneration = nextGeneration_++;
+    sessions_[h.index] = s;
+    auto* win = windows_.get(h);
+    const std::weak_ptr<WindowSession> weak = s;
+    win->setCloseInterceptor([weak] {
+        auto session = weak.lock();
+        if (!session) return true;
+        auto ask = session->onCloseRequested;
+        return !ask || ask();
+    });
+    win->setEventCallback([this, h, weak](const InputEvent& e) {
+        auto session = weak.lock();
+        if (!session) return;
+        if (std::holds_alternative<CloseEvent>(e)) return retire(h);
+        session->input(e);
+    });
+    win->setPlatformEventCallback([weak](const PlatformEvent& e) {
+        if (auto session = weak.lock()) session->platform(e);
+    });
+}
+
+void Application::retire(WindowHandle h) {
+    if (auto s = std::move(sessions_[h.index])) s->detach();
+}
+
+WindowSession* Application::session(WindowHandle h) const noexcept {
+    auto* window = windows_.get(h);
+    if (!window || window->isClosed() || h.index >= sessions_.size()) return nullptr;
+    return sessions_[h.index].get();
+}
+
+bool Application::close(WindowHandle h) { return windows_.close(h); }
+
+void Application::run() {
+    if (!windows_.topLevelCount()) return;
+    windows_.quitOnLastWindowClosed(true);
+    loop_.run();
+    windows_.quitOnLastWindowClosed(false);
+}
+
+} // namespace nuski::app

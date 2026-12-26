@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/app/application.h>
+#include <nuski/ui/text_controls.h>
+#include <nuski/ui/overlays.h>
+#include <cstdlib>
+#include <iostream>
+
+namespace {
+using namespace nuski;
+using namespace nuski::window;
+
+void check(bool ok, const char* reason) {
+    if (ok) return;
+    std::cerr << reason << '\n';
+    std::abort();
+}
+
+struct Fixture {
+    HeadlessEventLoop loop;
+    app::Application application{loop};
+    Fixture() {
+        auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+        check(bool(font), "fixture font");
+        application.setFont(std::move(*font));
+    }
+    WindowHandle open(float scale = 1) {
+        auto cfg = app::defaultWindowConfig();
+        cfg.scale = scale;
+        cfg.width = 320;
+        cfg.height = 200;
+        auto id = application.createHeadless(std::make_unique<ui::LineEdit>(), cfg);
+        check(application.session(id) != nullptr, "created");
+        return id;
+    }
+};
+
+void lifecycle() {
+    Fixture f;
+    auto& app = f.application;
+    check(!app.createHeadless(nullptr) && !app.lastError().empty(), "empty root");
+    const auto a = f.open();
+    const auto b = f.open(1.5f);
+    auto& s = *app.session(a);
+    auto& other = app.session(b)->context();
+    check(s.context().textResources() == other.textResources(), "shared resources");
+    auto generation = s.context().windowGeneration;
+    check(other.windowGeneration != generation, "distinct accessibility generations");
+    check(other.scale == 1.5f && s.context().scale == 1, "independent scale");
+    check(!other.presenter->isGpu(), "headless forced software");
+    int closed = 0;
+    s.onClosing = [&] {
+        check(s.context().presenter != nullptr, "presenter still valid during teardown");
+        ++closed;
+    };
+    s.onCloseRequested = [] { return false; };
+    check(!app.close(a) && app.session(a) && !closed, "veto");
+    s.onCloseRequested = {};
+    check(app.close(a) && !app.session(a) && !app.close(a), "terminal close");
+    f.loop.run();
+    const auto c = f.open();
+    check(c.index == a.index && !app.session(a) && closed == 1, "stale generation");
+    check(app.session(c)->context().windowGeneration != generation, "slot replacement generation");
+    check(app.session(b) && app.session(c), "other sessions live");
+}
+
+void frames() {
+    Fixture f;
+    auto& s = *f.application.session(f.open());
+    int count{};
+    s.onFrame = [&](const auto& report) {
+        check(report.result.ok && !report.result.usedGpu, "software frame");
+        ++count;
+    };
+    for (int i = 0; i < 100; ++i) s.requestFrame();
+    f.loop.run();
+    check(count == 1, "coalesced initial frame");
+    s.hide();
+    s.requestFrame();
+    f.loop.run();
+    check(count == 1, "hidden idle");
+    s.show();
+    f.loop.run();
+    check(count == 2, "remap");
+    auto& ctx = s.context();
+    ctx.window->injectEvent(ResizeEvent{340, 210, 680, 420, 2});
+    f.loop.run();
+    check(ctx.scale == 2 && count == 3, "scale and resize");
+    ctx.followSystemTheme = true;
+    int themes{};
+    s.onThemeChanged = [&](const ThemeTokens&) { ++themes; };
+    ctx.window->injectPlatformEvent(ThemeChangedEvent{true});
+    f.loop.run();
+    check(themes == 1, "theme routed");
+}
+
+void input() {
+    Fixture f;
+    auto& first = *f.application.session(f.open());
+    auto& second = *f.application.session(f.open());
+    f.loop.run();
+    auto& edit = static_cast<ui::LineEdit&>(first.root());
+    first.context().focus(&edit);
+    auto* win = first.context().window;
+    win->injectEvent(ImePreeditEvent{"ab", 1, 1});
+    f.loop.run();
+    check(edit.preedit() == "ab" && edit.text().empty(), "preedit");
+    win->injectEvent(TextInputEvent{"é"});
+    f.loop.run();
+    check(edit.text() == "é" && edit.preedit().empty(), "commit once");
+    check(!second.context().focused(), "isolated focus");
+}
+
+void teardown() {
+    HeadlessEventLoop loop;
+    int closed{}, rendered{};
+    {
+        app::Application application(loop);
+        auto handle = application.createHeadless(std::make_unique<ui::Widget>());
+        auto* session = application.session(handle);
+        check(session != nullptr, "default font");
+        session->onFrame = [&](const auto&) { ++rendered; };
+        session->onClosing = [&] { ++closed; };
+        session->requestFrame();
+    }
+    loop.run();
+    check(closed == 1 && rendered == 0, "stale work cancelled");
+}
+} // namespace
+
+int main() {
+    check(app::defaultWindowConfig().renderer == RendererPolicy::GpuFirst, "GPU first");
+    lifecycle();
+    frames();
+    input();
+    teardown();
+}

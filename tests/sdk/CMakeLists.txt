@@ -5,9 +5,12 @@ project(NuskiInstalledHeaders LANGUAGES CXX)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Nuski CONFIG REQUIRED COMPONENTS
-  core gfx window gpu ui agent i18n a11y desktop dock canvas pdf devtools store net
+  core gfx window gpu ui agent i18n a11y desktop dock canvas pdf devtools store net richtext html dialogs app
   NO_DEFAULT_PATH)
 add_subdirectory("${STARTER}" app)
+configure_file(../fixtures/starter-v0.3.0.cpp.in starter-v0.3.0.cpp COPYONLY)
+add_executable(frozen_consumer "${CMAKE_CURRENT_BINARY_DIR}/starter-v0.3.0.cpp")
+target_link_libraries(frozen_consumer PRIVATE Nuski::ui Nuski::agent)
 
 # Derive the list from the source tree so a missing installed header fails too.
 # Each translation unit sees just one include and the exported target's paths.
@@ -28,3 +31,13 @@ else()
     target_link_options(nuski_consumer PRIVATE -Werror)
   endif()
 endif()
+
+add_executable(installed_settings "${NUSKI_EXAMPLES}/settings/main.cpp")
+target_link_libraries(installed_settings PRIVATE Nuski::app Nuski::agent)
+foreach(example IN ITEMS frozen_consumer installed_settings)
+  if(MSVC)
+    target_compile_options(${example} PRIVATE /W4 /utf-8 /permissive-)
+  else()
+    target_compile_options(${example} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endforeach()

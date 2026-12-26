@@ -7,7 +7,7 @@ add_test(NAME fetchcontent_sdk COMMAND "${CMAKE_CTEST_COMMAND}"
   --build-options "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}" "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
     -DCMAKE_JOB_POOLS=compile=2 -DCMAKE_JOB_POOL_COMPILE=compile
-  --test-command source_consumer)
+  --test-command "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error)
 set_tests_properties(fetchcontent_sdk PROPERTIES RUN_SERIAL TRUE TIMEOUT 900)
 
 if(NUSKI_INSTALL)
@@ -18,12 +18,19 @@ if(NUSKI_INSTALL)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  set(apps "$<TARGET_FILE:nuski_minimal>" "${CMAKE_CURRENT_BINARY_DIR}/fetchcontent/source_consumer")
+  add_executable(nuski_managed_minimal tests/managed_size_probe.cpp)
+  target_link_libraries(nuski_managed_minimal PRIVATE Nuski::app nuski_warnings)
+  add_test(NAME managed_minimal COMMAND nuski_managed_minimal --headless)
+  set_tests_properties(managed_minimal PROPERTIES TIMEOUT 30)
+  set(apps "$<TARGET_FILE:nuski_minimal>" "$<TARGET_FILE:nuski_managed_minimal>"
+           "${CMAKE_CURRENT_BINARY_DIR}/fetchcontent/source_consumer")
   if(NUSKI_BUILD_GALLERY)
-    list(APPEND apps "$<TARGET_FILE:nuski_gallery>" "$<TARGET_FILE:nuski_gallery_apex>")
+    list(APPEND apps "$<TARGET_FILE:nuski_gallery>" "$<TARGET_FILE:nuski_gallery_apex>" "$<TARGET_FILE:nuski_settings>")
   endif()
   add_test(NAME linux_runtime_contract COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_SOURCE_DIR}/scripts/check_contracts.py" --binaries ${apps})
+    "${CMAKE_SOURCE_DIR}/scripts/check_contracts.py" --binaries ${apps}
+    --size-report "${CMAKE_CURRENT_BINARY_DIR}/binary-sizes.json"
+    --compiler "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}")
   set_tests_properties(fetchcontent_sdk PROPERTIES FIXTURES_SETUP source_sdk)
   set_tests_properties(linux_runtime_contract PROPERTIES FIXTURES_REQUIRED source_sdk)
   add_test(NAME release_benchmarks COMMAND "${Python3_EXECUTABLE}"

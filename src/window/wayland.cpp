@@ -1893,6 +1893,12 @@ public:
         if (!detail::waitWayland(*pin, pending, poll) || !self.alive()) return cb({});
         cb(isClosed() ? std::string{} : parentHandle_);
     }
+    TransferCapabilities transferCapabilities() const noexcept override {
+        const bool clipboard = session->device && session->dataMgr;
+        const bool drag = clipboard && session->api.version(session->dataMgr) >= 3;
+        return {clipboard, !isClosed() && session->canSetClipboard(), clipboard, drag,
+                isVisible() && session->canStartDrag(*this), drag};
+    }
     bool setClipboardData(ClipboardMimeData data) override {
         return !isClosed() && session->setClipboard(std::move(data));
     }

@@ -86,6 +86,15 @@ struct DragManager::Session {
         notify(outcome);
     }
 
+    void exportFormats(window::OutboundDragRequest& request, UiContext& ctx) {
+        request.immediate = std::move(data.externalImmediate);
+        const auto caps = ctx.window->transferCapabilities();
+        // Preserve custom backends which predate capability reporting.
+        if (caps.outgoingDrag && !caps.deferredDrag) return;
+        request.deferredFormats = data.externalDeferredFormats;
+        if (data.provideExternal) request.provideDeferred = provider(ctx.drag_.session_, WeakRef<UiContext>(ctx));
+    }
+
     static window::OutboundDragRequest::Provider provider(std::weak_ptr<Session> weak,
                                                           WeakRef<UiContext> context) {
         return [weak, context](std::string_view type, auto done) {
@@ -245,8 +254,7 @@ void DragManager::startExternal(const std::shared_ptr<Session>& s) {
     window::OutboundDragRequest request;
     request.localPointerEvents = true;
     request.allowedActions = s->data.externalAllowedActions;
-    request.deferredFormats = s->data.externalDeferredFormats;
-    if (s->data.provideExternal) request.provideDeferred = Session::provider(s, WeakRef<UiContext>(ctx_));
+    s->exportFormats(request, ctx_);
     auto registration = std::make_shared<Session::Registration>(*ctx_.window);
     s->native = registration;
     request.onFinished = [weak = std::weak_ptr(s), context = WeakRef<UiContext>(ctx_),

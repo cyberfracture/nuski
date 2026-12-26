@@ -549,6 +549,25 @@ DragPayload publicFiles(std::vector<Outcome>& events) {
     return payload;
 }
 
+void immediateOnly(const gfx::FontFace& font) {
+    struct Immediate : DragWindow {
+        window::TransferCapabilities transferCapabilities() const noexcept override {
+            return {true, true, true, true, true, false};
+        }
+    } win;
+    std::vector<Outcome> events;
+    Fixture f(font);
+    f.ctx.window = &win;
+    auto payload = publicFiles(events);
+    payload.externalImmediate = window::detail::singleMime("text/plain", "public caption");
+    const auto expected = payload.externalImmediate;
+    check(f.ctx.beginDrag(f.views.table, std::move(payload)));
+    check(win.request.immediate == expected && win.request.deferredFormats.empty());
+    check(!win.request.provideDeferred);
+    f.ctx.cancelDrag();
+    check(events == std::vector{Outcome::Cancelled});
+}
+
 void internalAndExternal(const gfx::FontFace& font) {
     std::vector<Outcome> events;
     DragWindow win;
@@ -882,6 +901,7 @@ int main() {
         staleUriEcho(*font);
         invalidFileFallback(*font);
         changingFileOffer(*font);
+        immediateOnly(*font);
         internalAndExternal(*font);
         selfOffer(*font);
         outboundSourceRemoved(*font);

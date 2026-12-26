@@ -83,8 +83,8 @@ class TestProcessTransport(unittest.TestCase):
 
 
 class McpClient:
-    def __init__(self, binary, binary_args=None, artifact_root=None, timeout=20.0):
-        cmd = [sys.executable, str(MCP_SCRIPT), "--binary", str(binary), "--rpc-timeout", "10"]
+    def __init__(self, binary, binary_args=None, artifact_root=None, timeout=20.0, rpc_timeout=10):
+        cmd = [sys.executable, str(MCP_SCRIPT), "--binary", str(binary), "--rpc-timeout", str(rpc_timeout)]
         for arg in binary_args or []:
             cmd.extend(["--binary-arg", str(arg)])
         if artifact_root:
@@ -219,6 +219,10 @@ def frame_parts(testcase: unittest.TestCase, response: dict):
 
 
 class TestApexMcp(unittest.TestCase):
+    # The bridge must allow the full responsive sweep to finish under
+    # sanitizers. Each client operation still enforces its own deadline.
+    SWEEP_TIMEOUT = 60
+
     @classmethod
     def setUpClass(cls) -> None:
         binary = find_apex_binary()
@@ -227,7 +231,7 @@ class TestApexMcp(unittest.TestCase):
         cls.binary = binary
         cls.tmp = tempfile.TemporaryDirectory()
         cls.artifact_root = Path(cls.tmp.name) / "artifacts"
-        cls.client = McpClient(binary, artifact_root=cls.artifact_root)
+        cls.client = McpClient(binary, artifact_root=cls.artifact_root, rpc_timeout=cls.SWEEP_TIMEOUT)
         initialize = cls.client.call("initialize", {"protocolVersion": "2025-06-18"})
         if "error" in initialize or "serverInfo" not in initialize.get("result", {}):
             cls.client.close()
@@ -293,7 +297,8 @@ class TestApexMcp(unittest.TestCase):
         self.assertIn("nextRevision", diff)
 
         passive = tool_payload(self, self.client.call_tool("nuski_audit", {"mode": "passive"}))
-        sweep = tool_payload(self, self.client.call_tool("nuski_audit", self.sweep_args(), timeout=60))
+        sweep = tool_payload(self, self.client.call_tool(
+            "nuski_audit", self.sweep_args(), timeout=self.SWEEP_TIMEOUT))
         self.assertTrue(passive["passed"], json.dumps(passive)[:2000])
         self.assertTrue(sweep["passed"], json.dumps(sweep)[:2000])
         self.assertEqual(sweep["configsEvaluated"], 8)

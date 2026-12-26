@@ -11,8 +11,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++20" />
   <img src="https://img.shields.io/badge/3rd--Party%20C%2FC%2B%2B-0%20Libraries-00E5FF?style=for-the-badge&labelColor=0F172A" alt="Zero 3rd-Party C/C++ Libraries" />
-  <img src="https://img.shields.io/badge/Minimal%20Binary-777%20KiB-10B981?style=for-the-badge&labelColor=0F172A" alt="Minimal Binary 777 KiB" />
-  <img src="https://img.shields.io/badge/Full%20Stack-2.1%20MiB-06B6D4?style=for-the-badge&labelColor=0F172A" alt="Full Stack 2.1 MiB" />
+  <img src="https://img.shields.io/badge/Probe%20budget-1.5%20MiB-10B981?style=for-the-badge&labelColor=0F172A" alt="Stripped minimal probe budget 1.5 MiB" />
+  <img src="https://img.shields.io/badge/CMake%20targets-19-06B6D4?style=for-the-badge&labelColor=0F172A" alt="19 CMake targets" />
 </p>
 
 <p align="center">
@@ -41,9 +41,10 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 
 **Nuski refuses that trade-off.** Every core subsystem — from the 1-draw-call Vulkan/Metal/D3D12 SDF renderer and AVX2 software rasterizer to the OpenType/BiDi text shaper, pure C++20 D-Bus AT-SPI2/UIA/Cocoa accessibility bridges, recursive IDE docking workspace, 2D CSS Grid, spring/FLIP animation engine, Canvas2D/charts/vector PDF 1.4 writer, durable CRC32C WAL store, non-blocking HTTP/WebSocket stack (with pluggable TLS transport), and built-in F12 DevTools HUD — is written in **standard C++20** with **zero bundled third-party C/C++ framework libraries** (using platform OS APIs/runtime loaders and derived Unicode/CLDR data documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
-- **Tiny, self-contained binaries (Linux x86_64 Release LTO)**: **777 KiB** stripped for a minimal native GPU+UI app (`nuski_minimal`), **2.1 MiB** stripped for the 14-module flagship workbench (`nuski_gallery_apex`).
+- **[Binary sizes](#binary-size-reference-release-lto-stripped)** are measured separately for a low-level headless probe, a minimal managed application, the two-window settings application and both galleries. The Linux CI report includes compiler and architecture details.
 - **Tested rendering parity across CPU & GPU paths**: shared 256-entry stem-darkening LUT and SDF coverage math tested across scalar, SSE2, AVX2, NEON, Vulkan 1.1, Metal, and Direct3D 12 configurations.
 - **Built for both humans and autonomous agents**: native F12 live inspector HUD, read-only passive audits, and deterministic NDJSON-RPC 2.0 automation with headless virtual clocks.
+- **[Application guide](docs/application.md)** shows how to open a GPU-first window, share resources across windows, and run the same widget tree headlessly. The [settings example](examples/settings/main.cpp) demonstrates keyboard navigation, live previews and close confirmation.
 - **[Desktop state and background work](docs/desktop-foundations.md)** covers shared selection, asynchronous loading, scoped commands and undo history.
 - **[Quality checks](docs/testing.md)** treat compiler warnings as errors, run ASan, UBSan and LSan, compare GPU and CPU rendering, and exercise 432 Gallery and 432 Apex configurations. The complexity limit is 10 per function.
 
@@ -67,7 +68,9 @@ add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE Nuski::ui Nuski::gpu)
 ```
 
-Or against an installed Nuski prefix: `find_package(Nuski REQUIRED COMPONENTS ui gpu)`.
+For the managed starter, use the SDK or source checkout that supplied the template and link `Nuski::app` and `Nuski::agent`. The v0.3.0 example above uses the low-level targets.
+
+For those low-level targets in an installed SDK, use `find_package(Nuski REQUIRED COMPONENTS ui gpu)`.
 
 ### 2. Scaffold an App, Query Exact APIs, or Drive via MCP
 
@@ -104,8 +107,8 @@ For AI coding assistants (Cursor, Claude Code, Codex, Antigravity, Copilot), poi
 
 | Dimension | **Nuski** | **Qt 6 (Widgets / Quick)** |
 | --- | --- | --- |
-| **Minimal App Footprint (Stripped)** | **777 KiB** Linux x86_64 static binary (`nuski_minimal`) | Typically **50–150+ MiB** in bundled deployments with Qt shared libs, plugins & ICU data |
-| **Full Workbench Footprint (Stripped)** | **2.1 MiB** Linux x86_64 (`nuski_gallery_apex` — all 14 modules) | Typically **120–250+ MiB** with bundled Widgets/Quick + Charts + PDF + WebSockets + SQL |
+| **Minimal Probe Footprint (Stripped)** | **1.01 MiB** Linux x86_64 headless probe (`nuski_minimal`) | Typically **50–150+ MiB** in bundled deployments with Qt shared libs, plugins & ICU data |
+| **Full Workbench Footprint (Stripped)** | **2.94 MiB** Linux x86_64 (`nuski_gallery_apex`) | Typically **120–250+ MiB** with bundled Widgets/Quick + Charts + PDF + WebSockets + SQL |
 | **Bundled 3rd-Party C/C++ Libraries** | **0** (`DT_NEEDED`: `libstdc++`, `libm`, `libgcc_s`, `libc` only; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) | Commonly bundles external libs (`ICU`, `HarfBuzz`, `FreeType`, `OpenSSL`, `PCRE2`, `SQLite`, `libdbus`, ...) |
 | **Language & Build Pipeline** | **Pure standard C++20** — zero `moc`, zero QML/JS VM, zero custom codegen | Requires `moc` / `rcc` / `uic` codegen + QML/JS runtime for modern UIs |
 | **Declarative UI Ergonomics** | Macro-free **`nuski::ui::dsl`** (`dsl::col`, `dsl::grid`, `dsl::forEach` keyed reconciliation, lifetime-safe two-way reactive bindings) | Separate QML scripting language + C++/JS bridge boundary |
@@ -155,7 +158,7 @@ For AI coding assistants (Cursor, Claude Code, Codex, Antigravity, Copilot), poi
   <img src="docs/assets/nuski-architecture.jpg" alt="Nuski Engine Architecture — Acyclic Modular CMake Libraries" width="100%" />
 </p>
 
-Nuski is strictly organized into **acyclic static CMake libraries** — applications link only what they actually use, keeping stripped Linux x86_64 minimal builds small (`777 KiB` observed; `1.5 MiB` CI size budget) while letting flagship apps opt into every power module.
+Nuski provides **acyclic static CMake libraries**. Applications link the modules they use. The Linux CI size budget applies only to the low-level rendering probe.
 
 ```mermaid
 flowchart TB
@@ -168,6 +171,11 @@ flowchart TB
         a11y["Nuski::a11y"]
         store["Nuski::store"]
         net["Nuski::net"]
+        desktop["Nuski::desktop"]
+        richtext["Nuski::richtext"]
+        html["Nuski::html"]
+        dialogs["Nuski::dialogs"]
+        app["Nuski::app"]
     end
 
     subgraph CoreUI["UI & Agent Automation"]
@@ -183,6 +191,17 @@ flowchart TB
 
     core["Nuski::core"]
 
+    app --> ui
+    app --> gpu
+    app --> a11y
+    html --> richtext
+    html --> core
+    richtext --> ui
+    richtext --> gfx
+    richtext --> pdf
+    dialogs --> ui
+    desktop --> core
+    desktop --> gfx
     devtools --> agent
     devtools --> ui
     dock --> ui
@@ -197,12 +216,14 @@ flowchart TB
     store --> core
     net --> core
     agent --> ui
+    agent --> gfx
     ui --> gfx
     ui --> win
     gpu --> gfx
     gpu --> win
     gfx --> core
     win --> core
+    win --> gfx
 ```
 
 ### Core Modules
@@ -219,6 +240,10 @@ flowchart TB
 ### Opt-In Modules
 | Target | Responsibilities |
 | --- | --- |
+| **`Nuski::app`** | Managed windows, shared fonts, event dispatch, accessibility, rendering and shutdown |
+| **`Nuski::richtext`** | Document model, layout, rich text editing and pagination |
+| **`Nuski::html`** | HTML parsing and document views |
+| **`Nuski::dialogs`** | Color and font pickers |
 | **`Nuski::i18n`** | 82 CLDR plural rule locales, exact `DecimalOperand` parsing, JSON translation catalogs, locale RTL detection |
 | **`Nuski::a11y`** | Pure C++20 Unix-socket D-Bus wire codec + Linux AT-SPI2 bridge (zero `libdbus`), XDG Portal color scheme, Win32 UIA COM providers, macOS `NSAccessibilityElement` |
 | **`Nuski::dock`** | Recursive `Split`/`Tabs` `DockWorkspace`, live drag-drop zones, transactional `Widget::take()` transfers, tear-off hooks, versioned JSON persistence |
@@ -297,7 +322,11 @@ python3 scripts/quality.py all
 cmake --preset release
 cmake --build --preset release --parallel 6
 
-# Launch the full 14-module Apex workbench (press F12 for live DevTools HUD)
+# Launch the settings app or run its keyboard, preview and close checks
+./build/release/nuski_settings
+./build/release/nuski_settings --headless-audit
+
+# Launch the Apex workbench (press F12 for live DevTools HUD)
 ./build/release/nuski_gallery_apex
 
 # Headless audit + Vector PDF 1.4 export verification
@@ -313,11 +342,15 @@ cmake --build --preset release --parallel 6
 
 ### Binary Size Reference (Release LTO, Stripped)
 
+These measurements use Linux x86_64 with GCC 16.2.1, Release LTO and GNU `strip`. The figures cover executables only. Compiler versions and build flags affect sizes. The [Linux runtime check](docs/testing.md) records raw byte counts in `binary-sizes.json`. Only the first row has a hard ceiling of 1.5 MiB.
+
 | Executable | Linked Scope | Unstripped | Stripped |
 | --- | --- | ---: | ---: |
-| **`nuski_minimal`** | `Nuski::ui` + `Nuski::gpu` minimal native app | 931 KiB | **777 KiB** |
-| **`nuski_gallery`** | Core widget gallery + `Nuski::gpu` + `Nuski::agent` | 2.4 MiB | **2.0 MiB** |
-| **`nuski_gallery_apex`** | All 14 modules (`ui`, `gpu`, `agent`, `i18n`, `a11y`, `dock`, `canvas`, `pdf`, `devtools`, `store`, `net`) | 2.5 MiB | **2.1 MiB** |
+| **`nuski_minimal`** | Headless label and button using `Nuski::ui` and `Nuski::gpu` | 1.21 MiB | **1.01 MiB** |
+| **`nuski_managed_minimal`** | Label and button using `Nuski::app` with a native entry point and a headless test mode | 2.08 MiB | **1.73 MiB** |
+| **`nuski_settings`** | Managed windows, native accessibility, dialogs, preview and headless auditing | 2.45 MiB | **2.05 MiB** |
+| **`nuski_gallery`** | Widget gallery, GPU presentation and auditing | 3.70 MiB | **3.04 MiB** |
+| **`nuski_gallery_apex`** | Workbench with docking, canvas, PDF, storage, networking and developer tools | 3.55 MiB | **2.94 MiB** |
 
 ---
 
@@ -327,12 +360,12 @@ cmake --build --preset release --parallel 6
 
 Nuski is **dual-licensed** under **GNU GPLv3 (`GPL-3.0-only`)** and the **Nuski Commercial License (`LicenseRef-Nuski-Commercial`)**. *This section is a non-binding summary; all commercial orders are governed strictly by [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md).*
 
-- **Open-Source Track (`GPL-3.0-only`) — $0:** Evaluate Nuski privately or distribute GPLv3-compliant applications (free or paid) with full access to all 14 modules. See [LICENSE](LICENSE).
+- **Open-Source Track (`GPL-3.0-only`) — $0:** Evaluate Nuski privately or distribute GPLv3-compliant applications (free or paid) with full access to all modules. See [LICENSE](LICENSE).
 - **Commercial Track (`LicenseRef-Nuski-Commercial`):** Distribute closed-source / proprietary applications incorporating `Nuski::*` without GPLv3 copyleft obligations — zero known runtime DRM or telemetry, zero royalties, explicit narrow patent license (EULA §3) across all paid tiers, and AI assistants / CI runners never consume Developer seats. Annual tiers are **1-year prepaid terms that do not auto-renew by default**.
 
 | Tier | Price (USD) | Eligibility | Covered Versions & Deliverables |
 | --- | ---: | --- | --- |
-| **Community** | **$0** | GPLv3-compliant use & distribution | All 14 modules (`GPL-3.0-only`) |
+| **Community** | **$0** | GPLv3-compliant use & distribution | All modules (`GPL-3.0-only`) |
 | **Founding Indie** | **$100** one-time | 1 natural person (or their 1-person LLC), `< $200k` business revenue (unrelated W-2 excluded) | Perpetual for **all generally available `0.x` & `1.x` releases** (non-assignable) |
 | **Studio** | **$700 / year** | 1 named legal entity, up to 5 Developers, `< $2M` revenue | Releases **on/before purchase + during paid term**, with perpetual fallback |
 | **Business** | **$2,500 / year** | 1 named legal entity, up to 20 Developers, `< $10M` revenue | Studio + formal B2B invoice & **Commercial License Entitlement Certificate** |

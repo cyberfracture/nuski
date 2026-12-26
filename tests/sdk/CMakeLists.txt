@@ -10,7 +10,12 @@ find_package(Nuski CONFIG REQUIRED COMPONENTS
 add_subdirectory("${STARTER}" app)
 configure_file(../fixtures/starter-v0.3.0.cpp.in starter-v0.3.0.cpp COPYONLY)
 add_executable(frozen_consumer "${CMAKE_CURRENT_BINARY_DIR}/starter-v0.3.0.cpp")
-target_link_libraries(frozen_consumer PRIVATE Nuski::ui Nuski::agent)
+# The agent library depends on UI. Keep that order for CMake 3.24 consumers
+# so the Apple linker sees each archive only once.
+target_link_libraries(frozen_consumer PRIVATE Nuski::agent Nuski::ui)
+if(APPLE)
+  target_link_options(frozen_consumer PRIVATE "LINKER:-fatal_warnings")
+endif()
 
 # Derive the list from the source tree so a missing installed header fails too.
 # Each translation unit sees just one include and the exported target's paths.

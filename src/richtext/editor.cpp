@@ -365,6 +365,7 @@ struct RichTextEditor::Impl {
     bool isolateCommit{};
     PasteSanitizer sanitizer;
     SpellChecker* checker{};
+    std::size_t spellGeneration{};
     std::vector<std::optional<SpellCache>> cache;
 
     explicit Impl(RichTextEditor& editor, gfx::DocumentImageCache* images)
@@ -1360,14 +1361,16 @@ void RichTextEditor::setSpellChecker(SpellChecker* checker) {
 
 void RichTextEditor::recheckSpell() {
     impl_->cache.assign(impl_->locations.size(), std::nullopt);
-    ++impl_->revision;
+    // A dictionary refresh invalidates pending checks but leaves the
+    // committed text, selection and input method session unchanged.
+    ++impl_->spellGeneration;
     impl_->repaint();
 }
 
 std::vector<SpellRange> RichTextEditor::Impl::errors(std::size_t i) {
     if (!checker || checking || i >= cache.size()) return {};
     if (cache[i]) return cache[i]->ranges;
-    auto id = revision;
+    const auto generation = std::pair{revision, spellGeneration};
     SpellCache result{block(i).text, {}};
     auto offsets = stops(block(i));
     WeakRef<RichTextEditor> alive(owner);
@@ -1380,7 +1383,7 @@ std::vector<SpellRange> RichTextEditor::Impl::errors(std::size_t i) {
     }
     if (!alive.alive()) return {};
     checking = false;
-    if (id != revision) return {};
+    if (generation != std::pair{revision, spellGeneration}) return {};
     filterErrors(result.ranges, offsets);
     cache[i] = std::move(result);
     return cache[i]->ranges;
@@ -1549,11 +1552,11 @@ std::vector<std::size_t> RichTextEditor::Impl::visibleBlocks() const {
 bool RichTextEditor::Impl::paintErrors(gfx::Painter& p, ui::UiContext& ctx) {
     if (!checker) return true;
     WeakRef<RichTextEditor> alive(owner);
-    auto id = revision;
+    const auto generation = std::pair{revision, spellGeneration};
     // A checker may trigger a new layout. Never retain run iterators across it.
     for (auto i : visibleBlocks()) {
         auto ranges = errors(i);
-        if (!alive.alive() || id != revision) return false;
+        if (!alive.alive() || generation != std::pair{revision, spellGeneration}) return false;
         for (auto range : ranges) {
             DocPos a{i, range.start}, b{i, range.start + range.length};
             for (auto r : view.layout().selectionRects(a, b)) underline(p, ctx, r);

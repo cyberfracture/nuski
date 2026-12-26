@@ -579,6 +579,18 @@ void spellViewport(ui::UiContext& ctx) {
     CHECK(checker.calls == 4);
 }
 
+void spellRefreshDuringCheck() {
+    Checker checker;
+    RichTextEditor editor;
+    editor.setPlainText("wrng");
+    editor.setSpellChecker(&checker);
+    checker.onCheck = [&] { editor.recheckSpell(); };
+    CHECK(!editor.spellErrorAt({}));
+    checker.onCheck = {};
+    CHECK(editor.spellErrorAt({}) == SpellRange{0, 4});
+    CHECK(checker.calls == 2);
+}
+
 void spellTeardown(ui::UiContext& ctx) {
     Checker checker;
     auto editor = std::make_unique<RichTextEditor>();
@@ -884,6 +896,7 @@ int main() {
     callbacks(ctx);
     spelling(ctx);
     spellViewport(ctx);
+    spellRefreshDuringCheck();
     spellTeardown(ctx);
     spellRelayout(ctx);
     clipboard(ctx);

@@ -497,6 +497,23 @@ void richComposition(const gfx::FontFace& font) {
     check(edit.undo() && edit.plainText() == "o名two");
 }
 
+void spellRefreshDuringComposition(const gfx::FontFace& font) {
+    Scene s(font);
+    auto& edit = s.root.emplace<richtext::RichTextEditor>();
+    edit.setPlainText("old");
+    s.render();
+    s.ctx.focus(&edit);
+    edit.selectAll();
+    auto token = s.state().token;
+    s.submit({token, {}, {}, ImePreeditEvent{"n", 1, 1}});
+    s.window.submitTextInput({token, {}, "名"});
+    edit.recheckSpell();
+    check(s.state().token == token);
+    s.loop.run();
+    check(edit.plainText() == "名");
+    check(edit.undo() && edit.selectedPlainText() == "old" && !edit.canUndo());
+}
+
 void richCancel(const gfx::FontFace& font) {
     Scene s(font);
     auto& edit = s.root.emplace<richtext::RichTextEditor>();
@@ -684,6 +701,7 @@ int main() {
     boundedContext(*font);
     replacement(*font);
     richComposition(*font);
+    spellRefreshDuringComposition(*font);
     richAccessibility(*font);
     plainAccessibility(*font);
     richCancel(*font);

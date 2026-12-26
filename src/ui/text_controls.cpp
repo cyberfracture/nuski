@@ -341,7 +341,23 @@ void LineEdit::setText(std::string text) {
     }
 }
 
+// Widget::value is public. An assignment can invalidate both the offsets
+// and the edit history even when the new string is the same length.
+void LineEdit::reconcileValue() {
+    if (buffer_.matches(value)) return;
+    buffer_.replace(0, buffer_.size(), value);
+    undo_.clear();
+    redo_.clear();
+    clearPreview();
+    layout_.reset();
+    anchor_ = boundary(value, anchor_);
+    cursor_ = boundary(value, cursor_);
+    affinity_ = gfx::CaretAffinity::Downstream;
+    reveal_ = true;
+}
+
 void LineEdit::selectWithAffinity(size_t anchor, size_t cursor, gfx::CaretAffinity affinity) {
+    reconcileValue();
     cursor_ = boundary(value, cursor);
     anchor_ = boundary(value, anchor);
     affinity_ = affinity;
@@ -355,8 +371,8 @@ void LineEdit::select(size_t anchor, size_t cursor) {
 }
 
 std::string LineEdit::selectedText() const {
-    auto [a, b] = std::minmax(cursor_, anchor_);
-    return value.substr(a, b - a);
+    const auto [a, b] = std::minmax(cursor_, anchor_);
+    return a < value.size() ? value.substr(a, b - a) : std::string{};
 }
 
 void LineEdit::pushUndo(Edit edit) {
@@ -423,6 +439,7 @@ void LineEdit::insert(std::string_view text) {
 
 void LineEdit::insertText(std::string_view text, UiContext* c) {
     if (readOnly) return;
+    reconcileValue();
     const auto input = normalize(text, multiline_);
     const size_t start = std::min(cursor_, anchor_);
     if (input.empty() && anchor_ == cursor_) return;
@@ -448,6 +465,7 @@ void LineEdit::insertText(std::string_view text, UiContext* c) {
 }
 
 void LineEdit::undo() {
+    reconcileValue();
     if (passwordMode) {
         undo_.clear();
         redo_.clear();
@@ -461,6 +479,7 @@ void LineEdit::undo() {
 }
 
 void LineEdit::redo() {
+    reconcileValue();
     if (passwordMode) {
         undo_.clear();
         redo_.clear();
@@ -781,6 +800,7 @@ bool LineEdit::navigate(const KeyEvent& e, UiContext& c) {
 }
 
 bool LineEdit::onKey(const KeyEvent& e, UiContext& c) {
+    reconcileValue();
     // Native IMEs report the result separately. Candidate keys must not reach
     // an enclosing dialog, command palette, or accelerator.
     if (!preedit_.empty()) {
@@ -868,6 +888,7 @@ bool LineEdit::onText(const window::TextInputEvent& e, UiContext& c) {
 }
 
 bool LineEdit::onPreedit(const window::ImePreeditEvent& e, UiContext& c) {
+    reconcileValue();
     if (readOnly || passwordMode) {
         clearPreview();
         if (passwordMode) {
@@ -895,6 +916,7 @@ bool LineEdit::onPreedit(const window::ImePreeditEvent& e, UiContext& c) {
 }
 
 void LineEdit::onFocus(bool focused) {
+    reconcileValue();
     clearPreview();
     breakCoalesce();
     reveal_ = focused;
@@ -1016,6 +1038,7 @@ void LineEdit::selectAtPointer(const PointerButtonEvent& e, UiContext& c) {
 
 bool LineEdit::onPointer(const PointerButtonEvent& e, UiContext& c) {
     if (e.button != MouseButton::Left) return false;
+    reconcileValue();
     states.pressed = e.pressed;
     if (scrollPointer(e)) return true;
     overClear_ = hovered && contains(clearBounds(), e.x, e.y);
@@ -1216,6 +1239,7 @@ void LineEdit::paintIcons(Painter& p, UiContext& c) {
 }
 
 void LineEdit::paint(Painter& p, UiContext& c) {
+    reconcileValue();
     if (passwordMode || readOnly) clearPreview();
     paintChrome(p, c);
     paintIcons(p, c);

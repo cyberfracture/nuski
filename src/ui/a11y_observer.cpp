@@ -367,10 +367,13 @@ void collectWidget(const Widget& w, Collection& out, std::size_t parent, std::si
     const auto here = appendNode(nodes, parent, snapshotWidget(w, std::move(path), inheritedSensitive));
     if (here < out.recycled.size()) nodes[here].children.swap(out.recycled[here].children);
     nodes[here].children.reserve(std::min<std::size_t>(w.children().size(), 8192));
-    collectRows(w, out, here, inheritedSensitive);
+    // snapshotWidget also recognizes password semantics. Capture the flag
+    // before appending rows can reallocate the vector.
+    const bool subtreeSensitive = nodes[here].sensitive;
+    collectRows(w, out, here, subtreeSensitive);
     std::size_t childIndex = 0;
     for (const auto& child : w.children())
-        collectWidget(*child, out, here, childIndex++, inheritedSensitive);
+        collectWidget(*child, out, here, childIndex++, subtreeSensitive);
 }
 
 bool sameIdentityMetadata(const A11yNode& a, const A11yNode& b) {

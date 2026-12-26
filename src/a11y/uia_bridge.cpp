@@ -666,16 +666,15 @@ void raiseNodeStateProps(Simple* provider, const Node& prev, const Node& next) {
 void raiseValueChange(Simple* provider, const Node& prev, const Node& next) {
     if (visibleValue(prev) == visibleValue(next))
         return;
-    const bool scrub = detail::protectedNode(prev) || detail::protectedNode(next);
-    const std::string_view oldValue = scrub ? std::string_view{} : visibleValue(prev);
-    const std::string_view newValue = scrub ? std::string_view{} : visibleValue(next);
-    raiseStringChange(provider, UIA_ValueValuePropertyId, oldValue, newValue);
+    const auto oldValue = detail::protectedNode(next) ? std::string_view{} : visibleValue(prev);
+    raiseStringChange(provider, UIA_ValueValuePropertyId, oldValue, visibleValue(next));
 }
 
 void raiseRangeChange(Simple* provider, const Node& prev, const Node& next) {
-    if (prev.range == next.range || !next.range || detail::protectedNode(prev) || detail::protectedNode(next))
-        return;
-    const double oldVal = prev.range ? prev.range->value : 0.0;
+    if (!next.range || detail::protectedNode(next)) return;
+    const bool wasPublic = !detail::protectedNode(prev);
+    if (wasPublic && prev.range == next.range) return;
+    const double oldVal = wasPublic && prev.range ? prev.range->value : 0.0;
     raiseDoubleChange(provider, UIA_RangeValueValuePropertyId, oldVal, next.range->value);
 }
 

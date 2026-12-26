@@ -453,6 +453,7 @@ void sensitivityMetadata(gfx::FontFace font) {
     tree.setRoots({{"root", "Root", {}, {}, false}});
     auto& edit = s.root.emplace<LineEdit>("secret");
     edit.passwordMode = true;
+    auto& hint = edit.emplace<Label>("Private hint");
     auto& plain = s.root.emplace<Label>("Plain");
     plain.semanticId = "plain";
     s.render();
@@ -460,6 +461,7 @@ void sensitivityMetadata(gfx::FontFace font) {
     check(snap->find(box.nodeId())->sensitive);
     check(snap->find(child.nodeId())->sensitive);
     check(snap->find(edit.nodeId())->sensitive);
+    check(snap->find(hint.nodeId())->sensitive);
     check(!snap->find(plain.nodeId())->sensitive);
     check(snap->find(makeVirtualNodeId(list.virtualOwnerSlot(), 0))->sensitive);
     check(snap->find(makeVirtualNodeId(table.virtualOwnerSlot(), 0))->sensitive);

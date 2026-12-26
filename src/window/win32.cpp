@@ -26,6 +26,9 @@
 
 namespace nuski::window {
 namespace {
+constexpr LPARAM compositionFlags = GCS_COMPREADSTR | GCS_COMPREADATTR | GCS_COMPREADCLAUSE |
+    GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS | GCS_DELTASTART |
+    GCS_RESULTREADSTR | GCS_RESULTREADCLAUSE | GCS_RESULTSTR | GCS_RESULTCLAUSE;
 constexpr UINT_PTR kModalTimerId = 1;
 constexpr UINT kModalTimerIntervalMs = 16;
 constexpr UINT kMaxDropPaths = 4096u;
@@ -489,6 +492,74 @@ std::vector<std::string> detail::offeredTypes(IDataObject& object) {
     return types;
 }
 
+bool detail::WinImeState::sync(std::optional<TextInputToken> next, bool applying) {
+    if (target_ == next) return false;
+    high_ = imeHigh_ = 0;
+    auto previous = std::exchange(target_, next);
+    if (applying && previous) {
+        // A result and the next preview can arrive in one message. Accept
+        // exactly the revision produced by applying this input transaction.
+        ++previous->revision;
+        if (previous == next) return false;
+    }
+    return invalidate();
+}
+
+bool detail::WinImeState::invalidate() {
+    // ImmNotifyIME can synchronously reenter the window with an END. Keep
+    // rejecting the old IME's characters until a new composition or key.
+    const bool cancel = active_;
+    if (active_ || !echo.empty()) invalid_ = true;
+    end(true);
+    return cancel;
+}
+
+void detail::WinImeState::begin() {
+    keyDown();
+    high_ = imeHigh_ = 0;
+    active_ = true;
+}
+
+void detail::WinImeState::end(bool cancelled) {
+    high_ = imeHigh_ = 0;
+    active_ = false;
+    if (cancelled) echo.reset();
+}
+
+void detail::WinImeState::keyDown() {
+    invalid_ = false;
+    echo.reset();
+}
+
+static bool commandCharacter(wchar_t unit) {
+    return unit < 32 || unit == 127;
+}
+
+std::string detail::WinImeState::character(wchar_t unit, bool fromIme) {
+    if (invalid_ && fromIme) return {};
+    auto& high = fromIme ? imeHigh_ : high_;
+    if (IS_HIGH_SURROGATE(unit)) {
+        high = unit;
+        return {};
+    }
+    const wchar_t pair[] = {std::exchange(high, wchar_t{}), unit};
+    const bool low = IS_LOW_SURROGATE(unit);
+    if (low && !pair[0]) return {};
+    // Compare the whole scalar. Two different emoji often share a high surrogate.
+    const auto units = std::wstring_view(pair, 2).substr(low ? 0 : 1);
+    if (echo.consumeScalar(units, fromIme) || commandCharacter(unit)) return {};
+    return utf8(units);
+}
+
+TextInputEdit detail::WinImeState::update(std::wstring_view result,
+                                          std::optional<ImePreeditEvent> preedit) const {
+    TextInputEdit edit{};
+    if (target_) edit.target = *target_;
+    if (!result.empty()) edit.commit = utf8(result);
+    edit.preedit = std::move(preedit);
+    return edit;
+}
+
 namespace {
 UINT safeWindowDpi(HWND h) noexcept {
     const UINT raw = h ? GetDpiForWindow(h) : GetDpiForSystem();
@@ -782,10 +853,7 @@ class WinWindow final : public detail::MimeWindow {
     HICON smallIcon_{}, largeIcon_{};
     std::uint64_t ownedClipboardToken_{};
     HCURSOR cursor{};
-    wchar_t surrogate{};
-    detail::ImeResultEcho resultEcho_;
-    std::optional<TextInputToken> composing_, expectedCommit_;
-    bool invalidComposition_{};
+    detail::WinImeState inputMethod_;
     MultiClickTracker clicks_;
     std::shared_ptr<WinSession> session_;
     std::uint8_t heldButtons_{};
@@ -988,66 +1056,51 @@ class WinWindow final : public detail::MimeWindow {
         return 0;
     }
     void character(wchar_t ch, bool fromIme) {
-        if (resultEcho_.consume(ch, fromIme)) return;
-        if (IS_HIGH_SURROGATE(ch)) {
-            surrogate = ch;
-            return;
-        }
-        std::wstring text;
-        if (IS_LOW_SURROGATE(ch)) {
-            if (!surrogate) return;
-            text += surrogate;
-        }
-        surrogate = 0;
-        if (ch < 32 || ch == 127) return;
-        text += ch;
-        injectEvent(TextInputEvent{utf8(text)});
+        textInputChanged();
+        auto text = inputMethod_.character(ch, fromIme);
+        if (text.empty()) return;
+        if (inputMethod_.active() && inputMethod_.target()) {
+            submitTextInput({*inputMethod_.target(), {}, std::move(text)});
+        } else injectEvent(TextInputEvent{std::move(text)});
     }
-    void startComposition() {
-        surrogate = 0;
-        resultEcho_.reset();
-        invalidComposition_ = false;
-        composing_.reset();
-        expectedCommit_.reset();
-        if (auto state = textInputContext()) composing_ = state->token;
-    }
-    void endComposition() {
-        surrogate = 0;
-        if (!invalidComposition_) injectEvent(ImePreeditEvent{});
-        composing_.reset();
-        invalidComposition_ = false;
+    void cancelNativeComposition() {
+        if (auto context = ImmGetContext(hwnd)) {
+            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(hwnd, context);
+        }
     }
     void deliverComposition(TextInputEdit edit) {
-        if (invalidComposition_) return;
-        if (composing_) {
-            edit.target = *composing_;
-            if (edit.changesDocument()) {
-                expectedCommit_ = edit.target;
-                ++expectedCommit_->revision;
-            }
-            submitTextInput(std::move(edit));
-            return;
-        }
+        if (inputMethod_.target()) return submitTextInput(std::move(edit));
         if (edit.commit) injectEvent(TextInputEvent{std::move(*edit.commit)});
         if (edit.preedit) injectEvent(*edit.preedit);
     }
     void readComposition(HIMC context, LPARAM flags) {
-        TextInputEdit edit{};
+        std::optional<std::wstring> result;
+        std::optional<ImePreeditEvent> preedit;
         if (flags & GCS_RESULTSTR) {
-            auto result = composition(context, GCS_RESULTSTR);
-            if (result && !result->empty()) {
-                resultEcho_.expect(*result);
-                edit.commit = utf8(*result);
-            } else edit.preedit.emplace();
+            result = composition(context, GCS_RESULTSTR);
+            if (!result || result->empty()) preedit.emplace();
         }
-        if (flags & (GCS_COMPSTR | GCS_CURSORPOS)) edit.preedit = preview(context);
-        if (edit.commit || edit.preedit) deliverComposition(std::move(edit));
+        if (flags & (GCS_COMPSTR | GCS_CURSORPOS)) preedit = preview(context);
+        if (!result && !preedit) return;
+        if (result && !result->empty()) {
+            inputMethod_.echo.expect(*result);
+            loop_->post(WeakRef<WinWindow>(*this), [generation = inputMethod_.echo.generation()](WinWindow& window) {
+                window.inputMethod_.echo.expire(generation);
+            });
+        }
+        const auto committed = result ? std::wstring_view(*result) : std::wstring_view{};
+        deliverComposition(inputMethod_.update(committed, std::move(preedit)));
     }
     LRESULT ime(UINT msg, WPARAM w, LPARAM flags) {
-        if (msg == WM_IME_STARTCOMPOSITION) startComposition();
-        else if (msg == WM_IME_ENDCOMPOSITION || !flags) endComposition();
+        textInputChanged();
+        if (msg == WM_IME_STARTCOMPOSITION) inputMethod_.begin();
+        else if (msg == WM_IME_ENDCOMPOSITION || !(flags & compositionFlags)) {
+            inputMethod_.end(msg != WM_IME_ENDCOMPOSITION);
+            if (!inputMethod_.invalid()) deliverComposition(inputMethod_.update({}, ImePreeditEvent{}));
+        } else if (inputMethod_.invalid()) return 0;
         else if (auto context = ImmGetContext(hwnd)) {
-            if (!composing_ && !invalidComposition_) startComposition();
+            if (!inputMethod_.active()) inputMethod_.begin();
             readComposition(context, flags);
             ImmReleaseContext(hwnd, context);
             flags &= ~LPARAM(GCS_RESULTSTR);
@@ -1057,13 +1110,9 @@ class WinWindow final : public detail::MimeWindow {
     }
     void handleFocus(bool focused) {
         if (!focused) {
-            surrogate = 0;
-            resultEcho_.reset();
-            invalidComposition_ = true;
-            composing_.reset();
+            if (inputMethod_.invalidate()) cancelNativeComposition();
             clicks_.reset();
         }
-        if (focused) invalidComposition_ = false;
         injectEvent(FocusEvent{focused});
     }
     LRESULT platformInput(UINT msg, WPARAM w, LPARAM l) {
@@ -1101,7 +1150,7 @@ class WinWindow final : public detail::MimeWindow {
     LRESULT keys(UINT msg, WPARAM w, LPARAM l) {
         if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) {
             bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            if (down) resultEcho_.reset();
+            if (down) inputMethod_.keyDown();
             injectEvent(KeyEvent{keyName(w), unsigned((l >> 16) & 511), down,
                                  down && (l & (1L << 30)), modifiers(), {}});
         }
@@ -1238,19 +1287,11 @@ public:
         SetCursor(cursor);
     }
     void textInputChanged() override {
-        if (!composing_ || invalidComposition_) return;
-        auto state = textInputContext();
-        if (state && state->token == *composing_) return;
-        if (state && state->token == expectedCommit_) {
-            composing_ = std::exchange(expectedCommit_, {});
-            return;
-        }
-        invalidComposition_ = true;
-        surrogate = 0;
-        if (auto context = ImmGetContext(hwnd)) {
-            ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-            ImmReleaseContext(hwnd, context);
-        }
+        const auto state = textInputContext();
+        const auto& target = inputMethod_.target();
+        const bool applying = target && applyingTextInput(*target);
+        if (inputMethod_.sync(state ? std::optional(state->token) : std::nullopt, applying))
+            cancelNativeComposition();
     }
     void setImeCursorRect(gfx::RectF rect) override {
         ime_ = rect;

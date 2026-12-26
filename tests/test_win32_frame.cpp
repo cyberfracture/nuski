@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/ui/text_controls.h>
+#include "../src/window/win32_ime.h"
+
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include "../src/window/win32_ole.h"
 #include <windows.h>
+#include <imm.h>
 
 #include <cstdlib>
 #include <iostream>
@@ -106,6 +112,116 @@ void inputMessages(Window& window, HWND hwnd, EventLoop& loop) {
     window.setEventCallback({});
 }
 
+void resultEchoes() {
+    window::detail::WinImeState state;
+    state.begin();
+    state.echo.expect(L"名");
+    require(state.character(L'名', true).empty(), "IME result echo");
+    require(state.character(L'名', true) == "名", "legitimate repeated IME character");
+    require(state.character(L'名', false) == "名", "retire unused echo stream");
+    state.echo.expect(L"😀");
+    state.character(0xd83d, false);
+    require(state.character(0xde01, false) == "😁", "preserve different low surrogate");
+    state.echo.expect(L"A");
+    const auto old = state.echo.generation();
+    state.echo.expect(L"B");
+    const auto current = state.echo.generation();
+    state.echo.expire(old);
+    require(state.character(L'B', true).empty(), "only expire matching result");
+    state.echo.expire(current);
+    require(state.character(L'B', false) == "B", "unpaired result echo expires");
+    state.echo.expect(L"X");
+    state.end(true);
+    require(state.character(L'X', false) == "X", "cancellation retires echo");
+    state.echo.expect(L"Y");
+    state.keyDown();
+    require(state.character(L'Y', false) == "Y", "new key retires echo");
+}
+
+void resultAndPreview(window::detail::WindowBase& window, ui::LineEdit& edit, EventLoop& loop) {
+    // Exercise the same result/preview transaction as ImmGetCompositionStringW
+    // without depending on the test desktop's installed input methods.
+    window::detail::WinImeState state;
+    edit.select(4, 0);
+    const auto initial = window.textInputContext();
+    require(initial.has_value(), "live input target");
+    state.sync(initial->token, false);
+    state.begin();
+    auto connection = edit.changed.connect([&](const std::string&) {
+        const auto next = window.textInputContext();
+        require(next.has_value(), "target survives commit");
+        const bool applying = window.applyingTextInput(*state.target());
+        state.sync(next->token, applying);
+    });
+    window.submitTextInput(state.update(L"名", ImePreeditEvent{"n", 1, 1}));
+    loop.pumpNonBlocking();
+    require(state.active() && edit.text() == "名" && edit.preedit() == "n", "result and next preview");
+    window.submitTextInput(state.update(L"前", {}));
+    loop.pumpNonBlocking();
+    require(state.active() && edit.text() == "名前" && edit.preedit().empty(), "next result");
+    edit.setText("model");
+    require(!state.active() && state.invalid(), "external single revision cancels");
+}
+
+void editorInput(Window& window, HWND hwnd, EventLoop& loop) {
+    auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    require(bool(font), "font");
+    ui::UiContext ctx(std::move(*font), themeTokens(), &loop);
+    ctx.window = &window;
+    ui::Widget root;
+    auto& first = root.emplace<ui::LineEdit>("seed");
+    auto& second = root.emplace<ui::LineEdit>("other");
+    gfx::DrawList list;
+    ctx.RenderFrame(root, list, 360, 100);
+    unsigned escapes{};
+    window.setEventCallback([&](const InputEvent& event) {
+        if (auto* key = std::get_if<KeyEvent>(&event); key && key->key == Key::Escape) ++escapes;
+        ctx.dispatch(root, event);
+    });
+    ctx.focus(&first);
+    SendMessageW(hwnd, WM_CHAR, 0xd83d, 0);
+    ctx.focus(&second);
+    SendMessageW(hwnd, WM_CHAR, 0xde00, 0);
+    loop.pumpNonBlocking();
+    require(first.text() == "seed" && second.text() == "other", "surrogate across editors");
+    SendMessageW(hwnd, WM_IME_CHAR, 0xd83d, 0);
+    second.setText("model");
+    SendMessageW(hwnd, WM_IME_CHAR, 0xde00, 0);
+    loop.pumpNonBlocking();
+    require(second.text() == "model", "surrogate across model change");
+
+    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    ctx.focus(&first);
+    SendMessageW(hwnd, WM_IME_CHAR, L'名', 0);
+    SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_IME_CHAR, L'名', 0);
+    loop.pumpNonBlocking();
+    require(first.text() == "seed", "IME result after focus change and reentrant end");
+    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    first.select(4, 0);
+    SendMessageW(hwnd, WM_IME_CHAR, L'名', 0);
+    loop.pumpNonBlocking();
+    require(first.selectedText() == "seed", "IME result after selection change");
+
+    SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    SendMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
+    SendMessageW(hwnd, WM_IME_CHAR, L'名', 0);
+    SendMessageW(hwnd, WM_IME_CHAR, L'名', 0);
+    loop.pumpNonBlocking();
+    require(escapes == 2 && first.text() == "名名", "command and repeated input after cancellation");
+    first.setText("seed");
+    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    window.injectEvent(ImePreeditEvent{"n", 1, 1});
+    loop.pumpNonBlocking();
+    require(first.preedit() == "n", "active preview");
+    SendMessageW(hwnd, WM_IME_COMPOSITION, 0, CS_NOMOVECARET);
+    loop.pumpNonBlocking();
+    require(first.preedit().empty() && first.text() == "seed", "cancel without GCS flags");
+    resultAndPreview(static_cast<window::detail::WindowBase&>(window), first, loop);
+    ctx.focus(nullptr);
+    window.setEventCallback({});
+}
+
 void checkFullscreenRoundTrip(bool decorated) {
     EventLoop loop;
     WindowConfig config;
@@ -118,6 +234,7 @@ void checkFullscreenRoundTrip(bool decorated) {
     const auto hwnd = static_cast<HWND>(window->surfaceHandle().surface);
     require(window->accessibilityHost() == hwnd, "accessibility host");
     inputMessages(*window, hwnd, loop);
+    editorInput(*window, hwnd, loop);
     oleDropTarget(*window, hwnd);
     window->setAccessibilityQuery([hwnd](void* host, std::uintptr_t, std::intptr_t id) {
         return host == hwnd && id == 42 ? 73 : 0;
@@ -144,6 +261,7 @@ void checkFullscreenRoundTrip(bool decorated) {
 } // namespace
 
 int main() {
+    resultEchoes();
     checkFullscreenRoundTrip(true);
     checkFullscreenRoundTrip(false);
 }

@@ -18,7 +18,7 @@ REQUIRED = SMOKE | {
     "test_gfx_simd_damage", "test_gfx_font", "test_unicode_bidi", "test_ot_shaper",
     "test_gpu_hybrid", "test_gpu_parity", "test_os_edge_cases_gfx", "test_canvas_charts_codecs",
     "test_gfx_codecs", "test_pdf", "test_window_close_clipboard", "test_os_edge_cases_window", "test_window_manager",
-    "test_desktop", "test_dbus_fd", "test_buttons", "test_theme_buttons", "test_dialogs",
+    "test_desktop", "test_buttons", "test_theme_buttons", "test_dialogs",
     "test_window_dnd_clip", "test_dataviews_rich", "test_dnd", "test_richtext",
     "test_richtext_editor", "test_html", "editor_reflow", "test_desktop_controls", "test_data_chrome", "test_spec_probe",
     "test_ui_desktop_additions", "test_compact_desktop", "test_layout_spring_dsl", "test_dock", "test_i18n_rtl",
@@ -57,7 +57,7 @@ def required_tests(profile, platform, strict):
         return SMOKE
     names = REQUIRED.copy()
     if platform == "linux":
-        names.update(("wayland_input", "wayland_decorations", "x11_decorations", "portal_dialog"))
+        names.update(("test_dbus_fd", "wayland_input", "wayland_decorations", "x11_decorations", "portal_dialog"))
         if strict:
             names.add("shader_spv_check")
         if profile == "release":

@@ -205,6 +205,12 @@ class QualityTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     quality.check_skips({name}, True)
 
+    def test_dbus_fd_is_required_only_on_linux(self):
+        for profile in ("portable", "sanitize", "release"):
+            self.assertIn("test_dbus_fd", quality.required_tests(profile, "linux", False))
+        for platform in ("darwin", "win32"):
+            self.assertNotIn("test_dbus_fd", quality.required_tests("portable", platform, False))
+
     def test_missing_and_skipped_tests(self):
         root = ET.Element("testsuite")
         with tempfile.TemporaryDirectory() as folder:

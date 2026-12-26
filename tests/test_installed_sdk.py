@@ -35,7 +35,6 @@ def distribution(parent, compiler):
         if flag in commands:
             raise ValueError(f"Distribution build contains {flag!r}")
     run("cmake", "--build", build, "--parallel", "2")
-    run(executable(build / "installed_composition"))
     return package_sdk.package(build, parent / "packages")
 
 
@@ -89,6 +88,7 @@ def consumer(work, package, compiler, generator):
         f"-DNuski_DIR={package.as_posix()}", f"-DSTARTER={app.as_posix()}", f"-DCMAKE_CXX_COMPILER={compiler}",
         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON")
     run("cmake", "--build", build, "--parallel", "2")
+    run(executable(build / "installed_composition"))
     for name in ("app/nuski_consumer", "frozen_consumer", "frozen_app", "installed_settings"):
         audit(executable(build / name))
 

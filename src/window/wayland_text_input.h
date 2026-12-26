@@ -44,13 +44,6 @@ class WaylandTextInput {
         return hasContext_ == ctx.surrounding.has_value();
     }
 
-    bool fromInputMethod(const TextInputToken& token) const {
-        if (!applied_) return false;
-        auto expected = *applied_;
-        ++expected.revision;
-        return expected == token;
-    }
-
     void commit(auto& send) {
         send(7);
         ++serial_;
@@ -67,14 +60,14 @@ class WaylandTextInput {
         if (!enabled_) {
             send(1);
             enabled_ = true;
-        } else if (!fromInputMethod(ctx.token)) {
+        } else if (applied_ != ctx.token) {
             send(4, 1u); // text_change_cause.other
         }
         send(5, hints(ctx.token), ctx.token.password ? 8u : 0u);
         hasContext_ = ctx.surrounding.has_value();
         if (auto& s = ctx.surrounding)
             send(3, s->text.c_str(), int(s->cursor), int(s->anchor));
-        if (!fromInputMethod(ctx.token)) firstSerial_ = serial_ + 1;
+        if (applied_ != ctx.token) firstSerial_ = serial_ + 1;
         published_ = ctx.token;
         applied_.reset();
     }
@@ -99,12 +92,11 @@ class WaylandTextInput {
     void submit(WindowBase& window, Batch batch) {
         auto state = window.textInputContext(batch.deletes() ? TextInputQuery::Surrounding
                                                              : TextInputQuery::Identity);
-        if (!state || (published_ != state->token && !fromInputMethod(state->token))) return;
+        if (!state || (published_ != state->token && applied_ != state->token)) return;
         TextInputEdit edit{state->token, {}, std::move(batch.commit), std::move(batch.preview), batch.hideCursor};
         if (batch.deletes()) {
             if (!state->surrounding || !deletion(edit, *state->surrounding, batch)) return;
         }
-        if (edit.changesDocument()) applied_ = state->token;
         showing_ = edit.preedit && !edit.preedit->text.empty();
         window.submitTextInput(std::move(edit));
     }
@@ -132,8 +124,23 @@ class WaylandTextInput {
     }
 
 public:
+    // A queued commit can be rejected or overtaken by a model update. Only
+    // advance the input method's revision while its edit is actually applied.
+    void changed(WindowBase& window) {
+        if (!published_) return;
+        auto previous = applied_.value_or(*published_);
+        if (!window.applyingTextInput(previous)) return;
+        auto state = window.textInputContext();
+        ++previous.revision;
+        if (state && state->token == previous) applied_ = previous;
+    }
+
     void leave(WindowBase* previous) {
-        if (previous && showing_) previous->injectEvent(ImePreeditEvent{});
+        if (previous && showing_) {
+            auto state = context(*previous, TextInputQuery::Identity);
+            if (state && (state->token == published_ || state->token == applied_))
+                previous->injectEvent(ImePreeditEvent{});
+        }
         resetFocus();
     }
 

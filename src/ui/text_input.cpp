@@ -163,14 +163,16 @@ struct UiContext::TextInputBinding {
     }
 };
 void UiContext::syncTextInputClient() {
-    if (textInputWindow_ == window && textInputEpoch_ == focusEpoch_) {
-        if (window && focused()) window->textInputChanged();
+    auto* editor = focused();
+    // A weak focus can expire without an explicit focus transition.
+    const auto epoch = editor ? focusEpoch_ : 0;
+    if (textInputWindow_ == window && textInputEpoch_ == epoch) {
+        if (window && editor) window->textInputChanged();
         return;
     }
     textInputWindow_ = window;
-    textInputEpoch_ = focusEpoch_;
+    textInputEpoch_ = epoch;
     if (!window) return;
-    auto* editor = focused();
     if (!acceptsText(editor)) {
         window->setTextInputClient({});
         return;

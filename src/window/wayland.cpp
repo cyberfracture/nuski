@@ -1851,7 +1851,9 @@ public:
         textInputChanged();
     }
     void textInputChanged() override {
-        if (session->textFocus == this) session->scheduleTextInput();
+        if (session->textFocus != this) return;
+        session->text.changed(*this);
+        session->scheduleTextInput();
     }
     void activate(std::string_view token) override {
         if (isToast() || token.empty()) return;

@@ -256,14 +256,17 @@ void WindowBase::deliver(const Event& event, std::shared_ptr<Callback> WindowBas
     });
 }
 
-static bool orderedTextEvent(const InputEvent& event, bool editing) {
-    if (auto* key = std::get_if<KeyEvent>(&event)) return editing && key->pressed;
+static bool orderedTextEvent(const InputEvent& event, const WindowBase& window) {
+    // A dead editor must not swallow the next Tab or application shortcut.
+    if (auto* key = std::get_if<KeyEvent>(&event))
+        return key->pressed && window.hasTextInputClient() &&
+               (!key->text.empty() || window.textInputContext().has_value());
     return std::holds_alternative<TextInputEvent>(event) || std::holds_alternative<ImePreeditEvent>(event);
 }
 
 void WindowBase::injectEvent(const InputEvent& event) {
     if (closed_) return;
-    if (orderedTextEvent(event, hasTextInputClient())) {
+    if (orderedTextEvent(event, *this)) {
         return enqueueText([event](WindowBase& w, const TextInputToken*) {
             if (auto current = w.callback_) (*current)(event);
         });

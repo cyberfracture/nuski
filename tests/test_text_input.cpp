@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "../src/window/window_base.h"
+#include "../src/window/wayland_text_input.h"
 #include "../src/window/win32_ime.h"
 #include <nuski/core/unicode_norm.h>
 #include <nuski/richtext/editor.h>
@@ -11,6 +12,7 @@
 #include <iostream>
 #include <source_location>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace nuski;
@@ -23,9 +25,22 @@ void check(bool ok, std::source_location loc = std::source_location::current()) 
     std::abort();
 }
 
+struct EditorWindow : window::detail::WindowBase {
+    using WindowBase::WindowBase;
+    window::detail::WaylandTextInput input;
+
+    void textInputChanged() override { input.changed(*this); }
+
+    void publish(std::vector<unsigned> expected, float x = 1) {
+        std::vector<unsigned> sent;
+        input.update(*this, {x, 3, 1, 18}, [&](unsigned opcode, auto...) { sent.push_back(opcode); });
+        check(sent == expected);
+    }
+};
+
 struct Scene {
     HeadlessEventLoop loop;
-    window::detail::WindowBase window{{}, &loop};
+    EditorWindow window{{}, &loop};
     UiContext ctx;
     Widget root;
     LineEdit& first = root.emplace<LineEdit>("A😀BéC");
@@ -101,6 +116,9 @@ void focusOwnership(const gfx::FontFace& font) {
     s.root.take(s.first).reset();
     s.loop.run();
     check(!s.window.textInputContext());
+    s.window.injectEvent(pressed(Key::Tab));
+    s.loop.run();
+    check(s.ctx.focused() == &s.second);
 }
 
 void detachedOwnership(const gfx::FontFace& font) {
@@ -216,6 +234,93 @@ void privateContext(const gfx::FontFace& font) {
     check(!s.state().surrounding);
     s.submit({s.state().token, {}, "read-only"});
     check(s.first.text() == "A😀BéCx");
+}
+
+void waylandPrivacy(const gfx::FontFace& font) {
+    Scene s(font);
+    auto& w = s.window;
+    w.publish({1, 5, 3, 6, 7}); // enable, type, context, cursor, commit
+    w.publish({});
+    w.input.preedit("stale", 1, 1);
+    s.root.sensitiveData = true;
+    w.publish({2, 7, 1, 5, 6, 7}); // discard public context before enabling
+    w.input.done(w, 3);
+    w.input.deleteSurrounding(1, 0);
+    w.input.done(w, 3);
+    s.loop.run();
+    check(s.first.preedit().empty() && s.first.text() == "A😀BéC");
+    s.first.readOnly = true;
+    w.publish({2, 7});
+    s.first.readOnly = false;
+    s.root.sensitiveData = false;
+    s.first.passwordMode = true;
+    w.publish({1, 5, 6, 7});
+    s.first.passwordMode = false;
+    w.publish({2, 7, 1, 5, 3, 6, 7});
+    s.root.take(s.first).reset();
+    s.render();
+    check(!w.hasTextInputClient());
+    w.publish({2, 7});
+}
+
+void waylandOwnership(const gfx::FontFace& font) {
+    Scene s(font);
+    auto& w = s.window;
+    w.publish({1, 5, 3, 6, 7});
+    w.input.commitString("queued");
+    w.input.done(w, 1);
+    s.first.setText("model"); // Overtake the queued commit by exactly one revision.
+    s.loop.run();
+    w.input.commitString("late");
+    w.input.done(w, 1);
+    s.loop.run();
+    check(s.first.text() == "model");
+    w.publish({4, 5, 3, 6, 7}); // text_change_cause.other
+    w.input.commitString("old");
+    w.input.done(w, 1);
+    w.input.commitString("!");
+    w.input.done(w, 2);
+    s.loop.run();
+    check(s.first.text() == "model!");
+    w.publish({5, 3, 6, 7});
+    w.input.preedit("old", 1, 1);
+    w.input.done(w, 3);
+    s.loop.run();
+    s.ctx.focus(&s.second);
+    s.window.injectEvent(ImePreeditEvent{"new"});
+    w.input.leave(&w);
+    s.loop.run();
+    check(s.second.preedit() == "new");
+}
+
+void waylandBatches(const gfx::FontFace& font) {
+    Scene s(font);
+    auto& w = s.window;
+    s.first.select(5, 5);
+    w.publish({1, 5, 3, 6, 7});
+    w.input.deleteSurrounding(1, 0); // Mid-scalar UTF-8 offset.
+    w.input.done(w, 1);
+    w.input.deleteSurrounding(6, 0);
+    w.input.done(w, 1);
+    s.loop.run();
+    check(s.first.text() == "A😀BéC");
+    s.first.select(8, 1);
+    w.publish({4, 5, 3, 6, 7});
+    w.publish({6, 7}, 2);
+    w.input.deleteSurrounding(1, 1);
+    w.input.done(w, 2); // Earlier cursor serial, same editor and document.
+    s.loop.run();
+    check(s.first.text() == "😀Bé" && s.first.anchor() == 7 && s.first.cursor() == 0);
+    w.publish({}); // Wait for a matching serial before sending more state.
+    w.input.preedit("p", -1, -1);
+    w.input.commitString("名");
+    w.input.done(w, 3);
+    s.loop.run();
+    check(s.first.text() == "名" && s.first.preedit() == "p");
+    w.publish({5, 3, 6, 7});
+    w.input.done(w, 4);
+    s.loop.run();
+    check(s.first.preedit().empty());
 }
 
 void boundedContext(const gfx::FontFace& font) {
@@ -360,6 +465,9 @@ int main() {
     legacyEditor(*font);
     staleModel(*font);
     privateContext(*font);
+    waylandPrivacy(*font);
+    waylandOwnership(*font);
+    waylandBatches(*font);
     boundedContext(*font);
     replacement(*font);
     richComposition(*font);

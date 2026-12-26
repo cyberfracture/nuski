@@ -29,6 +29,8 @@ When checking a desktop, record `window.surfaceHandle().kind` and `window.decora
 
 ## Implementing a custom editor
 
+Subclasses of the built-in editors can filter native input in `onText` and `onPreedit`. To accept or transform an event, call the base handler once during the override. It uses the original replacement range and checks that the editor still owns the input. To reject the edit, return `false` without calling the base handler. A native request to delete an explicit range delivers an empty text event.
+
 An existing `Widget` with the `TextInput` or `TextArea` semantic role can keep handling `onText` and `onPreedit`. This path provides no document slice. For range-aware editing, also implement `nuski::ui::TextInputTarget` from `<nuski/ui/text_input.h>`.
 
 1. Return a borrowed view of the committed UTF-8 document, the anchor and cursor in bytes, revision, read-only flag and multiline flag from `textInputDocument()`. Keep the storage valid during the query. Increment the revision once per committed document or selection change, including changes from the model. Leave it unchanged during preview updates.

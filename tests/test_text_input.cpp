@@ -154,6 +154,23 @@ void immediateReattachment(const gfx::FontFace& font) {
     check(s.first.text() == "A😀BéC");
 }
 
+void focusBeforeAttachment(const gfx::FontFace& font) {
+    Scene s(font);
+    auto editor = std::make_unique<LineEdit>("start");
+    auto& attached = *editor;
+    s.ctx.focus(&attached);
+    auto token = s.state().token;
+    s.window.submitTextInput({token, {}, "obsolete"});
+    s.root.add(std::move(editor));
+    s.render();
+    check(s.ctx.focused() == &attached);
+    check(s.state().token != token);
+    s.window.submitTextInput({token, {}, "obsolete"});
+    s.window.injectEvent(TextInputEvent{"!"});
+    s.loop.run();
+    check(attached.text() == "start!");
+}
+
 void orderedTyping(const gfx::FontFace& font) {
     Scene s(font);
     s.first.setText("abcd");
@@ -248,6 +265,50 @@ void legacyEditor(const gfx::FontFace& font) {
     check(edit.pending == "n");
     s.submit({token, {}, "名", ImePreeditEvent{"p"}});
     check(edit.value == "名" && edit.pending == "p");
+}
+
+template<class Base>
+struct FilteredEditor : Base {
+    int texts{}, previews{};
+    bool onText(const TextInputEvent& e, UiContext& ctx) override {
+        ++texts;
+        if (e.text == "veto") return false;
+        if (e.text == "blur") ctx.focus(nullptr);
+        if (e.text == "transform") return Base::onText({"名"}, ctx);
+        return Base::onText(e, ctx);
+    }
+    bool onPreedit(const ImePreeditEvent& e, UiContext& ctx) override {
+        ++previews;
+        return e.text != "veto" && Base::onPreedit(e, ctx);
+    }
+};
+
+template<class Base>
+void editorOverrides(const gfx::FontFace& font) {
+    Scene s(font);
+    auto& edit = s.root.emplace<FilteredEditor<Base>>();
+    s.render();
+    s.ctx.focus(&edit);
+    auto token = s.state().token;
+    s.submit({token, {}, {}, ImePreeditEvent{"veto"}});
+    s.submit({token, {}, "veto"});
+    check(edit.texts == 1 && edit.previews == 1 && edit.value.empty());
+    s.submit({token, {}, "abcd"});
+    check(edit.value == "abcd");
+    token = s.state().token;
+    s.submit({token, TextInputRange{1, 3}, "veto"});
+    check(edit.value == "abcd");
+    s.submit({token, TextInputRange{1, 3}, {}, ImePreeditEvent{"n", 1, 1}});
+    s.submit({token, {}, "transform"});
+    check(edit.texts == 4 && edit.previews == 2 && edit.value == "a名d");
+    edit.undo();
+    check(edit.value == "abcd");
+    s.submit({s.state().token, TextInputRange{1, 3}, "blur"});
+    check(edit.value == "abcd" && !s.ctx.focused());
+    s.ctx.focus(&edit);
+    s.window.injectEvent(TextInputEvent{"!"});
+    s.loop.run();
+    check(edit.value == "abcd!");
 }
 
 void staleModel(const gfx::FontFace& font) {
@@ -690,6 +751,10 @@ int main() {
     cancelBeforeQueuedResult(*font);
     unmarkBeforeCommit(*font);
     legacyEditor(*font);
+    editorOverrides<LineEdit>(*font);
+    editorOverrides<TextEdit>(*font);
+    editorOverrides<richtext::RichTextEditor>(*font);
+    focusBeforeAttachment(*font);
     staleModel(*font);
     assignedModel(*font);
     privateContext(*font);

@@ -127,6 +127,7 @@ private:
     ui::TextInputDocument textInputDocument() const override;
     bool setTextInputSelection(std::size_t anchor, std::size_t cursor) override;
     bool applyTextInput(const window::TextInputEdit&, ui::UiContext&) override;
+    bool applyNativeEdit(const window::TextInputEdit&, ui::UiContext&);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -5,6 +5,7 @@
 #include <nuski/core/unicode_norm.h>
 #include <nuski/richtext/document_view.h>
 #include <nuski/ui/ui_context.h>
+#include "../ui/editor_input.h"
 #include "../ui/vertical_bar.h"
 
 #include <algorithm>
@@ -1739,9 +1740,13 @@ bool RichTextEditor::Impl::commitInput(const window::TextInputEdit& edit, InputR
     return replace(paragraphs(text, state.style).blocks, {.inputRange = range});
 }
 
-bool RichTextEditor::applyTextInput(const window::TextInputEdit& edit, ui::UiContext&) {
+bool RichTextEditor::applyTextInput(const window::TextInputEdit& edit, ui::UiContext& ctx) {
+    return ui::detail::EditorInput::dispatch(*this, edit, ctx);
+}
+
+bool RichTextEditor::applyNativeEdit(const window::TextInputEdit& edit, ui::UiContext& ctx) {
     auto& d = *impl_;
-    if (edit.target.revision != d.revision) return false;
+    if (!ui::detail::EditorInput::current(*this, edit.target, textInputDocument(), ctx)) return false;
     auto range = d.inputRange(edit.replacement);
     if (!range) return false;
     if (edit.changesDocument()) {
@@ -1755,12 +1760,14 @@ bool RichTextEditor::applyTextInput(const window::TextInputEdit& edit, ui::UiCon
     return true;
 }
 
-bool RichTextEditor::onPreedit(const window::ImePreeditEvent& e, ui::UiContext&) {
+bool RichTextEditor::onPreedit(const window::ImePreeditEvent& e, ui::UiContext& ctx) {
+    if (auto edit = ui::detail::EditorInput::take(*this, e, ctx)) return applyNativeEdit(*edit, ctx);
     auto range = impl_->inputRange({});
     return range && impl_->showPreview(e, *range, false);
 }
 
-bool RichTextEditor::onText(const window::TextInputEvent& e, ui::UiContext&) {
+bool RichTextEditor::onText(const window::TextInputEvent& e, ui::UiContext& ctx) {
+    if (auto edit = ui::detail::EditorInput::take(*this, e, ctx)) return applyNativeEdit(*edit, ctx);
     impl_->clearPreview();
     auto text = clean(e.text);
     if (text.find('\n') != text.npos) return pastePlain(text);

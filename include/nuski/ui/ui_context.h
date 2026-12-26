@@ -20,6 +20,7 @@ namespace nuski::ui {
 class ActionRegistry;
 
 namespace detail {
+struct EditorInput;
 struct SnapshotPool;
 struct VirtualModel {
     struct TreeRow {
@@ -432,10 +433,13 @@ private:
     void focusFromPointer(Widget* hit);
     void changeFocus(Widget* target);
     struct TextInputBinding;
+    friend struct detail::EditorInput;
+    const window::TextInputEdit* nativeInput_{};
     void syncTextInputClient();
     void releaseTextFocus(const Widget& subtree);
     window::Window* textInputWindow_{};
     std::uint64_t textInputEpoch_{};
+    NodeId textInputRoot_{};
     bool dispatchKey(Widget& scope, const KeyEvent&);
     friend class ActionRegistry;
     struct ActionScope {

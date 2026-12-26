@@ -3,6 +3,7 @@
 #include <nuski/ui/text_controls.h>
 
 #include "../gfx/text_wrap.h"
+#include "editor_input.h"
 #include "text_metrics.h"
 #include "vertical_bar.h"
 
@@ -913,8 +914,12 @@ bool LineEdit::commitTextInput(const window::TextInputEdit& edit, window::TextIn
 }
 
 bool LineEdit::applyTextInput(const window::TextInputEdit& edit, UiContext& ctx) {
+    return detail::EditorInput::dispatch(*this, edit, ctx);
+}
+
+bool LineEdit::applyNativeEdit(const window::TextInputEdit& edit, UiContext& ctx) {
     reconcileValue();
-    if (readOnly || edit.target.revision != textRevision_) return false;
+    if (!detail::EditorInput::current(*this, edit.target, textInputDocument(), ctx)) return false;
     const window::TextInputRange selected{std::min(anchor_, cursor_), std::max(anchor_, cursor_)};
     auto range = edit.replacement.value_or(preedit_.empty() ? selected : previewRange_);
     if (range.start > range.end || range.end > value.size()) return false;
@@ -930,6 +935,7 @@ bool LineEdit::applyTextInput(const window::TextInputEdit& edit, UiContext& ctx)
 }
 
 bool LineEdit::onText(const window::TextInputEvent& e, UiContext& c) {
+    if (auto edit = detail::EditorInput::take(*this, e, c)) return applyNativeEdit(*edit, c);
     // An empty platform result isn't the explicit "delete selection" command.
     if (readOnly || e.text.empty()) {
         clearPreview();
@@ -941,6 +947,7 @@ bool LineEdit::onText(const window::TextInputEvent& e, UiContext& c) {
 }
 
 bool LineEdit::onPreedit(const window::ImePreeditEvent& e, UiContext& c) {
+    if (auto edit = detail::EditorInput::take(*this, e, c)) return applyNativeEdit(*edit, c);
     reconcileValue();
     if (readOnly || passwordMode) {
         clearPreview();

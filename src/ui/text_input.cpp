@@ -4,6 +4,7 @@
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/ui_context.h>
 #include <nuski/core/unicode_norm.h>
+#include "editor_input.h"
 
 #include <algorithm>
 #include <utility>
@@ -89,6 +90,10 @@ bool acceptsText(Widget* w) {
            w->role == SemanticRole::TextArea;
 }
 
+NodeId inputRootId(Widget* w) {
+    return acceptsText(w) ? inputRoot(*w).nodeId() : kInvalidNodeId;
+}
+
 bool legacyEdit(Widget& w, UiContext& ctx, const TextInputEdit& edit) {
     if (edit.replacement) return false;
     if (edit.changesDocument()) return w.onText(TextInputEvent{*edit.commit}, ctx);
@@ -96,6 +101,43 @@ bool legacyEdit(Widget& w, UiContext& ctx, const TextInputEdit& edit) {
 }
 
 } // namespace
+
+bool detail::EditorInput::dispatch(Widget& widget, const TextInputEdit& edit, UiContext& ctx) {
+    if (edit.target.editorId != widget.nodeId()) return false;
+    struct Restore {
+        WeakRef<UiContext> context;
+        const TextInputEdit* previous;
+        ~Restore() {
+            context.invoke([&](UiContext& live) { live.nativeInput_ = previous; });
+        }
+    } restore{WeakRef<UiContext>(ctx), std::exchange(ctx.nativeInput_, &edit)};
+    if (edit.changesDocument()) return widget.onText(TextInputEvent{*edit.commit}, ctx);
+    return widget.onPreedit(edit.preedit.value_or(ImePreeditEvent{}), ctx);
+}
+
+bool detail::EditorInput::current(const Widget& w, const TextInputToken& target,
+                                  const TextInputDocument& doc, const UiContext& ctx) {
+    return !doc.readOnly && doc.revision == target.revision &&
+           ctx.focused() == &w && ctx.focusEpoch() == target.focusEpoch &&
+           ctx.windowGeneration == target.windowGeneration && ctx.window == ctx.textInputWindow_ &&
+           w.interactive() && sensitive(w) == target.sensitive && w.isPasswordProtected() == target.password;
+}
+
+std::optional<TextInputEdit> detail::EditorInput::take(const Widget& w, const TextInputEvent& e, UiContext& ctx) {
+    auto* input = ctx.nativeInput_;
+    if (!input || input->target.editorId != w.nodeId() || !input->changesDocument()) return {};
+    // Consume before emitting any signals. Reentrant typing is a new event.
+    ctx.nativeInput_ = nullptr;
+    return TextInputEdit{input->target, input->replacement, e.text, input->preedit,
+                         input->hideCursor, input->preserveSelection};
+}
+
+std::optional<TextInputEdit> detail::EditorInput::take(const Widget& w, const ImePreeditEvent& e, UiContext& ctx) {
+    auto* input = ctx.nativeInput_;
+    if (!input || input->target.editorId != w.nodeId() || input->changesDocument()) return {};
+    ctx.nativeInput_ = nullptr;
+    return TextInputEdit{input->target, input->replacement, {}, e, input->hideCursor};
+}
 
 struct UiContext::TextInputBinding {
     WeakRef<UiContext> context;
@@ -174,6 +216,10 @@ void UiContext::releaseTextFocus(const Widget& subtree) {
 
 void UiContext::syncTextInputClient() {
     auto* editor = focused();
+    const auto root = inputRootId(editor);
+    // Focus can be assigned before the editor is added to its parent.
+    // A queued detached edit cannot follow it into the new tree.
+    if (textInputEpoch_ == focusEpoch_ && textInputRoot_ != root) ++focusEpoch_;
     // A weak focus can expire without an explicit focus transition.
     const auto epoch = editor ? focusEpoch_ : 0;
     if (textInputWindow_ == window && textInputEpoch_ == epoch) {
@@ -182,13 +228,14 @@ void UiContext::syncTextInputClient() {
     }
     textInputWindow_ = window;
     textInputEpoch_ = epoch;
+    textInputRoot_ = root;
     if (!window) return;
-    if (!acceptsText(editor)) {
+    if (!root) {
         window->setTextInputClient({});
         return;
     }
     TextInputBinding binding{WeakRef<UiContext>(*this), window, focusEpoch_, focus_,
-                             inputRoot(*editor).nodeId(), editor->contextPtr() != nullptr,
+                             root, editor->contextPtr() != nullptr,
                              !dynamic_cast<TextInputTarget*>(editor)};
     window->setTextInputClient({
         [binding](TextInputQuery q) { return binding.query(q); },

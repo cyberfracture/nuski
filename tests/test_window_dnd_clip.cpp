@@ -416,7 +416,7 @@ void receiveCleanup() {
         detail::PayloadWipe wipe{data};
     }
     require(data.entries.empty(), "release drop payload");
-    std::string latin(1, char(0xe9));
+    std::string latin = "\xe9";
     {
         detail::ClipboardWipe wipe{latin};
         require(detail::latin1ToUtf8(latin) == "\xc3\xa9", "Latin-1 conversion");

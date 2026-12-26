@@ -308,7 +308,7 @@ void testCompactDesktop(gfx::FontFace face) {
     s.click(table.bounds.x + 24, 25);
     check(table.selectedRow() == 0);
     split.firstCollapsible = true;
-    split.minFirst = 150;
+    split.minFirst = 150.f;
     s.send(PointerButtonEvent{254.f, 12.f, MouseButton::Left, true});
     s.send(PointerMoveEvent{12.f, 12.f});
     s.send(PointerButtonEvent{12.f, 12.f, MouseButton::Left, false});

@@ -275,7 +275,7 @@ void floatMargins(gfx::FontCollection& fonts) {
     next.style.margins.bottom = 4;
     for (auto clear : {ClearMode::Left, ClearMode::None}) {
         next.style.clear = clear;
-        next.style.widthPx = clear == ClearMode::Left ? 40 : 130;
+        next.style.widthPx = clear == ClearMode::Left ? 40.f : 130.f;
         auto l = RichLayoutEngine::layout({{first, next, paragraph("side")}}, fonts, 180);
         CHECK(l.lines()[1].rect.y == l.lines()[0].rect.bottom() + 15);
         CHECK(l.lines()[2].rect.x == 55);

@@ -177,6 +177,22 @@ void snapshots(gfx::FontFace font) {
     checkAnnouncement(another, "Resynced");
 }
 
+void generatedPaths(gfx::FontFace font) {
+    Scene s(font);
+    auto& panel = s.root.emplace<Widget>();
+    panel.emplace<Label>("Hidden").visible = false;
+    auto& label = panel.emplace<Label>("Visible");
+    s.render();
+    const auto first = s.ctx.semanticSnapshot();
+    check(first->find(label.nodeId())->semanticId == "/@0/@0/@1");
+    panel.semanticId = "settings/long-panel-name";
+    s.render();
+    const auto next = s.ctx.semanticSnapshot();
+    check(next->find(label.nodeId())->semanticId == "settings/long-panel-name/@1");
+    check(next->find(panel.nodeId())->children == std::vector<NodeId>{label.nodeId()});
+    check(first->find(label.nodeId())->semanticId == "/@0/@0/@1");
+}
+
 void legacyReplacement(gfx::FontFace font) {
     Scene s(font);
     BufferedA11yObserver legacy;
@@ -759,6 +775,7 @@ int main() {
         identity();
         collisions(*font);
         snapshots(*font);
+        generatedPaths(*font);
         legacyReplacement(*font);
         privacy(*font);
         actions(*font);

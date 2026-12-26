@@ -6,9 +6,11 @@
 #include <nuski/richtext/editor.h>
 #include <nuski/ui/text_controls.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <source_location>
+#include <utility>
 
 namespace {
 using namespace nuski;
@@ -70,11 +72,20 @@ void resultEcho() {
     check(!echo.consume(L'名', true));
 }
 
+KeyEvent pressed(Key key, std::string text = {}) {
+    KeyEvent event{};
+    event.pressed = true;
+    event.key = key;
+    event.text = std::move(text);
+    return event;
+}
+
 void focusOwnership(const gfx::FontFace& font) {
     Scene s(font);
     auto token = s.state().token;
     s.window.injectEvent(ImePreeditEvent{"late"});
     s.window.injectEvent(TextInputEvent{"late"});
+    s.window.injectEvent(pressed(Key::Z, "z"));
     s.ctx.focus(&s.second);
     s.loop.run();
     check(s.second.text() == "other" && s.second.preedit().empty());
@@ -90,6 +101,72 @@ void focusOwnership(const gfx::FontFace& font) {
     s.root.take(s.first).reset();
     s.loop.run();
     check(!s.window.textInputContext());
+}
+
+void detachedOwnership(const gfx::FontFace& font) {
+    Scene s(font);
+    s.root.sensitiveData = true;
+    s.window.submitTextInput({s.state().token, {}, "late"});
+    auto held = s.root.take(s.first);
+    check(held && !s.window.textInputContext(TextInputQuery::Surrounding));
+    s.loop.run();
+    check(s.first.text() == "A😀BéC");
+    Scene other(font);
+    auto& moved = other.root.add(std::move(held));
+    other.render();
+    other.ctx.focus(&moved);
+    check(!s.window.textInputContext());
+    check(other.state().surrounding->text == "A😀BéC");
+}
+
+void orderedTyping(const gfx::FontFace& font) {
+    Scene s(font);
+    s.first.setText("abcd");
+    s.window.injectEvent(pressed(Key::Left));
+    s.window.injectEvent(TextInputEvent{"X"});
+    s.loop.run();
+    check(s.first.text() == "abcXd");
+    s.window.injectEvent(pressed(Key::Backspace));
+    s.window.injectEvent(TextInputEvent{"Y"});
+    s.loop.run();
+    check(s.first.text() == "abcYd");
+}
+
+void reentrantPreview(const gfx::FontFace& font) {
+    Scene s(font);
+    auto conn = s.first.changed.connect([&](const std::string&) {
+        s.ctx.focus(&s.second);
+        s.ctx.focus(&s.first);
+    });
+    s.submit({s.state().token, {}, "!", ImePreeditEvent{"late"}});
+    check(s.first.text() == "A😀BéC!" && s.first.preedit().empty());
+}
+
+struct LegacyEdit : Widget {
+    LegacyEdit() : Widget(SemanticRole::TextInput) { states.focusable = true; }
+    bool onPreedit(const ImePreeditEvent& e, UiContext&) override {
+        pending = e.text;
+        return true;
+    }
+    bool onText(const TextInputEvent& e, UiContext&) override {
+        pending.clear();
+        value += e.text;
+        return true;
+    }
+    std::string pending;
+};
+
+void legacyEditor(const gfx::FontFace& font) {
+    Scene s(font);
+    auto& edit = s.root.emplace<LegacyEdit>();
+    s.render();
+    s.ctx.focus(&edit);
+    check(!s.state().surrounding);
+    auto token = s.state().token;
+    s.submit({token, {}, {}, ImePreeditEvent{"n"}});
+    check(edit.pending == "n");
+    s.submit({token, {}, "名", ImePreeditEvent{"p"}});
+    check(edit.value == "名" && edit.pending == "p");
 }
 
 void staleModel(const gfx::FontFace& font) {
@@ -214,6 +291,40 @@ void richCancel(const gfx::FontFace& font) {
     check(edit.undo() && edit.selectedPlainText() == "value");
 }
 
+void deleteAroundSelection(const gfx::FontFace& font) {
+    Scene s(font);
+    s.first.setText("abCDxy");
+    s.first.select(4, 2);
+    s.submit({s.state().token, TextInputRange{1, 5}, "", ImePreeditEvent{"z"}, false, true});
+    check(s.first.text() == "aCDy" && s.first.selectedText() == "CD");
+    check(s.first.anchor() == 3 && s.first.cursor() == 1);
+    s.submit({s.state().token, {}, "z"});
+    check(s.first.text() == "azy");
+    s.first.undo();
+    s.first.undo();
+    check(s.first.text() == "abCDxy" && s.first.anchor() == 4 && s.first.cursor() == 2);
+    s.first.redo();
+    check(s.first.anchor() == 3 && s.first.cursor() == 1);
+}
+
+void richDeleteAroundSelection(const gfx::FontFace& font) {
+    Scene s(font);
+    auto& edit = s.root.emplace<richtext::RichTextEditor>();
+    edit.setPlainText("abCDxy");
+    s.render();
+    s.ctx.focus(&edit);
+    edit.setSelection({0, 4}, {0, 2});
+    edit.toggleBold();
+    s.submit({s.state().token, TextInputRange{1, 5}, "", {}, false, true});
+    check(edit.plainText() == "aCDy" && edit.selectedPlainText() == "CD");
+    check(edit.anchor().utf8Offset == 3 && edit.caret().utf8Offset == 1);
+    const auto& spans = edit.document().blocks[0].spans;
+    check(std::any_of(spans.begin(), spans.end(), [](auto& span) {
+        return span.style.bold && span.length == 2;
+    }));
+    check(edit.undo() && edit.plainText() == "abCDxy");
+}
+
 void replacement(const gfx::FontFace& font) {
     Scene s(font);
     s.first.select(8, 6);
@@ -243,10 +354,16 @@ int main() {
     auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
     check(bool(font));
     focusOwnership(*font);
+    detachedOwnership(*font);
+    reentrantPreview(*font);
+    orderedTyping(*font);
+    legacyEditor(*font);
     staleModel(*font);
     privateContext(*font);
     boundedContext(*font);
     replacement(*font);
     richComposition(*font);
     richCancel(*font);
+    deleteAroundSelection(*font);
+    richDeleteAroundSelection(*font);
 }

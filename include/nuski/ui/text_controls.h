@@ -83,11 +83,12 @@ private:
         Clock::Time time{};
         bool hasTime{};
         bool coalesceable{};
+        bool keepSelection{};
     };
     GapBuffer buffer_;
     TextInputDocument textInputDocument() const override;
     bool applyTextInput(const window::TextInputEdit&, UiContext&) override;
-    bool commitTextInput(std::string_view, window::TextInputRange&, UiContext&);
+    bool commitTextInput(const window::TextInputEdit&, window::TextInputRange&, UiContext&);
     void updatePreview(const window::ImePreeditEvent&, window::TextInputRange, bool hideCursor);
     std::uint64_t textRevision_{};
     window::TextInputRange previewRange_{};

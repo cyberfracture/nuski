@@ -263,9 +263,11 @@ int wayland(const gfx::FontFace& face) {
         auto receipt = edit.text() + "|" + edit.preedit() + "|" + std::to_string(changes);
         if (!window->isClosed() && previous != receipt) window->setTitle(previous = receipt);
     }
-    check(window->isClosed() && changes == 3);
+    check(window->isClosed() && changes == 4);
     edit.undo();
     check(edit.text() == "New 山");
+    edit.undo();
+    check(edit.text() == "New 名!");
     edit.undo();
     check(edit.text() == "New 名");
     edit.undo();

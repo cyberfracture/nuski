@@ -79,6 +79,7 @@ public:
     void cancelPendingTextInput() noexcept { ++textBinding_; textQueue_.reset(); }
     std::optional<TextInputContext> textInputContext(TextInputQuery query = TextInputQuery::Identity) const;
     void submitTextInput(TextInputEdit edit);
+    bool applyingTextInput(const TextInputToken& original) const noexcept { return activeInput_ == original; }
     void show() override;
     void hide() override { config_.visible = false; }
     void setCloseInterceptor(CloseInterceptor callback) override;
@@ -143,6 +144,7 @@ private:
     std::shared_ptr<TextInputClient> textClient_;
     std::weak_ptr<TextQueue> textQueue_;
     std::uint64_t textBinding_{};
+    std::optional<TextInputToken> activeInput_;
     using TextDelivery = std::function<void(WindowBase&, const TextInputToken*)>;
     void enqueueText(TextDelivery deliver);
     void dispatchText(const std::shared_ptr<TextQueue>& queue, const TextDelivery& deliver);

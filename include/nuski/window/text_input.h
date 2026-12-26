@@ -57,6 +57,9 @@ struct TextInputEdit {
     std::optional<std::string> commit{};
     std::optional<ImePreeditEvent> preedit{};
     bool hideCursor{};
+    // Delete only the portions of replacement outside the document selection.
+    // Keep the selected contents, their styles and the direction of selection.
+    bool preserveSelection{};
 
     bool changesDocument() const noexcept {
         return commit && (!commit->empty() || replacement.has_value());

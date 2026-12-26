@@ -91,14 +91,15 @@ class WaylandTextInput {
         const auto [first, last] = std::minmax(s.cursor, s.anchor);
         if (batch.before > first || batch.after > s.text.size() - last) return false;
         edit.replacement = TextInputRange{s.baseByte + first - batch.before, s.baseByte + last + batch.after};
-        if (!edit.commit) edit.commit = s.text.substr(first, last - first);
+        if (!edit.commit) edit.commit.emplace();
+        edit.preserveSelection = first != last && edit.commit->empty();
         return true;
     }
 
     void submit(WindowBase& window, Batch batch) {
         auto state = window.textInputContext(batch.deletes() ? TextInputQuery::Surrounding
                                                              : TextInputQuery::Identity);
-        if (!state || published_ != state->token) return;
+        if (!state || (published_ != state->token && !fromInputMethod(state->token))) return;
         TextInputEdit edit{state->token, {}, std::move(batch.commit), std::move(batch.preview), batch.hideCursor};
         if (batch.deletes()) {
             if (!state->surrounding || !deletion(edit, *state->surrounding, batch)) return;

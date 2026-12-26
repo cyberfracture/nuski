@@ -474,7 +474,10 @@ void LineEdit::redo() {
     auto& e = undo_.back();
     e.coalesceable = false;
     const auto end = e.start + e.added.size();
-    apply(e.start, e.removed.size(), e.added, end, end, contextPtr());
+    auto first = std::min(e.anchor, e.cursor);
+    auto anchor = e.keepSelection ? e.start + (e.anchor - first) : end;
+    auto cursor = e.keepSelection ? e.start + (e.cursor - first) : end;
+    apply(e.start, e.removed.size(), e.added, anchor, cursor, contextPtr());
 }
 
 void LineEdit::eraseRange(size_t start, size_t end, size_t oldAnchor, size_t oldCursor, UiContext* c) {
@@ -865,15 +868,20 @@ TextInputDocument LineEdit::textInputDocument() const {
     return {value, anchor_, cursor_, textRevision_, readOnly, multiline_};
 }
 
-bool LineEdit::commitTextInput(std::string_view text, window::TextInputRange& range, UiContext& ctx) {
-    const auto input = normalize(text, multiline_);
+bool LineEdit::commitTextInput(const window::TextInputEdit& edit, window::TextInputRange& range, UiContext& ctx) {
+    const auto input = edit.preserveSelection ? selectedText() : normalize(*edit.commit, multiline_);
     const auto length = range.end - range.start;
     const auto end = range.start + input.size();
-    pushUndo({range.start, anchor_, cursor_, value.substr(range.start, length), input});
+    Edit entry{range.start, anchor_, cursor_, value.substr(range.start, length), input};
+    entry.keepSelection = edit.preserveSelection;
+    pushUndo(std::move(entry));
+    const auto first = std::min(anchor_, cursor_);
+    auto anchor = edit.preserveSelection ? range.start + (anchor_ - first) : end;
+    auto cursor = edit.preserveSelection ? range.start + (cursor_ - first) : end;
     const auto expected = textRevision_ + 1;
     WeakRef<LineEdit> self(*this);
-    apply(range.start, length, input, end, end, &ctx);
-    range = {end, end};
+    apply(range.start, length, input, anchor, cursor, &ctx);
+    range = {std::min(anchor, cursor), std::max(anchor, cursor)};
     return self.alive() && textRevision_ == expected && states.focused;
 }
 
@@ -883,7 +891,7 @@ bool LineEdit::applyTextInput(const window::TextInputEdit& edit, UiContext& ctx)
     auto range = edit.replacement.value_or(preedit_.empty() ? selected : previewRange_);
     if (range.start > range.end || range.end > value.size()) return false;
     if (edit.changesDocument()) {
-        if (!commitTextInput(*edit.commit, range, ctx)) return true;
+        if (!commitTextInput(edit, range, ctx)) return true;
     }
     if (edit.preedit && !passwordMode)
         updatePreview(*edit.preedit, range, edit.hideCursor);

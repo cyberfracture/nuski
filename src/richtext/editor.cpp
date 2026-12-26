@@ -711,6 +711,9 @@ struct RichTextEditor::Impl {
     std::optional<DocPos> position(std::size_t offset) const;
     using InputRange = std::pair<DocPos, DocPos>;
     std::optional<InputRange> inputRange(std::optional<window::TextInputRange> range) const;
+    void eraseInterval(DocPos start, DocPos finish);
+    bool trimSelection(InputRange);
+    bool commitInput(const window::TextInputEdit&, InputRange);
     void showDocument(RichDocument doc);
     void clearPreview();
     bool showPreview(const window::ImePreeditEvent&, InputRange, bool hidden);
@@ -1654,16 +1657,51 @@ ui::TextInputDocument RichTextEditor::textInputDocument() const {
     return {value, d.flat(anchor()), d.flat(caret()), d.revision, !d.replaceable(), true};
 }
 
+void RichTextEditor::Impl::eraseInterval(DocPos start, DocPos finish) {
+    if (start == finish) return;
+    state.anchor = start;
+    state.caret = finish;
+    state.anchor = state.caret = splice({Block{}}, true);
+    index();
+}
+
+bool RichTextEditor::Impl::trimSelection(InputRange range) {
+    const auto start = first(), finish = last();
+    if (range.first > start || range.second < finish) return false;
+    const auto delta = flat(start) - flat(range.first);
+    const auto a = flat(state.anchor) - delta, b = flat(state.caret) - delta;
+    auto before = state;
+    // Erase right to left so the first interval's coordinates stay stable.
+    // Both splices retain the original spans inside the selection.
+    eraseInterval(finish, range.second);
+    eraseInterval(range.first, start);
+    auto anchor = position(a), cursor = position(b);
+    if (!anchor || !cursor) {
+        state = std::move(before);
+        index();
+        return false;
+    }
+    state.anchor = *anchor;
+    state.caret = *cursor;
+    commit(std::move(before));
+    return true;
+}
+
+bool RichTextEditor::Impl::commitInput(const window::TextInputEdit& edit, InputRange range) {
+    if (edit.preserveSelection) return trimSelection(range);
+    auto text = clean(*edit.commit);
+    if (!validInputSize(text) || (text.empty() && !edit.commit->empty())) return false;
+    return replace(paragraphs(text, state.style).blocks, {.inputRange = range});
+}
+
 bool RichTextEditor::applyTextInput(const window::TextInputEdit& edit, ui::UiContext&) {
     auto& d = *impl_;
     if (edit.target.revision != d.revision) return false;
     auto range = d.inputRange(edit.replacement);
     if (!range) return false;
     if (edit.changesDocument()) {
-        auto text = clean(*edit.commit);
-        if (!validInputSize(text)) return false;
         WeakRef<RichTextEditor> self(*this);
-        if (!d.replace(paragraphs(text, d.state.style).blocks, {.inputRange = range})) return false;
+        if (!d.commitInput(edit, *range)) return false;
         if (!self.alive() || d.revision != edit.target.revision + 1 || !states.focused) return true;
         range = Impl::InputRange{d.first(), d.last()};
     }

@@ -56,12 +56,42 @@ bool validRange(const TextInputRange& range, const SurroundingText& context) {
            boundary(context.text, range.end - context.baseByte);
 }
 
+bool validDeletion(const TextInputEdit& edit, const SurroundingText& context) {
+    const auto [a, b] = std::minmax(context.anchor, context.cursor);
+    return edit.commit && edit.commit->empty() && edit.replacement &&
+           edit.replacement->start <= context.baseByte + a &&
+           edit.replacement->end >= context.baseByte + b;
+}
+
+bool validReplacement(const TextInputContext& state, const TextInputEdit& edit) {
+    if (!edit.replacement) return !edit.preserveSelection;
+    if (!state.surrounding || !validRange(*edit.replacement, *state.surrounding)) return false;
+    return !edit.preserveSelection || validDeletion(edit, *state.surrounding);
+}
+
 bool validEdit(const TextInputContext& state, const TextInputEdit& edit) {
     if (state.token != edit.target || state.token.readOnly) return false;
     if (edit.commit && !core::isValidUtf8(*edit.commit)) return false;
     if (edit.preedit && !core::isValidUtf8(edit.preedit->text)) return false;
-    if (!edit.replacement) return true;
-    return state.surrounding && validRange(*edit.replacement, *state.surrounding);
+    return validReplacement(state, edit);
+}
+
+Widget& inputRoot(Widget& widget) {
+    auto* root = &widget;
+    while (root->parent()) root = root->parent();
+    return *root;
+}
+
+bool acceptsText(Widget* w) {
+    if (!w) return false;
+    return dynamic_cast<TextInputTarget*>(w) || w->role == SemanticRole::TextInput ||
+           w->role == SemanticRole::TextArea;
+}
+
+bool legacyEdit(Widget& w, UiContext& ctx, const TextInputEdit& edit) {
+    if (edit.replacement) return false;
+    if (edit.changesDocument()) return w.onText(TextInputEvent{*edit.commit}, ctx);
+    return w.onPreedit(edit.preedit.value_or(ImePreeditEvent{}), ctx);
 }
 
 struct Binding {
@@ -70,12 +100,15 @@ struct Binding {
     std::uint64_t epoch;
     const std::uint64_t& currentEpoch;
     WeakRef<Widget> target;
+    NodeId rootId;
+    bool attached;
+    bool legacy;
 
     bool active(UiContext& ctx, Widget& w) const {
         if (ctx.window != window || currentEpoch != epoch || ctx.focused() != &w || !w.interactive()) return false;
-        auto* root = &w;
-        while (root->parent()) root = root->parent();
-        return w.within(*root->focusScope());
+        if ((attached || w.contextPtr()) && w.contextPtr() != &ctx) return false;
+        auto& root = inputRoot(w);
+        return root.nodeId() == rootId && w.within(*root.focusScope());
     }
 
     std::optional<TextInputContext> query(TextInputQuery kind) const {
@@ -83,26 +116,45 @@ struct Binding {
         context.invoke([&](UiContext& ctx) {
             target.invoke([&](Widget& w) {
                 if (!active(ctx, w)) return;
-                auto doc = dynamic_cast<TextInputTarget&>(w).textInputDocument();
+                const auto* editor = dynamic_cast<TextInputTarget*>(&w);
+                auto doc = editor ? editor->textInputDocument() : TextInputDocument{};
                 auto& state = result.emplace();
                 state.token = {ctx.windowGeneration, epoch, w.nodeId(), doc.revision, sensitive(w),
                                w.isPasswordProtected(), doc.readOnly, doc.multiline};
-                if (kind != TextInputQuery::Identity && !state.token.sensitive && !doc.readOnly)
+                if (editor && kind != TextInputQuery::Identity && !state.token.sensitive && !doc.readOnly)
                     state.surrounding = surrounding(doc, kind);
             });
         });
         return result;
     }
 
-    bool apply(const TextInputEdit& edit) const {
+    bool dispatch(const TextInputEdit& edit) const {
         auto state = query(edit.replacement ? TextInputQuery::Surrounding : TextInputQuery::Identity);
         if (!state || !validEdit(*state, edit)) return false;
         bool handled{};
         context.invoke([&](UiContext& ctx) {
             target.invoke([&](Widget& w) {
-                handled = dynamic_cast<TextInputTarget&>(w).applyTextInput(edit, ctx);
+                if (auto* editor = dynamic_cast<TextInputTarget*>(&w))
+                    handled = editor->applyTextInput(edit, ctx);
+                else
+                    handled = legacyEdit(w, ctx, edit);
             });
         });
+        return handled;
+    }
+
+    bool apply(const TextInputEdit& edit) const {
+        bool handled{};
+        if (edit.changesDocument() && edit.preedit) {
+            handled = dispatch({edit.target, edit.replacement, edit.commit, {}, false, edit.preserveSelection});
+            // A change handler may transfer focus, replace the model, or
+            // switch the editor to a protected state. Revalidate after it.
+            auto next = edit.target;
+            if (!legacy) ++next.revision;
+            if (handled) dispatch({next, {}, {}, edit.preedit, edit.hideCursor});
+        } else {
+            handled = dispatch(edit);
+        }
         if (handled) context.invoke([&](UiContext& ctx) {
             if (ctx.window == window) window->requestFrame();
         });
@@ -119,11 +171,14 @@ void UiContext::syncTextInputClient() {
     textInputWindow_ = window;
     textInputEpoch_ = focusEpoch_;
     if (!window) return;
-    if (!dynamic_cast<TextInputTarget*>(focused())) {
+    auto* editor = focused();
+    if (!acceptsText(editor)) {
         window->setTextInputClient({});
         return;
     }
-    Binding binding{WeakRef<UiContext>(*this), window, focusEpoch_, focusEpoch_, focus_};
+    Binding binding{WeakRef<UiContext>(*this), window, focusEpoch_, focusEpoch_, focus_,
+                    inputRoot(*editor).nodeId(), editor->contextPtr() != nullptr,
+                    !dynamic_cast<TextInputTarget*>(editor)};
     window->setTextInputClient({
         [binding](TextInputQuery q) { return binding.query(q); },
         [binding](const TextInputEdit& e) { return binding.apply(e); }

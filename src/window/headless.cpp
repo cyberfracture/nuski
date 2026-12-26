@@ -256,9 +256,14 @@ void WindowBase::deliver(const Event& event, std::shared_ptr<Callback> WindowBas
     });
 }
 
+static bool orderedTextEvent(const InputEvent& event, bool editing) {
+    if (auto* key = std::get_if<KeyEvent>(&event)) return editing && key->pressed;
+    return std::holds_alternative<TextInputEvent>(event) || std::holds_alternative<ImePreeditEvent>(event);
+}
+
 void WindowBase::injectEvent(const InputEvent& event) {
     if (closed_) return;
-    if (std::holds_alternative<TextInputEvent>(event) || std::holds_alternative<ImePreeditEvent>(event)) {
+    if (orderedTextEvent(event, hasTextInputClient())) {
         return enqueueText([event](WindowBase& w, const TextInputToken*) {
             if (auto current = w.callback_) (*current)(event);
         });

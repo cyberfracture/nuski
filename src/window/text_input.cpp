@@ -61,6 +61,13 @@ void WindowBase::submitTextInput(TextInputEdit edit) {
         // supplied to the input method. Relative typing can follow a commit.
         if (edit.replacement && edit.target != *current) return;
         edit.target = *current;
+        struct Restore {
+            WeakRef<WindowBase> window;
+            std::optional<TextInputToken> previous;
+            ~Restore() {
+                window.invoke([&](WindowBase& live) { live.activeInput_ = previous; });
+            }
+        } restore{WeakRef<WindowBase>(w), std::exchange(w.activeInput_, *current)};
         client->apply(edit);
     });
 }

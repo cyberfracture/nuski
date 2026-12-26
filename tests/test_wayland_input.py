@@ -254,13 +254,13 @@ def composition(display):
     display.sync()
     if serial != display.counts["text", 7]:
         raise AssertionError("Client committed state for a mismatched done serial")
-    display.send("text", 5, words(serial))
-    if display.until("text", 3) != string("New 名") + words(7, 7):
+    batch("New 名!||2", (3, string("!")))
+    display.sync()
+    if display.text_state[3] != string("New 名!") + words(8, 8):
         raise AssertionError("Missing post-commit UTF-8 context")
-    display.until("text", 7)
-    batch("New 山|p|2", (2, string("p") + words(0xffffffff, 0xffffffff)),
-          (3, string("山")), (4, words(3, 0)))
-    batch("New ||3", (4, words(3, 0)))
+    batch("New 山|p|3", (2, string("p") + words(0xffffffff, 0xffffffff)),
+          (3, string("山")), (4, words(4, 0)))
+    batch("New ||4", (4, words(3, 0)))
     display.send("xdg_toplevel", 1)
 
 

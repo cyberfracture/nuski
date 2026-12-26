@@ -124,6 +124,95 @@ void tableSelection(UiContext& ctx) {
     check(table.selectedRow() == TableView::kNone);
 }
 
+void extendedRowDrag(const gfx::FontFace& font) {
+    UiContext ctx(font);
+    TableView table;
+    table.setSelectionMode(SelectionMode::Extended);
+    table.setColumns({{"id", "Title"}});
+    table.setRows({{"A"}, {"B"}, {"C"}});
+    table.selectionModel().selectAll({"0", "1"});
+    std::size_t dragged = 0;
+    table.setRowDragProvider([&](std::size_t row) {
+        check(row == 0);
+        dragged = table.selectionModel().effectiveSelectedCount();
+        DragPayload payload;
+        payload.payload.entries.push_back({"text/plain", {'a'}});
+        return payload;
+    });
+    gfx::DrawList frame;
+    ctx.RenderFrame(table, frame, 200, 180);
+    const PointerButtonEvent press{40, 50, MouseButton::Left, true};
+    const PointerButtonEvent release{40, 50, MouseButton::Left, false};
+    check(ctx.dispatch(table, press));
+    table.rowUpdated(1);
+    ctx.dispatch(table, PointerMoveEvent{54, 50});
+    check(ctx.isDragging() && dragged == 2);
+    ctx.cancelDrag();
+    ctx.dispatch(table, release);
+    check(table.isRowSelected(0) && table.isRowSelected(1));
+
+    check(ctx.dispatch(table, press));
+    table.setRows({{"B"}, {"A"}, {"C"}});
+    ctx.dispatch(table, release);
+    check(table.isRowSelected(0) && table.isRowSelected(1));
+    check(ctx.dispatch(table, press));
+    check(table.isRowSelected(1));
+    ctx.dispatch(table, release);
+    check(table.isRowSelected(0) && !table.isRowSelected(1));
+}
+
+void replacedRowDuringPress(const gfx::FontFace& font) {
+    UiContext ctx(font);
+    TableView table;
+    std::vector<std::string> keys{"A", "B", "C"};
+    table.setSelectionMode(SelectionMode::Extended);
+    table.setColumns({{"id", "Title"}});
+    table.setVirtualModel(keys.size(), {});
+    table.setRowKeyProvider([&](std::size_t row) { return keys.at(row); });
+    bool requested = false;
+    table.setRowDragProvider([&](std::size_t) {
+        requested = true;
+        return std::nullopt;
+    });
+    gfx::DrawList frame;
+    ctx.RenderFrame(table, frame, 200, 180);
+    table.selectionModel().selectAll({"A", "B"});
+    for (bool move : {false, true}) {
+        check(ctx.dispatch(table, PointerButtonEvent{40, 50, MouseButton::Left, true}));
+        std::swap(keys[0], keys[1]);
+        table.rowUpdated(0);
+        table.rowUpdated(1);
+        if (move) ctx.dispatch(table, PointerMoveEvent{54, 50});
+        ctx.dispatch(table, PointerButtonEvent{40, 50, MouseButton::Left, false});
+        check(!requested && table.isRowSelected(0) && table.isRowSelected(1));
+    }
+}
+
+void extendedPressChanges(UiContext& ctx) {
+    TableView table;
+    table.setSelectionMode(SelectionMode::Extended);
+    table.setColumns({{"id", "Title"}});
+    table.setRows({{"A"}, {"B"}, {"C"}});
+    table.setRowDragProvider([](std::size_t) { return std::nullopt; });
+    table.arrange({0, 0, 200, 180});
+    table.selectionModel().selectAll({"0", "1"});
+    const PointerButtonEvent press{40, 50, MouseButton::Left, true};
+    const PointerButtonEvent release{40, 50, MouseButton::Left, false};
+    check(table.onPointer(press, ctx));
+    table.onCancel();
+    table.onPointer(release, ctx);
+    check(table.isRowSelected(0) && table.isRowSelected(1));
+    check(table.onPointer(press, ctx));
+    table.selectRow(2);
+    table.onPointer(release, ctx);
+    check(table.selectedRow() == 2);
+    check(table.onPointer({40, 50, MouseButton::Left, true, window::ModCtrl}, ctx));
+    table.onPointer(release, ctx);
+    check(table.isRowSelected(0) && table.isRowSelected(2));
+    check(table.onPointer({40, 50, MouseButton::Left, true, window::ModNone, 2}, ctx));
+    check(table.isRowSelected(0) && !table.isRowSelected(2));
+}
+
 void frozenPage(UiContext& ctx) {
     TableView table;
     table.setSelectionMode(SelectionMode::Extended);
@@ -667,6 +756,8 @@ void tableHeaderAndScroll(UiContext& ctx) {
     check(table.sortColumn() == 0 && table.sortOrder() == SortOrder::Ascending);
 
     check(table.maxScrollY() > 0.f);
+    check(!table.onPointer({144, 50, MouseButton::Right, true}, ctx));
+    check(table.onPointer({50, 50, MouseButton::Right, true}, ctx));
     check(table.onPointer({144, 110, MouseButton::Left, true}, ctx));
     check(table.scrollY() == table.maxScrollY());
     check(table.onMove({144, 60}, ctx));
@@ -762,6 +853,9 @@ int main() {
         allKeys();
         frozenSelection();
         tableSelection(ctx);
+        extendedRowDrag(*font);
+        replacedRowDuringPress(*font);
+        extendedPressChanges(ctx);
         frozenPage(ctx);
         virtualRefresh(ctx);
         indexRefresh(ctx);

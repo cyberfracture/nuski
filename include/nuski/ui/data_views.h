@@ -82,6 +82,8 @@ public:
     using RowMetaProvider = std::function<TreeRowMeta(std::size_t row)>;
     using CellProvider = std::function<std::string(std::size_t row, std::size_t col)>;
     using RowDragProvider = std::function<std::optional<DragPayload>(std::size_t row)>;
+    // In Extended mode a plain press on a selected row keeps the group for
+    // dragging. A click without a drag selects only that row on release.
     void setRowDragProvider(RowDragProvider provider);
     using RowKeyProvider = std::function<std::string(std::size_t row)>;
     using HeaderIconProvider = std::function<gfx::MaskImage(std::string_view iconKey, unsigned px)>;
@@ -196,7 +198,13 @@ private:
     bool fetchCellText(std::size_t row, std::size_t col, std::string& out);
     bool paintRow(Painter& p, UiContext& c, std::size_t row, std::size_t colLo, std::size_t colHi);
     void paintScrollbars(Painter& p, UiContext& c) const;
+    struct RowPress : detail::DragPress {
+        std::string deferredKey;
+    };
+    std::string deferredSelectionKey(std::size_t row, const PointerButtonEvent& e) const;
+    bool currentPress(const RowPress& press) const;
     void selectBodyRow(std::size_t row, const PointerButtonEvent& e);
+    bool releaseBodyPress(const PointerButtonEvent& e);
     bool handleBodyClick(const PointerButtonEvent& e);
     bool handleModifiedKey(const KeyEvent& e);
     bool navigateKey(const KeyEvent& e);
@@ -243,7 +251,7 @@ private:
     mutable std::optional<CellHitRegion> hoveredRegion_;
     IconMask chevronRightMask_, chevronDownMask_;
     RowDragProvider dragProvider_;
-    std::optional<detail::DragPress> dragPress_;
+    std::optional<RowPress> dragPress_;
     CellProvider provider_;
     RowKeyProvider rowKeyProvider_;
     std::function<std::size_t(std::string_view)> rowIndexProvider_;

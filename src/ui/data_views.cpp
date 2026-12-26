@@ -208,12 +208,12 @@ void TableView::setRowDragProvider(RowDragProvider provider) {
 }
 
 void TableView::startRowDrag(UiContext& ctx) {
-    const auto row = dragPress_->row;
-    dragPress_.reset();
+    const auto press = std::exchange(dragPress_, std::nullopt);
+    if (!currentPress(*press) || !dragProvider_) return;
     auto provider = dragProvider_;
     const auto revision = modelRevision_;
     WeakRef<TableView> self(*this);
-    auto payload = provider(row);
+    auto payload = provider(press->row);
     if (!payload || !self.alive() || revision != modelRevision_) return;
     if (ctx.captured() != this) return;
     ctx.beginDrag(*this, std::move(*payload));
@@ -222,7 +222,10 @@ void TableView::startRowDrag(UiContext& ctx) {
 TableView::TableView() : Widget(SemanticRole::Table) {
     states.focusable = true;
     allowElide = true;
-    keep(selection_.selectionChanged.connect([this] { syncSelection(); }));
+    keep(selection_.selectionChanged.connect([this] {
+        if (dragPress_ && !dragPress_->deferredKey.empty()) dragPress_.reset();
+        syncSelection();
+    }));
     chevronRightMask_.setProvider("tree/chevron_right",
                                   [](unsigned px) { return icons::render(icons::chevronRight, px); });
     chevronDownMask_.setProvider("tree/chevron_down",
@@ -520,6 +523,7 @@ void TableView::syncSelection() {
 
 void TableView::setSelectionMode(SelectionMode mode) {
     if (mode_ == mode) return;
+    dragPress_.reset();
     mode_ = mode;
     if (mode != SelectionMode::Single) return;
     if (selectedRow_ != kNone) selectRow(selectedRow_);
@@ -719,7 +723,7 @@ std::size_t TableView::headerColumnAt(float x, float y) const noexcept {
 std::size_t TableView::rowAt(float x, float y) const noexcept {
     if (!contains(clippedBounds, x, y)) return kNone;
     const auto body = bodyBounds();
-    if (!contains(body, x, y)) return kNone;
+    if (!contains(body, x, y) || contains(tableVerticalBar(*this).track, x, y)) return kNone;
     const float relY = y - body.y + scrollY_;
     auto row = static_cast<std::size_t>(std::floor(relY / rowHeight_));
     return row < rowCount_ ? row : kNone;
@@ -1031,9 +1035,31 @@ bool TableView::updateRegionHover(Hit hit) {
     return changed;
 }
 
+std::string TableView::deferredSelectionKey(std::size_t row, const PointerButtonEvent& e) const {
+    if (e.clickCount != 1 || e.mods != window::ModNone || mode_ != SelectionMode::Extended ||
+        selection_.effectiveSelectedCount() < 2) return {};
+    auto key = selectionKey(row);
+    if (!selection_.isSelected(key)) return {};
+    return key;
+}
+
+bool TableView::currentPress(const RowPress& press) const {
+    if (press.deferredKey.empty()) return true;
+    const auto revision = modelRevision_;
+    auto key = selectionKey(press.row);
+    return revision == modelRevision_ && key == press.deferredKey && selection_.isSelected(key);
+}
+
 void TableView::selectBodyRow(std::size_t row, const PointerButtonEvent& e) {
     WeakRef<TableView> self(*this);
     const auto revision = modelRevision_;
+    if (dragProvider_) {
+        // Preserve the whole selection until a click can be distinguished from a drag.
+        auto key = deferredSelectionKey(row, e);
+        if (!self.alive() || revision != modelRevision_) return;
+        dragPress_ = RowPress{{row, e.x, e.y}, std::move(key)};
+        if (!dragPress_->deferredKey.empty()) return;
+    }
     applySelection(row, e.mods);
     if (!self.alive() || revision != modelRevision_) return;
     if (e.mods == window::ModNone && e.clickCount == 2 && selectedRow_ == row)
@@ -1056,7 +1082,6 @@ bool TableView::handleBodyClick(const PointerButtonEvent& e) {
         cellRegionClicked.emit(row, hit.col, std::move(hit.region.id));
         return true;
     }
-    if (dragProvider_) dragPress_ = detail::DragPress{row, e.x, e.y};
     selectBodyRow(row, e);
     return true;
 }
@@ -1077,7 +1102,18 @@ bool TableView::handleVerticalScrollPointer(const PointerButtonEvent& e) {
     return true;
 }
 
+bool TableView::releaseBodyPress(const PointerButtonEvent& e) {
+    const auto press = std::exchange(dragPress_, std::nullopt);
+    const bool wasResizing = std::exchange(resizingCol_, kNone) != kNone;
+    states.pressed = false;
+    if (handleVerticalScrollPointer(e)) return true;
+    if (!press || press->deferredKey.empty()) return wasResizing;
+    if (rowAt(e.x, e.y) == press->row && currentPress(*press)) selectRow(press->row);
+    return true;
+}
+
 bool TableView::onPointer(const PointerButtonEvent& e, UiContext&) {
+    if (!e.pressed && e.button == MouseButton::Left) return releaseBodyPress(e);
     dragPress_.reset();
     if (e.button == MouseButton::Right && e.pressed) {
         auto row = rowAt(e.x, e.y);
@@ -1087,11 +1123,6 @@ bool TableView::onPointer(const PointerButtonEvent& e, UiContext&) {
     }
     if (e.button != MouseButton::Left) return false;
     if (handleVerticalScrollPointer(e)) return true;
-    if (!e.pressed) {
-        bool wasResizing = std::exchange(resizingCol_, kNone) != kNone;
-        states.pressed = false;
-        return wasResizing;
-    }
     hoveredRegion_.reset();
     if (std::size_t handle = resizeHandleAt(e.x, e.y); handle != kNone) {
         resizingCol_ = handle;

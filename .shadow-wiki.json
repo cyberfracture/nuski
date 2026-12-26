@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "title": "Nuski",
+  "headline": "Build a native application",
+  "description": "From your first window to a tested desktop release.",
+  "include": ["README.md", "docs", "CONTRIBUTING.md"],
+  "start": "docs/application.md",
+  "cards": [
+    {"title": "First window", "description": "Run a C++20 application", "page": "docs/application.md"},
+    {"title": "Design the interface", "description": "Choose controls and layout", "page": "docs/buttons.md"},
+    {"title": "Test a build", "description": "Run a focused suite", "page": "docs/testing.md"}
+  ],
+  "categories": [
+    {"title": "Interface", "paths": ["docs/buttons.md", "docs/compact-desktop.md", "docs/desktop-foundations.md"]},
+    {"title": "Development", "paths": ["docs/testing.md", "docs/agent-quickstart.md", "docs/compatibility.md", "CONTRIBUTING.md"]}
+  ]
+}

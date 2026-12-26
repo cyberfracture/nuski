@@ -1,6 +1,6 @@
 # Building an application with Nuski
 
-Use the template and SDK from the same checkout. The managed application target was added after v0.3.0. A standalone application can link only `Nuski::app`. The starter adds `Nuski::agent` for its command-line audit.
+Use the template and SDK from the same checkout. The managed application target is available from v0.4.0. A standalone application can link only `Nuski::app`. The starter adds `Nuski::agent` for its command-line audit.
 
 ```cpp
 #include <nuski/app/application.h>

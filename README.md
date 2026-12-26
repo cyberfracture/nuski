@@ -58,19 +58,17 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
-  GIT_TAG        v0.3.0
+  GIT_TAG        v0.4.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(Nuski)
 
 add_executable(my_app main.cpp)
-target_link_libraries(my_app PRIVATE Nuski::ui Nuski::gpu)
+target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
 
-For the managed starter, use the SDK or source checkout that supplied the template and link `Nuski::app` and `Nuski::agent`. The v0.3.0 example above uses the low-level targets.
-
-For those low-level targets in an installed SDK, use `find_package(Nuski REQUIRED COMPONENTS ui gpu)`.
+The starter links `Nuski::app` for managed windows and `Nuski::agent` for headless audits. With an installed SDK, use `find_package(Nuski 0.4.0 REQUIRED COMPONENTS app agent)` and the same link line. Apps that manage their own event loop and presenter can still link `Nuski::ui` and `Nuski::gpu` directly.
 
 ### 2. Scaffold an App, Query Exact APIs, or Drive via MCP
 

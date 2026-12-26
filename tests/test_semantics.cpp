@@ -193,6 +193,48 @@ void generatedPaths(gfx::FontFace font) {
     check(first->find(label.nodeId())->semanticId == "/@0/@0/@1");
 }
 
+void checkPublicLeaf(const SemanticSnapshot& snapshot, const Label& label) {
+    const auto* node = snapshot.find(label.nodeId());
+    check(node && node->name == label.accessibleName);
+    check(!node->sensitive && !node->text && !node->tableCell);
+    check(node->rowKey.empty() && node->children.empty() && node->value.empty());
+}
+
+void snapshotStorage(gfx::FontFace font) {
+    Scene s(font);
+    auto& password = s.root.emplace<LineEdit>("private");
+    password.passwordMode = true;
+    auto& table = s.root.emplace<TableView>();
+    table.setColumns({{"a", "Name", 140.f}});
+    table.setRows({{"First"}, {"Second"}});
+    auto& label = s.root.emplace<Label>("End");
+    const auto row = makeVirtualNodeId(table.virtualOwnerSlot(), 0);
+    const auto cell = makeVirtualCellNodeId(table.virtualOwnerSlot(), 0, 0);
+    s.ctx.focus(&password);
+    s.render();
+    const auto original = s.ctx.semanticSnapshot();
+    check(original->find(cell) && original->find(cell)->parentId == row);
+    check(original->focusedId == password.nodeId());
+    s.ctx.focus(nullptr);
+    for (unsigned i = 0; i < 12; ++i) {
+        password.visible = (i % 3 == 0);
+        table.visible = (i % 4 < 2);
+        label.accessibleName = "End " + std::to_string(i);
+        s.render();
+        const auto next = s.ctx.semanticSnapshot();
+        check(!next->focusedId && next->nodes.back().id == label.nodeId());
+        checkPublicLeaf(*next, label);
+        check(bool(next->find(cell)) == table.visible);
+        check(bool(next->find(password.nodeId())) == password.visible);
+    }
+    s.root.visible = false;
+    s.render();
+    check(!s.ctx.semanticSnapshot()->rootId && s.ctx.semanticSnapshot()->nodes.empty());
+    check(original->find(label.nodeId())->name == "End");
+    check(original->find(row)->children == std::vector<NodeId>{cell});
+    check(original->find(password.nodeId())->text->password);
+}
+
 void legacyReplacement(gfx::FontFace font) {
     Scene s(font);
     BufferedA11yObserver legacy;
@@ -778,6 +820,7 @@ int main() {
         collisions(*font);
         snapshots(*font);
         generatedPaths(*font);
+        snapshotStorage(*font);
         legacyReplacement(*font);
         privacy(*font);
         actions(*font);

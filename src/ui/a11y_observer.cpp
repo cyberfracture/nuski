@@ -176,23 +176,40 @@ A11yNode virtualRow(const Widget& owner, std::size_t index, std::size_t count, R
     return n;
 }
 
-using Nodes = std::vector<A11yNode>;
+// SnapshotPool has reset every slot after its last reader released it.
+// Refill that storage in preorder, including the saved child buffers.
+struct NodeWriter {
+    std::vector<A11yNode>& slots;
+    std::size_t used{};
 
-std::size_t linkLastNode(Nodes& nodes, std::size_t parent) {
-    if (parent != std::string::npos) {
-        auto& node = nodes.back();
-        node.parentId = nodes[parent].id;
-        nodes[parent].children.push_back(node.id);
+    A11yNode& next() {
+        if (used == slots.size()) slots.emplace_back();
+        return slots[used++];
     }
-    return nodes.size() - 1;
-}
 
-std::size_t appendNode(Nodes& nodes, std::size_t parent, A11yNode node) {
-    nodes.push_back(std::move(node));
-    return linkLastNode(nodes, parent);
-}
+    std::size_t link(std::size_t parent) {
+        if (parent != std::string::npos) {
+            auto& node = slots[used - 1];
+            node.parentId = slots[parent].id;
+            slots[parent].children.push_back(node.id);
+        }
+        return used - 1;
+    }
 
-void collectList(const VirtualList& list, Nodes& nodes, std::size_t parent, bool inheritedSensitive) {
+    std::size_t append(std::size_t parent, A11yNode&& node) {
+        auto& slot = next();
+        if (node.children.empty()) node.children = std::move(slot.children);
+        slot = std::move(node);
+        return link(parent);
+    }
+
+    void rollback(std::size_t first) {
+        slots.resize(first);
+        used = first;
+    }
+};
+
+void collectList(const VirtualList& list, NodeWriter& out, std::size_t parent, bool inheritedSensitive) {
     auto [lo, hi] = list.visibleRange();
     for (auto i = lo; i < hi; ++i) {
         auto n = virtualRow(list, i, list.items().size(), list.itemBounds(i),
@@ -203,7 +220,7 @@ void collectList(const VirtualList& list, Nodes& nodes, std::size_t parent, bool
         n.description = list.items()[i].subtitle;
         n.value = list.items()[i].key;
         n.rowKey = list.items()[i].key;
-        appendNode(nodes, parent, std::move(n));
+        out.append(parent, std::move(n));
     }
 }
 
@@ -229,25 +246,26 @@ A11yNode makeTableCellNode(const TableView& table, const A11yNode& row,
     return cell;
 }
 
-bool collectTableCells(const TableView& table, Nodes& nodes, std::size_t parent,
+bool collectTableCells(const TableView& table, NodeWriter& out, std::size_t parent,
                        std::size_t row, bool observed) {
     if (row > 0xFFFFFu || table.virtualOwnerSlot() > 0x3FFFFFFFu) return true;
     const auto revision = table.modelRevision();
     auto [lo, hi] = table.visibleColumnRange();
     for (auto col = lo; col < hi && col <= 0xFFFu; ++col) {
-        auto cell = makeTableCellNode(table, nodes[parent], static_cast<std::uint32_t>(row),
+        auto cell = makeTableCellNode(table, out.slots[parent], static_cast<std::uint32_t>(row),
                                       static_cast<std::uint32_t>(col), observed);
         if (table.modelRevision() != revision) return false;
-        if (!cell.clippedBounds.empty()) appendNode(nodes, parent, std::move(cell));
+        if (!cell.clippedBounds.empty()) out.append(parent, std::move(cell));
     }
     return true;
 }
 
-void collectTable(const TableView& table, Nodes& nodes, std::size_t parent, bool observed) {
+void collectTable(const TableView& table, NodeWriter& out, std::size_t parent, bool observed) {
     auto [lo, hi] = table.visibleRowRange();
     const auto body = table.bodyBounds();
     const auto revision = table.modelRevision();
-    const auto first = nodes.size();
+    const auto first = out.used;
+    auto& nodes = out.slots;
     for (auto i = lo; i < hi; ++i) {
         auto n = virtualRow(table, i, table.rowCount(), table.rowBounds(i),
                             SemanticRole::TableRow, table.isRowSelected(i), nodes[parent].sensitive);
@@ -257,10 +275,10 @@ void collectTable(const TableView& table, Nodes& nodes, std::size_t parent, bool
         n.semanticId = nodes[parent].semanticId + "/" + std::to_string(i);
         n.name = "Row " + std::to_string(n.posInSet);
         if (!n.sensitive) n.rowKey = table.rowKey(i);
-        const auto row = appendNode(nodes, parent, std::move(n));
-        if (revision != table.modelRevision() || !collectTableCells(table, nodes, row, i, observed)) {
+        const auto row = out.append(parent, std::move(n));
+        if (revision != table.modelRevision() || !collectTableCells(table, out, row, i, observed)) {
             // A provider replaced the model. Discard the entire obsolete slice.
-            nodes.resize(first);
+            out.rollback(first);
             nodes[parent].children.clear();
             return;
         }
@@ -286,8 +304,7 @@ void indexTree(const std::vector<TreeView::Node>& children, bool visible,
 }
 
 struct Collection {
-    Nodes& nodes;
-    Nodes& recycled;
+    NodeWriter nodes;
     Models& previous;
     bool observed;
     Models models{};
@@ -310,7 +327,7 @@ struct Collection {
     }
 };
 
-void collectTree(const TreeView& tree, Nodes& nodes, std::size_t parent, const TreeRows& rows,
+void collectTree(const TreeView& tree, NodeWriter& out, std::size_t parent, const TreeRows& rows,
                  bool inheritedSensitive) {
     auto [lo, hi] = tree.visibleRange();
     if (lo == hi) return;
@@ -330,7 +347,7 @@ void collectTree(const TreeView& tree, Nodes& nodes, std::size_t parent, const T
         auto n = virtualRow(tree, identity.slot, identity.siblings, tree.rowBounds(i),
                             SemanticRole::TreeItem, tree.selectedId() == row.id, inheritedSensitive);
         n.posInSet = identity.position;
-        n.semanticId = nodes[parent].semanticId + "/" + row.id;
+        n.semanticId = out.slots[parent].semanticId + "/" + row.id;
         n.name = row.label;
         n.description = row.detail;
         n.value = row.id;
@@ -340,7 +357,7 @@ void collectTree(const TreeView& tree, Nodes& nodes, std::size_t parent, const T
         if (row.hasChildren)
             n.actions |= actionBit(row.expanded ? SemanticAction::Collapse : SemanticAction::Expand);
         ancestors.resize(row.depth + 1);
-        ancestors.push_back(appendNode(nodes, ancestors.back(), std::move(n)));
+        ancestors.push_back(out.append(ancestors.back(), std::move(n)));
     }
 }
 
@@ -360,22 +377,18 @@ void collectWidget(const Widget& w, Collection& out, std::size_t parent, std::si
                    bool parentSensitive) {
     if (!w.visible || w.isDevToolsOverlay) return;
     const bool inheritedSensitive = parentSensitive || w.sensitiveData;
-    auto& nodes = out.nodes;
-    // Build directly in the snapshot. Moving a temporary node copies all
-    // of its inline strings and optional text metadata for every widget.
-    auto& node = nodes.emplace_back();
+    auto& node = out.nodes.next();
     snapshotWidget(w, node, inheritedSensitive);
     if (node.semanticId.empty()) {
-        if (parent != std::string::npos) node.semanticId = nodes[parent].semanticId;
+        if (parent != std::string::npos) node.semanticId = out.nodes.slots[parent].semanticId;
         node.semanticId += "/@";
         node.semanticId += std::to_string(index);
     }
-    const auto here = linkLastNode(nodes, parent);
-    if (here < out.recycled.size()) nodes[here].children.swap(out.recycled[here].children);
-    nodes[here].children.reserve(std::min<std::size_t>(w.children().size(), 8192));
+    const auto here = out.nodes.link(parent);
+    node.children.reserve(std::min<std::size_t>(w.children().size(), 8192));
     // snapshotWidget also recognizes password semantics. Capture the flag
     // before appending rows can reallocate the vector.
-    const bool subtreeSensitive = nodes[here].sensitive;
+    const bool subtreeSensitive = node.sensitive;
     collectRows(w, out, here, subtreeSensitive);
     std::size_t childIndex = 0;
     for (const auto& child : w.children())
@@ -502,13 +515,13 @@ std::shared_ptr<const SemanticSnapshot> advanceSnapshot(
     const std::shared_ptr<detail::SnapshotPool>& pool) {
     auto prev = ctx.semanticSnapshot();
     auto next = acquire(pool);
-    Nodes recycled = std::move(next->nodes);
-    *next = {};
+    next->rootId = next->focusedId = kInvalidNodeId;
     next->windowGeneration = ctx.windowGeneration;
     next->layoutRevision = ctx.layoutRevision;
     if (prev) next->nodes.reserve(prev->nodes.size());
-    Collection out{next->nodes, recycled, models, observed};
+    Collection out{{next->nodes}, models, observed};
     collectWidget(root, out, std::string::npos, 0, false);
+    next->nodes.resize(out.nodes.used);
     models = std::move(out.models);
     if (!next->nodes.empty()) next->rootId = next->nodes.front().id;
     if (auto* focus = ctx.focused(); focus && next->find(focus->nodeId()))

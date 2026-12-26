@@ -57,7 +57,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
-  GIT_TAG        v0.2.2
+  GIT_TAG        v0.3.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)

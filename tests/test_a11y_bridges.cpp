@@ -240,6 +240,42 @@ void providers() {
     bridge.onSnapshot({}, nullptr);
     CHECK(!bridge.provider(2));
 }
+void checkPrivateText(const UiaProvider& p) {
+    CHECK(p.node.text->ranges.empty() && p.node.text->lengthBytes == 0);
+    CHECK(p.node.text->caretByte == 0 && p.node.text->anchorByte == 0);
+    CHECK(p.text.empty() && p.node.value.empty());
+    CHECK(p.selection.caret == 0 && p.selection.length == 0);
+    CHECK(!p.supports(Action::SetTextSelection) && p.supports(Action::Focus));
+}
+void verifyPrivateProvider(UiaBridge& bridge) {
+    auto snap = sample();
+    auto& node = snap->nodes[2];
+    node.sensitive = true;
+    node.name = node.description = node.rowKey = node.semanticId = "private";
+    node.tableCell.emplace().headerText = "private";
+    node.text->ranges.push_back({1, 5, true});
+    node.actions |= actionBit(Action::Focus);
+    snap->nodes[4].sensitive = true;
+    bridge.onSnapshot(snap, nullptr);
+    auto p = bridge.provider(node.id);
+    CHECK(p && p->node.sensitive && p->node.role == node.role);
+    CHECK(p->node.name.empty() && p->node.description.empty() && p->node.semanticId.empty());
+    CHECK(p->node.tableCell->headerText.empty() && p->node.rowKey.empty());
+    checkPrivateText(*p);
+    CHECK(visibleValue(node).empty());
+    CHECK(!bridge.provider(5)->node.range);
+    CHECK(bridge.provider(2)->node.name == "Run");
+    CHECK(bridge.snapshot()->find(4)->value.empty());
+    CHECK(!node.value.empty() && node.rowKey == "private" && node.text->caretByte == 5);
+    CHECK(!snap->nodes[3].value.empty());
+}
+void privateProviders() {
+    HeadlessEventLoop loop;
+    UiaBridge uia(loop, {});
+    NsAdapter ns(loop, {});
+    verifyPrivateProvider(uia);
+    verifyPrivateProvider(ns);
+}
 void spinBox() {
     HeadlessEventLoop loop;
     std::vector<Request> calls;
@@ -530,6 +566,22 @@ void actions(Fixture& f) {
     CHECK(f.call(4, "Text", "GetText", {i(0), i(-1)}).body[0].string.empty());
     CHECK(f.get(4, "Text", "CharacterCount").asInt() == 0);
 }
+void privateAnnouncements(Fixture& f) {
+    auto next = sample();
+    next->nodes[2].sensitive = true;
+    f.bridge.onSnapshot(next, nullptr);
+    ui::SemanticDelta delta;
+    delta.upserts.push_back(next->nodes[2]);
+    for (auto id : {3, 4, 99})
+        delta.announcements.push_back({static_cast<ui::NodeId>(id), "private", "details", false});
+    delta.announcements.push_back({0, "Public", "announcement", true});
+    f.bridge.onSnapshot(next, &delta);
+    auto event = f.access.receive();
+    CHECK(event.member == "Announcement");
+    CHECK(event.body[3].items[0].string == "Public announcement");
+    CHECK(f.get(3, "Text", "CaretOffset").asInt() == 0);
+    f.bridge.onSnapshot(f.snap, nullptr);
+}
 void events(Fixture& f) {
     auto next = std::make_shared<ui::SemanticSnapshot>(*f.snap);
     auto& n = next->nodes[2];
@@ -734,6 +786,7 @@ int main(int argc, char** argv) {
     malformed();
     addresses();
     providers();
+    privateProviders();
     spinBox();
     platformFacade();
     if (argc == 2 && std::string_view(argv[1]) == "--portable")
@@ -748,6 +801,7 @@ int main(int argc, char** argv) {
     oversizedMessages(f);
     actions(f);
     tableAndRichTextAtspi(f);
+    privateAnnouncements(f);
     events(f);
     resync(f);
     performance();

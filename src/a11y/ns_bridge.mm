@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #include <nuski/a11y/ns_bridge.h>
 #include <nuski/gfx/text_layout.h>
+#include "native_snapshot.h"
 using namespace nuski;
 using namespace nuski::a11y;
 using Action = ui::SemanticAction;
@@ -201,24 +202,27 @@ struct NsBridge::Impl {
         if (nodeSelectionChanged(*prev, n))
             NSAccessibilityPostNotification(e, NSAccessibilitySelectedTextChangedNotification);
     }
-    void notify(const ui::SemanticDelta& delta, const Snapshot& old) {
+    void notify(const ui::SemanticDelta& delta, const Snapshot& old, const ui::SemanticSnapshot& next) {
         for (auto& n : delta.upserts) {
-            if (auto e = elements[@(n.id)])
-                notifyUpsert(e, n, old);
+            auto e = elements[@(n.id)];
+            if (const auto* current = next.find(n.id); e && current)
+                notifyUpsert(e, *current, old);
         }
         if (delta.focusedId) {
             if (auto e = elements[@(*delta.focusedId)])
                 NSAccessibilityPostNotification(e, NSAccessibilityFocusedUIElementChangedNotification);
         }
         if (!delta.announcements.empty())
-            announce(delta);
+            announce(delta, next);
     }
-    void announce(const ui::SemanticDelta& delta) {
+    void announce(const ui::SemanticDelta& delta, const ui::SemanticSnapshot& next) {
         NSWindow* window = view.window;
         id target = window ? (id)window : (id)NSApp;
         if (!target)
             return;
         for (auto& a : delta.announcements) {
+            if (!a11y::detail::canAnnounce(next, a))
+                continue;
             NSString* message = nsString(a.title + " " + a.detail);
             if (message.length == 0)
                 continue;
@@ -268,9 +272,10 @@ void* NsBridge::rootElement() const {
         return nullptr;
     return (__bridge void*)impl_->elements[@(s->rootId)];
 }
-void NsBridge::onSnapshot(const Snapshot& s, const ui::SemanticDelta* delta) {
+void NsBridge::onSnapshot(const Snapshot& source, const ui::SemanticDelta* delta) {
     auto old = snapshot();
-    NsAdapter::onSnapshot(s, delta);
+    NsAdapter::onSnapshot(source, delta);
+    auto s = snapshot();
     auto& p = *impl_;
     p.prune(s, old);
     if (!s) {
@@ -284,7 +289,7 @@ void NsBridge::onSnapshot(const Snapshot& s, const ui::SemanticDelta* delta) {
     auto root = p.elements[@(s->rootId)];
     p.view.accessibilityChildren = root ? @[ root ] : @[];
     if (delta)
-        p.notify(*delta, old);
+        p.notify(*delta, old, *s);
     NSView* view = p.view;
     if (view && (!old || old->layoutRevision != s->layoutRevision))
         NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification);

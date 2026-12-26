@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <nuski/a11y/atspi_bridge.h>
+#include "native_snapshot.h"
 #include <nuski/gfx/text_layout.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -1113,10 +1114,12 @@ struct Events {
             if (auto n = previous.find(id))
                 child(*n, false);
         for (auto& n : delta.upserts)
-            update(n);
+            if (auto current = tree.snapshot->find(n.id))
+                update(*current);
         for (auto& a : delta.announcements)
-            emit(a.sourceId ? a.sourceId : tree.snapshot->rootId, "Announcement", "", a.polite ? 1 : 2,
-                 str(a.title + " " + a.detail));
+            if (detail::canAnnounce(*tree.snapshot, a))
+                emit(a.sourceId ? a.sourceId : tree.snapshot->rootId, "Announcement", "", a.polite ? 1 : 2,
+                     str(a.title + " " + a.detail));
     }
 };
 } // namespace
@@ -1165,13 +1168,17 @@ struct AtspiBridge::Impl {
             loop.cancelTimer(std::exchange(retry, 0));
         disconnect();
     }
+    void publishSnapshot(const Snapshot& source) {
+        model.onSnapshot(source, nullptr);
+        tree.snapshot = model.snapshot();
+    }
     bool openAccessDirect(View addr) {
         bool inProgress = false;
         int fd = connectBus(addr, inProgress);
         if (fd < 0)
             return false;
         stage = Stage::Connecting;
-        model.onSnapshot(tree.snapshot, nullptr);
+        publishSnapshot(tree.snapshot);
         access.attach(fd, inProgress);
         return access.fd >= 0;
     }
@@ -1224,7 +1231,7 @@ struct AtspiBridge::Impl {
         if (fd < 0)
             return disconnect();
         stage = Stage::Connecting;
-        model.onSnapshot(tree.snapshot, nullptr);
+        publishSnapshot(tree.snapshot);
         access.attach(fd, inProgress);
     }
     void sessionSignal(const Message& m) {
@@ -1309,10 +1316,12 @@ bool AtspiBridge::active() const {
 }
 void AtspiBridge::onSnapshot(const Snapshot& s, const ui::SemanticDelta* delta) {
     auto& p = *impl_;
-    auto old = std::exchange(p.tree.snapshot, s);
-    if (p.access.fd < 0)
+    if (p.access.fd < 0) {
+        p.tree.snapshot = s;
         return;
-    p.model.onSnapshot(s, delta);
+    }
+    auto old = p.tree.snapshot;
+    p.publishSnapshot(s);
     if (!active() || !old || !s || !delta)
         return;
     Events{p.access, p.tree, *old}.publish(*delta);

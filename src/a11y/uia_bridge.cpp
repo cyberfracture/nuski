@@ -6,6 +6,7 @@
 #include <utility>
 #include <nuski/a11y/uia_bridge.h>
 #include <nuski/gfx/text_layout.h>
+#include "native_snapshot.h"
 #ifdef _WIN32
 #include <atomic>
 #include <unordered_set>
@@ -25,9 +26,41 @@ bool password(const Node& n) {
     return n.text && n.text->password;
 }
 std::string_view visibleValue(const Node& n) {
-    return password(n) ? std::string_view{} : n.value;
+    return detail::protectedNode(n) ? std::string_view{} : n.value;
 }
 namespace {
+void redact(Node& n) {
+    n.sensitive = true;
+    n.name.clear();
+    n.description.clear();
+    n.semanticId.clear();
+    n.value.clear();
+    n.rowKey.clear();
+    n.textTruncated = false;
+    n.actions &= ~ui::actionBit(Action::SetTextSelection);
+    if (n.range) {
+        n.range.reset();
+        n.actions &= ~ui::actionBit(Action::SetValue);
+    }
+    if (n.tableCell)
+        n.tableCell->headerText.clear();
+    if (n.text) {
+        n.text->caretByte = n.text->anchorByte = n.text->lengthBytes = 0;
+        n.text->ranges.clear();
+    }
+}
+
+// Share ordinary snapshots. Redact once at publication so provider queries,
+// cached native properties and event delivery all see the same projection.
+Snapshot nativeSnapshot(const Snapshot& source) {
+    if (!source || std::none_of(source->nodes.begin(), source->nodes.end(), detail::protectedNode))
+        return source;
+    auto result = std::make_shared<ui::SemanticSnapshot>(*source);
+    for (auto& n : result->nodes)
+        if (detail::protectedNode(n))
+            redact(n);
+    return result;
+}
 constexpr int controls[] = {50032, 50033, 50020, 50000, 50000, 50002, 50013, 50026, 50003,
                             50004, 50004, 50008, 50007, 50033, 50009, 50011, 50032, 50007,
                             50015, 50012, 50018, 50019, 50038, 50006, 50026, 50036, 50029,
@@ -98,7 +131,8 @@ UiaBridge::~UiaBridge() {
     setNativeWindow(nullptr);
 #endif
 }
-void UiaBridge::onSnapshot(const Snapshot& s, const ui::SemanticDelta* delta) {
+void UiaBridge::onSnapshot(const Snapshot& source, const ui::SemanticDelta* delta) {
+    auto s = nativeSnapshot(source);
     Snapshot prev;
     {
         std::lock_guard lock(snapshotMutex_);
@@ -121,13 +155,7 @@ std::optional<UiaProvider> UiaBridge::provider(Id id) const {
     auto* n = s ? s->find(id) : nullptr;
     if (!n)
         return {};
-    UiaProvider p{*n, controls[static_cast<unsigned>(n->role)], utf16(visibleValue(*n)), selection(*n)};
-    if (password(*n)) {
-        p.node.value.clear();
-        p.node.range.reset();
-        p.node.text->caretByte = p.node.text->anchorByte = p.node.text->lengthBytes = 0;
-    }
-    return p;
+    return UiaProvider{*n, controls[static_cast<unsigned>(n->role)], utf16(visibleValue(*n)), selection(*n)};
 }
 bool UiaBridge::perform(ui::SemanticActionRequest request) const {
     auto s = snapshot();
@@ -638,14 +666,14 @@ void raiseNodeStateProps(Simple* provider, const Node& prev, const Node& next) {
 void raiseValueChange(Simple* provider, const Node& prev, const Node& next) {
     if (visibleValue(prev) == visibleValue(next))
         return;
-    const bool scrub = password(prev) || password(next);
+    const bool scrub = detail::protectedNode(prev) || detail::protectedNode(next);
     const std::string_view oldValue = scrub ? std::string_view{} : visibleValue(prev);
     const std::string_view newValue = scrub ? std::string_view{} : visibleValue(next);
     raiseStringChange(provider, UIA_ValueValuePropertyId, oldValue, newValue);
 }
 
 void raiseRangeChange(Simple* provider, const Node& prev, const Node& next) {
-    if (prev.range == next.range || !next.range || password(prev) || password(next))
+    if (prev.range == next.range || !next.range || detail::protectedNode(prev) || detail::protectedNode(next))
         return;
     const double oldVal = prev.range ? prev.range->value : 0.0;
     raiseDoubleChange(provider, UIA_RangeValueValuePropertyId, oldVal, next.range->value);
@@ -657,7 +685,7 @@ void raiseNodePropertyChanges(UiaBridge& bridge, HWND hwnd, const ui::SemanticSn
     if (!p)
         return;
     auto* simple = static_cast<Simple*>(p);
-    if (prev.name != next.name)
+    if (prev.name != next.name && !detail::protectedNode(next))
         raiseStringChange(simple, UIA_NamePropertyId, prev.name, next.name);
     raiseValueChange(simple, prev, next);
     raiseRangeChange(simple, prev, next);
@@ -705,14 +733,18 @@ void raiseUpsertChanges(UiaBridge& bridge, HWND hwnd, const Snapshot& prev,
     if (!prev)
         return;
     for (const auto& n : delta.upserts) {
-        if (const auto* old = prev->find(n.id))
-            raiseNodePropertyChanges(bridge, hwnd, next, *old, n);
+        const auto* old = prev->find(n.id);
+        const auto* current = next.find(n.id);
+        if (old && current)
+            raiseNodePropertyChanges(bridge, hwnd, next, *old, *current);
     }
 }
 
 void raiseAnnouncements(UiaBridge& bridge, HWND hwnd, const ui::SemanticSnapshot& next,
                         const ui::SemanticDelta& delta) {
     for (const auto& a : delta.announcements) {
+        if (!detail::canAnnounce(next, a))
+            continue;
         const Id target = a.sourceId ? a.sourceId : next.rootId;
         raiseAutomationEvent(bridge, hwnd, next, target, UIA_LiveRegionChangedEventId);
     }

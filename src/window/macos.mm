@@ -497,6 +497,7 @@ void readCocoaThemeForAppearance(SystemThemeInfo& info, NSAppearance* appearance
     std::optional<TextInputToken> _markedTarget;
     std::optional<TextInputRange> _replacementBytes;
     NSRange _originalRange;
+    std::uint64_t _unmarkId;
     BOOL _discardedMark;
 }
 @property(nonatomic, assign) nuski::window::detail::CocoaWindow* owner;
@@ -509,7 +510,10 @@ void readCocoaThemeForAppearance(SystemThemeInfo& info, NSAppearance* appearance
 @property(nonatomic) BOOL imeMarked;
 @property(nonatomic) std::uint8_t lastMods;
 - (void)updateSize;
+- (void)resetMark;
 - (void)validateMarkedText;
+- (void)clearPreview;
+- (void)expireUnmark:(std::uint64_t)generation;
 @end
 
 namespace nuski::window::detail {
@@ -696,6 +700,11 @@ public:
         [view.inputContext invalidateCharacterCoordinates];
     }
     void textInputChanged() override { [view validateMarkedText]; }
+    bool scheduleUnmarkExpiry(std::uint64_t generation) {
+        return loop_->post(WeakRef<CocoaWindow>(*this), [generation](CocoaWindow& w) {
+            [w.view expireUnmark:generation];
+        });
+    }
     TransferCapabilities transferCapabilities() const noexcept override {
         const bool ready = isVisible() && view.press && !dragging_ && !isLocalDragActive();
         return {true, !isClosed(), true, true, ready, false};
@@ -887,10 +896,8 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
 - (void)windowDidResignKey:(NSNotification*)notification {
     (void)notification;
     _lastMods = 0;
-    if (_marked.length) {
-        [self.inputContext discardMarkedText];
-        [self unmarkText];
-    }
+    if (_marked.length) [self.inputContext discardMarkedText];
+    [self clearPreview];
     if (_owner) _owner->injectEvent(FocusEvent{false});
 }
 - (void)windowDidMiniaturize:(NSNotification*)notification {
@@ -1017,6 +1024,7 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
 }
 - (void)keyDown:(NSEvent*)event {
     if (!_owner) return;
+    if (!_marked.length) [self resetMark];
     _discardedMark = NO;
     const auto mods = modifiers(event);
     const BOOL hadMarked = (_marked.length != 0);
@@ -1039,10 +1047,25 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     _originalRange = noTextRange;
     _selection = noTextRange;
 }
+- (BOOL)advanceImplicitMark {
+    // A new mark may already be visible to AppKit while the preceding
+    // commit is queued. Follow exactly that commit's revision and selection.
+    if (_replacementBytes || !_owner->applyingTextInput(*_markedTarget)) return NO;
+    auto next = *_markedTarget;
+    ++next.revision;
+    auto state = _owner->textInputContext(TextInputQuery::Utf16);
+    if (!state || state->token != next) return NO;
+    auto selection = state->surrounding ? selectionRange(*state->surrounding) : NSMakeRange(0, 0);
+    _selection.location = selection.location + (_selection.location - _originalRange.location);
+    _originalRange = selection;
+    _markedTarget = next;
+    return YES;
+}
 - (void)validateMarkedText {
-    if (!_owner || !_markedTarget) return;
+    if (!_owner || !_markedTarget || !_marked.length) return;
     auto state = _owner->textInputContext();
     if (state && state->token == *_markedTarget) return;
+    if ([self advanceImplicitMark]) return;
     _discardedMark = YES;
     [self resetMark];
     [self.inputContext discardMarkedText];
@@ -1056,10 +1079,10 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
 }
 - (void)submitReplacement:(NSRange)range text:(NSString*)text utf8:(std::string)utf8 {
     auto state = _owner->textInputContext(TextInputQuery::Utf16);
-    if (!state) return [self unmarkText];
+    if (!state || (_markedTarget && *_markedTarget != state->token)) return [self clearPreview];
     TextInputEdit edit{state->token, _replacementBytes, std::move(utf8)};
     if (range.location != NSNotFound && ![self replaceRange:range withText:text inState:*state edit:edit])
-        return [self unmarkText];
+        return [self clearPreview];
     [self resetMark];
     _owner->submitTextInput(std::move(edit));
 }
@@ -1070,9 +1093,9 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     NSString* text = plainString(value);
     auto utf8 = filterCocoaText(text);
     const bool deletion = !text.length && range.location != NSNotFound && range.length;
-    if (utf8.empty() && !deletion) return [self unmarkText];
+    if (utf8.empty() && !deletion) return [self clearPreview];
     if (!_owner->managesTextInput() || (!_markedTarget && range.location == NSNotFound)) {
-        [self unmarkText];
+        [self clearPreview];
         _owner->injectEvent(TextInputEvent{std::move(utf8)});
         return;
     }
@@ -1114,6 +1137,7 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     if (range.location == NSNotFound) range = NSMakeRange(text.length, 0);
     if (!validTextRange(text, range)) return;
     if (!_marked.length) {
+        [self resetMark];
         if (![self startMark:replacement]) return;
     } else if (replacement.location != NSNotFound) {
         if (!validTextRange(_marked, replacement)) return;
@@ -1123,12 +1147,23 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     self.marked = text;
     [self sendPreview:range];
 }
-- (void)unmarkText {
+- (void)clearPreview {
     if (_marked.length && _owner) {
         if (_markedTarget) _owner->submitTextInput({*_markedTarget});
         else _owner->injectEvent(ImePreeditEvent{});
     }
     [self resetMark];
+}
+- (void)unmarkText {
+    if (!_owner || !_markedTarget || !_marked.length) return [self clearPreview];
+    _owner->submitTextInput({*_markedTarget});
+    // AppKit can unmark immediately before inserting a result. Clear the
+    // preview now and retain its target and range only for this event.
+    self.marked = nil;
+    if (!_owner->scheduleUnmarkExpiry(++_unmarkId)) [self resetMark];
+}
+- (void)expireUnmark:(std::uint64_t)generation {
+    if (_unmarkId == generation && !_marked.length) [self resetMark];
 }
 - (BOOL)hasMarkedText {
     [self validateMarkedText];

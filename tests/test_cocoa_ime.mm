@@ -46,6 +46,86 @@ void explicitRanges(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop&
     require(edit.text() == "A!BéC", "direct UTF-16 replacement");
 }
 
+void unmarkThenInsert(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop& loop) {
+    const auto current = NSMakeRange(NSNotFound, 0);
+    edit.setText("A😀BéC");
+    edit.select(8, 6);
+    auto unmark = [&] {
+        [client setMarkedText:@"ab" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(1, 2)];
+        loop.pumpNonBlocking();
+        require(edit.preedit() == "ab", "explicit replacement preview");
+        [client unmarkText];
+        require(![client hasMarkedText], "unmark is immediate");
+    };
+    unmark();
+    [client insertText:@"X" replacementRange:current];
+    loop.pumpNonBlocking();
+    require(edit.text() == "AXBéC" && edit.preedit().empty(), "unmark keeps the pending replacement");
+    edit.undo();
+    require(edit.text() == "A😀BéC" && edit.selectedText() == "é", "undo unmarked commit");
+
+    unmark();
+    loop.pumpNonBlocking();
+    require(edit.preedit().empty() && edit.selectedText() == "é", "standalone unmark cancels");
+    [client insertText:@"Y" replacementRange:current];
+    loop.pumpNonBlocking();
+    require(edit.text() == "A😀BYC", "later typing uses the selection");
+    edit.undo();
+
+    unmark();
+    edit.setText("model");
+    [client insertText:@"late" replacementRange:current];
+    loop.pumpNonBlocking();
+    require(edit.text() == "model", "unmarked commit cannot follow a model change");
+}
+
+void nextPreview(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop& loop) {
+    const auto current = NSMakeRange(NSNotFound, 0);
+    edit.setText("A😀Z");
+    edit.select(5, 1);
+    [client setMarkedText:@"na" selectedRange:NSMakeRange(2, 0) replacementRange:current];
+    [client insertText:@"名" replacementRange:current];
+    [client setMarkedText:@"ma" selectedRange:NSMakeRange(1, 1) replacementRange:current];
+    loop.pumpNonBlocking();
+    require(edit.text() == "A名Z" && edit.preedit() == "ma", "commit and next preview");
+    require(NSEqualRanges([client markedRange], NSMakeRange(2, 2)), "next marked range");
+    require(NSEqualRanges([client selectedRange], NSMakeRange(3, 1)), "next preview selection");
+    [client insertText:@"前" replacementRange:current];
+    loop.pumpNonBlocking();
+    require(![client hasMarkedText] && edit.text() == "A名前Z", "second commit");
+    edit.undo();
+    require(edit.text() == "A名Z", "undo second commit");
+    edit.undo();
+    require(edit.text() == "A😀Z" && edit.selectedText() == "😀", "undo first commit");
+}
+
+void staleMarks(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop& loop) {
+    const auto current = NSMakeRange(NSNotFound, 0);
+    edit.setText("ABC");
+    edit.select(2, 1);
+    [client setMarkedText:@"a" selectedRange:NSMakeRange(1, 0) replacementRange:current];
+    [client unmarkText];
+    edit.select(3, 2);
+    [client insertText:@"late" replacementRange:current];
+    loop.pumpNonBlocking();
+    require(edit.text() == "ABC" && edit.selectedText() == "C", "unmarked commit after selection change");
+
+    auto commitAndMark = [&](NSRange range) {
+        [client setMarkedText:@"a" selectedRange:NSMakeRange(1, 0) replacementRange:current];
+        [client insertText:@"!" replacementRange:current];
+        [client setMarkedText:@"b" selectedRange:NSMakeRange(1, 0) replacementRange:range];
+        loop.pumpNonBlocking();
+        require(![client hasMarkedText] && edit.preedit().empty(), "stale next mark rejected");
+    };
+    commitAndMark(NSMakeRange(0, 1));
+    require(edit.text() == "AB!", "explicit replacement cannot advance");
+    auto change = edit.changed.connect([&](const std::string& text) {
+        if (text != "model") edit.setText("model");
+    });
+    commitAndMark(current);
+    require(edit.text() == "model", "reentrant document replacement");
+}
+
 void overlappingMark(id<NSTextInputClient> client, ui::LineEdit& edit, EventLoop& loop) {
     edit.setText("AXBCDE");
     [client setMarkedText:@"abcd" selectedRange:NSMakeRange(4, 0) replacementRange:NSMakeRange(1, 1)];
@@ -114,6 +194,9 @@ void exercise() {
     explicitRanges(client, edit, loop);
     privateRanges(client, edit, loop);
     overlappingMark(client, edit, loop);
+    unmarkThenInsert(client, edit, loop);
+    nextPreview(client, edit, loop);
+    staleMarks(client, edit, loop);
     window->setEventCallback({});
 }
 } // namespace

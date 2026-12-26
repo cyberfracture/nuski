@@ -68,7 +68,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y binutils make ninja-build clang \
             glslc spirv-tools libvulkan1 mesa-vulkan-drivers libwayland-client0 \
-            libxkbcommon0 libxcb1 fonts-dejavu-core xvfb xauth openbox x11-utils
+            libxkbcommon0 libxcb1 fonts-dejavu-core xvfb xauth openbox x11-utils \
+            at-spi2-core libglib2.0-bin dbus-daemon
       - name: Build and test
         if: runner.os != 'Windows'
         env:

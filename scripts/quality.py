@@ -61,7 +61,7 @@ def required_tests(profile, platform, strict):
         return SMOKE
     names = REQUIRED.copy()
     if platform == "linux":
-        names.update(("test_dbus_fd", "wayland_input", "wayland_composition",
+        names.update(("test_dbus_fd", "test_atspi_desktop", "wayland_input", "wayland_composition",
                       "wayland_decorations", "x11_decorations", "portal_dialog"))
         if strict:
             names.add("shader_spv_check")
@@ -83,7 +83,7 @@ def check_skips(skipped, strict):
         print("Skipped tests:", ", ".join(sorted(skipped)), flush=True)
     optional = {"test_gpu_parity", "wayland_input", "wayland_composition", "wayland_decorations", "x11_decorations"}
     if sys.platform == "linux":
-        optional.add("native_transfer")
+        optional.update(("native_transfer", "test_atspi_desktop"))
     if strict and sys.platform == "linux":
         optional.clear()
     if skipped - optional:

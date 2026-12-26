@@ -25,4 +25,12 @@ elseif(WIN32)
     NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
   add_test(NAME test_win32_accessibility COMMAND test_win32_accessibility)
   set_tests_properties(test_win32_accessibility PROPERTIES TIMEOUT 60)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_FOUND)
+  add_executable(test_atspi_desktop tests/test_atspi_desktop.cpp)
+  target_link_libraries(test_atspi_desktop PRIVATE Nuski::app nuski_warnings)
+  target_compile_definitions(test_atspi_desktop PRIVATE
+    NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+  add_test(NAME test_atspi_desktop COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_SOURCE_DIR}/tests/test_atspi_desktop.py" "$<TARGET_FILE:test_atspi_desktop>")
+  set_tests_properties(test_atspi_desktop PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 endif()

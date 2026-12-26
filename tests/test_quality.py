@@ -283,10 +283,21 @@ class QualityTests(unittest.TestCase):
         skipped = ET.fromstring('<testcase name="test_gpu_parity" status="notrun"><skipped/></testcase>')
         self.assertTrue(quality.skipped_case(skipped))
         with patch.object(sys, "platform", "linux"):
-            for name in ("test_gpu_parity", "wayland_input", "wayland_composition", "wayland_decorations", "x11_decorations"):
+            for name in ("test_gpu_parity", "wayland_input", "wayland_composition", "wayland_decorations",
+                         "x11_decorations", "test_atspi_desktop", "native_transfer"):
                 quality.check_skips({name}, False)
                 with self.assertRaises(ValueError):
                     quality.check_skips({name}, True)
+
+    def test_native_accessibility_and_input_are_required(self):
+        platform_cases = {"linux": {"test_atspi_desktop", "wayland_composition"},
+                          "darwin": {"test_cocoa_accessibility", "cocoa_ime"},
+                          "win32": {"test_win32_accessibility", "win32_frame"}}
+        for platform, cases in platform_cases.items():
+            required = quality.required_tests("portable", platform, False)
+            self.assertLessEqual(cases | {"test_text_input", "test_composition"}, required)
+            for other in platform_cases.keys() - {platform}:
+                self.assertTrue(required.isdisjoint(platform_cases[other]))
 
     def test_dbus_fd_is_required_only_on_linux(self):
         for profile in ("portable", "sanitize", "release"):

@@ -37,15 +37,17 @@ add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
 
-### Option B: Installed SDK Prefix (`find_package`)
+### Option B · Installed SDK (`find_package`)
+
+Extract a matching SDK ZIP into `./nuski-sdk`. To make your own ZIP from a checkout, run these commands at the repository root and extract the archive from `build/sdk/packages` into `./nuski-sdk`.
 
 ```sh
-cmake --preset release
-cmake --build --preset release --parallel
-cmake --install build/release --prefix ./nuski-sdk
+cmake --preset sdk
+cmake --build --preset sdk --parallel 2
+python3 scripts/package_sdk.py build/sdk
 ```
 
-Then configure your app with `-DCMAKE_PREFIX_PATH=/path/to/nuski-sdk` and:
+Pass the SDK prefix to CMake as shown below. In an existing CMake project, link the application and agent targets with these lines.
 
 ```cmake
 find_package(Nuski 0.5.0 REQUIRED COMPONENTS app agent)
@@ -56,16 +58,17 @@ target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 
 ## 3. Scaffold a Clean `MIT-0` Starter App
 
+After extracting the SDK, run these commands from the directory containing `nuski-sdk`. The generated sources carry `SPDX-License-Identifier: MIT-0`. The final command checks the app without a display server or GPU.
+
 ```sh
-python3 scripts/nuski_scaffold.py new-app notes_app --out ./notes_app
-python3 scripts/nuski_scaffold.py new-widget StatusCard --out ./notes_app/widgets
+python3 nuski-sdk/share/nuski/scripts/nuski_scaffold.py new-app notes_app --out ./notes_app
+python3 nuski-sdk/share/nuski/scripts/nuski_scaffold.py new-widget StatusCard --out ./notes_app/widgets
+cmake -G Ninja -S notes_app -B notes_app/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/nuski-sdk"
+cmake --build notes_app/build --parallel 2
+./notes_app/build/notes_app --headless-audit
 ```
 
-- Every generated file carries `SPDX-License-Identifier: MIT-0` so your application source code is cleanly yours.
-- Run your app headlessly in any CI/cloud sandbox (no display server or GPU required):
-  ```sh
-  ./notes_app --headless-audit
-  ```
+From a source checkout, you can also run the scaffolder at `scripts/nuski_scaffold.py`. On Windows use a Visual Studio developer shell and run `notes_app\build\notes_app.exe --headless-audit`.
 
 ### Window titles and dialogs
 

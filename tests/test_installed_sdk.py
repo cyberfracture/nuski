@@ -27,8 +27,8 @@ def check_metadata(metadata, lto):
 
 def distribution(parent, compiler):
     build = parent / "distribution"
-    subprocess.run(["cmake", "--preset", "sdk", "-B", build, f"-DCMAKE_CXX_COMPILER={compiler}"],
-                   cwd=ROOT, check=True)
+    subprocess.run(["cmake", "--preset", "sdk", "-B", build, f"-DCMAKE_CXX_COMPILER={compiler}",
+                    "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON"], cwd=ROOT, check=True)
     check_metadata(json.loads((build / "nuski-sdk.json").read_bytes()), "OFF")
     commands = (build / "compile_commands.json").read_bytes()
     for flag in (b"NUSKI_TEST_FONT", b"NUSKI_TEST_PASTEBOARD", b"-flto", b" /GL "):

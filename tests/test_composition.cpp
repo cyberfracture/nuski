@@ -49,6 +49,32 @@ struct Scene {
     }
 };
 
+void assignedValue(const gfx::FontFace& face) {
+    Scene s(face);
+    LineEdit edit("old");
+    s.focus(edit);
+    s.send(TextInputEvent{"!"});
+    unsigned changes{};
+    auto conn = edit.changed.connect([&](const std::string&) { ++changes; });
+    edit.value = "x";
+    s.send(ImePreeditEvent{"n", 1, 1});
+    check(!changes && edit.text() == "x" && edit.cursor() == 1 && edit.anchor() == 1);
+    s.send(TextInputEvent{"名"});
+    check(changes == 1 && edit.text() == "x名");
+    edit.undo();
+    edit.undo();
+    check(edit.text() == "x");
+    edit.value = "y";
+    s.send(ImePreeditEvent{"n", 1, 1});
+    s.send(TextInputEvent{"名"});
+    check(edit.text() == "y名");
+    edit.value = "z";
+    s.ctx.RenderFrame(edit, s.list, 320, 180);
+    check(edit.selectedText().empty() && edit.cursor() == 1);
+    edit.undo();
+    check(edit.text() == "z");
+}
+
 enum class Order { ClearBefore, ClearAfter, CommitOnly, NextPreview };
 
 void postCommit(Scene& s, Order order) {
@@ -324,7 +350,7 @@ int main(int argc, char** argv) {
     (void)argv;
 #endif
     bool passed = true;
-    for (auto test : {nativeOrders, cancelBound, emptyAndProtected, isolatedUndo,
+    for (auto test : {nativeOrders, cancelBound, emptyAndProtected, isolatedUndo, assignedValue,
                       commandPalette, dialog, projectedLayout}) {
         try {
             test(*font);

@@ -77,6 +77,7 @@ protected:
     LineEdit(std::string text, bool multiline);
 
 private:
+    friend class UiContext;
     struct Edit {
         size_t start, anchor, cursor;
         std::string removed, added;
@@ -111,6 +112,7 @@ private:
     void paintChrome(Painter&, UiContext&);
     void paintIcons(Painter&, UiContext&);
     void selectWithAffinity(size_t anchor, size_t cursor, gfx::CaretAffinity affinity);
+    void reconcileValue();
     void apply(size_t, size_t, std::string_view, size_t, size_t, UiContext* = nullptr);
     void pushUndo(Edit);
     void breakCoalesce();

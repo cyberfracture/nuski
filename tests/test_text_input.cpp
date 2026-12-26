@@ -275,6 +275,26 @@ void staleModel(const gfx::FontFace& font) {
     check(s.first.text() == "reset" && s.first.preedit().empty());
 }
 
+void assignedModel(const gfx::FontFace& font) {
+    Scene s(font);
+    s.first.setText("old");
+    const auto old = s.state().token;
+    s.submit({old, {}, {}, ImePreeditEvent{"preview", 7, 7}});
+    s.window.submitTextInput({old, {}, "late"});
+    s.first.value = "new";
+    s.loop.run();
+    check(s.first.text() == "new" && s.first.preedit().empty());
+    check(s.state().token != old);
+    s.window.injectEvent(TextInputEvent{"late"});
+    s.first.value = "x";
+    s.loop.run();
+    check(s.first.text() == "x" && s.first.cursor() == 1);
+    s.submit({s.state().token, {}, "名"});
+    check(s.first.text() == "x名");
+    s.first.undo();
+    check(s.first.text() == "x");
+}
+
 void privateContext(const gfx::FontFace& font) {
     Scene s(font);
     auto publicToken = s.state().token;
@@ -612,6 +632,7 @@ int main() {
     unmarkBeforeCommit(*font);
     legacyEditor(*font);
     staleModel(*font);
+    assignedModel(*font);
     privateContext(*font);
     waylandPrivacy(*font);
     waylandOwnership(*font);

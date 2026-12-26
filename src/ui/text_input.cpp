@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/text_input.h>
+#include <nuski/ui/text_controls.h>
 #include <nuski/ui/ui_context.h>
 #include <nuski/core/unicode_norm.h>
 
@@ -117,6 +118,9 @@ struct UiContext::TextInputBinding {
         context.invoke([&](UiContext& ctx) {
             target.invoke([&](Widget& w) {
                 if (!active(ctx, w)) return;
+                // A direct Widget::value assignment bypasses setText. Detect
+                // it before comparing the queued revision, even between frames.
+                if (auto* plain = dynamic_cast<LineEdit*>(&w)) plain->reconcileValue();
                 const auto* editor = dynamic_cast<TextInputTarget*>(&w);
                 auto doc = editor ? editor->textInputDocument() : TextInputDocument{};
                 auto& state = result.emplace();

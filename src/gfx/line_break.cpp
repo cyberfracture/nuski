@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/gfx/line_break.h>
 #include <nuski/gfx/text_layout.h>
+#include "break_category.h"
 
 #include <algorithm>
 #include <array>
@@ -104,10 +105,12 @@ void advanceGraphemeState(GraphemeState& st, GraphemeBreakClass gb,
 // ---------------------------------------------------------------------------
 
 using LB = LineBreakClass;
+using detail::BreakCategory;
+using detail::breakCategory;
 
 constexpr uint16_t kLbHardBreak = 1u << 0;       // BK, CR, LF, NL
 constexpr uint16_t kLb9BreakBase = 1u << 1;      // BK, CR, LF, NL, SP, ZW
-constexpr uint16_t kLbNoBreakBefore13 = 1u << 2; // CL, CP, EX, IS, SY
+constexpr uint16_t kLbNoBreakBefore13 = 1u << 2; // CL, CP, EX, SY
 constexpr uint16_t kLbAlpha = 1u << 3;           // AL, HL
 constexpr uint16_t kLbPrePost = 1u << 4;         // PR, PO
 constexpr uint16_t kLbIdEmoji = 1u << 5;         // ID, EB, EM
@@ -116,12 +119,12 @@ constexpr uint16_t kLbWordStart = 1u << 7;       // BK, CR, LF, NL, SP, ZW, CB, 
 constexpr uint16_t kLb21NoBefore = 1u << 8;      // BA, HY, NS
 constexpr uint16_t kLbCloseParen = 1u << 9;      // CL, CP
 constexpr uint16_t kLbGlAllowBefore = 1u << 10;  // SP, BA, HY
-constexpr uint16_t kLbNumPrefix25 = 1u << 11;    // OP, HY, IS, SY
+constexpr uint16_t kLbNumPrefix25 = 1u << 11;    // HY, IS
 constexpr uint16_t kLbAlphaNum = 1u << 12;       // AL, HL, NU
-constexpr uint16_t kLbHyphenBa = 1u << 13;       // HY, BA
+constexpr uint16_t kLbHyphen = 1u << 13;       // HY, HH
 constexpr uint16_t kLbSyIs = 1u << 14;           // SY, IS
 
-constexpr size_t kLbCount = static_cast<size_t>(LB::VI) + 1;
+constexpr size_t kLbCount = static_cast<size_t>(LB::HH) + 1;
 
 constexpr std::array<uint16_t, kLbCount> makeLbFlags() {
     std::array<uint16_t, kLbCount> f{};
@@ -135,12 +138,11 @@ constexpr std::array<uint16_t, kLbCount> makeLbFlags() {
     set(LB::ZW, kLb9BreakBase | kLbWordStart);
     set(LB::CB, kLbWordStart);
     set(LB::GL, kLbWordStart);
-    set(LB::OP, kLbNumPrefix25);
     set(LB::CL, kLbNoBreakBefore13 | kLbCloseParen);
     set(LB::CP, kLbNoBreakBefore13 | kLbCloseParen);
     set(LB::EX, kLbNoBreakBefore13);
-    set(LB::IS, kLbNoBreakBefore13 | kLbNumPrefix25 | kLbSyIs);
-    set(LB::SY, kLbNoBreakBefore13 | kLbNumPrefix25 | kLbSyIs);
+    set(LB::IS, kLbNumPrefix25 | kLbSyIs);
+    set(LB::SY, kLbNoBreakBefore13 | kLbSyIs);
     set(LB::AL, kLbAlpha | kLbAlphaNum);
     set(LB::HL, kLbAlpha | kLbAlphaNum);
     set(LB::NU, kLbAlphaNum);
@@ -154,8 +156,9 @@ constexpr std::array<uint16_t, kLbCount> makeLbFlags() {
     set(LB::JT, kLbHangul);
     set(LB::H2, kLbHangul);
     set(LB::H3, kLbHangul);
-    set(LB::BA, kLb21NoBefore | kLbGlAllowBefore | kLbHyphenBa);
-    set(LB::HY, kLb21NoBefore | kLbGlAllowBefore | kLbNumPrefix25 | kLbHyphenBa);
+    set(LB::BA, kLb21NoBefore | kLbGlAllowBefore);
+    set(LB::HY, kLb21NoBefore | kLbGlAllowBefore | kLbNumPrefix25 | kLbHyphen);
+    set(LB::HH, kLb21NoBefore | kLbGlAllowBefore | kLbHyphen);
     set(LB::NS, kLb21NoBefore);
     return f;
 }
@@ -189,7 +192,9 @@ bool hasLbFlag(LB c, uint16_t bit) noexcept {
     return (kLbFlags[static_cast<size_t>(c)] & bit) != 0;
 }
 
-LB resolveLb1(LB c) noexcept {
+LB resolveLb1(char32_t cp) noexcept {
+    const auto c = lineBreakClass(cp);
+    if (c == LB::SA && breakCategory(cp) == BreakCategory::Mark) return LB::CM;
     if (c == LB::AI || c == LB::SG || c == LB::XX || c == LB::SA) return LB::AL;
     return c == LB::CJ ? LB::NS : c;
 }
@@ -211,37 +216,46 @@ bool isLb30EastAsian(char32_t cp) noexcept {
     return isEastAsianWide(cp) || isEastAsianHalfwidth(cp);
 }
 
-bool needsLb25Lookahead(LB prev, LB raw_curr) noexcept {
-    return hasLbFlag(prev, kLbPrePost) && (raw_curr == LB::OP || raw_curr == LB::HY);
+bool aksara(LB c, char32_t cp) noexcept {
+    return c == LB::AK || c == LB::AS || cp == 0x25CC;
 }
 
-struct NextEffectiveCursor {
-    size_t index{0};
-    LB lb{LB::XX};
-
-    LB peek(std::span<const char32_t> codepoints, size_t start) noexcept {
-        if (index < start) {
-            index = start;
-            lb = LB::XX;
-            while (index < codepoints.size()) {
-                const LB c = resolveLb1(lineBreakClass(codepoints[index]));
-                if (!isCmOrZwj(c)) {
-                    lb = c;
-                    break;
-                }
-                ++index;
-            }
-        }
-        return lb;
-    }
+struct Boundary {
+    char32_t cp;
+    bool wide;
+    LB next{LB::XX};
+    bool nextWide{};
+    LB second{LB::XX};
 };
+
+std::size_t skipMarks(std::span<const char32_t> cps, std::size_t i) noexcept {
+    while (i < cps.size() && isCmOrZwj(resolveLb1(cps[i]))) ++i;
+    return i;
+}
+
+// Only bases requiring context look ahead, so a long combining sequence
+// is scanned at most twice regardless of its length.
+Boundary boundary(std::span<const char32_t> cps, std::size_t i, LB c) noexcept {
+    Boundary b{cps[i], isLb30EastAsian(cps[i])};
+    if (c != LB::QU && c != LB::IS && c != LB::OP && !aksara(c, b.cp)) return b;
+    auto j = skipMarks(cps, i + 1);
+    if (j == cps.size()) return b;
+    b.next = resolveLb1(cps[j]);
+    b.nextWide = isLb30EastAsian(cps[j]);
+    if (c == LB::OP && b.next == LB::IS) {
+        j = skipMarks(cps, j + 1);
+        if (j < cps.size()) b.second = resolveLb1(cps[j]);
+    }
+    return b;
+}
 
 struct LbState {
     LB raw_prev{LB::XX};
     LB eff_prev{LB::XX};
     LB non_sp_prev{LB::XX};
     LB before_eff_prev{LB::XX};
-    bool eff_prev_wide{false};
+    bool eff_prev_wide{}, before_wide{}, openingQuote{};
+    char32_t prevCp{}, beforeCp{};
     uint8_t num_state{0}; // 0=none, 1=NU(SY|IS)*, 2=NU(SY|IS)*(CL|CP)
     uint8_t ri_odd{0};
 };
@@ -272,19 +286,46 @@ int checkLb11To13(const LbState& st, LB eff_curr) noexcept {
     return hasLbFlag(eff_curr, kLbNoBreakBefore13) ? kProhibit : kUndecided;
 }
 
-int checkLb14To18(const LbState& st, LB eff_curr) noexcept {
+bool endsQuote(LB next) noexcept {
+    return hasLbFlag(next, kLbHardBreak | kLbNoBreakBefore13) || next == LB::SP ||
+           next == LB::GL || next == LB::WJ || next == LB::QU || next == LB::IS ||
+           next == LB::ZW || next == LB::XX;
+}
+
+bool startsQuote(LB prev, char32_t cp) noexcept {
+    if (breakCategory(cp) != BreakCategory::Initial) return false;
+    return hasLbFlag(prev, kLb9BreakBase) || prev == LB::XX || prev == LB::OP ||
+           prev == LB::QU || prev == LB::GL;
+}
+
+int checkLb15(const LbState& st, LB curr, const Boundary& b) noexcept {
+    if (st.openingQuote) return kProhibit;
+    if (curr == LB::QU && breakCategory(b.cp) == BreakCategory::Final && endsQuote(b.next))
+        return kProhibit;
+    if (curr != LB::IS) return kUndecided;
+    return st.eff_prev == LB::SP && b.next == LB::NU ? kAllow : kProhibit;
+}
+
+int checkLb14To18(const LbState& st, LB eff_curr, const Boundary& b) noexcept {
     if (st.non_sp_prev == LB::OP) return kProhibit;
-    if (st.non_sp_prev == LB::QU && eff_curr == LB::OP) return kProhibit;
+    if (auto rule = checkLb15(st, eff_curr, b); rule >= 0) return rule;
     const bool close_ns = hasLbFlag(st.non_sp_prev, kLbCloseParen) && eff_curr == LB::NS;
     const bool pair_b2 = st.non_sp_prev == LB::B2 && eff_curr == LB::B2;
     if (close_ns || pair_b2) return kProhibit;
     return st.eff_prev == LB::SP ? kAllow : kUndecided;
 }
 
-int checkLb19To20a(const LbState& st, LB eff_curr) noexcept {
-    if (st.eff_prev == LB::QU || eff_curr == LB::QU) return kProhibit;
+bool quoteProhibits(const LbState& st, LB curr, const Boundary& b) noexcept {
+    if (curr == LB::QU && (!st.eff_prev_wide || !b.nextWide ||
+                           breakCategory(b.cp) != BreakCategory::Initial)) return true;
+    return st.eff_prev == LB::QU && (!st.before_wide || !b.wide ||
+                                     breakCategory(st.prevCp) != BreakCategory::Final);
+}
+
+int checkLb19To20a(const LbState& st, LB eff_curr, const Boundary& b) noexcept {
+    if (quoteProhibits(st, eff_curr, b)) return kProhibit;
     if (st.eff_prev == LB::CB || eff_curr == LB::CB) return kAllow;
-    if (st.eff_prev == LB::HY && hasLbFlag(st.before_eff_prev, kLbWordStart) &&
+    if (hasLbFlag(st.eff_prev, kLbHyphen) && hasLbFlag(st.before_eff_prev, kLbWordStart) &&
         hasLbFlag(eff_curr, kLbAlpha)) {
         return kProhibit;
     }
@@ -292,7 +333,7 @@ int checkLb19To20a(const LbState& st, LB eff_curr) noexcept {
 }
 
 bool isLb21aHebrewHyphen(const LbState& st, LB eff_curr) noexcept {
-    return st.before_eff_prev == LB::HL && hasLbFlag(st.eff_prev, kLbHyphenBa) && eff_curr != LB::HL;
+    return st.before_eff_prev == LB::HL && hasLbFlag(st.eff_prev, kLbHyphen) && eff_curr != LB::HL;
 }
 
 int checkLb21To22(const LbState& st, LB eff_curr) noexcept {
@@ -324,7 +365,7 @@ bool isLb25Context(const LbState& st, LB eff_curr) noexcept {
 bool isLb25Prefix(LB prev, LB eff_curr, LB next_after_curr) noexcept {
     if (!hasLbFlag(prev, kLbPrePost)) return false;
     if (eff_curr == LB::NU) return true;
-    return (eff_curr == LB::OP || eff_curr == LB::HY) && next_after_curr == LB::NU;
+    return eff_curr == LB::OP && next_after_curr == LB::NU;
 }
 
 bool isLb26To27Pair(LB prev, LB curr) noexcept {
@@ -345,7 +386,8 @@ bool isLb30Parens(const LbState& st, LB eff_curr, bool curr_wide) noexcept {
 
 bool isLb30aTo30b(const LbState& st, LB eff_curr) noexcept {
     if (eff_curr == LB::RI && st.ri_odd != 0) return true;
-    return st.eff_prev == LB::EB && eff_curr == LB::EM;
+    if (eff_curr != LB::EM) return false;
+    return st.eff_prev == LB::EB || breakCategory(st.prevCp) == BreakCategory::ReservedEmoji;
 }
 
 bool isLb23To25Prohibited(const LbState& st, LB eff_curr, LB next_after_curr) noexcept {
@@ -362,24 +404,34 @@ bool isLb26To30Prohibited(const LbState& st, LB eff_curr, bool curr_wide) noexce
            isLb30aTo30b(st, eff_curr);
 }
 
-int checkEarlyLbRules(const LbState& st, LB raw_curr, LB& eff_curr) noexcept {
+bool joinsBrahmic(const LbState& st, LB curr, const Boundary& b) noexcept {
+    const bool base = aksara(curr, b.cp);
+    if (st.eff_prev == LB::AP) return base;
+    if (st.eff_prev == LB::VI)
+        return aksara(st.before_eff_prev, st.beforeCp) && base && curr != LB::AS;
+    if (!aksara(st.eff_prev, st.prevCp)) return false;
+    return curr == LB::VF || curr == LB::VI || (base && b.next == LB::VF);
+}
+
+int checkEarlyLbRules(const LbState& st, LB raw_curr, LB& eff_curr, const Boundary& b) noexcept {
     if (int r = checkLb4To6(st.raw_prev, raw_curr); r >= 0) return r;
     if (int r = checkLb7To9(st, raw_curr); r >= 0) return r;
     eff_curr = isCmOrZwj(raw_curr) ? LB::AL : raw_curr;
     if (int r = checkLb11To13(st, eff_curr); r >= 0) return r;
-    return checkLb14To18(st, eff_curr);
+    return checkLb14To18(st, eff_curr, b);
 }
 
-LineBreakOpportunity evaluateBreak(const LbState& st, LB raw_curr, bool curr_wide,
-                                   LB next_after_curr) noexcept {
+LineBreakOpportunity evaluateBreak(const LbState& st, LB raw_curr, const Boundary& b) noexcept {
     LB eff_curr = raw_curr;
-    if (int r = checkEarlyLbRules(st, raw_curr, eff_curr); r >= 0) {
+    if (int r = checkEarlyLbRules(st, raw_curr, eff_curr, b); r >= 0) {
         return static_cast<LineBreakOpportunity>(r);
     }
-    if (int r = checkLb19To20a(st, eff_curr); r >= 0) return static_cast<LineBreakOpportunity>(r);
+    if (int r = checkLb19To20a(st, eff_curr, b); r >= 0) return static_cast<LineBreakOpportunity>(r);
     if (int r = checkLb21To22(st, eff_curr); r >= 0) return static_cast<LineBreakOpportunity>(r);
-    if (isLb23To25Prohibited(st, eff_curr, next_after_curr)) return LineBreakOpportunity::Prohibited;
-    return isLb26To30Prohibited(st, eff_curr, curr_wide) ? LineBreakOpportunity::Prohibited
+    if (joinsBrahmic(st, eff_curr, b)) return LineBreakOpportunity::Prohibited;
+    const auto next = (b.next == LB::IS && b.second == LB::NU) ? LB::NU : b.next;
+    if (isLb23To25Prohibited(st, eff_curr, next)) return LineBreakOpportunity::Prohibited;
+    return isLb26To30Prohibited(st, eff_curr, b.wide) ? LineBreakOpportunity::Prohibited
                                                          : LineBreakOpportunity::Allowed;
 }
 
@@ -390,7 +442,7 @@ void updateNumState(uint8_t& num_state, LB eff) noexcept {
     else num_state = 0;
 }
 
-void advanceLbState(LbState& st, LB raw_curr, bool curr_wide, bool is_first) noexcept {
+void advanceLbState(LbState& st, LB raw_curr, const Boundary& b, bool is_first) noexcept {
     if (!is_first && isCmOrZwj(raw_curr) && !hasLbFlag(st.raw_prev, kLb9BreakBase)) {
         st.raw_prev = raw_curr;
         return;
@@ -399,8 +451,14 @@ void advanceLbState(LbState& st, LB raw_curr, bool curr_wide, bool is_first) noe
     st.before_eff_prev = is_first ? LB::XX : st.eff_prev;
     st.raw_prev = raw_curr;
     st.eff_prev = eff;
-    st.eff_prev_wide = curr_wide;
-    if (eff != LB::SP) st.non_sp_prev = eff;
+    st.before_wide = st.eff_prev_wide;
+    st.eff_prev_wide = b.wide;
+    st.beforeCp = st.prevCp;
+    st.prevCp = b.cp;
+    if (eff != LB::SP) {
+        st.non_sp_prev = eff;
+        st.openingQuote = eff == LB::QU && startsQuote(st.before_eff_prev, b.cp);
+    }
     updateNumState(st.num_state, eff);
     st.ri_odd = (eff == LB::RI) ? static_cast<uint8_t>(st.ri_odd ^ 1u) : 0;
 }
@@ -410,6 +468,7 @@ void advanceLbState(LbState& st, LB raw_curr, bool curr_wide, bool is_first) noe
 std::vector<size_t> graphemeBreakOffsets(std::string_view utf8) {
     std::vector<size_t> offsets;
     if (utf8.empty()) return offsets;
+    offsets.reserve(1 + std::min<size_t>(utf8.size(), 4096));
     offsets.push_back(0);
     GraphemeState st;
     for (size_t at = 0; at < utf8.size();) {
@@ -456,17 +515,14 @@ std::vector<LineBreakOpportunity> findLineBreaks(std::span<const char32_t> codep
     if (n == 0) return {};
     std::vector<LineBreakOpportunity> result(n, LineBreakOpportunity::Prohibited);
     LbState st;
-    NextEffectiveCursor nextCursor;
-    advanceLbState(st, resolveLb1(lineBreakClass(codepoints[0])),
-                   isLb30EastAsian(codepoints[0]), true);
-    for (size_t i = 1; i < n; ++i) {
-        const LB raw_curr = resolveLb1(lineBreakClass(codepoints[i]));
-        const bool curr_ea = isLb30EastAsian(codepoints[i]);
-        const LB next_lb = needsLb25Lookahead(st.eff_prev, raw_curr)
-                               ? nextCursor.peek(codepoints, i + 1)
-                               : LB::XX;
-        result[i - 1] = evaluateBreak(st, raw_curr, curr_ea, next_lb);
-        advanceLbState(st, raw_curr, curr_ea, false);
+    for (size_t i = 0; i < n; ++i) {
+        // Keep the desktop middle-dot separator in Latin labels. In East
+        // Asian text use the default AI resolution, including a break before it.
+        auto raw = resolveLb1(codepoints[i]);
+        if (codepoints[i] == 0x00B7 && st.eff_prev_wide) raw = LB::AL;
+        const auto b = boundary(codepoints, i, raw);
+        if (i) result[i - 1] = evaluateBreak(st, raw, b);
+        advanceLbState(st, raw, b, i == 0);
     }
     result[n - 1] = LineBreakOpportunity::Mandatory;
     return result;

@@ -191,9 +191,9 @@ Color readableInk(Color ink, Color fill, const ThemeTokens& t) noexcept {
 
 float strokeWidth(const ButtonVisualState& s) noexcept {
     if (s.variant == ButtonVariant::Ghost || s.variant == ButtonVariant::AccentText)
-        return (s.enabled && s.focused) ? 2 : 0;
-    if (s.enabled && emphasized(s)) return 2;
-    return 1;
+        return (s.enabled && s.focused) ? 2.f : 0.f;
+    if (s.enabled && emphasized(s)) return 2.f;
+    return 1.f;
 }
 
 Color preferredBoundaryColor(const ThemeTokens& t, const Preset& preset,

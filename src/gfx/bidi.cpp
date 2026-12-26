@@ -595,6 +595,13 @@ std::vector<BidiRun> buildLogicalRuns(std::span<const BidiCodepoint> chars, size
     return runs;
 }
 
+// With an even base, W7 resolves these numbers to L. All neutral spans
+// are bounded by L or the paragraph edge, so every final level is zero.
+bool simpleLtr(const BidiCodepoint& ch) noexcept {
+    return ch.orig_class == BidiClass::L || ch.orig_class == BidiClass::EN ||
+           ch.orig_class == BidiClass::WS || ch.orig_class == BidiClass::ON;
+}
+
 BidiParagraph resolveParagraphChars(std::vector<BidiCodepoint> chars, size_t start_byte,
                                     size_t end_byte, BidiDirection direction) {
     BidiParagraph para;
@@ -606,6 +613,10 @@ BidiParagraph resolveParagraphChars(std::vector<BidiCodepoint> chars, size_t sta
 
     para.chars = std::move(chars);
     if (para.chars.empty()) return para;
+    if (!para.base_level && std::all_of(para.chars.begin(), para.chars.end(), simpleLtr)) {
+        para.logical_runs.push_back({0, para.chars.size(), start_byte, end_byte, 0});
+        return para;
+    }
 
     std::vector<BidiClass> types(para.chars.size());
     for (size_t i = 0; i < para.chars.size(); ++i) types[i] = para.chars[i].orig_class;
@@ -682,6 +693,7 @@ void applyL2(std::vector<T>& items, uint8_t min_odd, uint8_t max_lvl, LevelFn le
 
 std::vector<BidiCodepoint> decodeUtf8Chars(std::string_view utf8, size_t base_offset) {
     std::vector<BidiCodepoint> chars;
+    chars.reserve(std::min<size_t>(utf8.size(), 4096));
     for (size_t at = 0; at < utf8.size();) {
         const auto sc = decodeUtf8(utf8, at);
         chars.push_back({sc.codepoint, base_offset + at, sc.next_byte - at,

@@ -8,6 +8,9 @@ from pathlib import Path
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import compare_frames
+
 
 def require_savings(operation, cached, full):
     if not (math.isfinite(cached) and math.isfinite(full) and 0 < cached <= full / 2):
@@ -31,6 +34,7 @@ def check_wrap(data, name, count):
 def check_report(report):
     if report["mode"] != "benchmark":
         raise ValueError("Expected a full Release benchmark run")
+    compare_frames.frame_sample(report)
     data = report["benchmarks"]
     check_wrap(data["narrow_wrap"], "soft", 20000)
     check_wrap(data["narrow_wrap"], "mixed", 5000)

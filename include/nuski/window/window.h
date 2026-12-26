@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+namespace nuski { class TaskScope; }
 namespace nuski::window {
 
 // Who owns the top-level frame. A window manager may hide its frame, e.g. in tiling mode.
@@ -103,6 +104,7 @@ public:
     using CloseInterceptor = std::function<bool()>;
 
     virtual ~Window() = default;
+    TaskScope& tasks();
 
     virtual NativeSurfaceHandle surfaceHandle() const noexcept = 0;
     virtual std::uint32_t logicalWidth() const noexcept = 0;
@@ -216,6 +218,12 @@ public:
                                                   nuski::EventLoop& loop);
     static std::unique_ptr<Window> createNative(const WindowConfig& config,
                                                 nuski::EventLoop& loop);
+
+protected:
+    void stopTasks() noexcept;
+
+private:
+    std::shared_ptr<TaskScope> tasks_;
 };
 
 SystemThemeInfo querySystemTheme();

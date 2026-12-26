@@ -2202,6 +2202,42 @@ void glyphAtlasFlatTableAndFallback(gfx::FontFace face) {
     transparentGlyphWarmsAtlasBeforePin();
 }
 
+void incrementalFrameChanges(gfx::FontFace face) {
+    RetainedFixture f(face);
+    auto& other = f.root.emplace<FlexBox>(Direction::Row);
+    other.emplace<Label>("Sibling");
+    gfx::DrawList list;
+    auto render = [&] { f.c.RenderFrame(f.root, list, 480, 240, 1); };
+    render();
+    auto old = f.c.semanticSnapshot();
+    f.button->hovered = true;
+    render();
+    f.c.theme.text = Color{9, 20, 30, 255};
+    render();
+    check(f.c.layoutPasses == 1 && f.c.semanticPasses == 1);
+    check(old == f.c.semanticSnapshot());
+    const auto replays = f.c.retainedSubtreeHits;
+    f.label->tooltip = "Details";
+    render();
+    check(f.c.layoutPasses == 1 && f.c.semanticPasses == 2);
+    check(f.c.retainedSubtreeHits == replays + 1);
+    check(f.c.semanticSnapshot()->find(f.label->nodeId())->description == "Details");
+    f.label->accessibleName = "Replacement";
+    render();
+    check(f.c.reusedMeasurements > 0 && f.c.reusedArrangements > 0);
+    check(f.c.semanticPasses == 3);
+    check(old->find(f.label->nodeId())->name == "Item Alpha");
+    check(f.c.semanticSnapshot()->find(f.label->nodeId())->name == "Replacement");
+    auto& custom = f.root.emplace<Widget>();
+    render();
+    const auto hits = f.c.retainedSubtreeHits;
+    custom.value = "Changed";
+    render();
+    check(f.c.retainedSubtreeHits > hits);
+    check(f.c.semanticSnapshot()->find(custom.nodeId())->value == "Changed");
+    check(old->find(f.label->nodeId())->name == "Item Alpha");
+}
+
 void retainedWarmReplayAndFlexScratch(gfx::FontFace face) {
     RetainedFixture f(face);
     auto& elided = f.root.emplace<Label>(
@@ -2499,6 +2535,11 @@ void retainedAtlasExhaustionAndMissingGlyphReplay(gfx::FontFace face) {
         check(f.c.retainedHits == 1);
         check(f.c.glyphs.missingGlyphs == delta * 2);
         check(sameDrawListBytes(first, warm));
+
+        f.button->hovered = true;
+        f.c.RenderFrame(f.root, warm, 360.f, 180.f, 1.f);
+        check(f.c.retainedSubtreeHits > 0);
+        check(f.c.glyphs.missingGlyphs == delta * 3);
     }
 }
 
@@ -2733,6 +2774,26 @@ void retainedMidFrameTwoPageSameFrameEviction() {
     verifyRenderedMatchesForced(c, root, rebuiltList, kW, kH);
 }
 
+void retainedSiblingEviction() {
+    auto synth = makeSynthFace({{U'A', U'B'}, 400, false, false, 900, -250, 50, 1000, {}});
+    UiContext ctx(synth);
+    ctx.glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 1);
+    check(ctx.glyphs.atlas.allocate(2046, 2014).has_value());
+    FlexBox root(Direction::Column);
+    root.emplace<Label>("A", 16.f);
+    auto& changed = root.emplace<Label>("", 80.f);
+    gfx::DrawList list;
+    ctx.RenderFrame(root, list, 320, 180);
+    ctx.RenderFrame(root, list, 320, 180);
+    check(ctx.retainedHits == 1);
+    const auto before = ctx.glyphs.pageEvictions;
+    changed.accessibleName = "B";
+    ctx.RenderFrame(root, list, 320, 180);
+    check(ctx.glyphs.pageEvictions > before);
+    check(ctx.retainedSubtreeHits == 0);
+    verifyRenderedMatchesForced(ctx, root, list, 320, 180);
+}
+
 void retainedMidFrameAtlasEviction(gfx::FontFace) {
     auto synth = makeSynthFace({{U'A', U'B'}, 400, false, false, 900, -250, 50, 1000, {}});
     UiContext c(synth);
@@ -2766,6 +2827,7 @@ void retainedMidFrameAtlasEviction(gfx::FontFace) {
 
     verifyRenderedMatchesForced(c, root, rebuiltList, 320u, 180u);
     retainedMidFrameTwoPageSameFrameEviction();
+    retainedSiblingEviction();
 }
 
 void retainedBudgetBoundaries(gfx::FontFace face) {
@@ -3653,7 +3715,7 @@ int main() {
                           labelWrapSanitizeAndTrailing, wrapSoftHyphenLinear, labelWrapMaxWidthClamp,
                           directGlyphFallbackInvalidatesCache, fontCollectionMutationsAndReplacement,
                           labelWrapAvailWidthClamp, wrapMixedInvisiblePrefixEmergency,
-                          glyphAtlasFlatTableAndFallback, retainedWarmReplayAndFlexScratch,
+                          glyphAtlasFlatTableAndFallback, incrementalFrameChanges, retainedWarmReplayAndFlexScratch,
                           retainedLayoutFieldMutations, retainedPaintAndStateMutations,
                           retainedContextAtlasAndSubclassSoundness,
                           retainedAtlasExhaustionAndMissingGlyphReplay,

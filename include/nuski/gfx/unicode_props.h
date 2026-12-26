@@ -53,7 +53,7 @@ enum class LineBreakClass : uint8_t {
     BK, CR, LF, CM, NL, SG, WJ, ZW, GL, SP, ZWJ,
     B2, BA, BB, HY, CB, CL, CP, EX, IN, NS, OP, QU,
     IS, NU, PO, PR, SY,
-    AI, AK, AL, AP, AS, CJ, EB, EM, H2, H3, HL, ID, JL, JT, JV, RI, SA, VF, VI,
+    AI, AK, AL, AP, AS, CJ, EB, EM, H2, H3, HL, ID, JL, JT, JV, RI, SA, VF, VI, HH,
 };
 
 // UAX #29 Grapheme_Cluster_Break property

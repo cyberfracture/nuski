@@ -14,6 +14,7 @@ list(APPEND NUSKI_UI_SOURCES
   src/ui/menu_buttons.cpp
   src/ui/desktop_controls.cpp
   src/ui/selection_model.cpp
+  src/ui/item_model.cpp
   src/ui/data_views.cpp
   src/ui/app_chrome.cpp
   src/ui/rich_controls.cpp

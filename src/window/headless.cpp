@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "platform_logic.h"
+#include <nuski/core/task_scope.h>
 
 #include <algorithm>
 #include <cmath>
@@ -78,6 +79,7 @@ WindowBase::WindowBase(const WindowConfig& config, EventLoop* loop)
 }
 
 WindowBase::~WindowBase() {
+    stopTasks();
     wipeClipboard();
     detachLifetime();
     dismissChildren();
@@ -118,6 +120,7 @@ void WindowBase::setCloseInterceptor(CloseInterceptor callback) {
 void WindowBase::finishClose() {
     if (closed_) return;
     closed_ = true;
+    stopTasks();
     cancelPendingMove();
     dismissChildren();
     hide();
@@ -491,6 +494,15 @@ void WindowBase::requestClose() {
 } // namespace nuski::window::detail
 
 namespace nuski::window {
+TaskScope& Window::tasks() {
+    if (isClosed()) throw std::logic_error("Window closed");
+    if (!tasks_) tasks_ = std::make_shared<TaskScope>();
+    return *tasks_;
+}
+
+void Window::stopTasks() noexcept {
+    if (tasks_) tasks_->close();
+}
 bool ClipboardMimeData::valid() const noexcept {
     if (entries.empty() || entries.size() > kMaxFormats) return false;
     std::size_t left = kMaxBytes;

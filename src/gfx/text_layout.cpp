@@ -377,6 +377,10 @@ char32_t mirroredCodepoint(const FontFace& face, char32_t cp, uint8_t level) noe
 PreparedInput prepareItemInput(const BidiParagraph& bidi, std::span<const ClusterInfo> clusters,
                                const ItemRun& item, const FontFace& face, bool skipSoftHyphen) {
     PreparedInput out;
+    const auto count = item.cluster_end - item.cluster_begin;
+    out.cps.reserve(count);
+    out.cluster_indices.reserve(count);
+    out.is_extend.reserve(count);
     for (size_t ci = item.cluster_begin; ci < item.cluster_end; ++ci) {
         for (size_t idx = clusters[ci].char_start; idx < clusters[ci].char_end; ++idx) {
             const char32_t rawCp = bidi.chars[idx].codepoint;
@@ -806,6 +810,9 @@ ShapedRun shapeLineSlice(const BidiParagraph& bidi, std::span<const ClusterInfo>
     const size_t charStart = clusters[clBegin].char_start;
     const size_t charEnd = clusters[clEnd - 1].char_end;
     const auto visualLine = reorderBidiLine(bidi, charStart, charEnd);
+    out.glyphs.reserve(charEnd - charStart);
+    out.clusters.reserve(clEnd - clBegin);
+    out.stops.reserve(clEnd - clBegin + visualLine.visual_runs.size());
 
     std::vector<int64_t> logicalCarets(clEnd - clBegin + 1, 0);
     int64_t penX = 0;

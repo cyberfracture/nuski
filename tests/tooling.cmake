@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 
 if(Python3_FOUND)
+  add_test(NAME api_compatibility COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/check_api_compat.py")
   add_test(NAME source_contracts COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/scripts/check_contracts.py")
   add_test(NAME test_quality COMMAND "${Python3_EXECUTABLE}" -m unittest
     tests/test_quality.py tests/test_pre_push.py)

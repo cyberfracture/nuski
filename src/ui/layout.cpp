@@ -985,6 +985,11 @@ SizeF FlexBox::measure(float w, float h) {
 }
 
 void FlexBox::arrange(RectF rect) {
+    auto* ctx = contextPtr();
+    if (ctx && reuseArrangeEpoch_ == ctx->layoutEpoch() && ctx->reuseArrangement(*this, rect)) {
+        ++ctx->reusedArrangements;
+        return;
+    }
     setBounds(rect);
     auto b = insetBox(rect, effectiveInsets(*this));
     Axes axes{direction == Direction::Row};

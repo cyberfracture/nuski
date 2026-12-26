@@ -75,6 +75,7 @@ root->add(
 ## Documentation & Key Files
 
 - [Consumer Agent Quickstart](docs/agent-quickstart.md): End-to-end guide to building, auditing, and shipping apps with Nuski (`FetchContent`, GPU vs headless software rendering, MCP setup).
+- [Desktop state and background work](docs/desktop-foundations.md) covers keyed views, cancellation, command scopes and undo history.
 - [Full Contributor & API Guide](AGENTS.md): Complete CMake targets (`Nuski::*`), invariants (`CCN <= 10`, zero 3rd-party deps), and headless/live agent recipes.
 - [Machine-Readable API Spec](docs/nuski_api_spec.json): Complete header-generated index of every public class, struct, field, method, enum, alias, and signal.
 - [Minimal Starter Example](examples/minimal_starter/main.cpp): Complete MIT-0 compilable app with windowed mode and `--headless-audit`.

@@ -2,3 +2,9 @@
 
 - `test_sans.ttf`: Unmodified copy of upstream **Liberation Sans Regular Version 2.00.3** (SHA-256 `76873290c85776efc7250836d3b5609ea198dcbd55e315691b785eec687c58fa`; **SIL Open Font License 1.1**, see [OFL-1.1.txt](OFL-1.1.txt)). Only the filename differs; internal OpenType `name` table entries are unmodified.
 - Used strictly by automated headless test suites (`ctest`) and optional development/size probe executables (`nuski_minimal`, `bench_wayland_spike`). Never linked into `Nuski::*` libraries, never installed by `cmake --install`, and excluded from the Nuski Commercial License grant. Any downstream redistribution requires independent compliance with SIL OFL 1.1.
+
+## Release and Unicode references
+
+`nuski-v0.2.2.json.gz` contains the exact bytes of `git show v0.2.2:docs/nuski_api_spec.json` in gzip format. The source gate uses this copy so it also works with a shallow clone or source archive. `api-reviewed.json` records exact previous changes, including defaulted parameters, moved headers, a window event variant extension and an extra tray icon field.
+
+The three gzip files under `unicode/` contain the original Unicode 17.0.0 [BidiCharacterTest](https://www.unicode.org/Public/17.0.0/ucd/BidiCharacterTest.txt), [GraphemeBreakTest](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/GraphemeBreakTest.txt) and [LineBreakTest](https://www.unicode.org/Public/17.0.0/ucd/auxiliary/LineBreakTest.txt) files. © 2025 Unicode, Inc. See [Unicode-3.0](../../LICENSES/Unicode-3.0.txt). The original comments and line endings are preserved so diagnostics use upstream line numbers.

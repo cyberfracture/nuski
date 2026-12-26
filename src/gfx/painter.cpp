@@ -318,6 +318,7 @@ void detail::roundedPath(VectorPathData& path, RectF box, CornerRadii radii) {
 
 void Painter::pushClip(RectF box, CornerRadii radii) {
     list_.pushClip(box, radii);
+    if (clipLog_) clipLog_->push_back(list_.stack_.back());
     clipSinks_.push_back(sink_);
     if (!sink_) return;
     VectorCommand cmd;

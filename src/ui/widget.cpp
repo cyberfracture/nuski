@@ -6,6 +6,7 @@
 #include <nuski/ui/virtual_list.h>
 
 #include "chrome.h"
+#include <nuski/core/task_scope.h>
 #include <array>
 #include <atomic>
 
@@ -56,8 +57,18 @@ std::uint32_t semanticHash(std::string_view id) {
 Widget::Widget(SemanticRole role, std::string name)
     : accessibleName(std::move(name)), role(role), nodeId_(allocateId(nextNode, kVirtualNodeBit)) {
 }
+void Widget::requestFrame() const {
+    if (auto* ctx = contextPtr(); ctx && ctx->window) ctx->window->requestFrame();
+}
+
+TaskScope& Widget::tasks() {
+    if (!tasks_) tasks_ = std::make_unique<TaskScope>();
+    return *tasks_;
+}
+
 Widget::~Widget() {
     detachLifetime();
+    if (tasks_) tasks_->close();
 }
 
 std::uint32_t Widget::virtualOwnerSlot() const {
@@ -186,7 +197,9 @@ SizeF Widget::sized(SizeF s) const {
 SizeF Widget::measureCached(float w, float h) {
     auto* c = contextPtr();
     std::uint64_t epoch = c ? c->layoutEpoch() : 0;
-    if (epoch && epoch == measureEpoch_ && measureW_ == w && measureH_ == h) return measureResult_;
+    if (epoch && epoch == measureEpoch_ && measureW_ == w && measureH_ == h) {
+        return measureResult_;
+    }
     ScopedDirection direction(c, resolvedDirection());
     measureResult_ = measure(w, h);
     measureEpoch_ = epoch;
@@ -269,6 +282,12 @@ std::uint32_t Widget::semanticHash(std::string_view id) const {
 }
 
 void Widget::paintTree(Painter& p, UiContext& c) {
+    if (c.retaining_) return c.paintRetained(*this, p);
+    if (c.mixing_ && c.paintMixedLeaf(*this, p)) return;
+    paintContents(p, c);
+}
+
+void Widget::paintContents(Painter& p, UiContext& c) {
     if (!visible || clippedBounds.empty()) return;
     p.pushClip(c.physical(clippedBounds));
     ScopedDirection direction(&c, resolvedDirection());

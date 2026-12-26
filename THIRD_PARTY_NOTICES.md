@@ -21,6 +21,8 @@ Nuski is written in standard C++20 and links or vendors **zero third-party C/C++
 
 ## 2. Derived Unicode & CLDR Data (`Unicode-3.0`)
 
+The compressed [Unicode 17.0.0 test data](https://www.unicode.org/Public/17.0.0/ucd/) in `tests/fixtures/unicode` is © 2025 Unicode, Inc., distributed under [Unicode-3.0](LICENSES/Unicode-3.0.txt). The original notices remain in each file.
+
 - **Files:** `src/gfx/unicode_props.cpp` (Unicode character property, BiDi, line-break, and grapheme tables), `include/nuski/i18n/i18n.h` (CLDR cardinal and ordinal plural rules for 82 locales).
 - `src/core/unicode_norm.cpp` contains normalization and case-mapping tables derived from the Unicode 16.0.0 Character Database. © 2024 Unicode, Inc. [Unicode 16.0.0 data notice](https://www.unicode.org/Public/16.0.0/ucd/ReadMe.txt).
 - **License:** **Unicode License v3 (`Unicode-3.0`)** — full text installed with the SDK at [LICENSES/Unicode-3.0.txt](LICENSES/Unicode-3.0.txt).

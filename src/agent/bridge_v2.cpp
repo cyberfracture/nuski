@@ -110,7 +110,8 @@ std::uint64_t fingerprint(const A11yNode& n) {
     auto mix = [&](unsigned char b) { hash = (hash ^ b) * 1099511628211ull; };
     mix(static_cast<unsigned char>(n.role));
     View path = n.semanticId, name = n.name;
-    if (n.role == SemanticRole::TableRow && isVirtualNodeId(n.id) && !n.rowKey.empty()) {
+    if (n.role == SemanticRole::TableRow && isVirtualNodeId(n.id) &&
+        (n.sensitive || !n.rowKey.empty())) {
         // The final path component and "Row N" caption both encode the position.
         path = path.substr(0, path.rfind('/'));
         name = {};
@@ -326,7 +327,21 @@ void paginate(Page& page, const SemanticSnapshot& snapshot, NodeId root) {
 }
 } // namespace
 
+namespace {
+using PrivateRows = std::unordered_map<NodeId, std::string>;
+
+std::string privateTableKey(const TableView& table, const A11yNode& row) {
+    const auto revision = table.modelRevision();
+    auto key = table.rowKey(static_cast<std::uint32_t>(row.id));
+    if (revision != table.modelRevision() || key.empty()) stale();
+    return key;
+}
+} // namespace
+
 struct AgentBridge::Journal final : SemanticSnapshotObserver {
+    // Sensitive table identities belong only to the current reference set.
+    // Keep them out of accessibility snapshots, public refs and diagnostics.
+    PrivateRows privateRows;
     std::shared_ptr<const SemanticSnapshot> baselineSnapshot_;
     std::vector<SemanticDelta> deltas;
     size_t bytes{};
@@ -407,14 +422,20 @@ void AgentBridge::publishRefs() {
     const auto& snapshot = *committedSnapshot_;
     Privacy policy{redact_, collectSecrets()};
     std::vector<RefEntry> refs;
+    PrivateRows privateRows;
     refs.reserve(snapshot.nodes.size());
     NodeId widget{};
     for (const auto& n : snapshot.nodes) {
         if (!isVirtualNodeId(n.id)) widget = n.id;
         auto r = entry(n, refs.size(), isVirtualNodeId(n.id) ? widget : 0);
+        if (r.ownerNodeId && n.sensitive && n.role == SemanticRole::TableRow) {
+            if (auto table = dynamic_cast<TableView*>(widgetById(root_, widget)))
+                privateRows.emplace(n.id, privateTableKey(*table, n));
+        }
         r.name = policy.name(n);
         refs.push_back(std::move(r));
     }
+    journal_->privateRows = std::move(privateRows);
     refs_ = std::move(refs);
     refGeneration_ = snapshot.windowGeneration;
 }
@@ -784,11 +805,11 @@ Row modelRow(Widget& w, View key) {
 
 void revealRow(Widget& w, Row row) {
     if (auto list = dynamic_cast<VirtualList*>(&w))
-        list->scrollTo(list->offset() + list->itemBounds(row.index).y - w.bounds.y);
+        list->revealItem(row.index);
     if (auto table = dynamic_cast<TableView*>(&w))
-        table->scrollTo(table->scrollX(), float(row.index) * TableView::kRowHeight);
+        table->revealRow(row.index);
     if (auto tree = dynamic_cast<TreeView*>(&w))
-        tree->scrollTo(float(row.index) * TreeView::kRowHeight);
+        tree->revealIndex(row.index);
 }
 
 float displacement(float start, float end, float low, float high) {
@@ -821,24 +842,32 @@ struct Destination {
     std::string key{};
     std::optional<RefEntry> ref{};
     float x{}, y{};
+    bool privateRow{};
 
-    void checkRowKey(const A11yNode& n, const Intent& intent) const {
-        if (!key.empty() && n.rowKey != key) mismatch(n.id);
+    bool matchesKey(const A11yNode& n, const Widget& w) const {
+        if (!privateRow) return n.rowKey == key;
+        auto table = dynamic_cast<const TableView*>(&w);
+        return table && n.sensitive && n.role == SemanticRole::TableRow &&
+               n.parentId == widget && privateTableKey(*table, n) == key;
+    }
+
+    void checkRowKey(const A11yNode& n, const Widget& w, const Intent& intent) const {
+        if (!key.empty() && !matchesKey(n, w)) mismatch(n.id);
         if (intent.expectedRowKey && *intent.expectedRowKey != n.rowKey) mismatch(n.id);
     }
 
-    void checkContent(const A11yNode& n, const Intent& intent) const {
-        checkRowKey(n, intent);
+    void checkContent(const A11yNode& n, const Widget& w, const Intent& intent) const {
+        checkRowKey(n, w, intent);
         if (intent.expectedFingerprint && *intent.expectedFingerprint != fingerprint(n)) mismatch(n.id);
         if (ref && !intent.allowChange && ref->fingerprint != fingerprint(n)) mismatch(n.id);
     }
 
-    const A11yNode* visibleRow(const SemanticSnapshot& s) const {
+    const A11yNode* visibleRow(const SemanticSnapshot& s, const Widget& w) const {
         auto n = s.find(id);
-        if (n && n->rowKey == key && owner(s, *n) == widget) return n;
+        if (n && !privateRow && n->rowKey == key && owner(s, *n) == widget) return n;
         const A11yNode* match{};
         for (const auto& row : s.nodes) {
-            if (row.role == SemanticRole::TableCell || row.rowKey != key || owner(s, row) != widget) continue;
+            if (row.role == SemanticRole::TableCell || !matchesKey(row, w) || owner(s, row) != widget) continue;
             if (match) unavailable("ambiguous_row_key");
             match = &row;
         }
@@ -850,11 +879,12 @@ struct Destination {
     }
 
     void resolveKey(const SemanticSnapshot& s, Widget& w, const Intent& intent) {
-        if (auto n = visibleRow(s)) {
+        if (auto n = visibleRow(s, w)) {
             checkMove(n->id, intent);
             id = n->id;
             if (!intent.reveal || !n->clippedBounds.empty()) return;
         }
+        if (privateRow && !intent.reveal) unavailable("row_not_visible");
         Row row = modelRow(w, key);
         if (!row.id) unavailable("row_not_found");
         checkMove(row.id, intent);
@@ -866,7 +896,7 @@ struct Destination {
     void probe(Widget& root, Widget& w, const SemanticSnapshot& s, const Intent& intent,
                const std::vector<RefEntry>& refs) {
         const auto& n = requireNode(s, id);
-        checkContent(n, intent);
+        checkContent(n, w, intent);
         auto b = n.clippedBounds;
         if (b.empty()) unavailable("outside_clipped_bounds");
         if (!intent.needsProbe()) return;
@@ -897,7 +927,7 @@ NodeId ownerTarget(const SemanticSnapshot& s, const Object& target) {
 }
 
 Destination destination(Widget& root, const SemanticSnapshot& s, const Object& t,
-                        const std::vector<RefEntry>& refs) {
+                        const std::vector<RefEntry>& refs, const PrivateRows& privateRows) {
     Destination dest;
     if (t.contains("rowKey")) {
         dest.key = stringParam(t, "rowKey");
@@ -907,6 +937,10 @@ Destination destination(Widget& root, const SemanticSnapshot& s, const Object& t
         dest.id = dest.ref->nodeId;
         dest.widget = dest.ref->ownerNodeId ? dest.ref->ownerNodeId : dest.id;
         dest.key = dest.ref->rowKey;
+        if (auto it = privateRows.find(dest.id); it != privateRows.end()) {
+            dest.privateRow = true;
+            dest.key = it->second;
+        }
     } else if (t.contains("x")) {
         auto w = root.hitTest(number(field(t, "x")), number(field(t, "y")));
         if (!w) unavailable("not_found");
@@ -984,11 +1018,11 @@ Object AgentBridge::cmdAgentAct(const Object& p) {
     auto start = committedSnapshot_;
     intent.checkVersion(*start, revision_, refGeneration_);
     auto before = revisions(*start, revision_);
-    auto d = destination(root_, *start, intent.target, refs_);
+    auto d = destination(root_, *start, intent.target, refs_, journal_->privateRows);
     auto& initial = enabledWidget(root_, d.widget);
     if (!d.key.empty()) d.resolveKey(*start, initial, intent);
     if (intent.reveal) {
-        if (auto n = start->find(d.id)) d.checkContent(*n, intent);
+        if (auto n = start->find(d.id)) d.checkContent(*n, initial, intent);
         revealAncestors(initial);
         refresh();
         if (start->windowGeneration != committedSnapshot_->windowGeneration) stale();

@@ -13,12 +13,15 @@ public:
     using Delegate = std::function<void(Painter&, UiContext&, RectF, const Item&, bool)>;
     explicit VirtualList(std::vector<Item> items = {});
     void setItems(std::vector<Item>);
+    void updateItem(std::size_t index, std::string title, std::string subtitle);
     const auto& items() const { return items_; }
     void setMode(Mode);
     Mode mode() const { return mode_; }
     static constexpr size_t none = std::string::npos;
     size_t currentIndex() const { return current_; }
     void select(size_t);
+    void clearSelection();
+    void revealItem(size_t index);
     RectF itemBounds(size_t) const;
     std::pair<std::size_t, std::size_t> visibleRange() const;
     std::string itemId(size_t) const;
@@ -55,7 +58,6 @@ private:
     float stride() const;
     float cellWidth() const;
     size_t indexAt(float x, float y) const;
-    void reveal();
     void drop();
     void updateInsertion(float x, float y);
     void drawBackground(Painter&, UiContext&, RectF, size_t) const;

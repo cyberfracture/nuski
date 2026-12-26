@@ -115,6 +115,8 @@ public:
     void setVirtualModel(std::size_t rowCount, CellProvider provider);
     void setRows(std::vector<std::vector<std::string>> rows);
     void setRowKeyProvider(RowKeyProvider provider);
+    // Optional inverse for off-screen selection without probing unloaded rows.
+    void setRowIndexProvider(std::function<std::size_t(std::string_view)> provider);
     std::string rowKey(std::size_t row) const;
     std::size_t rowCount() const noexcept { return rowCount_; }
     std::uint64_t modelRevision() const noexcept { return modelRevision_; }
@@ -146,7 +148,12 @@ public:
     float totalHeight() const noexcept;
     RectF headerCellBounds(std::size_t col) const noexcept;
     RectF resizeHandleBounds(std::size_t col) const noexcept;
+    RectF bodyBounds() const noexcept;
     RectF rowBounds(std::size_t row) const noexcept;
+    RectF cellBounds(std::size_t row, std::size_t col) const;
+    std::string semanticCellText(std::size_t row, std::size_t col, bool observed) const;
+    void rowUpdated(std::size_t row);
+    void revealRow(std::size_t row);
 
     Signal<std::size_t, SortOrder> sortChanged;
     Signal<std::size_t> selectionChanged;
@@ -175,7 +182,6 @@ private:
     bool updateHover(const PointerMoveEvent& e);
     void rebuildOffsets();
     void clampScroll();
-    void revealRow(std::size_t row);
     void syncValueString();
     std::size_t pageRowCount() const noexcept;
     std::size_t resizeHandleAt(float x, float y) const noexcept;
@@ -206,7 +212,6 @@ private:
     void reconcileOwnedKeys();
     void setSelectionRows(std::size_t anchor, std::size_t focus);
     void syncSelection();
-    RectF cellBounds(std::size_t row, std::size_t col) const;
     RectF treeIndent(RectF cell, TreeRowMeta meta) const;
     bool paintCell(CellPaintContext cell);
     struct Hit {
@@ -241,6 +246,7 @@ private:
     std::optional<detail::DragPress> dragPress_;
     CellProvider provider_;
     RowKeyProvider rowKeyProvider_;
+    std::function<std::size_t(std::string_view)> rowIndexProvider_;
     std::size_t rowCount_{0};
     std::uint64_t modelRevision_{0};
     std::size_t selectedRow_{kNone};
@@ -334,6 +340,7 @@ public:
 
     std::string_view selectedId() const noexcept { return selectedId_; }
     void selectId(std::string_view id);
+    void clearSelection();
 
     void setRowHeight(float height);
     float rowHeight() const noexcept { return rowHeight_; }
@@ -341,6 +348,7 @@ public:
     float maxScrollY() const noexcept;
     void scrollTo(float y);
     RectF rowBounds(std::size_t flatIndex) const noexcept;
+    void revealIndex(std::size_t index);
     RectF chevronBounds(std::size_t flatIndex) const noexcept;
 
     Signal<std::string> selectionChanged;
@@ -378,7 +386,6 @@ private:
     void paintIcon(Painter& p, UiContext& c, std::string key, RectF box, Color fg);
     void flattenNodes(const std::vector<Node>& nodes, std::size_t depth, std::size_t parentIdx);
     void clampScroll();
-    void revealIndex(std::size_t index);
     std::size_t findFlatIndex(std::string_view id) const noexcept;
     std::size_t rowAt(float x, float y) const noexcept;
     void selectFlatIndex(std::size_t index);

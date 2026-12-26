@@ -15,8 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+import check_api_compat as compat
 import check_contracts as contracts
 import compile_shaders as shaders
+import compare_frames as frames
 import quality
 import test_apex_sweep as apex
 import test_benchmarks as benchmarks
@@ -45,6 +47,11 @@ class QualityTests(unittest.TestCase):
             with cmake.open("a", encoding="utf-8") as target:
                 target.write('add_test(NAME y COMMAND python "tests/test_y.py")\n')
             self.assertEqual([], list(contracts.unregistered_tests(tests)))
+
+    def test_piped_test_driver(self):
+        fragment = ("add_executable(test_x tests/test_x.cpp)\n"
+                    "add_test(NAME vector COMMAND python driver.py $<TARGET_FILE:test_x>)")
+        self.assertIn("test_x.cpp", contracts.registered_sources(fragment))
 
     def test_source_boundaries(self):
         valid = '#include "window_base.h"\n// dlopen("libwrong.so", 0)\n'
@@ -131,6 +138,42 @@ class QualityTests(unittest.TestCase):
         for change in [dict(configsEvaluated=0), dict(truncated=True), dict(failures=[1]), dict(passed=False)]:
             with self.assertRaises(ValueError):
                 apex.check_reply(request, dict(response, result={**ok, **change}))
+
+    def test_api_compatibility(self):
+        old = {"classes": {"Widget": {"methods": ["void accept()"], "signals": ["closed"]}},
+               "enums": {"Level": {"values": ["A", "B"]}}}
+        new = {"classes": {"Widget": {"methods": ["void accept()", "void cancel()"], "signals": ["closed"]}},
+               "enums": {"Level": {"values": ["A", "B", "C"]}}}
+        self.assertEqual(compat.compare(old, new), [])
+        new["enums"]["Level"]["values"] = ["B", "A", "C"]
+        new["classes"]["Widget"]["signals"].clear()
+        new["classes"]["Widget"]["methods"][0] = "bool accept()"
+        self.assertEqual(len(compat.compare(old, new)), 4)
+        with self.assertRaises(KeyError):
+            compat.compare(old, new, [{"published": ("classes", "Widget", "signals", "closed")}])
+
+    def test_frame_budgets(self):
+        warm = dict(iterations=25, p50_us=105, retainedHits=25, prims=60, allocations=0,
+                    layoutPasses=0, primBytesCopied=96000, warmShapeMisses=0,
+                    warmEllipsizeMisses=0, warmRasterizations=0)
+        changed = dict(iterations=25, p50_us=400, retainedHits=0, prims=64, allocations=1900,
+                       layoutPasses=25, primBytesCopied=200000, subtreeHits=8300)
+        before = dict(mode="benchmark", benchmarks={frames.WARM: dict(
+            iterations=25, p50_us=100, mutated_p50_us=500, prims=64)})
+
+        def check(a, b):
+            frames.compare([before], [dict(mode="benchmark", benchmarks={frames.WARM: a, frames.MUTATED: b})])
+
+        check(warm, changed)
+        for key, value in (("iterations", 24), ("allocations", 1), ("layoutPasses", 1),
+                           ("retainedHits", 24), ("primBytesCopied", 96001), ("p50_us", 106)):
+            with self.assertRaises(ValueError):
+                check({**warm, key: value}, changed)
+        for key, value in (("allocations", 1901), ("layoutPasses", 26), ("subtreeHits", 8299),
+                           ("primBytesCopied", 300000), ("prims", 67), ("p50_us", 401),
+                           ("p50_us", float("nan"))):
+            with self.assertRaises(ValueError):
+                check(warm, {**changed, key: value})
 
     def test_incremental_budget(self):
         benchmarks.require_savings("cached", 2, 10)

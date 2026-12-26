@@ -58,6 +58,8 @@
 #define NUSKI_TEST_FONT "tests/fixtures/test_sans.ttf"
 #endif
 
+std::uint64_t benchAllocationCount() noexcept;
+
 namespace {
 
 using namespace nuski;
@@ -181,7 +183,33 @@ Json::Object benchWrappedEditor(const gfx::FontFace& font, const BenchConfig& cf
     return result;
 }
 
-Json::Object benchWidgetTree1k(const gfx::FontFace& font, const BenchConfig& cfg) {
+struct TreeCounters {
+    std::uint64_t layouts{}, copies{}, hits{}, subtrees{}, allocations{}, measured{}, arranged{}, semantic{};
+
+    explicit TreeCounters(const ui::UiContext& ctx)
+        : layouts(ctx.layoutPasses), copies(ctx.retainedPrimBytesCopied),
+          hits(ctx.retainedHits), subtrees(ctx.retainedSubtreeHits),
+          measured(ctx.reusedMeasurements), arranged(ctx.reusedArrangements), semantic(ctx.semanticPasses) {}
+
+    void render(ui::UiContext& ctx, ui::FlexBox& root, gfx::DrawList& list) {
+        const auto before = benchAllocationCount();
+        ctx.RenderFrame(root, list, 1280.f, 12000.f, 1.f);
+        allocations += benchAllocationCount() - before;
+    }
+
+    void report(Json::Object& obj, const ui::UiContext& ctx) const {
+        obj["layoutPasses"] = jsonInt(ctx.layoutPasses - layouts);
+        obj["primBytesCopied"] = jsonInt(ctx.retainedPrimBytesCopied - copies);
+        obj["retainedHits"] = jsonInt(ctx.retainedHits - hits);
+        obj["subtreeHits"] = jsonInt(ctx.retainedSubtreeHits - subtrees);
+        obj["allocations"] = jsonInt(allocations);
+        obj["reusedMeasurements"] = jsonInt(ctx.reusedMeasurements - measured);
+        obj["reusedArrangements"] = jsonInt(ctx.reusedArrangements - arranged);
+        obj["semanticPasses"] = jsonInt(ctx.semanticPasses - semantic);
+    }
+};
+
+void benchWidgetTree1k(Json::Object& benchmarks, const gfx::FontFace& font, const BenchConfig& cfg) {
     ui::UiContext context(font);
     ui::FlexBox root(ui::Direction::Column, 2.f, 4.f);
     root.semanticId = "tree/root";
@@ -193,28 +221,29 @@ Json::Object benchWidgetTree1k(const gfx::FontFace& font, const BenchConfig& cfg
     const auto shapeBefore = context.shapeMisses;
     const auto ellipsizeBefore = context.ellipsizeMisses;
     const auto rasterBefore = context.glyphs.rasterizations;
-    const auto retainedBefore = context.retainedHits;
-    const auto stats = runTimed(0, cfg.iterations, [&] {
-        context.RenderFrame(root, list, 1280.f, 12000.f, 1.f);
-    });
-    const auto shapeAfter = context.shapeMisses;
-    const auto ellipsizeAfter = context.ellipsizeMisses;
-    const auto rasterAfter = context.glyphs.rasterizations;
-    const auto retainedAfter = context.retainedHits;
+    TreeCounters warm(context);
+    const auto stats = runTimed(0, cfg.iterations, [&] { warm.render(context, root, list); });
+    auto obj = makeTimingObject(stats);
+    warm.report(obj, context);
+    obj["prims"] = jsonInt(list.prims().size());
+    obj["warmShapeMisses"] = jsonInt(context.shapeMisses - shapeBefore);
+    obj["warmEllipsizeMisses"] = jsonInt(context.ellipsizeMisses - ellipsizeBefore);
+    obj["warmRasterizations"] = jsonInt(context.glyphs.rasterizations - rasterBefore);
+
     int mutation = 0;
+    TreeCounters changed(context);
     const auto mutatedStats = runTimed(0, cfg.iterations, [&] {
         mutableLabel->accessibleName = "Item 0 mutation " + std::to_string(++mutation);
-        context.RenderFrame(root, list, 1280.f, 12000.f, 1.f);
+        changed.render(context, root, list);
     });
-    auto obj = makeTimingObject(stats);
-    obj["prims"] = jsonInt(list.prims().size());
-    obj["retainedHits"] = jsonInt(retainedAfter - retainedBefore);
+    auto mutated = makeTimingObject(mutatedStats);
+    changed.report(mutated, context);
+    mutated["prims"] = jsonInt(list.prims().size());
+    // Preserve timing keys for historical reports.
     obj["mutated_p50_us"] = mutatedStats.p50_us;
     obj["mutated_p95_us"] = mutatedStats.p95_us;
-    obj["warmShapeMisses"] = jsonInt(shapeAfter - shapeBefore);
-    obj["warmEllipsizeMisses"] = jsonInt(ellipsizeAfter - ellipsizeBefore);
-    obj["warmRasterizations"] = jsonInt(rasterAfter - rasterBefore);
-    return obj;
+    benchmarks["widget_tree_1k_build"] = std::move(obj);
+    benchmarks["widget_tree_1k_mutation"] = std::move(mutated);
 }
 
 ui::Button* buildCardGrid1080p(ui::FlexBox& root) {
@@ -1284,12 +1313,29 @@ void validateWidgetTree(const Json::Object& obj) {
     ensure(requireInt(obj, "warmShapeMisses", name) == 0, "warmShapeMisses != 0");
     ensure(requireInt(obj, "warmEllipsizeMisses", name) == 0, "warmEllipsizeMisses != 0");
     ensure(requireInt(obj, "warmRasterizations", name) == 0, "warmRasterizations != 0");
-    ensure(requireInt(obj, "retainedHits", name) >= 0, "negative retainedHits");
+    const auto iterations = requireInt(obj, "iterations", name);
+    ensure(requireInt(obj, "retainedHits", name) == iterations, "incomplete frame reuse");
+    ensure(requireInt(obj, "layoutPasses", name) == 0, "warm layout pass");
+    ensure(requireInt(obj, "allocations", name) == 0, "warm heap allocation");
+    const auto bytes = requireInt(obj, "prims", name) * iterations * std::int64_t(sizeof(gfx::DrawPrim));
+    ensure(requireInt(obj, "primBytesCopied", name) == bytes, "warm primitive copy budget");
     const double mutated50 = requireNumber(obj, "mutated_p50_us", name);
     const double mutated95 = requireNumber(obj, "mutated_p95_us", name);
     ensure(std::isfinite(mutated50), "non-finite mutated_p50_us");
     ensure(mutated50 >= 0.0, "negative mutated_p50_us");
     ensure(mutated95 >= mutated50, "mutated_p95_us < mutated_p50_us");
+}
+
+void validateMutation(const Json::Object& obj) {
+    constexpr std::string_view name = "widget_tree_1k_mutation";
+    validateTiming(obj, name);
+    const auto iterations = requireInt(obj, "iterations", name);
+    ensure(requireInt(obj, "retainedHits", name) == 0, "mutation ignored");
+    ensure(requireInt(obj, "subtreeHits", name) >= 332 * iterations, "lost sibling reuse");
+    ensure(requireInt(obj, "layoutPasses", name) <= iterations, "repeated layout");
+    ensure(requireInt(obj, "reusedArrangements", name) >= 332 * iterations, "lost arrangement reuse");
+    if (iterations >= 25)
+        ensure(requireInt(obj, "allocations", name) <= 76 * iterations, "mutation allocation budget");
 }
 
 void validateSwDamage(const Json::Object& obj) {
@@ -1421,6 +1467,8 @@ void validateSmokeJson(std::string_view jsonText) {
                                         "wrapped_editor_100_lines"));
     validateWidgetTree(requireObject(requireKey(benches, "widget_tree_1k_build", "benchmarks"),
                                      "widget_tree_1k_build"));
+    validateMutation(requireObject(requireKey(benches, "widget_tree_1k_mutation", "benchmarks"),
+                                   "widget_tree_1k_mutation"));
     validateSwDamage(requireObject(requireKey(benches, "sw_1080p_full_vs_5pct_damage", "benchmarks"),
                                    "sw_1080p_full_vs_5pct_damage"));
     validateGlyphRaster(requireObject(requireKey(benches, "glyph_raster_cold_vs_warm", "benchmarks"),
@@ -1450,7 +1498,7 @@ void validateSmokeJson(std::string_view jsonText) {
 Json buildReport(const gfx::FontFace& font, const BenchConfig& cfg) {
     Json::Object benchmarks;
     benchmarks["wrapped_editor_100_lines"] = benchWrappedEditor(font, cfg);
-    benchmarks["widget_tree_1k_build"] = benchWidgetTree1k(font, cfg);
+    benchWidgetTree1k(benchmarks, font, cfg);
     benchmarks["sw_1080p_full_vs_5pct_damage"] = benchSw1080pDamage(font, cfg);
     benchmarks["glyph_raster_cold_vs_warm"] = benchGlyphRaster(font, cfg);
     benchmarks["audit_500_labels"] = benchAudit500Labels(font, cfg);

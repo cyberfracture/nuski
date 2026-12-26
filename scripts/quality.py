@@ -24,7 +24,11 @@ REQUIRED = SMOKE | {
     "test_ui_desktop_additions", "test_compact_desktop", "test_layout_spring_dsl", "test_dock", "test_i18n_rtl",
     "test_a11y_bridges", "test_os_edge_cases_ui", "test_devtools_passive_audit", "test_audit_sweep",
     "test_agent", "test_agentic_dx", "test_agent_harness_trace", "test_live_session", "bench_nuski_smoke",
-    "api_spec_check", "license_check", "source_contracts", "test_quality", "test_api_spec_tools",
+    "unicode_bidi", "unicode_grapheme", "unicode_line",
+    "foundation_tasks", "foundation_items", "foundation_actions", "foundation_stability",
+    "desktop_trace", "property_frames", "property_trace", "property_overlays", "property_windows",
+    "property_docking", "property_drag", "property_reducer",
+    "api_spec_check", "api_compatibility", "license_check", "source_contracts", "test_quality", "test_api_spec_tools",
     "test_scaffold", "test_nuski_mcp", "apex_sweep", "gallery_audit_matrix", "gallery_headless_audit",
     "gallery_apex_headless_audit",
 }
@@ -41,7 +45,7 @@ def run(*args, **kwargs):
 
 
 def quick():
-    for name in ("check_licenses", "check_api_spec", "check_contracts"):
+    for name in ("check_licenses", "check_api_spec", "check_api_compat", "check_contracts"):
         run(sys.executable, f"scripts/{name}.py")
     run(sys.executable, "-m", "unittest", "tests/test_api_spec_tools.py", "tests/test_quality.py",
         "tests/test_pre_push.py", "tests.test_nuski_mcp.TestProcessTransport")

@@ -3,6 +3,7 @@
 #include <nuski/ui/overlays.h>
 #include <nuski/ui/text_controls.h>
 #include "text_metrics.h"
+#include "../gfx/draw_replay.h"
 
 #include <array>
 #include <bit>
@@ -478,10 +479,39 @@ bool matchesCommonFlags(const Widget& w, const RetainedNode& snap) noexcept {
            matchesFocusFields(w, snap);
 }
 
-bool matchesWidgetFields(const Widget& w, const RetainedNode& snap) noexcept {
-    return matchesCommonFlags(w, snap) && w.visible == snap.visible && w.hovered == snap.hovered &&
-           sameStates(w.states, snap.states) && matchesGeometryFields(w, snap) &&
-           matchesTextFields(w, snap) && matchesSpecificFields(w, snap);
+bool inheritsPaint(const Widget& w, const RetainedNode& snap) noexcept {
+    return w.layoutDirection == snap.layoutDirection && w.states.enabled == snap.states.enabled &&
+           sameRect(w.clippedBounds, snap.clippedBounds);
+}
+
+// Value and tooltip text are semantic metadata on these three exact types.
+// Neither affects their drawing while the tooltip overlay is inactive.
+bool sameDrawing(const Widget& w, const RetainedNode& prev) noexcept {
+    return matchesCommonFlags(w, prev) && w.visible == prev.visible && w.hovered == prev.hovered &&
+           sameStates(w.states, prev.states) && matchesGeometryFields(w, prev) &&
+           w.accessibleName == prev.accessibleName && matchesSpecificFields(w, prev);
+}
+
+bool matchesWidgetFields(const Widget& w, const RetainedNode& prev) noexcept {
+    return sameDrawing(w, prev) && w.semanticId == prev.semanticId &&
+           w.value == prev.value && w.tooltip == prev.tooltip;
+}
+
+bool sameIntrinsicSize(const Widget& w, const RetainedNode& prev) {
+    if (prev.kind == RetainedKind::FlexBox) return matchesFlexFields(static_cast<const FlexBox&>(w), prev);
+    if (w.accessibleName != prev.accessibleName) return false;
+    if (prev.kind == RetainedKind::Label) {
+        const auto& label = static_cast<const Label&>(w);
+        return sameFloat(label.fontSize, prev.fontSize) && label.wordWrap == prev.wordWrap;
+    }
+    const auto& button = static_cast<const Button&>(w);
+    return button.buttonSize == prev.buttonSize && button.buttonStyleOverride == prev.buttonStyleOverride;
+}
+
+bool sameSemantics(const Widget& w, const RetainedNode& prev) {
+    return matchesCommonFlags(w, prev) && sameStates(w.states, prev.states) &&
+           matchesTextFields(w, prev) && w.visible == prev.visible &&
+           sameRect(w.bounds, prev.bounds) && sameRect(w.clippedBounds, prev.clippedBounds);
 }
 
 bool canCaptureRetained(bool tooltipReady, float w, float h, std::size_t primCount) noexcept {
@@ -552,11 +582,11 @@ bool isNodePainted(const Widget& w, bool parentPainted) noexcept {
     return parentPainted && w.visible && !w.clippedBounds.empty();
 }
 
-bool shouldInvalidateRetained(bool focusCleared, std::uint64_t allocBefore,
+bool shouldInvalidateRetained(bool recording, std::uint64_t allocBefore,
                               std::uint64_t evictionsBefore, const PaintAtlasEpochs& epochsBefore,
                               const GlyphAtlasCache& glyphs,
                               const SpriteAtlasCache& sprites) noexcept {
-    return focusCleared || glyphs.allocationFailures != allocBefore ||
+    return !recording || glyphs.allocationFailures != allocBefore ||
            glyphs.pageEvictions != evictionsBefore ||
            epochsBefore.evicted(glyphs.atlas, sprites.atlas);
 }
@@ -576,6 +606,8 @@ struct UiContext::RetainedFrame {
     const Widget* root{};
     const Widget* rootParent{};
     RectF rootParentClippedBounds{};
+    LayoutDirection parentDirection{};
+    bool parentInteractive{};
     float width{};
     float height{};
     float scale{};
@@ -587,7 +619,60 @@ struct UiContext::RetainedFrame {
     std::uint64_t missingGlyphDelta{};
     AtlasSnapshot maskAtlas;
     AtlasSnapshot spriteAtlas;
+    using Position = gfx::detail::DrawReplay::Position;
+    struct PaintSpan {
+        Position first, last;
+        std::size_t end{};
+        std::uint64_t missing{};
+        bool reuse{}, layoutClean{}, measured{};
+        float width{}, height{};
+        SizeF result{};
+    };
+    struct Leaf {
+        RetainedNode node;
+        PaintSpan span;
+        LayoutDirection direction{};
+        RectF clip{};
+        std::uint32_t tag{};
+        bool enabled{};
+
+        bool matches(const Widget& w, RectF parentClip, std::uint32_t sid) const {
+            return node.nodeId == w.nodeId() && tag == sid && direction == w.resolvedDirection() &&
+                   enabled == w.interactive() && sameRect(clip, parentClip) && matchesWidgetFields(w, node);
+        }
+    };
+    std::vector<Leaf> leaves;
+    std::size_t leafBytes{};
+    bool mixed{}, mixedAborted{}, semanticDirty{};
     std::vector<RetainedNode> nodes;
+    std::vector<PaintSpan> spans;
+    gfx::detail::DrawReplay replay;
+    std::size_t next{};
+    bool reuse{};
+
+    bool canRecordLeaf(const Widget& w) const {
+        constexpr std::size_t byteLimit = 2u * 1024u * 1024u;
+        return !mixedAborted && next < 8192 && widgetTextBytes(w) <= byteLimit - leafBytes;
+    }
+
+    // Descendants can be the next dirty branch. Keep their slices relative to
+    // the new frame even if a previous sibling changed length or clip count.
+    void rebase(std::size_t index, Position start) {
+        const auto old = spans[index].first;
+        const auto shift = [&](Position& pos) {
+            pos.prim = start.prim + (pos.prim - old.prim);
+            pos.clip = start.clip + (pos.clip - old.clip);
+        };
+        next = spans[index].end;
+        for (auto i = index; i < next; ++i) {
+            auto& node = nodes[i];
+            if (!node.painted) continue;
+            node.ptr->textTruncated = node.textTruncated;
+            shift(spans[i].first);
+            shift(spans[i].last);
+        }
+    }
+
     gfx::DrawList drawList;
 };
 
@@ -1111,7 +1196,9 @@ bool UiContext::matchesRetainedViewport(const Widget& root, float w, float h,
                                         float nextScale) const noexcept {
     const auto& rf = *retainedFrame_;
     if (rf.root != &root || rf.rootParent != root.parent()) return false;
-    if (root.parent() && !sameRect(root.parent()->clippedBounds, rf.rootParentClippedBounds)) {
+    if (auto* parent = root.parent(); parent &&
+        (!sameRect(parent->clippedBounds, rf.rootParentClippedBounds) ||
+         parent->resolvedDirection() != rf.parentDirection || parent->interactive() != rf.parentInteractive)) {
         return false;
     }
     return sameFloat(w, rf.width) && sameFloat(h, rf.height) && sameFloat(nextScale, rf.scale);
@@ -1129,7 +1216,7 @@ bool UiContext::matchesRetainedContext() const noexcept {
 
 bool UiContext::canCheckRetained(const Widget& root, float w, float h,
                                  float nextScale) const noexcept {
-    if (!retainedFrame_ || !retainedFrame_->valid || tooltipReady_) return false;
+    if (!retainedFrame_ || !retainedFrame_->valid || retainedFrame_->mixed || tooltipReady_) return false;
     return matchesRetainedViewport(root, w, h, nextScale) &&
            classifyRetainedWidget(root).has_value() && matchesRetainedContext();
 }
@@ -1151,42 +1238,280 @@ bool UiContext::verifyRetainedSubtree(const Widget& w, std::size_t& idx) const n
     return true;
 }
 
-bool UiContext::captureRetainedSubtree(Widget& w, bool parentPainted,
-                                       std::size_t& stringBytes) const {
-    constexpr std::size_t kMaxRetainedNodes = 8192u;
-    constexpr std::size_t kMaxRetainedStringBytes = 2u * 1024u * 1024u;
-    if (w.contextPtr() != this) return false;
+struct UiContext::Capture {
+    std::size_t count{}, stringBytes{};
+    bool reuse{};
+
+    bool childCanReuse(const Widget& w, const RetainedNode& prev, bool inherit) const noexcept {
+        return inherit && reuse && inheritsPaint(w, prev);
+    }
+
+    bool record(Widget& w, RetainedNode& node, RetainedKind kind, bool painted,
+                bool shared, bool& semanticsChanged) const {
+        if (shared && matchesWidgetFields(w, node)) return true;
+        semanticsChanged |= !sameSemantics(w, node);
+        const auto previousTruncation = node.textTruncated;
+        const bool same = shared && sameDrawing(w, node);
+        captureCommonFields(w, kind, w.structureVersion(), painted, node);
+        if (same) node.textTruncated = previousTruncation;
+        return same;
+    }
+
+    bool fits(const Widget& w) {
+        constexpr std::size_t maxNodes = 8192, maxBytes = 2u * 1024u * 1024u;
+        const auto bytes = widgetTextBytes(w);
+        if (count >= maxNodes || bytes > maxBytes - stringBytes) return false;
+        stringBytes += bytes;
+        return true;
+    }
+
+    void checkOrder(const Widget& w, const RetainedNode& prev, bool painted, std::uint64_t version) {
+        // Draw tags are assigned in paint order, including duplicate and empty IDs.
+        // Keep both maps only if the entire sequence of registrations is stable.
+        reuse = reuse && matchesIdentity(w, version, prev) && painted == prev.painted &&
+                w.semanticId == prev.semanticId;
+    }
+};
+
+bool UiContext::prepareSubtree(Widget& w, Capture& capture, bool parentPainted, bool inherit) {
     const auto kind = classifyRetainedWidget(w);
-    if (!kind) return false;
-    const auto bytes = widgetTextBytes(w);
-    if (retainedFrame_->nodes.size() >= kMaxRetainedNodes ||
-        bytes > kMaxRetainedStringBytes - stringBytes) {
-        return false;
-    }
-    stringBytes += bytes;
+    if (!kind || w.contextPtr() != this || !capture.fits(w)) return false;
     const bool painted = isNodePainted(w, parentPainted);
-    auto& node = retainedFrame_->nodes.emplace_back();
-    captureCommonFields(w, *kind, w.structureVersion(), painted, node);
-    for (auto& child : w.children()) {
-        if (!captureRetainedSubtree(*child, painted, stringBytes)) return false;
+    const auto index = capture.count++;
+    auto& rf = *retainedFrame_;
+    if (index == rf.nodes.size()) {
+        rf.nodes.emplace_back();
+        rf.spans.emplace_back();
+        capture.reuse = false;
     }
+    auto& node = rf.nodes[index];
+    capture.checkOrder(w, node, painted, w.structureVersion());
+    const bool shared = capture.childCanReuse(w, node, inherit);
+    bool unchanged = capture.record(w, node, *kind, painted, shared, rf.semanticDirty);
+    for (auto& child : w.children()) {
+        const auto childIndex = capture.count;
+        if (!prepareSubtree(*child, capture, painted, shared)) return false;
+        if (!rf.spans[childIndex].reuse) unchanged = false;
+    }
+    rf.spans[index].end = capture.count;
+    rf.spans[index].reuse = unchanged;
     return true;
+}
+
+bool UiContext::prepareRetained(Widget& root, Painter& p, float w, float h, bool allowReuse) {
+    if (!allowReuse || isDragging() || tooltipReady_ || !classifyRetainedWidget(root)) return false;
+    if (!retainedFrame_) retainedFrame_ = std::make_unique<RetainedFrame>();
+    auto& rf = *retainedFrame_;
+    Capture capture;
+    capture.reuse = canCheckRetained(root, w, h, scale);
+    rf.semanticDirty = !capture.reuse;
+    if (!prepareSubtree(root, capture, true, true)) return false;
+    rf.mixed = false;
+    rf.leaves.clear();
+    rf.valid = false;
+    rf.nodes.resize(capture.count);
+    rf.spans.resize(capture.count);
+    rf.reuse = capture.reuse && rf.tokenRevision == tokenRevision_;
+    rf.next = 0;
+    rf.semanticDirty |= !capture.reuse;
+    rememberMeasurements(capture.reuse);
+    rf.replay.begin(p, rf.drawList, rf.reuse);
+    return true;
+}
+
+void UiContext::paintRetained(Widget& w, Painter& p) {
+    auto& rf = *retainedFrame_;
+    const auto index = rf.next++;
+    auto& span = rf.spans[index];
+    auto& node = rf.nodes[index];
+    if (!node.painted) {
+        rf.next = span.end;
+        return;
+    }
+    const auto start = rf.replay.position(p);
+    if (rf.reuse && span.reuse) {
+        rf.replay.append(p, rf.drawList, span.first, span.last);
+        retainedPrimBytesCopied += (span.last.prim - span.first.prim) * sizeof(gfx::DrawPrim);
+        ++retainedSubtreeHits;
+        glyphs.missingGlyphs += span.missing;
+        rf.rebase(index, start);
+        return;
+    }
+    const auto before = glyphs.missingGlyphs;
+    w.paintContents(p, *this);
+    rf.semanticDirty |= node.textTruncated != w.textTruncated;
+    node.textTruncated = w.textTruncated;
+    span.first = start;
+    span.last = rf.replay.position(p);
+    span.missing = glyphs.missingGlyphs - before;
+}
+
+static std::optional<RetainedKind> leafKind(const Widget& w, const Painter& p) {
+    if (!w.children().empty() || !isNodePainted(w, true) || p.vectorSink()) return std::nullopt;
+    const auto kind = classifyRetainedWidget(w);
+    return kind == RetainedKind::FlexBox ? std::nullopt : kind;
+}
+
+bool UiContext::paintMixedLeaf(Widget& w, Painter& p) {
+    const auto kind = leafKind(w, p);
+    if (!kind) return false;
+    RectF clip;
+    auto& rf = *retainedFrame_;
+    if (!rf.replay.parentClip(p, clip)) return false;
+    if (!rf.canRecordLeaf(w)) return false;
+    rf.leafBytes += widgetTextBytes(w);
+    if (rf.next == rf.leaves.size()) rf.leaves.emplace_back();
+    auto& leaf = rf.leaves[rf.next++];
+    const auto sid = registerFrameId(w.nodeId(), w.semanticId);
+    const auto first = rf.replay.position(p);
+    auto& span = leaf.span;
+    if (rf.reuse && leaf.matches(w, clip, sid) && matchesRetainedContext()) {
+        rf.replay.append(p, rf.drawList, span.first, span.last);
+        retainedPrimBytesCopied += (span.last.prim - span.first.prim) * sizeof(gfx::DrawPrim);
+        ++retainedSubtreeHits;
+        glyphs.missingGlyphs += span.missing;
+        w.textTruncated = leaf.node.textTruncated;
+        p.setSemanticId(sid);
+    } else {
+        const auto before = glyphs.missingGlyphs;
+        w.paintContents(p, *this);
+        captureCommonFields(w, *kind, w.structureVersion(), true, leaf.node);
+        leaf.node.textTruncated = w.textTruncated;
+        leaf.tag = sid;
+        leaf.direction = w.resolvedDirection();
+        leaf.clip = clip;
+        leaf.enabled = w.interactive();
+        span.missing = glyphs.missingGlyphs - before;
+    }
+    span.first = first;
+    span.last = rf.replay.position(p);
+    return true;
+}
+
+// Unknown widgets still get their normal measure, arrange and paint callbacks.
+// Only reuse exact built-in leaves after checking their final geometry and tag.
+bool UiContext::paintMixed(Widget& root, Painter& p, float w, float h) {
+    if (!retainedFrame_) retainedFrame_ = std::make_unique<RetainedFrame>();
+    auto& rf = *retainedFrame_;
+    rf.reuse = rf.valid && rf.mixed && matchesRetainedViewport(root, w, h, scale) &&
+               matchesRetainedContext() && rf.tokenRevision == tokenRevision_;
+    rf.valid = false;
+    rf.mixed = rf.semanticDirty = true;
+    rf.mixedAborted = false;
+    const auto revision = tokenRevision_;
+    rf.nodes.clear();
+    rf.spans.clear();
+    rf.next = rf.leafBytes = 0;
+    rf.replay.begin(p, rf.drawList, rf.reuse);
+    ScopedFlag guard(mixing_);
+    root.paintTree(p, *this);
+    gfx::detail::DrawReplay::end(p);
+    rf.leaves.resize(rf.next);
+    return !rf.mixedAborted && !rf.leaves.empty() && revision == tokenRevision_;
 }
 
 void UiContext::invalidateRetained() noexcept {
     if (!retainedFrame_) return;
     retainedFrame_->valid = false;
+    retainedFrame_->reuse = false;
+    if (mixing_) {
+        // A custom painter can move focus. Keep live references valid until
+        // its callback returns, then discard the entire mixed recording.
+        retainedFrame_->mixedAborted = true;
+        return;
+    }
+    retainedFrame_->leaves.clear();
     retainedFrame_->root = nullptr;
     retainedFrame_->missingGlyphDelta = 0;
     retainedFrame_->nodes.clear();
+    retainedFrame_->spans.clear();
     retainedFrame_->drawList.clear();
 }
 
 bool UiContext::canReuseLayout(Widget& root, float w, float h, float nextScale) const {
-    if (!canCheckRetained(root, w, h, nextScale)) return false;
+    if (isDragging() || !canCheckRetained(root, w, h, nextScale)) return false;
     std::size_t idx = 0;
     if (!verifyRetainedSubtree(root, idx) || idx != retainedFrame_->nodes.size()) return false;
     return !hasInvalidFocus(root) && !hasInvalidPointerState(root);
+}
+
+bool UiContext::verifyLayoutNode(const Widget& w, std::size_t index) const {
+    const auto& prev = retainedFrame_->nodes[index];
+    return w.contextPtr() == this && matchesIdentity(w, w.structureVersion(), prev) &&
+           classifyRetainedWidget(w) == prev.kind;
+}
+
+// Validate the complete topology before promoting any cached result. Public fields
+// may have changed without a setter, including on a widget hidden last frame.
+bool UiContext::visitLayout(Widget& w, std::size_t& index, bool inherited) {
+    auto& rf = *retainedFrame_;
+    if (index >= rf.nodes.size()) return false;
+    if (!verifyLayoutNode(w, index)) return false;
+    const auto& prev = rf.nodes[index];
+
+    auto& span = rf.spans[index++];
+    const bool stable = inherited && w.visible == prev.visible && w.layoutDirection == prev.layoutDirection;
+    span.layoutClean = stable && matchesGeometryFields(w, prev) && sameIntrinsicSize(w, prev);
+    for (auto& child : w.children()) {
+        const auto i = index;
+        if (!visitLayout(*child, index, stable)) return false;
+        span.layoutClean &= rf.spans[i].layoutClean;
+    }
+    return true;
+}
+
+void UiContext::rememberMeasurements(bool sameTopology) {
+    auto& rf = *retainedFrame_;
+    for (std::size_t i = 0; i < rf.nodes.size(); ++i) {
+        auto& span = rf.spans[i];
+        const auto& w = *rf.nodes[i].ptr;
+        if (w.measureEpoch_ != layoutEpoch_) {
+            if (!sameTopology || !span.layoutClean) span.measured = false;
+            continue;
+        }
+        span.measured = true;
+        span.width = w.measureW_;
+        span.height = w.measureH_;
+        span.result = w.measureResult_;
+    }
+}
+
+void UiContext::promoteLayout() {
+    auto& rf = *retainedFrame_;
+    for (std::size_t i = 0; i < rf.nodes.size(); ++i) {
+        const auto& span = rf.spans[i];
+        if (!span.layoutClean || !span.measured) continue;
+        auto& w = *rf.nodes[i].ptr;
+        ++reusedMeasurements;
+        w.measureEpoch_ = layoutEpoch_ + 1;
+        w.measureW_ = span.width;
+        w.measureH_ = span.height;
+        w.measureResult_ = span.result;
+        if (rf.nodes[i].kind == RetainedKind::FlexBox)
+            static_cast<FlexBox&>(w).reuseArrangeEpoch_ = layoutEpoch_ + 1;
+    }
+}
+
+bool UiContext::planLayout(Widget& root, float w, float h) {
+    if (isDragging() || !canCheckRetained(root, w, h, scale)) return false;
+    std::size_t index{};
+    if (!visitLayout(root, index, true) || index != retainedFrame_->nodes.size()) return false;
+    if (retainedFrame_->spans.front().layoutClean) {
+        ++layoutEpoch_;
+        return true;
+    }
+    promoteLayout();
+    return false;
+}
+
+bool UiContext::reuseArrangement(const Widget& box, RectF rect) const noexcept {
+    if (!arranging_ || !sameRect(rect, box.bounds)) return false;
+    const auto clip = box.parent() ? rect.intersected(box.parent()->clippedBounds) : rect;
+    return sameRect(clip, box.clippedBounds);
+}
+
+bool UiContext::semanticUnchanged() const noexcept {
+    return retainedFrame_ && retainedFrame_->valid && !retainedFrame_->semanticDirty;
 }
 
 void UiContext::replayRetained(gfx::DrawList& list) {
@@ -1198,27 +1523,23 @@ void UiContext::replayRetained(gfx::DrawList& list) {
     ++retainedHits;
     syncCursor();
     list = retainedFrame_->drawList;
+    retainedPrimBytesCopied += list.prims().size_bytes();
 }
 
 void UiContext::captureRetained(Widget& root, const gfx::DrawList& list, float w, float h,
                                 float nextScale, std::uint64_t missingGlyphDelta) {
-    if (!canCaptureRetained(tooltipReady_, w, h, list.prims().size()) ||
-        !classifyRetainedWidget(root)) {
+    if (!canCaptureRetained(tooltipReady_, w, h, list.prims().size())) {
         invalidateRetained();
         return;
     }
-    if (!retainedFrame_) retainedFrame_ = std::make_unique<RetainedFrame>();
     auto& rf = *retainedFrame_;
-    rf.valid = false;
-    rf.nodes.clear();
-    std::size_t stringBytes = 0;
-    if (!captureRetainedSubtree(root, true, stringBytes)) {
-        invalidateRetained();
-        return;
-    }
     rf.root = &root;
     rf.rootParent = root.parent();
-    rf.rootParentClippedBounds = rf.rootParent ? rf.rootParent->clippedBounds : RectF{};
+    if (rf.rootParent) {
+        rf.rootParentClippedBounds = rf.rootParent->clippedBounds;
+        rf.parentDirection = rf.rootParent->resolvedDirection();
+        rf.parentInteractive = rf.rootParent->interactive();
+    }
     rf.width = w;
     rf.height = h;
     rf.scale = nextScale;
@@ -1232,6 +1553,7 @@ void UiContext::captureRetained(Widget& root, const gfx::DrawList& list, float w
     captureAtlasSnapshot(glyphs.atlas, rf.maskAtlas);
     captureAtlasSnapshot(sprites.atlas, rf.spriteAtlas);
     rf.drawList = list;
+    retainedPrimBytesCopied += list.prims().size_bytes();
     rf.valid = true;
 }
 
@@ -1255,6 +1577,8 @@ std::uint32_t UiContext::registerFrameId(NodeId node, std::string_view name) {
 }
 
 void UiContext::arrangeRoot(Widget& root, float w, float h) {
+    ScopedFlag active(arranging_);
+    ++layoutPasses;
     ++layoutEpoch_;
     root.bind(contextCell_);
     const auto measureStart = std::chrono::steady_clock::now();
@@ -1266,6 +1590,30 @@ void UiContext::arrangeRoot(Widget& root, float w, float h) {
     previousLayout_ = hash;
 }
 
+bool UiContext::retryPartial(bool recording, std::uint64_t before) const {
+    return recording && retainedSubtreeHits != before && !retainedFrame_->mixed;
+}
+
+bool UiContext::paintRoot(Widget& root, Painter& p, float w, float h, bool cleared) {
+    const bool recording = prepareRetained(root, p, w, h, !cleared);
+    if (!recording || !retainedFrame_->reuse) {
+        frameIds_.clear();
+        frameKeys_.clear();
+        nextFrameId_ = 1;
+    }
+    fill(p, root.bounds, theme.window);
+    if (recording) {
+        ScopedFlag guard(retaining_);
+        root.paintTree(p, *this);
+        gfx::detail::DrawReplay::end(p);
+    } else if (!cleared && !isDragging() && !tooltipReady_ && !root.children().empty()) {
+        return paintMixed(root, p, w, h);
+    } else {
+        root.paintTree(p, *this);
+    }
+    return recording;
+}
+
 void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h, float factor) {
     flushDeferred();
     syncThemeRevisions();
@@ -1274,7 +1622,7 @@ void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h,
     const float nextScale = sanitizeScale(factor);
     const auto replayStart = std::chrono::steady_clock::now();
     drag_.validate(root);
-    const bool reuseLayout = !isDragging() && canReuseLayout(root, w, h, nextScale);
+    const bool reuseLayout = canReuseLayout(root, w, h, nextScale);
     scale = nextScale;
     lastMeasureArrangeUs = 0.0;
     // A token change invalidates the drawing, but verified geometry is still usable.
@@ -1284,33 +1632,42 @@ void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h,
         syncA11yTree(root, true);
         return;
     }
-    if (!reuseLayout) arrangeRoot(root, w, h);
+    if (!reuseLayout && !planLayout(root, w, h)) arrangeRoot(root, w, h);
     const bool focusCleared = hasInvalidFocus(root);
     if (focusCleared) focus(nullptr);
     const bool pointerCleared = validatePointerState(root);
     syncCursor();
+    const auto hitsBefore = retainedSubtreeHits;
     const auto allocFailuresBefore = glyphs.allocationFailures;
     const auto missingBefore = glyphs.missingGlyphs;
     const auto evictionsBefore = glyphs.pageEvictions;
     const auto epochsBefore = PaintAtlasEpochs::capture(glyphs.atlas, sprites.atlas);
     list.clear();
-    frameIds_.clear();
-    frameKeys_.clear();
-    nextFrameId_ = 1;
     Painter p(list);
     const auto paintStart = std::chrono::steady_clock::now();
-    fill(p, root.bounds, theme.window);
-    root.paintTree(p, *this);
+    const bool cleared = focusCleared || pointerCleared;
+    const bool recording = paintRoot(root, p, w, h, cleared);
     if (isDragging()) drag_.paint(p, w, h);
     else paintTooltip(p, w, h);
-    lastPaintTreeUs = elapsedMicroseconds(paintStart);
-    if (isDragging() || shouldInvalidateRetained(focusCleared || pointerCleared, allocFailuresBefore,
-                                               evictionsBefore, epochsBefore, glyphs, sprites)) {
+    const bool discard = shouldInvalidateRetained(recording, allocFailuresBefore, evictionsBefore,
+                                                  epochsBefore, glyphs, sprites);
+    if (discard) {
         invalidateRetained();
+        // New glyphs can evict a page referenced by a sibling's cached primitives.
+        // Discard the partial result and paint once without any cached ranges.
+        if (retryPartial(recording, hitsBefore)) {
+            retainedSubtreeHits = hitsBefore;
+            glyphs.missingGlyphs = missingBefore;
+            list.clear();
+            Painter retry(list);
+            fill(retry, root.bounds, theme.window);
+            root.paintTree(retry, *this);
+        }
     } else {
         captureRetained(root, list, w, h, nextScale, glyphs.missingGlyphs - missingBefore);
     }
-    syncA11yTree(root);
+    lastPaintTreeUs = elapsedMicroseconds(paintStart);
+    syncA11yTree(root, semanticUnchanged());
 }
 
 std::string_view UiContext::tooltipText(const Widget& w) const {
@@ -1731,6 +2088,12 @@ bool UiContext::handle(Widget& root, const KeyEvent& e) {
         return traverse(*root.focusScope(), e.mods & window::ModShift);
     }
     if (dispatchKey(*scope, e)) return true;
+    return dispatchShortcut(root, e);
+}
+
+bool UiContext::dispatchShortcut(Widget& root, const KeyEvent& e) {
+    auto* scope = root.focusScope();
+    if (dispatchAction(root, *scope, e)) return true;
     auto it = shortcuts_.find({e.key, e.mods});
     if (scope != &root || it == shortcuts_.end() || !it->second) return false;
     auto action = it->second;

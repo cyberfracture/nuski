@@ -10,6 +10,9 @@
 #include <vector>
 
 namespace nuski::gfx {
+namespace detail {
+struct DrawReplay;
+}
 
 enum class PrimKind : std::uint8_t { RoundedRect, Shadow, GlyphMask, SpriteRgba, Capsule };
 
@@ -66,6 +69,8 @@ public:
     }
 
 private:
+    friend class Painter;
+    friend struct detail::DrawReplay;
     void growClipTable(std::size_t minEntries);
     std::uint16_t internClip(ClipRect clip, RectF bounds, std::uint16_t parent);
 

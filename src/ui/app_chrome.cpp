@@ -178,17 +178,183 @@ bool ActionRegistry::setChecked(std::string_view id, bool checked) {
     return true;
 }
 
-void ActionRegistry::bindShortcuts(UiContext& context) {
-    WeakRef<ActionRegistry> self(*this);
-    for (const auto& action : actions_) {
-        if (action.key == Key::Unknown) continue;
-        std::string actionId = action.id;
-        context.shortcut(action.key, action.mods, [self, actionId = std::move(actionId)] {
-            self.invoke([actionId](ActionRegistry& reg) { reg.trigger(actionId); });
-        });
+void UiContext::bindRegistry(ActionRegistry& registry, Widget* owner) {
+    const NodeId id = owner ? owner->nodeId() : 0;
+    std::erase_if(registries_, [&](auto& entry) {
+        bool duplicate = false;
+        entry.registry.invoke([&](ActionRegistry& old) { duplicate = &old == &registry && id == entry.id; });
+        return duplicate || !entry.registry.alive() || (entry.id && !entry.owner.alive());
+    });
+    registries_.push_back({WeakRef<ActionRegistry>(registry), owner ? WeakRef<Widget>(*owner) : WeakRef<Widget>{}, id});
+}
+
+namespace {
+bool handleShortcut(WeakRef<ActionRegistry> weak, const KeyEvent& e) {
+    bool matched = false;
+    weak.invoke([&](ActionRegistry& registry) {
+        for (const auto& a : registry.all()) {
+            if (a.key == Key::Unknown || a.key != e.key || a.mods != e.mods) continue;
+            matched = true; // A disabled local action still shadows its parent.
+            registry.trigger(a.id);
+            return;
+        }
+    });
+    return matched;
+}
+
+void syncButton(Button& button, const Action* action) {
+    button.requestFrame();
+    button.states.enabled = action && action->enabled;
+    if (!action) return;
+    button.accessibleName = action->label;
+    button.states.checked = action->checkable && action->checked;
+}
+} // namespace
+
+bool UiContext::matchRegistry(NodeId id, const KeyEvent& e) {
+    for (auto it = registries_.rbegin(); it != registries_.rend(); ++it) {
+        if (it->id == id && handleShortcut(it->registry, e)) return true;
+    }
+    return false;
+}
+
+bool UiContext::dispatchAction(Widget& root, Widget& scope, const KeyEvent& e) {
+    auto* current = focused();
+    if (!current || !current->within(scope)) current = &scope;
+    for (;;) {
+        const auto id = current ? current->nodeId() : 0;
+        if (matchRegistry(id, e)) return true;
+        if (!current) return false;
+        if (current == &scope && &scope != &root) return false;
+        current = current == &scope ? nullptr : current->parent();
     }
 }
 
+void ActionRegistry::bindShortcuts(UiContext& context) { context.bindRegistry(*this, nullptr); }
+
+void ActionRegistry::bindShortcuts(UiContext& context, Widget& scope) { context.bindRegistry(*this, &scope); }
+
+std::string ActionRegistry::shortcutConflict(std::string_view id, Key key, std::uint8_t mods) const {
+    if (key != Key::Unknown)
+        for (const auto& a : actions_)
+            if (a.id != id && a.key == key && a.mods == mods) return a.id;
+    return {};
+}
+
+bool ActionRegistry::setShortcut(std::string_view id, Key key, std::uint8_t mods, std::string hint) {
+    auto* action = find(id);
+    if (!action || !shortcutConflict(id, key, mods).empty()) return false;
+    action->key = key;
+    action->mods = key == Key::Unknown ? std::uint8_t(window::ModNone) : mods;
+    action->shortcutHint = key == Key::Unknown ? std::string{} : std::move(hint);
+    actionChanged.emit(action->id);
+    return true;
+}
+
+void ActionRegistry::bind(Button& button, std::string id) {
+    auto self = WeakRef<ActionRegistry>(*this);
+    if (button.semanticId.empty()) button.semanticId = id;
+    syncButton(button, find(id));
+    button.keep(actionChanged.connect(WeakRef<Button>(button), [self, id](Button& b, const auto& key) {
+        if (key == id) self.invoke([&](ActionRegistry& r) { syncButton(b, r.find(id)); });
+    }));
+    button.keep(button.clicked.connect(self, [id](ActionRegistry& r) { r.trigger(id); }));
+}
+
+void ActionRegistry::populate(PopupMenu& menu, const std::vector<std::string>& ids) {
+    auto self = WeakRef<ActionRegistry>(*this);
+    for (const auto& id : ids) {
+        if (id.empty()) {
+            menu.addSeparator();
+            continue;
+        }
+        auto* action = find(id);
+        if (!action) continue;
+        auto& item = menu.addItem(id, action->label, action->checkable, action->checked, action->shortcutHint);
+        syncButton(item, action);
+        item.keep(actionChanged.connect(WeakRef<Button>(item), [self, id](Button& b, const auto& key) {
+            if (key == id) self.invoke([&](ActionRegistry& r) { syncButton(b, r.find(id)); });
+        }));
+    }
+    menu.keep(actionChanged.connect(WeakRef<PopupMenu>(menu), [self](PopupMenu& m, const auto& id) {
+        self.invoke([&](ActionRegistry& r) {
+            if (auto* a = r.find(id)) m.syncItem(id, a->checkable, a->shortcutHint);
+        });
+    }));
+    menu.keep(menu.triggered.connect(self, [](ActionRegistry& r, const auto& id) { r.trigger(id); }));
+}
+
+void UndoStack::execute(const std::function<void()>& fn) {
+    executing_ = true;
+    try {
+        fn();
+    } catch (...) {
+        executing_ = false;
+        throw;
+    }
+    executing_ = false;
+}
+
+bool UndoStack::push(std::function<void()> apply, std::function<void()> revert) {
+    if (executing_ || !apply || !revert || !limit_) return false;
+    entries_.reserve(cursor_ + 1);
+    execute(apply);
+    entries_.resize(cursor_);
+    entries_.push_back({std::move(apply), std::move(revert)});
+    if (entries_.size() > limit_) entries_.erase(entries_.begin());
+    cursor_ = entries_.size();
+    changed.emit();
+    return true;
+}
+
+bool UndoStack::undo() {
+    if (!canUndo() || executing_) return false;
+    execute(entries_[cursor_ - 1].revert);
+    --cursor_;
+    changed.emit();
+    return true;
+}
+
+bool UndoStack::redo() {
+    if (!canRedo() || executing_) return false;
+    execute(entries_[cursor_].apply);
+    ++cursor_;
+    changed.emit();
+    return true;
+}
+
+void UndoStack::clear() {
+    if (executing_) return;
+    entries_.clear();
+    cursor_ = 0;
+    changed.emit();
+}
+
+void UndoStack::bind(ActionRegistry& registry, std::string undoId, std::string redoId) {
+    auto self = WeakRef<UndoStack>(*this);
+    auto install = [&](const std::string& id, const char* label, bool undoing) {
+        Action action;
+        if (auto* existing = registry.find(id)) action = *existing;
+        else {
+            action.id = id;
+            action.label = label;
+        }
+        action.enabled = undoing ? canUndo() : canRedo();
+        action.trigger = [self, undoing] {
+            self.invoke([&](UndoStack& stack) { undoing ? stack.undo() : stack.redo(); });
+        };
+        registry.registerAction(std::move(action));
+    };
+    install(undoId, "Undo", true);
+    install(redoId, "Redo", false);
+    bindings_.push_back(changed.connect(WeakRef<ActionRegistry>(registry),
+        [self, undoId, redoId](ActionRegistry& r) {
+            self.invoke([&](UndoStack& stack) {
+                r.setEnabled(undoId, stack.canUndo());
+                r.setEnabled(redoId, stack.canRedo());
+            });
+        }));
+}
 // --- MenuBar ---
 
 MenuBar::MenuBar(ActionRegistry* registry)
@@ -217,20 +383,6 @@ Button& MenuBar::addMenu(std::string key, std::string title, std::vector<std::st
     }));
     groups_.push_back(MenuGroup{std::move(key), WeakRef<Button>(btn), std::move(actionIds)});
     return btn;
-}
-
-void MenuBar::populateMenu(PopupMenu& menu, const MenuGroup& group, const ActionRegistry& registry) {
-    for (const auto& actionId : group.actionIds) {
-        if (actionId.empty()) {
-            menu.addSeparator();
-            continue;
-        }
-        const auto* action = registry.find(actionId);
-        if (!action) continue;
-        auto& item = menu.addItem(action->id, action->label, action->checkable, action->checked,
-                                  action->shortcutHint);
-        item.states.enabled = action->enabled;
-    }
 }
 
 const MenuBar::MenuGroup* MenuBar::groupAt(float x, float y) const {
@@ -290,7 +442,7 @@ bool MenuBar::showMenu(const MenuGroup& group, UiContext& c, bool keyboard) {
     auto popup = std::make_unique<PopupMenu>();
     popup->semanticId = button->semanticId + "/popup";
     popup->minimumWidth = 180.f;
-    registry_.invoke([&](ActionRegistry& reg) { populateMenu(*popup, group, reg); });
+    registry_.invoke([&](ActionRegistry& reg) { reg.populate(*popup, group.actionIds); });
     if (keyboard) popup->highlightFirst();
     connectMenu(*popup, group);
     button->states.expanded = true;
@@ -301,8 +453,6 @@ bool MenuBar::showMenu(const MenuGroup& group, UiContext& c, bool keyboard) {
 }
 
 void MenuBar::connectMenu(PopupMenu& popup, const MenuGroup& group) {
-    popup.keep(popup.triggered.connect(
-        registry_, [](ActionRegistry& target, std::string id) { target.trigger(id); }));
     popup.keep(popup.dismissed.connect(group.button, [](Button& b) { b.states.expanded = false; }));
     popup.keep(popup.dismissed.connect(WeakRef<MenuBar>(*this), [id = popup.nodeId()](MenuBar& bar) {
         const auto active = bar.activeMenu_;
@@ -339,7 +489,7 @@ void ToolBar::connectRegistry() {
     registryConn_.disconnect();
     registry_.invoke([this](ActionRegistry& reg) {
         registryConn_ = reg.actionChanged.connect(
-            WeakRef<ToolBar>(*this), [](ToolBar& bar, std::string) { bar.syncFromRegistry(); });
+            WeakRef<ToolBar>(*this), [](ToolBar& bar, std::string) { bar.syncFromRegistry(); bar.requestFrame(); });
     });
 }
 
@@ -706,6 +856,10 @@ CommandPalette::CommandPalette(ActionRegistry& registry)
     list.semanticId = "command_palette/results";
     list.flexGrow = 1.f;
     results_ = WeakRef<ResultList>(list);
+    keep(registry.actionChanged.connect(WeakRef<CommandPalette>(*this), [](CommandPalette& palette, const auto&) {
+        palette.rebuildMatches();
+        palette.requestFrame();
+    }));
     rebuildMatches();
 }
 

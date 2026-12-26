@@ -44,6 +44,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 - **Tiny, self-contained binaries (Linux x86_64 Release LTO)**: **777 KiB** stripped for a minimal native GPU+UI app (`nuski_minimal`), **2.1 MiB** stripped for the 14-module flagship workbench (`nuski_gallery_apex`).
 - **Tested rendering parity across CPU & GPU paths**: shared 256-entry stem-darkening LUT and SDF coverage math tested across scalar, SSE2, AVX2, NEON, Vulkan 1.1, Metal, and Direct3D 12 configurations.
 - **Built for both humans and autonomous agents**: native F12 live inspector HUD, read-only passive audits, and deterministic NDJSON-RPC 2.0 automation with headless virtual clocks.
+- **[Desktop state and background work](docs/desktop-foundations.md)** covers shared selection, asynchronous loading, scoped commands and undo history.
 - **[Quality checks](docs/testing.md)** treat compiler warnings as errors, run ASan, UBSan and LSan, compare GPU and CPU rendering, and exercise 432 Gallery and 432 Apex configurations. The complexity limit is 10 per function.
 
 ---

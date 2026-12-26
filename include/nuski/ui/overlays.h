@@ -32,6 +32,8 @@ public:
 
 private:
     friend class MenuBar;
+    friend class ActionRegistry;
+    void syncItem(std::string_view key, bool checkable, const std::string& hint);
     class MenuEntry;
     size_t itemAt(float x, float y) const;
     bool selectable(size_t index) const;

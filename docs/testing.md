@@ -26,7 +26,7 @@ sudo apt-get install --no-install-recommends git python3-venv cmake ninja-build 
 
 | Profile | Checks |
 | --- | --- |
-| `quick` | API spec parity, licensing, source boundaries, test registration, tooling and hook tests, complexity ≤ 10 per function |
+| `quick` | API spec parity and release compatibility, licensing, source boundaries, test registration, tooling and hook tests, complexity ≤ 10 per function |
 | `smoke` | Builds six focused tests for runtime, graphics, windows, UI, semantics and visual diffs |
 | `sanitize` | Linux full suite with ASan, UBSan and leak detection. Sanitizer findings stop the affected test |
 | `portable` | Full native RelWithDebInfo suite, including Windows, macOS and Linux Clang |
@@ -61,6 +61,61 @@ Use `python3 -m unittest discover` for the Python unit tests. The MCP integratio
 - **Linux runtime.** The source checks inspect explicit `dlopen` calls. Release checks the LTO samples and a non-LTO `FetchContent` app with `readelf`. Running `ctest -R '^linux_runtime_contract$'` also builds the source consumer. The 1.5 MiB limit applies to a stripped copy of `nuski_minimal`. The [contract checks](../scripts/check_contracts.py) list the allowed libraries. On x86-64, GCC and Clang builds use TLS descriptors where available. Older compilers use the initial-exec TLS model, so link those libraries at program startup. For a plugin loaded later with `dlopen`, use a compiler that supports `-mtls-dialect=gnu2`.
 - **Performance.** The serial Linux Release test compares medians from at least 25 samples in the same run. Steady editor frames, caret moves and appends must cost at most half a width reflow. Small damage must cost at most half a full repaint. Four times the narrow wrapping input must take at most eight times as long and stay below two seconds. Review the samples and the workload if a budget fails.
 - **Shaders.** `python3 scripts/compile_shaders.py --check` requires exact output. CTest adds `--portable` so different compiler versions can validate both SPIR-V modules and verify the stored source, include and binary fingerprint. Regenerate deliberately with `python3 scripts/compile_shaders.py` after shader changes.
+
+## Replay generated desktop tests
+
+The `property` label runs three fixed seeds of 48 actions per suite plus a test of the reducer. Each failing sequence is replayed with fresh fixtures. The reducer removes blocks of actions, then single actions, keeping only trials that produce the same assertion. The failure prints the seed, the original sequence and a command for the reduced case. The `trace` suite also prints NDJSON for the fixture with the `edit` field and `save` button.
+
+```sh
+cmake --build build/quality/sanitize --target test_properties
+ctest --test-dir build/quality/sanitize -L '^property$' --output-on-failure
+build/quality/sanitize/test_properties trace "ttktberhc"
+build/quality/sanitize/test_properties frames "awbhpsvijn"
+```
+
+| Suite | Actions |
+| --- | --- |
+| `frames` | Toggle captions `a b`, button variant `c`, theme `t`, pressed and hover states `p h`, gap `g`, wrapping `w`, disabled parent `d`, style `s`, width `x`, direction `r`, scale `l`, visibility `v`, font size `f`, sensitive data `u`, keyboard focus `j`, ID `i` or child membership `n`. |
+| `trace` | Type `t`, go home `k` or end `e`, backspace `b`, click Save `c`, resize `r` or hover `h`. Compare the editor, caret, clicks and pointer capture with a model after each request. |
+| `overlays` | Open a menu `m` or dialog `d`, press Down `n` or Escape `e`, or close the top layer `x`. |
+| `docking` | Add or activate `a`, close `c`, move to the center `m`, left `l` or right `r`, or round-trip the layout `s`. |
+| `drag` | Begin `b`, move `m`, release inside `r` or outside `x`, or cancel `c`. |
+| `windows` | Open `o`, close `c`, create a popup `p` or dispatch pending events `f`. |
+
+The frame test compares software pixels, draw-tag ownership and the accessibility tree against a newly constructed UI after each mutation and again after a warm replay. It compares node relationships by tree position because node IDs and revision counters are local to each fixture.
+
+## Check incremental rendering
+
+`UiContext::RenderFrame` can retain trees composed entirely of built-in `FlexBox`, `Label` and non-loading, unmasked `Button` widgets. Applications can keep assigning public fields directly. An unchanged frame skips layout and painting. Hover and color-only changes skip layout. A changed caption remeasures affected branches and their ancestors. Unchanged flex branches can keep their arrangement when the rectangle and clip still match. Semantic metadata updates can reuse the drawing. Paint-only changes skip snapshot collection if the semantic state is unchanged. A changed paint order or semantic ID rebuilds the draw tags. A viewport, font, atlas, theme or style change invalidates the affected cached drawing. In a mixed tree, custom widgets still receive their callbacks. Unchanged, eligible built-in leaves can replay their drawing after layout. The counters `reusedMeasurements`, `reusedArrangements`, `retainedSubtreeHits` and `semanticPasses` distinguish these cases.
+
+The 1,000-widget workload reports CPU frame preparation time. `widget_tree_1k_build` requires full cache hits, no layout passes or ordinary render-thread C++ heap allocations, and one copy of the primitive buffer per frame. `widget_tree_1k_mutation` edits one label every frame. The Release checks budget one layout pass, 76 ordinary allocations and two primitive buffer copies per mutation, averaged across at least 25 iterations. Each iteration must reuse at least 332 sibling arrangements and drawings on average. The short smoke run checks structural reuse and skips the allocation threshold while the snapshot pool is warming up. Allocation counts exclude explicitly over-aligned allocations and platform allocators. Primitive bytes cover retention and replay, excluding clip tables and renderer uploads.
+
+For a timing comparison, collect three full Release LTO JSON reports per revision on the same physical builder using identical compiler and build options. Repeat separately on Windows and macOS. For example, save each run using `build/quality/release/bench_nuski > build/after-1.json`, then compare the two sets.
+
+```sh
+python3 scripts/compare_frames.py --before build/before-*.json --after build/after-*.json
+```
+
+The comparator checks the iteration count and final primitive count. It takes the median of each set of run medians and requires at least 20% lower mutation time with at most 5% higher unchanged time. Use `--min-gain 0` to guard an existing mutation baseline. Reports predating the dedicated mutation entry are accepted as baselines.
+
+## Desktop behavior and lifetime checks
+
+`foundation_items` covers row identity, projection order, scroll anchors, shared selection and asynchronous page delivery. `foundation_tasks` checks progress, failure, cancellation and 256 generated teardown schedules. `foundation_actions` drives scoped shortcuts, a modal, an accessible click and undo/redo. [Desktop state and background work](desktop-foundations.md) describes the corresponding APIs.
+
+`desktop_trace` replays a fixed editing and resize sequence against the same model on each platform. `foundation_stability` replaces the tree 5,000 times under pressure on a single atlas page, checking snapshot release, callback lifetimes, primitive counts, eviction and allocation failures. Run the extended 100,000-frame version with 10,000 headless windows under the sanitizers using the second command below.
+
+```sh
+ctest --test-dir build/sanitize -R '^(foundation_.*|desktop_trace|unicode_.*|api_compatibility)$' --output-on-failure
+build/sanitize/test_foundations soak
+```
+
+## Public API and Unicode conformance
+
+`scripts/check_api_compat.py` compares the generated declarations with the compressed v0.2.2 release spec. It checks names, headers, bases, members, signatures, aliases, enum positions and struct field order. The nine differences predating this gate are listed in `tests/fixtures/api-reviewed.json`. Each record names the exact replacement declaration. Further changes to that replacement fail the check. This is a source declaration check. The installed SDK consumer tests also compile representative programs. Neither promises binary compatibility.
+
+The Unicode tests run all 91,707 bidirectional character cases, 766 grapheme cases and 19,338 line-breaking cases from the pinned [Unicode 17 UCD](https://www.unicode.org/Public/17.0.0/ucd/). They require zero failures and the expected number of cases. A failure reports the original UCD line number. The Python driver decompresses the local data and feeds the C++ binary without network access. For example, run `python3 scripts/unicode_conformance.py build/sanitize/test_conformance line`.
+
+To regenerate the line-break, width and Indic tables, run `python3 scripts/gen_unicode_breaks.py /path/to/unpacked/ucd` with Unicode 17.0.0 data. Preserve its `emoji/` and `extracted/` directories. The existing Gurmukhi and Kannada conjunct handling and the Latin middle-dot separator are intentional desktop tailoring. The suites verify the published test vectors and separate regression tests cover the tailoring.
 
 ## Prevent regressions before a push
 

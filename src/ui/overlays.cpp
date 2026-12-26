@@ -118,6 +118,14 @@ Button& PopupMenu::addItem(std::string key, std::string title, bool checkable, b
     return item;
 }
 
+void PopupMenu::syncItem(std::string_view key, bool checkable, const std::string& hint) {
+    for (std::size_t i = 0; i < keys_.size(); ++i) {
+        if (keys_[i] != key) continue;
+        checkable_[i] = checkable;
+        if (auto* entry = dynamic_cast<MenuEntry*>(children()[i].get())) entry->shortcut = hint;
+    }
+}
+
 Button& PopupMenu::addSubmenu(std::string key, std::string title,
                               std::function<void(PopupMenu&)> populate) {
     auto& item = static_cast<MenuEntry&>(addItem(std::move(key), std::move(title)));

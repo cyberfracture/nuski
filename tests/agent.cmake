@@ -23,3 +23,16 @@ target_link_libraries(test_live_session PRIVATE Nuski::agent nuski_warnings)
 target_compile_definitions(test_live_session PRIVATE
   NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_live_session COMMAND test_live_session)
+
+add_executable(test_properties tests/test_properties.cpp tests/property_frames.cpp
+  tests/property_trace.cpp tests/property_desktop.cpp)
+target_link_libraries(test_properties PRIVATE Nuski::agent Nuski::dock nuski_warnings)
+target_compile_definitions(test_properties PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+foreach(suite IN ITEMS reducer frames trace overlays docking drag windows)
+  add_test(NAME property_${suite} COMMAND test_properties ${suite})
+  set_property(TEST property_${suite} APPEND PROPERTY LABELS property)
+endforeach()
+
+add_test(NAME desktop_trace COMMAND test_properties trace "ttekbcrhtttkbtbcrethcketrtbe")
+set_property(TEST desktop_trace APPEND PROPERTY LABELS property)

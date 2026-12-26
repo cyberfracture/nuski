@@ -62,6 +62,8 @@ public:
                                                        unsigned width, unsigned height, PathStroke stroke = {});
 
 private:
+    friend struct detail::DrawReplay;
+    std::vector<std::uint16_t>* clipLog_{};
     DrawPrim makePrim(PrimKind kind, RectF box, Rgba8 color) const;
     void drawImage(PrimKind kind, RectF box, AtlasRegion region, Rgba8 color, std::uint16_t flags);
     VectorSink* sink_{};

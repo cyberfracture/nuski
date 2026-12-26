@@ -38,6 +38,7 @@ public:
                      const std::vector<std::string>& orderedKeys);
     void selectAll(const std::vector<std::string>& orderedKeys);
     void clear();
+    void copyFrom(const KeyedSelectionModel& source);
 
     void setSelectAllMode(bool active, std::size_t totalCount);
     bool selectAllActive() const noexcept { return frozen_; }

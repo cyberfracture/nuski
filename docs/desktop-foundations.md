@@ -1,0 +1,88 @@
+# Desktop state and background work
+
+A settings dialog, a document window and a toolbar can share one data model and command set. All the examples use the event loop thread for UI state. Include the headers shown in each example and link `Nuski::ui`.
+
+## Share selection across views
+
+Use an `ItemModel` for an ordered collection of rows with unique, nonempty keys. Keep one `ItemBinding` alive per view, for as long as the view uses the model. The binding owns a shared reference to the model and a weak reference to its view.
+
+```cpp
+#include <nuski/ui/item_model.h>
+
+struct Settings {
+    std::shared_ptr<nuski::ui::ItemModel> model = std::make_shared<nuski::ui::ItemModel>();
+    nuski::ui::ItemBinding table, tree, list;
+
+    Settings(nuski::ui::TableView& t, nuski::ui::TreeView& r, nuski::ui::VirtualList& l)
+        : table(model, t), tree(model, r), list(model, l) {
+        t.setColumns({{"name", "Setting"}, {"value", "Value"}});
+        model->insert({"display", {"Display"}});
+        model->insert({"scale", {"Scale", "125%"}, "display"});
+        model->selection().selectOnly("scale");
+    }
+};
+```
+
+- Insert a parent before its children. Removing a parent removes its subtree. A move uses the final zero-based position in the source order and leaves parentage unchanged.
+- `find` and `indexOf` use the source key index. For a sorted table, `binding.keys()[i]` maps a displayed row to its source key. A tree uses `visibleRows()[i].id` after expansion or collapse.
+- The first two cells supply the title and detail for lists and trees. Tables read cells through their provider. An ordinary cell edit updates a list item or invalidates one table row. Structural edits can rebuild a projection, including the visible tree.
+- `setSort` accepts a strict ordering of two rows. `setFilter` accepts a row predicate. An empty function restores natural order or removes a filter. Keep these functions free of side effects. A filter retains the ancestors of matches and preserves selection on hidden keys.
+- A table can keep multiple selected keys. The single-selection views follow the focus key. Selecting in a single-selection view replaces the shared selection. When a model changes, each binding tries to keep the previous top row at the same offset.
+
+For delayed content, insert stable placeholder keys, then pass a source range to `ItemModel::load`. The loader receives a stop token and a copy of the requested keys, and returns one cell vector per key in that order. A successful page publishes one `Page` change covering the affected source range. A later request, direct edit, or removal and reinsertion of the same key takes precedence. Moving a row while loading preserves the association. This model stores every key in memory. For servers with an unknown or very large key space, the direct `TableView::setVirtualModel` API remains available.
+
+## Tie work to a widget or window
+
+```cpp
+#include <nuski/core/task_scope.h>
+#include <nuski/ui/controls.h>
+
+nuski::TaskHandle refresh(nuski::ui::Label& status, nuski::ThreadPool& pool,
+                          nuski::EventLoop& loop,
+                          std::function<std::string(std::stop_token)> read) {
+    auto target = nuski::WeakRef<nuski::ui::Label>(status);
+    auto display = [target](std::string text) {
+        target.invoke([&](auto& label) {
+            label.accessibleName = std::move(text);
+            label.requestFrame();
+        });
+    };
+    return status.tasks().run(pool, loop, "refresh",
+        [read = std::move(read)](std::stop_token stop, auto report) {
+            report(0.0);
+            return read(stop);
+        },
+        display,
+        [display](std::exception_ptr) { display("Could not refresh"); },
+        [display](double) { display("Refreshing…"); });
+}
+```
+
+Keep the pool and event loop alive for the operation. Create, use and destroy the scope on the UI thread. The worker owns its inputs and checks the token during expensive work. Dropping the handle leaves the job running. Use `cancel()` for one operation or `cancelAll()` for a scope. A nonempty key supersedes the previous job in that scope. An empty key allows independent work.
+
+Cancellation is cooperative. It suppresses pending progress, success and error callbacks even when already queued. Widget destruction, accepted window close and owner destruction cancel their work. A vetoed close leaves tasks running. Progress callbacks are posted individually, so report meaningful milestones. Queue admission errors are synchronous. The `posted` future indicates whether a terminal callback reached the loop queue. Avoid blocking on it in an event handler.
+
+## Use one command across controls
+
+```cpp
+#include <nuski/ui/app_chrome.h>
+
+void setupCommands(nuski::ui::ActionRegistry& registry, nuski::ui::UndoStack& history,
+                   nuski::ui::UiContext& ctx, nuski::ui::Widget& panel,
+                   nuski::ui::Button& undo, nuski::ui::PopupMenu& menu) {
+    history.bind(registry);
+    registry.bindShortcuts(ctx, panel);
+    registry.bind(undo, "edit.undo");
+    registry.populate(menu, {"edit.undo", "edit.redo"});
+    registry.setShortcut("edit.undo", nuski::window::Key::Z,
+                         nuski::window::ModCtrl, "Ctrl+Z");
+}
+```
+
+Keep the history and registry alive with the document. `UndoStack::push(apply, revert)` executes the edit and records both operations. An edit after undo drops the redo branch. The stack defaults to 100 edits. Exceptions from an operation leave the history cursor unchanged. Capture the state needed to reverse the edit and use weak references for UI targets.
+
+Register ordinary commands with `registerAction`. Reuse their IDs with `MenuBar`, `ToolBar`, `CommandPalette`, buttons and context menus. Use registry setters to notify live controls. Populate a fresh menu once. An empty ID adds a separator. An accessible click on a bound button follows the same trigger path as a pointer click.
+
+Focused controls get the first chance to handle a key. Then the nearest bound ancestor wins. A disabled local command shadows the same shortcut on its parent. The current modal scope limits traversal. The one-argument `bindShortcuts(ctx)` installs window-wide defaults. `shortcutConflict` returns the ID of another action using the combination in that registry. `setShortcut` rejects conflicts and unknown IDs. Use `Key::Unknown` to clear a shortcut and supply the platform-appropriate hint when rebinding.
+
+See [Testing Nuski](testing.md) for the automated checks and replay commands.

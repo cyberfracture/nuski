@@ -8,13 +8,46 @@
 #include <nuski/ui/virtual_list.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <type_traits>
 #include <utility>
 
 namespace nuski::ui {
+namespace detail {
+
+// Only the last reader returns storage. A platform observer can outlive the
+// context and release its immutable snapshot from another thread.
+struct SnapshotPool {
+    std::atomic<SemanticSnapshot*> spare{};
+    ~SnapshotPool() { delete spare.load(); }
+
+    void recycle(SemanticSnapshot* snapshot) {
+        if (snapshot->nodes.capacity() > 8192) {
+            delete snapshot;
+            return;
+        }
+        std::size_t available = 16384;
+        for (auto& node : snapshot->nodes) {
+            auto links = std::move(node.children);
+            node = {};
+            if (links.capacity() > available) continue;
+            available -= links.capacity();
+            links.clear();
+            node.children = std::move(links);
+        }
+        delete spare.exchange(snapshot);
+    }
+};
+} // namespace detail
 namespace {
+std::shared_ptr<SemanticSnapshot> acquire(const std::shared_ptr<detail::SnapshotPool>& pool) {
+    auto* next = pool->spare.exchange(nullptr);
+    if (!next) next = new SemanticSnapshot;
+    return {next, [pool](SemanticSnapshot* s) { pool->recycle(s); }};
+}
+
 
 bool eqFloat(float a, float b) noexcept {
     return !std::isnan(a) && std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
@@ -172,33 +205,13 @@ void collectList(const VirtualList& list, Nodes& nodes, std::size_t parent, bool
     }
 }
 
-// TableView exposes the row key but keeps its const cell reader private. Bind
-// that reader here via explicit instantiation ([temp.explicit]) so both models
-// share its bounds checks, provider lifetime guard and exception handling.
-std::string tableCellText(const TableView&, std::size_t, std::size_t, bool);
-
-template<auto Read, auto Rows, auto Keys>
-struct TableCellReader {
-    friend std::string tableCellText(const TableView& table, std::size_t row,
-                                     std::size_t col, bool observed) {
-        // Unobserved, unkeyed virtual tables only query the provider during paint.
-        if (!observed && (table.*Rows).empty() && !(table.*Keys)) return {};
-        return (table.*Read)(row, col);
-    }
-};
-
-template struct TableCellReader<&TableView::keyCellText, &TableView::ownedRows_,
-                                &TableView::rowKeyProvider_>;
-
 A11yNode makeTableCellNode(const TableView& table, const A11yNode& row,
                            std::uint32_t index, std::uint32_t col, bool observed) {
     A11yNode cell;
     cell.id = makeVirtualCellNodeId(table.virtualOwnerSlot(), index, col);
     cell.semanticId = row.semanticId + "/c" + std::to_string(col);
     cell.role = SemanticRole::TableCell;
-    cell.bounds = table.headerCellBounds(col);
-    cell.bounds.y = row.bounds.y;
-    cell.bounds.height = row.bounds.height;
+    cell.bounds = table.cellBounds(index, col);
     cell.clippedBounds = cell.bounds.intersected(row.clippedBounds);
     cell.states = row.states;
     cell.states.focused = false;
@@ -210,7 +223,7 @@ A11yNode makeTableCellNode(const TableView& table, const A11yNode& row,
     if (!cell.sensitive) cell.name = table.columns()[col].title;
     cell.tableCell = A11yTableCellInfo{index, col, 1, 1, cell.name, false};
     if (!cell.sensitive && !cell.clippedBounds.empty())
-        cell.value = tableCellText(table, index, col, observed);
+        cell.value = table.semanticCellText(index, col, observed);
     return cell;
 }
 
@@ -230,9 +243,7 @@ bool collectTableCells(const TableView& table, Nodes& nodes, std::size_t parent,
 
 void collectTable(const TableView& table, Nodes& nodes, std::size_t parent, bool observed) {
     auto [lo, hi] = table.visibleRowRange();
-    auto body = table.bounds;
-    body.y += TableView::kHeaderHeight;
-    body.height -= TableView::kHeaderHeight;
+    const auto body = table.bodyBounds();
     const auto revision = table.modelRevision();
     const auto first = nodes.size();
     for (auto i = lo; i < hi; ++i) {
@@ -274,6 +285,7 @@ void indexTree(const std::vector<TreeView::Node>& children, bool visible,
 
 struct Collection {
     Nodes& nodes;
+    Nodes& recycled;
     Models& previous;
     bool observed;
     Models models{};
@@ -353,6 +365,8 @@ void collectWidget(const Widget& w, Collection& out, std::size_t parent, std::si
         path += "/@" + std::to_string(index);
     }
     const auto here = appendNode(nodes, parent, snapshotWidget(w, std::move(path), inheritedSensitive));
+    if (here < out.recycled.size()) nodes[here].children.swap(out.recycled[here].children);
+    nodes[here].children.reserve(std::min<std::size_t>(w.children().size(), 8192));
     collectRows(w, out, here, inheritedSensitive);
     std::size_t childIndex = 0;
     for (const auto& child : w.children())
@@ -418,8 +432,21 @@ void preserveDocumentSelection(const A11yNode* old, A11yNode& n) {
     n.text->caretByte = old->text->caretByte;
 }
 
+bool diffStableOrder(const SemanticSnapshot& prev, SemanticSnapshot& next, Batch& batch) {
+    if (!std::equal(prev.nodes.begin(), prev.nodes.end(), next.nodes.begin(), next.nodes.end(),
+                    [](const A11yNode& a, const A11yNode& b) { return a.id == b.id; })) return false;
+    for (std::size_t i = 0; i < next.nodes.size(); ++i) {
+        auto& node = next.nodes[i];
+        preserveDocumentSelection(&prev.nodes[i], node);
+        if (!sameNode(prev.nodes[i], node)) batch.delta.upserts.push_back(node);
+    }
+    return true;
+}
+
 void diffNodes(const SemanticSnapshot& prev, SemanticSnapshot& next,
                Batch& batch, bool legacy) {
+    // Legacy observers must retire old bindings before a path or role can be reused.
+    if (!legacy && diffStableOrder(prev, next, batch)) return;
     std::unordered_map<NodeId, NodeMatch> matches;
     matches.reserve(next.nodes.size());
     for (const auto& n : next.nodes) matches.emplace(n.id, NodeMatch{n});
@@ -462,12 +489,16 @@ bool changed(const SemanticDelta& delta, bool modelChanged, bool layoutChanged) 
 }
 
 std::shared_ptr<const SemanticSnapshot> advanceSnapshot(
-    const UiContext& ctx, Widget& root, Batch& batch, bool legacy, Models& models, bool observed) {
+    const UiContext& ctx, Widget& root, Batch& batch, bool legacy, Models& models, bool observed,
+    const std::shared_ptr<detail::SnapshotPool>& pool) {
     auto prev = ctx.semanticSnapshot();
-    auto next = std::make_shared<SemanticSnapshot>();
+    auto next = acquire(pool);
+    Nodes recycled = std::move(next->nodes);
+    *next = {};
     next->windowGeneration = ctx.windowGeneration;
     next->layoutRevision = ctx.layoutRevision;
-    Collection out{next->nodes, models, observed};
+    if (prev) next->nodes.reserve(prev->nodes.size());
+    Collection out{next->nodes, recycled, models, observed};
     collectWidget(root, out, std::string::npos, 0, false);
     models = std::move(out.models);
     if (!next->nodes.empty()) next->rootId = next->nodes.front().id;
@@ -688,9 +719,12 @@ void UiContext::syncA11yTree(Widget& root, bool retained) {
     Batch batch = makeA11yBatch(nextA11yObserverToken_, snapshot_ ? snapshot_->revision : 0,
                                 announcements_);
     const bool legacy = !a11yObservers_.empty();
-    if (!retained || reset || !batch.delta.announcements.empty())
+    if (!retained || reset || !batch.delta.announcements.empty()) {
+        ++semanticPasses;
+        if (!snapshotPool_) snapshotPool_ = std::make_shared<detail::SnapshotPool>();
         snapshot_ = advanceSnapshot(*this, root, batch, legacy, virtualModels_,
-                                    legacy || !snapshotObservers_.empty());
+                                    legacy || !snapshotObservers_.empty(), snapshotPool_);
+    }
     bindBatchToSnapshot(batch, snapshot_);
     prepareObserverInits(a11yObservers_, snapshotObservers_, batch, reset, !a11yObservers_.empty());
     if (!shouldPublishBatch(batch)) return;

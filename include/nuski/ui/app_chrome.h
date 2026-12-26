@@ -40,12 +40,38 @@ public:
     bool setEnabled(std::string_view id, bool enabled);
     bool setChecked(std::string_view id, bool checked);
     void bindShortcuts(UiContext& context);
+    void bindShortcuts(UiContext& context, Widget& scope);
+    std::string shortcutConflict(std::string_view id, Key key, std::uint8_t mods) const;
+    bool setShortcut(std::string_view id, Key key, std::uint8_t mods, std::string hint = {});
+    void bind(Button& button, std::string id);
+    void populate(PopupMenu& menu, const std::vector<std::string>& ids);
     const std::vector<Action>& all() const noexcept { return actions_; }
 
     Signal<std::string> actionChanged;
 
 private:
     std::vector<Action> actions_;
+};
+
+class UndoStack : public WeakAnchor {
+public:
+    explicit UndoStack(std::size_t limit = 100) : limit_(limit) {}
+    bool push(std::function<void()> apply, std::function<void()> revert);
+    bool canUndo() const noexcept { return cursor_ != 0; }
+    bool canRedo() const noexcept { return cursor_ < entries_.size(); }
+    bool undo();
+    bool redo();
+    void clear();
+    void bind(ActionRegistry& registry, std::string undoId = "edit.undo", std::string redoId = "edit.redo");
+    Signal<> changed;
+
+private:
+    struct Entry { std::function<void()> apply, revert; };
+    void execute(const std::function<void()>& fn);
+    std::size_t limit_, cursor_{};
+    bool executing_{};
+    std::vector<Entry> entries_;
+    std::vector<ScopedConnection> bindings_;
 };
 
 class MenuBar : public FlexBox {
@@ -72,7 +98,6 @@ private:
     void switchMenu(std::string_view key, int direction, UiContext&);
     bool showMenu(const MenuGroup&, UiContext&, bool keyboard);
     void connectMenu(PopupMenu&, const MenuGroup&);
-    void populateMenu(PopupMenu& menu, const MenuGroup& group, const ActionRegistry& registry);
 
     WeakRef<ActionRegistry> registry_;
     std::vector<MenuGroup> groups_;

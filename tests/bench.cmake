@@ -1,4 +1,4 @@
-add_executable(bench_nuski tests/bench_nuski.cpp)
+add_executable(bench_nuski tests/bench_nuski.cpp tests/bench_allocations.cpp)
 target_link_libraries(bench_nuski PRIVATE
   Nuski::canvas
   Nuski::store

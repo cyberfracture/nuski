@@ -128,9 +128,7 @@ Color lightenedSurface(Color base) noexcept {
 }
 
 detail::VerticalBar tableVerticalBar(const TableView& table) {
-    const float bodyH = std::max(0.f, table.bounds.height - table.headerHeight());
-    const RectF body{table.bounds.x, table.bounds.y + table.headerHeight(), table.bounds.width, bodyH};
-    return {body, table.maxScrollY(), table.scrollY()};
+    return {table.bodyBounds(), table.maxScrollY(), table.scrollY()};
 }
 
 detail::VerticalBar treeVerticalBar(const TreeView& tree) {
@@ -354,8 +352,28 @@ void TableView::setRows(std::vector<std::vector<std::string>> rows) {
 }
 
 void TableView::setRowKeyProvider(RowKeyProvider provider) {
+    rowIndexProvider_ = {};
     rowKeyProvider_ = std::move(provider);
     modelChanged();
+}
+
+void TableView::setRowIndexProvider(std::function<std::size_t(std::string_view)> provider) {
+    rowIndexProvider_ = std::move(provider);
+    syncSelection();
+}
+
+void TableView::rowUpdated(std::size_t row) {
+    if (row >= rowCount_) return;
+    paintedRowHashes_.erase(row);
+    ++modelRevision_;
+    requestFrame();
+}
+
+std::string TableView::semanticCellText(std::size_t row, std::size_t col, bool observed) const {
+    if (row >= rowCount_ || col >= columns_.size()) return {};
+    // Without a reader, unkeyed virtual tables only fetch during painting.
+    if (!observed && ownedRows_.empty() && !rowKeyProvider_) return {};
+    return keyCellText(row, col);
 }
 
 std::string TableView::keyCellText(std::size_t row, std::size_t col) const {
@@ -403,6 +421,7 @@ void TableView::syncValueString() {
 }
 
 std::string TableView::selectionKey(std::size_t row) const {
+    if (row >= rowCount_) return {};
     auto provider = rowKeyProvider_;
     if (!provider) return std::to_string(row);
     // An unavailable server key must never trigger a cell fetch or a fabricated selection.
@@ -417,7 +436,11 @@ std::size_t TableView::findKey(std::string key, std::size_t hint) const {
     if (!rowKeyProvider_) return indexForKey(key, rowCount_);
     if (key.empty()) return kNone;
     const auto revision = modelRevision_;
-    if (hint < rowCount_ && selectionKey(hint) == key) return hint;
+    if (selectionKey(hint) == key) return hint;
+    if (auto lookup = rowIndexProvider_) {
+        const auto i = lookup(key);
+        return selectionKey(i) == key ? i : kNone;
+    }
     const auto [first, last] = ownedRows_.empty() ? visibleRowRange()
                                                  : std::pair{std::size_t{}, rowCount_};
     for (auto i = first; i < last && revision == modelRevision_; ++i) {
@@ -583,7 +606,7 @@ float TableView::maxScrollX() const noexcept {
 }
 
 float TableView::maxScrollY() const noexcept {
-    float bodyH = std::max(0.f, bounds.height - headerHeight_);
+    const float bodyH = bodyBounds().height;
     return std::max(0.f, totalHeight() - bodyH);
 }
 
@@ -603,12 +626,11 @@ void TableView::scrollTo(float x, float y) {
 }
 
 std::pair<std::size_t, std::size_t> TableView::visibleRowRange() const noexcept {
-    float bodyH = std::max(0.f, bounds.height - headerHeight_);
-    if (rowCount_ == 0 || bodyH <= 0.f) return {0, 0};
-    RectF body{bounds.x, bounds.y + headerHeight_, bounds.width, bodyH};
+    const auto body = bodyBounds();
+    if (rowCount_ == 0 || body.empty()) return {0, 0};
     RectF vis = clippedBounds.empty() ? body : body.intersected(clippedBounds);
     if (vis.empty()) return {0, 0};
-    float bodyTop = bounds.y + headerHeight_;
+    const float bodyTop = body.y;
     float top = std::max(0.f, (vis.y - bodyTop) + scrollY_);
     float bottom = std::max(0.f, (vis.bottom() - bodyTop) + scrollY_);
     auto first = static_cast<std::size_t>(std::floor(top / rowHeight_));
@@ -651,14 +673,17 @@ RectF TableView::resizeHandleBounds(std::size_t col) const noexcept {
     return handle.intersected(hdr);
 }
 
+RectF TableView::bodyBounds() const noexcept {
+    return {bounds.x, bounds.y + headerHeight_, bounds.width, std::max(0.f, bounds.height - headerHeight_)};
+}
+
 RectF TableView::rowBounds(std::size_t row) const noexcept {
     if (row >= rowCount_) return {};
-    return {bounds.x, bounds.y + headerHeight_ + float(row) * rowHeight_ - scrollY_, bounds.width,
-            rowHeight_};
+    return {bounds.x, bodyBounds().y + float(row) * rowHeight_ - scrollY_, bounds.width, rowHeight_};
 }
 
 void TableView::revealRow(std::size_t row) {
-    float bodyH = std::max(0.f, bounds.height - headerHeight_);
+    const float bodyH = bodyBounds().height;
     if (row >= rowCount_ || bodyH <= 0.f) return;
     float rowTop = float(row) * rowHeight_;
     float rowBot = rowTop + rowHeight_;
@@ -669,7 +694,7 @@ void TableView::revealRow(std::size_t row) {
 }
 
 std::size_t TableView::pageRowCount() const noexcept {
-    float bodyH = std::max(rowHeight_, bounds.height - headerHeight_);
+    float bodyH = std::max(rowHeight_, bodyBounds().height);
     return std::max<std::size_t>(1, static_cast<std::size_t>(std::floor(bodyH / rowHeight_)));
 }
 
@@ -693,8 +718,9 @@ std::size_t TableView::headerColumnAt(float x, float y) const noexcept {
 
 std::size_t TableView::rowAt(float x, float y) const noexcept {
     if (!contains(clippedBounds, x, y)) return kNone;
-    float relY = y - (bounds.y + headerHeight_) + scrollY_;
-    if (relY < 0.f || y < bounds.y + headerHeight_) return kNone;
+    const auto body = bodyBounds();
+    if (!contains(body, x, y)) return kNone;
+    const float relY = y - body.y + scrollY_;
     auto row = static_cast<std::size_t>(std::floor(relY / rowHeight_));
     return row < rowCount_ ? row : kNone;
 }
@@ -900,9 +926,8 @@ bool TableView::paintRow(Painter& p, UiContext& c, std::size_t row, std::size_t 
 
 void TableView::paintBody(Painter& p, UiContext& c) {
     paintedRowHashes_.clear();
-    float bodyH = std::max(0.f, bounds.height - headerHeight_);
-    if (bodyH <= 0.f) return;
-    RectF body{bounds.x, bounds.y + headerHeight_, bounds.width, bodyH};
+    const auto body = bodyBounds();
+    if (body.empty()) return;
     p.pushClip(c.physical(body));
     auto [rowLo, rowHi] = visibleRowRange();
     auto [colLo, colHi] = visibleColumnRange();
@@ -914,7 +939,7 @@ void TableView::paintBody(Painter& p, UiContext& c) {
 
 void TableView::paintScrollbars(Painter& p, UiContext& c) const {
     float maxY = maxScrollY();
-    float bodyH = std::max(0.f, bounds.height - headerHeight_);
+    const float bodyH = bodyBounds().height;
     if (maxY > 0.f && bodyH > 20.f) {
         if (c.compactDesktop()) {
             tableVerticalBar(*this).paint(p, c, scrollGrab_ >= 0.f);
@@ -1304,6 +1329,13 @@ void TreeView::selectFlatIndex(std::size_t index) {
     Widget::value = selectedId_;
     revealIndex(index);
     if (changed) selectionChanged.emit(selectedId_);
+}
+
+void TreeView::clearSelection() {
+    if (selectedId_.empty()) return;
+    selectedId_.clear();
+    value.clear();
+    selectionChanged.emit({});
 }
 
 void TreeView::selectId(std::string_view id) {

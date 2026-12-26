@@ -378,6 +378,41 @@ void invalidRevealExpectations(Font font) {
     CHECK(list.offset() > 0);
 }
 
+void customRowGeometry(Font font) {
+    UiContext ctx(font);
+    TableView table;
+    table.semanticId = "owner";
+    table.setColumns({{"key", "Key"}});
+    table.setHeaderHeight(20);
+    table.setRowHeight(48);
+    table.setRows(std::vector<std::vector<std::string>>(60, {"item"}));
+    table.setRowKeyProvider([](size_t i) { return std::to_string(i); });
+    AgentBridge bridge(table, ctx, 240, 130);
+    snapshot(bridge);
+    auto first = bridge.findRef("e2").value();
+    CHECK(first.clippedBounds.y == table.bodyBounds().y);
+    CHECK(first.clippedBounds.height == table.rowHeight());
+    selectKey(bridge, "20", true);
+    CHECK(table.selectedRow() == 20);
+    CHECK(table.rowBounds(20).bottom() <= table.bodyBounds().bottom());
+    CHECK(table.cellBounds(20, 0).y == table.rowBounds(20).y);
+}
+
+void customTreeGeometry(Font font) {
+    UiContext ctx(font);
+    TreeView tree;
+    tree.semanticId = "owner";
+    tree.setRowHeight(53);
+    std::vector<TreeView::Node> rows;
+    for (int i = 0; i < 60; ++i) rows.push_back({std::to_string(i), "node", "", {}, false});
+    tree.setRoots(std::move(rows));
+    AgentBridge bridge(tree, ctx, 240, 130);
+    snapshot(bridge);
+    selectKey(bridge, "20", true);
+    CHECK(tree.selectedId() == "20");
+    CHECK(tree.rowBounds(20).bottom() <= tree.bounds.bottom());
+}
+
 void tables(Font font) {
     UiContext ctx(font);
     TableView table;
@@ -402,16 +437,29 @@ void sensitiveTableMove(Font font) {
     table.sensitiveData = true;
     table.setColumns({{"key", "Key"}});
     table.setRows({{"a"}, {"b"}});
-    std::vector<std::string> keys{"a", "b"};
+    std::vector<std::string> keys{"private-alpha", "private-beta"};
     table.setRowKeyProvider([&](size_t i) { return keys.at(i); });
     AgentBridge bridge(table, ctx, 200, 130, false);
-    snapshot(bridge);
+    CHECK(snapshot(bridge).serialize().find("private-") == std::string::npos);
     auto row = bridge.findRef("e2").value();
-    CHECK(row.name == "[redacted]");
+    CHECK(row.name == "[redacted]" && row.rowKey.empty());
+    CHECK(bridge.currentRefs().at(1).rowKey.empty());
+    CHECK(ctx.semanticSnapshot()->find(row.nodeId)->rowKey.empty());
     table.setRows({{"b"}, {"a"}});
     std::swap(keys[0], keys[1]);
-    act(bridge, {{"ref", row.ref}}, "select",
-        {{"mode", "semantic"}, {"expect", Object{{"allowRowMove", true}}}});
+    const auto error = act(bridge, {{"ref", row.ref}}, "select", {{"mode", "semantic"}}, "ROW_MOVED");
+    CHECK(error.serialize().find("private-") == std::string::npos);
+    CHECK(table.selectedRow() == TableView::kNone);
+    const Object follow{{"mode", "semantic"}, {"expect", Object{{"allowRowMove", true}}}};
+    keys[0] = "private-alpha";
+    auto ambiguous = act(bridge, {{"ref", row.ref}}, "select", follow, "NOT_ACTIONABLE");
+    CHECK(get(ambiguous, "reason") == Json("ambiguous_row_key"));
+    keys = {"private-beta", "private-gamma"};
+    auto missing = act(bridge, {{"ref", row.ref}}, "select", follow, "NOT_ACTIONABLE");
+    CHECK(get(missing, "reason") == Json("row_not_visible"));
+    CHECK(table.selectedRow() == TableView::kNone);
+    keys[1] = "private-alpha";
+    act(bridge, {{"ref", row.ref}}, "select", follow);
     CHECK(table.selectedRow() == 1);
 }
 
@@ -473,7 +521,7 @@ int main() {
         auto font = Font::loadFile(NUSKI_TEST_FONT).value();
         for (auto test : {observation, privacy, differences, publishedRefs, actionDiffRefs,
                           inspection, controls, busyButton, failures, lists, deletedRow, invalidRevealExpectations,
-                          tables, sensitiveTableMove, trees, reveal, viewport}) test(font);
+                          tables, customRowGeometry, customTreeGeometry, sensitiveTableMove, trees, reveal, viewport}) test(font);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

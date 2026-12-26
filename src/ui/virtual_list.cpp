@@ -36,7 +36,7 @@ void VirtualList::setMode(Mode mode) {
     onCancel();
     mode_ = mode;
     arrange(bounds);
-    reveal();
+    revealItem(current_);
 }
 
 float VirtualList::stride() const {
@@ -88,13 +88,27 @@ size_t VirtualList::indexAt(float x, float y) const {
     return i < items_.size() ? i : none;
 }
 
-void VirtualList::reveal() {
-    if (current_ == none) return;
-    auto b = itemBounds(current_);
+void VirtualList::revealItem(size_t index) {
+    if (index >= items_.size()) return;
+    auto b = itemBounds(index);
     if (b.y < bounds.y)
         scrollTo(offset() + b.y - bounds.y);
     else if (b.bottom() > bounds.bottom())
         scrollTo(offset() + b.bottom() - bounds.bottom());
+}
+
+void VirtualList::updateItem(std::size_t i, std::string title, std::string subtitle) {
+    if (i >= items_.size()) return;
+    items_[i].title = std::move(title);
+    items_[i].subtitle = std::move(subtitle);
+    requestFrame();
+}
+
+void VirtualList::clearSelection() {
+    if (current_ == none) return;
+    current_ = none;
+    value.clear();
+    selectionChanged.emit({});
 }
 
 void VirtualList::select(size_t i) {
@@ -102,7 +116,7 @@ void VirtualList::select(size_t i) {
     bool changed = current_ != i;
     current_ = i;
     value = items_[i].key;
-    reveal();
+    revealItem(current_);
     if (changed) selectionChanged.emit(value);
 }
 

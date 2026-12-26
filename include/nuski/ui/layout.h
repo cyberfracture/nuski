@@ -20,6 +20,9 @@ public:
     bool wrap{};
     SizeF measure(float, float) override;
     void arrange(RectF) override;
+private:
+    friend class UiContext;
+    std::uint64_t reuseArrangeEpoch_{};
 };
 
 class FlowBox : public Widget {

@@ -69,6 +69,19 @@ void KeyedSelectionModel::selectAll(const std::vector<std::string>& orderedKeys)
     replace(std::move(keys), std::move(first), std::move(last));
 }
 
+void KeyedSelectionModel::copyFrom(const KeyedSelectionModel& other) {
+    if (selected_ == other.selected_ && excluded_ == other.excluded_ &&
+        anchor_ == other.anchor_ && focus_ == other.focus_ &&
+        total_ == other.total_ && frozen_ == other.frozen_) return;
+    selected_ = other.selected_;
+    excluded_ = other.excluded_;
+    anchor_ = other.anchor_;
+    focus_ = other.focus_;
+    total_ = other.total_;
+    frozen_ = other.frozen_;
+    selectionChanged.emit();
+}
+
 void KeyedSelectionModel::clear() {
     replace({}, {}, {});
 }

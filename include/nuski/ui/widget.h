@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 
+namespace nuski { class TaskScope; }
 namespace nuski::ui {
 using gfx::Painter;
 using gfx::RectF;
@@ -81,6 +82,8 @@ class Widget : public WeakAnchor {
 public:
     explicit Widget(SemanticRole role = SemanticRole::Panel, std::string name = {});
     virtual ~Widget();
+    TaskScope& tasks();
+    void requestFrame() const;
     NodeId nodeId() const noexcept { return nodeId_; }
     std::uint32_t virtualOwnerSlot() const;
     LayoutDirection resolvedDirection() const noexcept;
@@ -192,6 +195,7 @@ protected:
 
 private:
     friend class UiContext;
+    void paintContents(Painter&, UiContext&);
     bool shouldPaintFocusRing(const UiContext&) const;
     void bind(std::shared_ptr<UiContext*> contextCell);
     std::shared_ptr<UiContext*> contextCell_;
@@ -200,6 +204,7 @@ private:
     Widget* parent_{};
     std::vector<std::unique_ptr<Widget>> children_;
     std::vector<ScopedConnection> connections_;
+    std::unique_ptr<TaskScope> tasks_;
     std::uint64_t structureVersion_{};
     std::uint64_t measureEpoch_{};
     float measureW_{-1}, measureH_{-1};

@@ -1,0 +1,128 @@
+[
+  {
+    "published": [
+      "aliases",
+      "nuski::window::PlatformEvent",
+      "target",
+      "std::variant<PointerLeaveEvent, WindowStateEvent, ThemeChangedEvent, FileDropEvent>"
+    ],
+    "replacement": [
+      "aliases",
+      "nuski::window::PlatformEvent",
+      "target",
+      "std::variant<PointerLeaveEvent, WindowStateEvent, ThemeChangedEvent, FileDropEvent, DragEnterEvent, DragMoveEvent, DragLeaveEvent, DragDropEvent>"
+    ]
+  },
+  {
+    "published": [
+      "classes",
+      "nuski::ui::GlyphAtlasCache",
+      "methods",
+      "void draw(Painter&, const gfx::ShapedRun&, float x, float baseline, float px, Color, bool monospace = false)"
+    ],
+    "replacement": [
+      "classes",
+      "nuski::ui::GlyphAtlasCache",
+      "methods",
+      "void draw(Painter&, const gfx::ShapedRun&, float x, float baseline, float px, Color, bool monospace = false, GlyphSelection selection = {})"
+    ]
+  },
+  {
+    "published": [
+      "classes",
+      "nuski::ui::UiContext",
+      "methods",
+      "bool text(Painter&, RectF, std::string_view, Color, float size = 14, bool centered = false, bool ellipsis = true)"
+    ],
+    "replacement": [
+      "classes",
+      "nuski::ui::UiContext",
+      "methods",
+      "bool text(Painter&, RectF, std::string_view, Color, float size = 14, bool centered = false, bool ellipsis = true, std::uint16_t weight = 400)"
+    ]
+  },
+  {
+    "published": [
+      "classes",
+      "nuski::ui::UiContext",
+      "methods",
+      "float width(std::string_view, float size = 14) const"
+    ],
+    "replacement": [
+      "classes",
+      "nuski::ui::UiContext",
+      "methods",
+      "float width(std::string_view, float size = 14, std::uint16_t weight = 400) const"
+    ]
+  },
+  {
+    "published": [
+      "classes",
+      "nuski::ui::UiContext",
+      "methods",
+      "gfx::ParagraphLayout wrapText(std::string_view, float size, float maxWidth, bool monospace = false) const"
+    ],
+    "replacement": [
+      "classes",
+      "nuski::ui::UiContext",
+      "methods",
+      "gfx::ParagraphLayout wrapText(std::string_view, float size, float maxWidth, bool monospace = false, std::uint16_t weight = 400) const"
+    ]
+  },
+  {
+    "published": [
+      "enums",
+      "nuski::ui::ButtonSize",
+      "header",
+      "nuski/ui/controls.h"
+    ],
+    "replacement": [
+      "enums",
+      "nuski::ui::ButtonSize",
+      "header",
+      "nuski/ui/button_style.h"
+    ]
+  },
+  {
+    "published": [
+      "enums",
+      "nuski::ui::ButtonVariant",
+      "header",
+      "nuski/ui/controls.h"
+    ],
+    "replacement": [
+      "enums",
+      "nuski::ui::ButtonVariant",
+      "header",
+      "nuski/ui/button_style.h"
+    ]
+  },
+  {
+    "published": [
+      "functions",
+      "nuski::core::dbus::decode",
+      "overloads",
+      "std::optional<Message> decode(std::span<const std::uint8_t> frame)"
+    ],
+    "replacement": [
+      "functions",
+      "nuski::core::dbus::decode",
+      "overloads",
+      "std::optional<Message> decode(std::span<const std::uint8_t> frame, std::vector<OwnedFd> fds = {})"
+    ]
+  },
+  {
+    "published": [
+      "structs",
+      "nuski::desktop::TrayOptions",
+      "fields[3]",
+      "{\"name\": \"menu\", \"type\": \"std::vector<TrayAction>\"}"
+    ],
+    "replacement": [
+      "structs",
+      "nuski::desktop::TrayOptions",
+      "fields[4]",
+      "{\"name\": \"menu\", \"type\": \"std::vector<TrayAction>\"}"
+    ]
+  }
+]

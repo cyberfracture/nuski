@@ -54,6 +54,8 @@ def registered_sources(declarations):
     commands = re.findall(r"\badd_test\s*\(([^)]*)\)", declarations)
     registered = set(re.findall(r"\btest_[\w-]+\.py\b", "\n".join(commands)))
     targets = set(re.findall(r'\bCOMMAND\s+"?([\w-]+)\b', "\n".join(commands)))
+    # Python drivers such as the Unicode suites pipe fixtures to a built executable.
+    targets.update(re.findall(r"\$<TARGET_FILE:([\w-]+)>", "\n".join(commands)))
     for target, sources in re.findall(r"\badd_executable\s*\(\s*([\w-]+)\s+([^)]*)\)", declarations):
         if target in targets:
             registered.update(re.findall(r"\btest_[\w-]+\.(?:cc|cpp|cxx|mm)\b", sources))

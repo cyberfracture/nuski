@@ -17,8 +17,10 @@
 #include <vector>
 
 namespace nuski::ui {
+class ActionRegistry;
 
 namespace detail {
+struct SnapshotPool;
 struct VirtualModel {
     struct TreeRow {
         std::uint32_t slot, position, siblings;
@@ -316,6 +318,11 @@ public:
     Animator* animator();
     std::uint64_t layoutRevision{};
     std::uint64_t retainedHits{};
+    // Cumulative counts for complete layouts, partial paint reuse and primitive buffer traffic.
+    std::uint64_t layoutPasses{};
+    std::uint64_t reusedMeasurements{}, reusedArrangements{}, semanticPasses{};
+    std::uint64_t retainedSubtreeHits{};
+    std::uint64_t retainedPrimBytesCopied{};
     double lastMeasureArrangeUs{0.0};
     double lastPaintTreeUs{0.0};
     mutable std::uint64_t shapeMisses{};
@@ -389,7 +396,23 @@ private:
     bool canCheckRetained(const Widget& root, float w, float h, float nextScale) const noexcept;
     bool verifyRetainedNode(const Widget& w, std::size_t idx) const noexcept;
     bool verifyRetainedSubtree(const Widget& w, std::size_t& idx) const noexcept;
-    bool captureRetainedSubtree(Widget& w, bool parentPainted, std::size_t& stringBytes) const;
+    struct Capture;
+    bool prepareSubtree(Widget&, Capture&, bool parentPainted, bool inherit);
+    bool prepareRetained(Widget&, Painter&, float w, float h, bool allowReuse);
+    void paintRetained(Widget&, Painter&);
+    bool paintRoot(Widget&, Painter&, float w, float h, bool cleared);
+    bool retaining_{}, mixing_{}, arranging_{};
+    friend class FlexBox;
+    bool planLayout(Widget& root, float w, float h);
+    bool verifyLayoutNode(const Widget&, std::size_t) const;
+    bool visitLayout(Widget&, std::size_t& index, bool inherited);
+    void promoteLayout();
+    void rememberMeasurements(bool sameTopology);
+    bool retryPartial(bool recording, std::uint64_t before) const;
+    bool reuseArrangement(const Widget&, RectF box) const noexcept;
+    bool paintMixedLeaf(Widget&, Painter&);
+    bool paintMixed(Widget&, Painter&, float w, float h);
+    bool semanticUnchanged() const noexcept;
     bool canReuseLayout(Widget& root, float w, float h, float nextScale) const;
     void replayRetained(gfx::DrawList& list);
     void arrangeRoot(Widget& root, float w, float h);
@@ -404,6 +427,17 @@ private:
     void focusFromPointer(Widget* hit);
     void changeFocus(Widget* target);
     bool dispatchKey(Widget& scope, const KeyEvent&);
+    friend class ActionRegistry;
+    struct ActionScope {
+        WeakRef<ActionRegistry> registry;
+        WeakRef<Widget> owner;
+        NodeId id{};
+    };
+    void bindRegistry(ActionRegistry&, Widget*);
+    bool dispatchAction(Widget& root, Widget& scope, const KeyEvent&);
+    bool dispatchShortcut(Widget& root, const KeyEvent&);
+    bool matchRegistry(NodeId id, const KeyEvent&);
+    std::vector<ActionScope> registries_;
     friend class Breadcrumb;
     std::uint64_t focusEpoch() const noexcept { return focusEpoch_; }
     bool isBlurring() const noexcept { return blurring_; }
@@ -500,6 +534,7 @@ private:
     std::uint64_t nextA11yObserverToken_{1};
     std::vector<A11yObserverEntry> a11yObservers_;
     std::vector<SnapshotEntry> snapshotObservers_;
+    std::shared_ptr<detail::SnapshotPool> snapshotPool_;
     std::shared_ptr<const SemanticSnapshot> snapshot_;
     std::unordered_map<NodeId, detail::VirtualModel> virtualModels_;
     std::vector<A11yAnnouncement> announcements_;

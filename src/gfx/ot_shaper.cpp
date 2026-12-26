@@ -981,6 +981,7 @@ std::vector<OpenTypeGlyph> shapeOpenType(const FontFace& face, std::u32string_vi
                                         const ShapingOptions& options) {
     if (text.size() > maxGlyphs) return {};
     Buffer b;
+    b.reserve(std::min<size_t>(text.size(), 4096));
     try {
         for (size_t i = 0; i < text.size(); ++i) append(b, face, text[i], i);
         return finish(face, std::move(b), options);
@@ -990,6 +991,7 @@ std::vector<OpenTypeGlyph> shapeOpenType(const FontFace& face, std::u32string_vi
 std::vector<OpenTypeGlyph> shapeOpenType(const FontFace& face, std::string_view text,
                                         const ShapingOptions& options) {
     Buffer b;
+    b.reserve(std::min<size_t>(text.size(), 4096));
     try {
         for (size_t i = 0; i < text.size();) {
             auto scalar = decodeUtf8(text, i);

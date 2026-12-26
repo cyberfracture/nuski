@@ -45,7 +45,11 @@ endif()
 
 add_executable(installed_settings "${NUSKI_EXAMPLES}/settings/main.cpp")
 target_link_libraries(installed_settings PRIVATE Nuski::app Nuski::agent)
-foreach(example IN ITEMS frozen_consumer frozen_app installed_settings)
+add_executable(installed_composition ../test_composition.cpp)
+target_link_libraries(installed_composition PRIVATE Nuski::ui)
+target_compile_definitions(installed_composition PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/test_sans.ttf")
+foreach(example IN ITEMS frozen_consumer frozen_app installed_settings installed_composition)
   if(MSVC)
     target_compile_options(${example} PRIVATE /W4 /utf-8 /permissive-)
   else()

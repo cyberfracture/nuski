@@ -215,6 +215,37 @@ def frames(binary):
     return 0
 
 
+def composition(display):
+    display.until("wl_surface", 6)
+    display.send("xdg_toplevel", 0, words(320, 100, 0))
+    display.send("xdg_surface", 0, words(1))
+    if display.until("xdg_toplevel", 2) != string("ready"):
+        raise AssertionError("No editor")
+    display.announce("zwp_text_input_manager_v3", 1)
+    display.announce("wl_seat", 5)
+    display.sync()
+    display.sync()
+    display.focus()
+    display.send("text", 0, words(display.ids["wl_surface"]))  # enter
+    display.until("text", 7)
+
+    def batch(expected, *messages):
+        display.sync()
+        for opcode, payload in messages:
+            display.send("text", opcode, payload)
+        display.send("text", 5, words(display.counts["text", 7]))
+        receipt = display.until("xdg_toplevel", 2)
+        if receipt != string(expected):
+            raise AssertionError(f"Expected {expected}, received {receipt!r}")
+        print("Wayland IME", expected, flush=True)
+
+    batch("New name|n|0", (2, string("n") + words(1, 1)))
+    batch("New name||0")  # pending preedit resets to empty at each done
+    batch("New name|na|0", (2, string("na") + words(0, 2)))
+    batch("New 名||1", (3, string("名")))
+    display.send("xdg_toplevel", 1)
+
+
 def main(binary, mode="--input"):
     try:
         ctypes.CDLL("libwayland-client.so.0")
@@ -222,6 +253,8 @@ def main(binary, mode="--input"):
         return 77
     if mode == "--frames":
         return frames(binary)
+    if mode == "--ime":
+        return run_client(binary, "--wayland-ime", composition)
     return run_client(binary, "--wayland-input", exercise)
 
 

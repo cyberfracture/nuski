@@ -112,7 +112,7 @@ std::optional<std::size_t> paletteNavTarget(Key key, std::size_t cur, std::size_
 class PaletteFilterEdit final : public LineEdit {
 public:
     bool onKey(const KeyEvent& e, UiContext& c) override {
-        if (isPaletteBubbleKey(e, text().empty())) return false;
+        if (preedit().empty() && isPaletteBubbleKey(e, text().empty())) return false;
         return LineEdit::onKey(e, c);
     }
 };

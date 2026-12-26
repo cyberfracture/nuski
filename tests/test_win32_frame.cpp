@@ -85,6 +85,22 @@ void oleDropTarget(Window& window, HWND hwnd) {
     window.setPlatformEventCallback({});
 }
 
+void inputMessages(Window& window, HWND hwnd, EventLoop& loop) {
+    std::string text;
+    unsigned clears{};
+    window.setEventCallback([&](const InputEvent& event) {
+        if (auto* commit = std::get_if<TextInputEvent>(&event)) text += commit->text;
+        if (auto* pre = std::get_if<ImePreeditEvent>(&event); pre && pre->text.empty()) ++clears;
+    });
+    SendMessageW(hwnd, WM_IME_COMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_CHAR, 0xd83d, 0);
+    SendMessageW(hwnd, WM_CHAR, 0xde00, 0);
+    loop.pumpNonBlocking();
+    require(clears >= 2 && text == "😀", "composition cancel and one UTF-16 result");
+    window.setEventCallback({});
+}
+
 void checkFullscreenRoundTrip(bool decorated) {
     EventLoop loop;
     WindowConfig config;
@@ -96,6 +112,7 @@ void checkFullscreenRoundTrip(bool decorated) {
     dibFallback();
     const auto hwnd = static_cast<HWND>(window->surfaceHandle().surface);
     require(window->accessibilityHost() == hwnd, "accessibility host");
+    inputMessages(*window, hwnd, loop);
     oleDropTarget(*window, hwnd);
     window->setAccessibilityQuery([hwnd](void* host, std::uintptr_t, std::intptr_t id) {
         return host == hwnd && id == 42 ? 73 : 0;

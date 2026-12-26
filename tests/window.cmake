@@ -23,17 +23,26 @@ if(WIN32)
   add_executable(test_win32_frame tests/test_win32_frame.cpp)
   target_link_libraries(test_win32_frame PRIVATE Nuski::window nuski_warnings user32)
   add_test(NAME win32_frame COMMAND test_win32_frame)
+elseif(APPLE)
+  add_executable(test_cocoa_ime tests/test_cocoa_ime.mm)
+  target_link_libraries(test_cocoa_ime PRIVATE Nuski::ui nuski_warnings "-framework AppKit")
+  target_compile_options(test_cocoa_ime PRIVATE -fobjc-arc)
+  target_compile_definitions(test_cocoa_ime PRIVATE NUSKI_TEST_FONT="${CMAKE_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+  add_test(NAME cocoa_ime COMMAND test_cocoa_ime)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(Python3_FOUND)
     add_test(NAME wayland_input COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_window>")
+    add_test(NAME wayland_composition COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_composition>" --ime)
     add_test(NAME wayland_decorations COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/tests/test_wayland_input.py" "$<TARGET_FILE:test_window>" --frames)
     add_test(NAME x11_decorations COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/tests/test_x11_frames.py" "$<TARGET_FILE:test_window>")
-    set_tests_properties(wayland_input wayland_decorations x11_decorations PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    set_tests_properties(wayland_input wayland_composition wayland_decorations x11_decorations
+      PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   endif()
   # The legacy fallback tests use fake zenity and kdialog executables.
   set_tests_properties(test_os_edge_cases_window PROPERTIES ENVIRONMENT "DBUS_SESSION_BUS_ADDRESS=")

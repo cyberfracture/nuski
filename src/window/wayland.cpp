@@ -468,6 +468,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     std::uint8_t pressedButtons_{};
     bool repeatActive_{}, destroying_{false};
     std::optional<ImePreeditEvent> preedit;
+    bool showingPreedit{};
     std::string committed;
 #if defined(__linux__)
     detail::LinuxThemeWatcher themeWatcher_;
@@ -788,6 +789,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     }
     void textLeave(Proxy*, Arg*) {
         auto* previous = std::exchange(textFocus, nullptr);
+        showingPreedit = false;
         committed.clear();
         preedit.reset();
         if (previous) previous->injectEvent(ImePreeditEvent{});
@@ -800,6 +802,10 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (args[0].s) committed += args[0].s;
     }
     void textDone(Proxy*, Arg*) {
+        // Each v3 batch starts with an empty pending preedit. A bare done
+        // cancels the previous one. A commit already clears it in the editor.
+        if (showingPreedit && !preedit && committed.empty()) preedit.emplace();
+        showingPreedit = preedit && !preedit->text.empty();
         if (textFocus && !committed.empty()) textFocus->injectEvent(TextInputEvent{std::exchange(committed, {})});
         if (textFocus && preedit) textFocus->injectEvent(*preedit);
         committed.clear();

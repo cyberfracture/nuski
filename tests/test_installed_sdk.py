@@ -35,6 +35,7 @@ def distribution(parent, compiler):
         if flag in commands:
             raise ValueError(f"Distribution build contains {flag!r}")
     run("cmake", "--build", build, "--parallel", "2")
+    run(executable(build / "installed_composition"))
     return package_sdk.package(build, parent / "packages")
 
 

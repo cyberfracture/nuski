@@ -128,15 +128,18 @@ private:
     const gfx::FontCollection& textFonts(UiContext&) const;
     std::span<const VisualLine> visualLines(UiContext&) const;
     size_t visualLineIndex(std::span<const VisualLine>, size_t pos) const;
-    gfx::ShapedRun shapeLine(std::string_view line, bool withPreedit, size_t relCursor,
-                             UiContext&, size_t& glyphBytes) const;
+    void clearPreview(bool beforeCommit = false);
+    std::string_view displayText() const;
+    size_t displayCursor() const;
+    size_t documentOffset(size_t displayOffset) const;
+    gfx::ShapedRun shapeLine(std::string_view, UiContext&, size_t& glyphBytes) const;
     float lineAlignOffset(const gfx::ShapedRun&, float availWidth, float scale) const noexcept;
     std::pair<size_t, gfx::CaretAffinity> hitRangeStop(size_t start, size_t end, float x,
                                                         UiContext&) const;
     std::pair<size_t, gfx::CaretAffinity> hitLineStop(size_t start, float x, UiContext&) const;
     std::pair<size_t, gfx::CaretAffinity> hitStop(float x, float y, UiContext&) const;
     struct CaretMetrics { float x, runWidth; };
-    CaretMetrics caretMetrics(size_t start, size_t end, bool withPreedit, UiContext&) const;
+    CaretMetrics caretMetrics(size_t start, size_t end, UiContext&) const;
     size_t toDisplayOffset(std::string_view line, size_t relByte, size_t glyphBytes) const;
     size_t fromDisplayOffset(std::string_view line, size_t dispByte, size_t glyphBytes) const;
     size_t updateViewport(UiContext&, RectF, std::span<const VisualLine>, bool syncIme);
@@ -154,6 +157,7 @@ private:
                                   size_t glyphBytes);
     void paintCaret(Painter&, UiContext&, RectF, float lineOriginX, const gfx::ShapedRun&,
                     size_t relCursor, std::string_view line, size_t glyphBytes);
+    void underlinePreview(Painter&, UiContext&, RectF, float, const gfx::ShapedRun&, const VisualLine&);
     void paintLine(Painter&, UiContext&, RectF, const VisualLine&, bool hasCaret);
     void paintPlaceholder(Painter&, UiContext&, RectF);
 };

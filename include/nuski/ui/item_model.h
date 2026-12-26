@@ -30,7 +30,7 @@ class ItemModel : public WeakAnchor {
 public:
     using Keys = std::vector<std::string>;
     using Page = std::vector<std::vector<std::string>>;
-    using Loader = std::function<Page(std::stop_token, const Keys&)>;
+    using Loader = std::function<Page(TaskStopToken, const Keys&)>;
 
     const Keys& keys() const noexcept { return order_; }
     std::size_t indexOf(std::string_view key) const noexcept;

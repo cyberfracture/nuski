@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/html/css_subset.h>
+#include "../core/float_chars.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -30,7 +31,7 @@ std::optional<float> number(View s) {
     }
     if (s.empty()) return {};
     float n{};
-    auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), n);
+    auto [end, error] = core::detail::fromCharsFloat(s.data(), s.data() + s.size(), n);
     if (error != std::errc{} || end != s.data() + s.size() || !std::isfinite(n)) return {};
     return n;
 }

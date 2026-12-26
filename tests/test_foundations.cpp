@@ -17,6 +17,21 @@ void check(bool condition, std::source_location location = std::source_location:
 
 void unexpected(std::exception_ptr e) { std::rethrow_exception(e); }
 
+template<class Source>
+void sharedCancellation() {
+    auto token = [] {
+        Source source;
+        auto copy = source;
+        auto observer = source.get_token();
+        check(!observer.stop_requested());
+        check(copy.request_stop());
+        check(source.stop_requested());
+        check(!source.request_stop());
+        return observer;
+    }();
+    check(token.stop_requested());
+}
+
 void generatedLifetimes(ThreadPool& pool, HeadlessEventLoop& loop) {
     std::mt19937 random(0x1543u);
     for (int i = 0; i < 256; ++i) {
@@ -37,7 +52,7 @@ void generatedLifetimes(ThreadPool& pool, HeadlessEventLoop& loop) {
 void teardown(ThreadPool& pool, HeadlessEventLoop& loop) {
     auto win = window::Window::createHeadless({}, loop);
     std::promise<void> started, resume;
-    auto task = win->tasks().run(pool, loop, {}, [&](auto token, const auto&) {
+    auto task = win->tasks().run(pool, loop, {}, [&](TaskStopToken token, const auto&) {
         started.set_value();
         resume.get_future().wait();
         return token.stop_requested();
@@ -54,6 +69,8 @@ void teardown(ThreadPool& pool, HeadlessEventLoop& loop) {
 }
 
 void tasks() {
+    sharedCancellation<TaskStopSource>();
+    sharedCancellation<nuski::detail::PollingStopSource>();
     HeadlessEventLoop loop;
     ThreadPool pool(1);
     auto ui = std::this_thread::get_id();

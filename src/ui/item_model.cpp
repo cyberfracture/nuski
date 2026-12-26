@@ -125,7 +125,7 @@ TaskHandle ItemModel::load(std::size_t first, std::size_t count, ThreadPool& poo
     if (first > order_.size() || count > order_.size() - first) throw std::out_of_range("Item page");
     Keys keys(order_.begin() + first, order_.begin() + first + count);
     auto version = ++version_;
-    auto work = [keys, loader = std::move(loader)](std::stop_token token, const auto&) {
+    auto work = [keys, loader = std::move(loader)](TaskStopToken token, const auto&) {
         auto page = loader(token, keys);
         if (page.size() != keys.size()) throw std::runtime_error("Wrong item page size");
         return page;

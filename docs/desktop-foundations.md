@@ -39,7 +39,7 @@ For delayed content, insert stable placeholder keys, then pass a source range to
 
 nuski::TaskHandle refresh(nuski::ui::Label& status, nuski::ThreadPool& pool,
                           nuski::EventLoop& loop,
-                          std::function<std::string(std::stop_token)> read) {
+                          std::function<std::string(nuski::TaskStopToken)> read) {
     auto target = nuski::WeakRef<nuski::ui::Label>(status);
     auto display = [target](std::string text) {
         target.invoke([&](auto& label) {
@@ -48,7 +48,7 @@ nuski::TaskHandle refresh(nuski::ui::Label& status, nuski::ThreadPool& pool,
         });
     };
     return status.tasks().run(pool, loop, "refresh",
-        [read = std::move(read)](std::stop_token stop, auto report) {
+        [read = std::move(read)](nuski::TaskStopToken stop, auto report) {
             report(0.0);
             return read(stop);
         },
@@ -58,7 +58,7 @@ nuski::TaskHandle refresh(nuski::ui::Label& status, nuski::ThreadPool& pool,
 }
 ```
 
-Keep the pool and event loop alive for the operation. Create, use and destroy the scope on the UI thread. The worker owns its inputs and checks the token during expensive work. Dropping the handle leaves the job running. Use `cancel()` for one operation or `cancelAll()` for a scope. A nonempty key supersedes the previous job in that scope. An empty key allows independent work.
+Keep the pool and event loop alive for the operation. Create, use and destroy the scope on the UI thread. The worker owns its inputs and checks `stop.stop_requested()` during expensive work. `nuski::TaskStopToken` aliases `std::stop_token` where available and supports the same polling check on older standard libraries. Dropping the handle leaves the job running. Use `cancel()` for one operation or `cancelAll()` for a scope. A nonempty key supersedes the previous job in that scope. An empty key allows independent work.
 
 Cancellation is cooperative. It suppresses pending progress, success and error callbacks even when already queued. Widget destruction, accepted window close and owner destruction cancel their work. A vetoed close leaves tasks running. Progress callbacks are posted individually, so report meaningful milestones. Queue admission errors are synchronous. The `posted` future indicates whether a terminal callback reached the loop queue. Avoid blocking on it in an event handler.
 

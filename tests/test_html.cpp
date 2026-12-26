@@ -227,6 +227,8 @@ void css() {
     CHECK(parseCssLength("50%", 14, 80) == 40);
     CHECK(parseCssLength("2rem", 22) == 28);
     CHECK(parseCssLength("0.5px") == 0.5f);
+    CHECK(parseCssLength("+1.25e1px") == 12.5f);
+    CHECK(!parseCssLength("1e+px"));
     CHECK(parseCssLength("3ch", 10) == 15);
     CHECK(!parseCssLength("12"));
     auto v = parseInlineCss(

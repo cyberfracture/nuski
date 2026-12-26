@@ -4,27 +4,65 @@
 
 #include <nuski/core/thread_pool.h>
 #include <algorithm>
-#include <stop_token>
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
+#include <version>
+#if defined(__cpp_lib_jthread)
+#include <stop_token>
+#endif
 
 namespace nuski {
 
+namespace detail {
+// Some C++20 libraries omit the stop-token facility. Task workers only need
+// to poll cancellation, and a copied token must outlive the original source.
+class PollingStopSource {
+    std::shared_ptr<std::atomic<bool>> flag_ = std::make_shared<std::atomic<bool>>(false);
+
+public:
+    class Token {
+        friend class PollingStopSource;
+        std::shared_ptr<const std::atomic<bool>> flag_;
+
+    public:
+        bool stop_requested() const noexcept { return flag_ && flag_->load(); }
+    };
+
+    Token get_token() const noexcept {
+        Token token;
+        token.flag_ = flag_;
+        return token;
+    }
+    bool stop_requested() const noexcept { return flag_ && flag_->load(); }
+    bool request_stop() noexcept { return flag_ && !flag_->exchange(true); }
+};
+} // namespace detail
+
+#if !defined(__cpp_lib_jthread)
+using TaskStopSource = detail::PollingStopSource;
+using TaskStopToken = TaskStopSource::Token;
+#else
+using TaskStopSource = std::stop_source;
+using TaskStopToken = std::stop_token;
+#endif
+
 struct TaskHandle {
-    std::stop_source source;
+    TaskStopSource source;
     // True means a terminal callback was queued. Cancellation also suppresses
     // callbacks already waiting in the event loop.
     Future<bool> posted;
     void cancel() noexcept { source.request_stop(); }
 };
 
-// Own on the event loop thread. Work receives (stop_token, reportProgress)
+// Own on the event loop thread. Work receives (TaskStopToken, reportProgress)
 // and must cooperate with cancellation. Only work runs on the pool.
 class TaskScope {
-    using Source = std::shared_ptr<std::stop_source>;
+    using Source = std::shared_ptr<TaskStopSource>;
     struct Entry {
         std::string key;
-        std::weak_ptr<std::stop_source> source;
+        std::weak_ptr<TaskStopSource> source;
     };
     std::vector<Entry> entries_;
     bool closed_{};
@@ -32,7 +70,7 @@ class TaskScope {
     Source start(std::string key) {
         if (closed_) throw std::logic_error("Task scope closed");
         std::erase_if(entries_, [](const Entry& e) { return e.source.expired(); });
-        auto next = std::make_shared<std::stop_source>();
+        auto next = std::make_shared<TaskStopSource>();
         if (!key.empty()) {
             for (auto& entry : entries_) {
                 if (entry.key != key) continue;

@@ -13,6 +13,14 @@ Before 1.0, document incompatible changes with a migration example and review ea
 - Deprecate with a replacement and compile a migration example. Keep deprecated public APIs available until the next major release, subject to the documented exceptions.
 - Run `scripts/check_api_compat.py` against every registered snapshot. Register a release using the actual tagged API JSON compressed with gzip, an independent reviewed-change file and a frozen consumer. A declaration comparison cannot detect every change in source behavior.
 
+## Moving a 0.4 application to 0.5
+
+Rebuild the application and any static dependents with the same SDK. Existing input visitors and custom window subclasses require no changes. The optional window callbacks and editor interface are described in [Text input](text-input.md). Observe committed editor changes to track dirty state. Code that previously interpreted a preview as a deletion should remove that workaround.
+
+Protected values and identifying strings are omitted from native accessibility output. Give private controls separate public labels and keep their private contents out of window titles. To composite a canvas behind a dock, opt in to [transparent root and panel drawing](desktop-foundations.md#show-an-external-image-through-a-dock-panel). Both backgrounds remain opaque by default.
+
+See the [desktop roadmap](roadmap.md) for subsequent milestones.
+
 ## Candidate checklist
 
 1. Verify the version, migration guide, tagged source, exact API spec, license notices and release notes. Run `python3 scripts/quality.py all` and collect the CI reports on Linux, Windows and macOS.

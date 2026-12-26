@@ -1054,6 +1054,15 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     edit.replacement = documentRange(*state.surrounding, range);
     return edit.replacement.has_value();
 }
+- (void)submitReplacement:(NSRange)range text:(NSString*)text utf8:(std::string)utf8 {
+    auto state = _owner->textInputContext(TextInputQuery::Utf16);
+    if (!state) return [self unmarkText];
+    TextInputEdit edit{state->token, _replacementBytes, std::move(utf8)};
+    if (range.location != NSNotFound && ![self replaceRange:range withText:text inState:*state edit:edit])
+        return [self unmarkText];
+    [self resetMark];
+    _owner->submitTextInput(std::move(edit));
+}
 - (void)insertText:(id)value replacementRange:(NSRange)range {
     if (!_owner) return;
     [self validateMarkedText];
@@ -1067,13 +1076,7 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
         _owner->injectEvent(TextInputEvent{std::move(utf8)});
         return;
     }
-    auto state = _owner->textInputContext(TextInputQuery::Utf16);
-    if (!state) return [self unmarkText];
-    TextInputEdit edit{state->token, _replacementBytes, std::move(utf8)};
-    if (range.location != NSNotFound && ![self replaceRange:range withText:text inState:*state edit:edit])
-        return [self unmarkText];
-    [self resetMark];
-    _owner->submitTextInput(std::move(edit));
+    [self submitReplacement:range text:text utf8:std::move(utf8)];
 }
 - (BOOL)startMark:(NSRange)replacement {
     auto state = _owner->textInputContext(TextInputQuery::Utf16);

@@ -32,7 +32,7 @@ int main() {
 
 The session owns the event, platform, close and accessibility callback slots. Access `context()` for widget focus, shortcuts, popups and optional integrations. The context's window and presenter pointers are borrowed. Do not replace their handlers. Use `onClosing` to disconnect tools before the presenter and widget tree go away.
 
-A close request calls `onCloseRequested` synchronously. For asynchronous confirmation, return false, show one dialog and call `app.close(handle)` again after confirmation with the dirty flag cleared. The [settings example](../examples/settings/main.cpp) demonstrates this pattern using in-memory preferences. Ctrl+F focuses the search field and Ctrl+P opens the preview. Use Command on macOS.
+A close request calls `onCloseRequested` synchronously. For asynchronous confirmation, return false, drain queued text events on the event loop, show one dialog when committed changes or pending durability syncs exist, and call `app.close(handle)` again once confirmed. The [settings example](../examples/settings/main.cpp) demonstrates a two-window workspace (`"document"` and independent `"settings"`) with durable settings (`settings.json`), clamped window geometry (`window-state.json`), plain UTF-8 document persistence, unified single-effective-`ActionRegistry` chrome (`MenuBar`, dense `ToolBar`, `CommandPalette`, shortcuts, and semantic actions), `LineEdit::canUndo()` / `LineEdit::canRedo()` history tracking, non-focus-stealing veto during active IME composition, independent window close/reopen survival in both orders, and coordinated multi-window Quit. Ctrl+F focuses the search field and Ctrl+P opens the preview in Settings. Use Command on macOS.
 
 ## Rendering and testing
 
@@ -47,6 +47,8 @@ For deterministic tests, borrow a `HeadlessEventLoop`, supply a fixed font and p
 The window session binds native text input to the current editor. Use the editor's committed change signal for validation and dirty tracking. The [text input guide](text-input.md) explains preview handling, protected fields and custom editors.
 
 Leave `WindowConfig::decorated` enabled for a normal desktop window. On Linux, a decorated window requests compositor decorations on Wayland and can use a managed X11 window when the compositor declines and X11 is available. Inspect `Window::decorationMode()` before adding client chrome. A frameless window is an explicit application choice.
+
+When saving and restoring window bounds across restarts, query `Window::normalLogicalSize()` and `Window::presentationState()` rather than raw maximized, fullscreen, tiled, or minimized dimensions. Clamp restored sizes against `Window::availableWorkArea()` and surface limits before showing the window.
 
 ## Clipboard and drag data
 

@@ -19,6 +19,17 @@ Rebuild the application and any static dependents with the same SDK. Existing in
 
 Protected values and identifying strings are omitted from native accessibility output. Give private controls separate public labels and keep their private contents out of window titles. To composite a canvas behind a dock, opt in to [transparent root and panel drawing](desktop-foundations.md#show-an-external-image-through-a-dock-panel). Both backgrounds remain opaque by default.
 
+## Moving a 0.5 application to 0.6
+
+Rebuild the application and any static dependents with the same SDK. Existing `Window` subclasses, `Widget` subclasses, and `InputEvent` visitors continue to compile without source changes.
+
+Four additive public queries are available from v0.6:
+
+- `window::Window::normalLogicalSize() const noexcept` and `window::Window::presentationState() const noexcept` are non-pure virtuals with safe defaults (`logicalSize()` and `{}`) so custom `Window` subclasses require no overrides while built-in backends report accurate floating bounds across maximize, minimize, fullscreen, tiled, and DPI changes.
+- `ui::LineEdit::canUndo() const noexcept` and `ui::LineEdit::canRedo() const noexcept` (inherited by `ui::TextEdit`) expose editor history availability without maintaining a duplicate `UndoStack`.
+
+The `v0.5.0` public API snapshot and frozen consumer (`frozen_v050`) are registered alongside the earlier release baselines in `scripts/check_api_compat.py` and the installed SDK test.
+
 See the [desktop roadmap](roadmap.md) for subsequent milestones.
 
 ## Candidate checklist
@@ -41,6 +52,6 @@ The `sdk` preset builds Release libraries and demos without test hooks, local fo
 
 The package command stages local files only. Publish a release candidate after the automated checks pass. Promote it to 1.0 only after all desktop evidence is collected and regressions are resolved.
 
-The `installed_sdk` test builds the `sdk` preset in a separate directory and tests the extracted distribution, including the frozen v0.3.0 and v0.4.0 applications. The Linux, macOS and Windows jobs retain the verified ZIP and matching checksum. To recheck the same artifact with another compatible toolchain, run `python3 tests/test_installed_sdk.py path/to/nuski.zip c++` with its adjacent `.zip.sha256` file. Pass `--lto` only for a separately packaged LTO build.
+The `installed_sdk` test builds the `sdk` preset in a separate directory and tests the extracted distribution, including the frozen v0.3.0, v0.4.0 and v0.5.0 applications. The Linux, macOS and Windows jobs retain the verified ZIP and matching checksum. To recheck the same artifact with another compatible toolchain, run `python3 tests/test_installed_sdk.py path/to/nuski.zip c++` with its adjacent `.zip.sha256` file. Pass `--lto` only for a separately packaged LTO build.
 
 The v0.4.1 starter and API specification are byte-identical to v0.4.0. The two releases share frozen consumers and retain separate declaration checks. For 0.4.x maintenance tags run `python3 scripts/check_api_compat.py --exact v0.4.0` to catch additions as well as removals.

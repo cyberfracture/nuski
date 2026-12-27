@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
-#include "settings_app.h"
+#include "document_window.h"
 
 #include <nuski/core/cli.h>
 
@@ -76,11 +76,17 @@ settings::WindowStateStore makeWindowStateStore(const CliConfig& config) {
     return settings::WindowStateStore();
 }
 
+settings::DocumentStore makeDocumentStore(const CliConfig& config) {
+    if (config.headlessAudit) return settings::DocumentStore::inMemory();
+    return settings::DocumentStore();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const auto cli = parseCli(argc, argv);
     if (cli.exitEarly) return cli.exitCode;
-    return nuski::settings::SettingsApp{makeStore(cli), makeWindowStateStore(cli)}
+    return nuski::settings::WorkspaceApp{
+        makeStore(cli), makeWindowStateStore(cli), makeDocumentStore(cli)}
         .run(cli.headlessAudit);
 }

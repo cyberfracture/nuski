@@ -2,10 +2,15 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/app_chrome.h>
 #include <nuski/ui/item_model.h>
+#include <nuski/ui/text_controls.h>
 #include <iostream>
 #include <random>
 #include <source_location>
 #include <thread>
+
+#ifndef NUSKI_TEST_FONT
+#define NUSKI_TEST_FONT "tests/fixtures/test_sans.ttf"
+#endif
 
 namespace {
 using namespace nuski;
@@ -639,6 +644,106 @@ void modalAndReadOnlyHistory(UiContext& ctx) {
     check(saveHits == 0);
 }
 
+void unifiedFiveRouteChromeAndShadowing(UiContext& ctx) {
+    OverlayStack root;
+    auto& body = root.emplace<FlexBox>(Direction::Column);
+    ActionRegistry globalReg, winReg;
+    int globalSaveHits = 0;
+    int wrapHits = 0;
+    bool wrapState = false;
+    globalReg.registerAction({"global.save", "Global Save", {}, {}, Key::S, window::ModCtrl,
+                              true, false, false, [&] { ++globalSaveHits; }});
+    auto& menuBar = body.emplace<MenuBar>(&winReg);
+    auto& toolBar = body.emplace<ToolBar>(&winReg);
+    auto& editor = body.emplace<TextEdit>();
+    WeakRef<TextEdit> activeEditor(editor);
+
+    winReg.registerAction({"file.save", "Save", "Ctrl+S", {}, Key::S, window::ModCtrl,
+                           true, false, false, {}});
+    winReg.registerAction({"edit.undo", "Undo", "Ctrl+Z", {}, Key::Z, window::ModCtrl,
+                           false, false, false, [&] {
+                               activeEditor.invoke([](TextEdit& ed) {
+                                   if (ed.canUndo()) ed.undo();
+                               });
+                           }});
+    winReg.registerAction({"edit.redo", "Redo", "Ctrl+Shift+Z", {}, Key::Z,
+                           static_cast<std::uint8_t>(window::ModCtrl | window::ModShift),
+                           false, false, false, [&] {
+                               activeEditor.invoke([](TextEdit& ed) {
+                                   if (ed.canRedo()) ed.redo();
+                               });
+                           }});
+    winReg.registerAction({"view.wrap", "Word Wrap", "Ctrl+Alt+W", {}, Key::W,
+                           static_cast<std::uint8_t>(window::ModCtrl | window::ModAlt),
+                           true, true, false, [&] {
+                               ++wrapHits;
+                               wrapState = winReg.find("view.wrap")->checked;
+                           }});
+    auto syncHistory = [&] {
+        winReg.setEnabled("edit.undo", editor.canUndo());
+        winReg.setEnabled("edit.redo", editor.canRedo());
+    };
+    editor.keep(editor.changed.connect([&](const std::string&) { syncHistory(); }));
+
+    menuBar.addMenu("edit", "Edit", {"edit.undo", "edit.redo"});
+    menuBar.addMenu("view", "View", {"view.wrap"});
+    auto& undoTool = toolBar.addAction("edit.undo");
+    auto& wrapTool = toolBar.addAction("view.wrap");
+
+    globalReg.bindShortcuts(ctx);
+    winReg.bindShortcuts(ctx, root);
+
+    gfx::DrawList frame;
+    ctx.RenderFrame(root, frame, 640, 400, 1);
+    check(!undoTool.states.enabled);
+
+    editor.insert("abc");
+    check(editor.canUndo());
+    check(undoTool.states.enabled);
+
+    // Transient chrome focus preserves TextEdit target across shortcut, toolbar, menu, palette, semantic click.
+    ctx.focus(&wrapTool);
+    check(ctx.dispatch(root, KeyEvent{Key::Z, 0, true, false, window::ModCtrl, {}}));
+    check(editor.text().empty());
+    check(editor.canRedo());
+    check(!undoTool.states.enabled);
+
+    check(menuBar.openMenu("edit", ctx));
+    ctx.RenderFrame(root, frame, 640, 400, 1);
+    ctx.dispatch(root, KeyEvent{Key::Return, 0, true, false, 0, {}});
+    check(editor.text() == "abc");
+
+    auto& palette = CommandPalette::open(winReg, root, ctx);
+    ctx.RenderFrame(root, frame, 640, 400, 1);
+    palette.setQuery("Word Wrap");
+    ctx.dispatch(root, KeyEvent{Key::Return, 0, true, false, 0, {}});
+    check(wrapHits == 1);
+    check(wrapState);
+    check(wrapTool.states.checked);
+
+    ctx.RenderFrame(root, frame, 640, 400, 1);
+    SemanticActionRequest req;
+    req.windowGeneration = ctx.semanticSnapshot()->windowGeneration;
+    req.expectedRevision = ctx.semanticSnapshot()->revision;
+    req.targetId = wrapTool.nodeId();
+    req.action = SemanticAction::Click;
+    check(ctx.dispatchSemanticAction(root, req));
+    check(wrapHits == 2);
+    check(!wrapState);
+    check(!wrapTool.states.checked);
+
+    // Disabled local action deterministically shadows global registry and blocks semantic clicks.
+    winReg.setEnabled("file.save", false);
+    winReg.setEnabled("view.wrap", false);
+    ctx.focus(&wrapTool);
+    check(ctx.dispatch(root, KeyEvent{Key::S, 0, true, false, window::ModCtrl, {}}));
+    check(globalSaveHits == 0);
+    ctx.RenderFrame(root, frame, 640, 400, 1);
+    req.expectedRevision = ctx.semanticSnapshot()->revision;
+    check(!ctx.dispatchSemanticAction(root, req));
+    check(wrapHits == 2);
+}
+
 void actions() {
     UiContext ctx(gfx::FontFace::loadFile(NUSKI_TEST_FONT).value());
     OverlayStack root;
@@ -706,6 +811,7 @@ void actions() {
     crossRegistryMenuSwap(ctx);
     modalAndReadOnlyHistory(ctx);
     modalReparentKeyClamp(ctx);
+    unifiedFiveRouteChromeAndShadowing(ctx);
 }
 
 void windowLifetime(HeadlessEventLoop& loop) {

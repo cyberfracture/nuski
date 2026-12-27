@@ -272,6 +272,53 @@ void quitPolicy() {
     loop.run();
     require(!loop.post([] {}) && !manager.get(last), "quit on last root retirement");
 }
+
+void independentTwoWindowCloseReopenBothOrders() {
+    HeadlessEventLoop loop;
+    WindowManager manager(loop);
+    manager.quitOnLastWindowClosed(true);
+
+    const auto doc1 = manager.createHeadless();
+    const auto settings1 = manager.createHeadless();
+    require(bool(doc1), "initial document window created");
+    require(bool(settings1), "initial settings window created");
+    require(manager.topLevelCount() == 2, "both top-level windows tracked");
+
+    // Order 1: close document first, settings survives and reopens document.
+    require(manager.close(doc1), "close document first");
+    loop.run();
+    require(!manager.get(doc1), "document retired");
+    require(manager.get(settings1) != nullptr, "settings survived document close");
+    require(manager.topLevelCount() == 1, "one top-level survivor after document close");
+    require(loop.post([] {}), "loop stays active with surviving settings window");
+    loop.run();
+
+    const auto doc2 = manager.createHeadless();
+    require(bool(doc2), "reopened document window created");
+    require(doc2.generation != doc1.generation, "reopened document gets fresh generation");
+    require(manager.topLevelCount() == 2, "both windows active after document reopen");
+
+    // Order 2: close settings first, document survives and reopens settings.
+    require(manager.close(settings1), "close settings first");
+    loop.run();
+    require(!manager.get(settings1), "settings retired");
+    require(manager.get(doc2) != nullptr, "document survived settings close");
+    require(manager.topLevelCount() == 1, "one top-level survivor after settings close");
+    require(loop.post([] {}), "loop stays active with surviving document window");
+    loop.run();
+
+    const auto settings2 = manager.createHeadless();
+    require(bool(settings2), "reopened settings window created");
+    require(settings2.generation != settings1.generation, "reopened settings gets fresh generation");
+    require(manager.topLevelCount() == 2, "both windows active after settings reopen");
+
+    // Closing both remaining windows exits the loop cleanly.
+    require(manager.close(doc2), "close reopened document");
+    require(manager.close(settings2), "close reopened settings");
+    loop.run();
+    require(manager.topLevelCount() == 0, "all top-level windows retired");
+    require(!loop.post([] {}), "loop quit after last top-level retired");
+}
 } // namespace
 
 int main() {
@@ -288,4 +335,5 @@ int main() {
     notificationToastQuitPolicy();
     roleSupportQuery();
     quitPolicy();
+    independentTwoWindowCloseReopenBothOrders();
 }

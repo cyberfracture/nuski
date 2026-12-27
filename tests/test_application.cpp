@@ -150,6 +150,65 @@ void teardown() {
     loop.run();
     check(closed == 1 && rendered == 0, "stale work cancelled");
 }
+
+void queuedTextBeforeCloseVetoDrainAndTwoWindowSurvival() {
+    Fixture f;
+    auto& app = f.application;
+    auto docCfg = app::defaultWindowConfig();
+    docCfg.width = 480;
+    docCfg.height = 320;
+    const auto doc = app.createHeadless(std::make_unique<ui::TextEdit>(), docCfg);
+    const auto other = f.open();
+    auto* docSession = app.session(doc);
+    auto* otherSession = app.session(other);
+    check(docSession != nullptr, "document session created");
+    check(otherSession != nullptr, "independent sibling session created");
+
+    auto& editor = static_cast<ui::TextEdit&>(docSession->root());
+    docSession->context().focus(&editor);
+    const auto docGen = docSession->context().windowGeneration;
+
+    bool allowClose = false;
+    bool drained = false;
+    bool sawDirtyAfterDrain = false;
+    bool readOnlyAtClosing = false;
+    docSession->onCloseRequested = [&] {
+        if (allowClose) return true;
+        f.loop.post([&, doc, docGen] {
+            auto* live = app.session(doc);
+            if (!live || live->context().windowGeneration != docGen) return;
+            drained = true;
+            sawDirtyAfterDrain = (editor.text() == "漢");
+        });
+        return false;
+    };
+    docSession->onClosing = [&] { readOnlyAtClosing = editor.readOnly; };
+
+    auto* win = docSession->context().window;
+    win->injectEvent(ImePreeditEvent{"kan", 0, 3});
+    win->injectEvent(TextInputEvent{"漢"});
+    check(!app.close(doc), "initial close vetoed for queued-edit drain");
+    f.loop.run();
+    check(drained, "deferred drain callback executed");
+    check(sawDirtyAfterDrain, "queued IME commit landed before drain check");
+    check(app.session(doc) != nullptr, "vetoed document stayed open");
+    check(app.session(other) != nullptr, "sibling remained open");
+
+    editor.readOnly = true;
+    allowClose = true;
+    check(app.close(doc), "authorized close succeeded");
+    f.loop.run();
+    check(readOnlyAtClosing, "editor remained frozen through close teardown");
+    check(app.session(doc) == nullptr, "document session retired");
+    check(app.session(other) != nullptr, "sibling survived independent close");
+
+    const auto reopened = app.createHeadless(std::make_unique<ui::TextEdit>(), docCfg);
+    auto* reopenedSession = app.session(reopened);
+    check(reopenedSession != nullptr, "reopened document session created");
+    check(reopenedSession->context().windowGeneration != docGen,
+          "reopened session received fresh windowGeneration");
+    check(app.session(other) != nullptr, "sibling still alive after reopen");
+}
 } // namespace
 
 int main() {
@@ -159,4 +218,5 @@ int main() {
     frames();
     input();
     teardown();
+    queuedTextBeforeCloseVetoDrainAndTwoWindowSurvival();
 }

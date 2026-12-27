@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include "../examples/settings/document_window.h"
 #include "../examples/settings/durable_write.h"
 #include "../examples/settings/settings_app.h"
 #include "../examples/settings/settings_store.h"
 #include "../examples/settings/window_state.h"
+#include "../src/window/window_base.h"
 
 #include <nuski/agent/audits.h>
 #include <nuski/core/file_lock.h>
@@ -1333,6 +1335,14 @@ void testCliIsolation(const fs::path& settingsBin) {
     const auto* obj = parsed->getIf<core::JsonValue::Object>();
     check(obj != nullptr && obj->contains("passed"), "headless audit JSON has passed field");
     check(*obj->at("passed").getIf<bool>() == true, "headless audit JSON passed is true");
+    check(obj->contains("violations"), "headless audit JSON has violations field");
+    check(obj->at("violations").getIf<core::JsonValue::Array>()->empty(),
+          "headless audit violations array is empty");
+    check(obj->contains("windows"), "headless audit JSON has windows breakdown");
+    const auto* winsObj = obj->at("windows").getIf<core::JsonValue::Object>();
+    check(winsObj != nullptr, "headless audit windows is object");
+    check(winsObj->contains("document"), "headless audit includes document window");
+    check(winsObj->contains("settings"), "headless audit includes settings window");
 
     core::ProcessSpec noHomeSpec;
     noHomeSpec.executable = settingsBin;
@@ -2682,6 +2692,2134 @@ void testPostExpiryResizeClearsSeedTruncatedNormalBounds() {
           "post-expiry resize to 900x700 then back to 2048x1200 persists 2048x1200");
 }
 
+struct TestWorkspaceApp {
+    HeadlessEventLoop loop;
+    WorkspaceApp app;
+
+    explicit TestWorkspaceApp(SettingsStore initialStore)
+        : app(std::move(initialStore), loop) {
+        init();
+    }
+
+    TestWorkspaceApp(SettingsStore initialStore, WindowStateStore initialWin,
+                     DocumentStore initialDoc)
+        : app(std::move(initialStore), std::move(initialWin), std::move(initialDoc), loop) {
+        init();
+    }
+
+    void init() {
+        auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+        check(bool(font), "load test font for workspace");
+        check(app.setFont(std::move(*font)), "set test font for workspace");
+        check(app.openBoth(true), "open both headless workspace windows");
+    }
+};
+
+void renderDocWindow(DocumentWindowController& doc, gfx::DrawList& frame) {
+    auto* s = doc.session();
+    check(s != nullptr, "document session active for render");
+    s->context().RenderFrame(s->root(), frame, 860, 580);
+}
+
+void renderSettingsWindow(SettingsWindowController& settings, gfx::DrawList& frame) {
+    auto* s = settings.session();
+    check(s != nullptr, "settings session active for render");
+    s->context().RenderFrame(s->root(), frame, 640, 480);
+}
+
+void activateModalButton(app::WindowSession& session, std::string_view semanticId,
+                         float width, float height) {
+    gfx::DrawList frame;
+    auto& stack = static_cast<OverlayStack&>(session.root());
+    session.context().RenderFrame(stack, frame, width, height);
+    check(stack.top() != nullptr, "modal dialog open");
+    auto* btn = dynamic_cast<Button*>(stack.top()->find(semanticId));
+    check(btn != nullptr, "modal button found");
+    btn->activate(session.context());
+}
+
+void testDocumentStoreUtf8CapsAndSymlinks() {
+    TempDir tmp;
+    DocumentStore store;
+    const fs::path docPath = tmp.path / "notes.txt";
+    const std::string utf8Sample = "Hello 世界 🚀\nSecond line";
+    const auto saved = store.save(docPath, utf8Sample);
+    check(saved.status == DocumentSaveStatus::Durable, "valid UTF-8 document save durable");
+
+    const auto loaded = store.load(docPath);
+    check(loaded.status == DocumentLoadStatus::Ok, "valid UTF-8 document loaded");
+    check(loaded.text == utf8Sample, "loaded UTF-8 text matches saved");
+
+    const fs::path exactPath = tmp.path / "exact_1mib.txt";
+    const std::string exact1MiB(kMaxDocumentBytes, 'a');
+    check(store.save(exactPath, exact1MiB).status == DocumentSaveStatus::Durable,
+          "exact 1 MiB document saves cleanly");
+    const auto exactLoaded = store.load(exactPath);
+    check(exactLoaded.status == DocumentLoadStatus::Ok, "exact 1 MiB document loads");
+    check(exactLoaded.text.size() == kMaxDocumentBytes, "exact 1 MiB length preserved");
+
+    const fs::path oversizedPath = tmp.path / "over_1mib.txt";
+    writeBytes(oversizedPath, std::string(kMaxDocumentBytes + 1, 'b'));
+    check(store.load(oversizedPath).status == DocumentLoadStatus::Oversized,
+          "document > 1 MiB rejected");
+
+    const fs::path invalidUtf8Path = tmp.path / "bad_utf8.txt";
+    const std::string badBytes("\xFF\xFEinvalid", 9);
+    writeBytes(invalidUtf8Path, badBytes);
+    check(store.load(invalidUtf8Path).status == DocumentLoadStatus::InvalidUtf8,
+          "invalid UTF-8 rejected on load");
+    check(store.save(tmp.path / "reject_bad.txt", badBytes).status ==
+              DocumentSaveStatus::FailedBeforeReplace,
+          "invalid UTF-8 rejected on save");
+
+    const fs::path dirPath = tmp.path / "dir_target";
+    fs::create_directories(dirPath);
+    check(store.load(dirPath).status == DocumentLoadStatus::Inaccessible,
+          "directory rejected on load");
+    check(store.save(dirPath, "x").status == DocumentSaveStatus::ReadOnlyBlocked,
+          "directory rejected on save");
+
+    const fs::path linkPath = tmp.path / "leaf_link.txt";
+    std::error_code ec;
+    fs::create_symlink(docPath, linkPath, ec);
+    if (requireSymlinkCreated(ec, "create document leaf symlink")) {
+        check(store.load(linkPath).status == DocumentLoadStatus::SymlinkReadOnly,
+              "leaf symlink rejected on document load");
+        check(store.save(linkPath, "overwrite").status == DocumentSaveStatus::ReadOnlyBlocked,
+              "leaf symlink rejected on document save");
+        check(readBytes(docPath) == utf8Sample, "leaf symlink target untouched");
+    }
+
+    const fs::path realParent = tmp.path / "real_doc_dir";
+    const fs::path linkParent = tmp.path / "link_doc_dir";
+    fs::create_directories(realParent);
+    fs::create_directory_symlink(realParent, linkParent, ec);
+    if (requireSymlinkCreated(ec, "create document parent dir symlink")) {
+        check(store.save(linkParent / "through.txt", "ok").status == DocumentSaveStatus::Durable,
+              "symlinked parent directory remains writable");
+        check(store.load(linkParent / "through.txt").text == "ok",
+              "symlinked parent directory remains readable");
+    }
+
+#ifndef _WIN32
+    const fs::path fifoPath = tmp.path / "doc_fifo";
+    check(::mkfifo(fifoPath.c_str(), 0600) == 0, "create document fifo");
+    check(store.load(fifoPath).status == DocumentLoadStatus::Inaccessible,
+          "fifo rejected without blocking");
+#endif
+
+    DocumentStore mem = DocumentStore::inMemory();
+    check(mem.save("virtual.txt", "in-memory").status == DocumentSaveStatus::Durable,
+          "in-memory document save durable");
+    check(mem.load("virtual.txt").text == "in-memory", "in-memory document load matches");
+}
+
+void testDocumentDurabilityRetryAndFailedOpenIntegrity() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "doc_durability";
+    const fs::path docPath = profile / "document.txt";
+    bool failSync = true;
+    DurableIoOps ops;
+    ops.fsyncDir = [&](const fs::path& dir, std::string* err) {
+        if (failSync && dir == profile) {
+            if (err) *err = "Injected document dir sync failure";
+            return false;
+        }
+        return core::fsyncDir(dir, err);
+    };
+
+    TestWorkspaceApp host{SettingsStore(profile), WindowStateStore(profile), DocumentStore(ops)};
+    auto& doc = *host.app.document;
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+    doc.editor->insert("durable content");
+    check(doc.actions.trigger("file.save"), "save with failing dir fsync triggered");
+    check(!doc.isDirty(), "saved text advanced after atomic replace");
+    check(doc.durabilityPending, "durabilityPending set on ReplacedSyncFailed");
+    check(doc.retrySyncButton->visible, "document retry-sync button visible");
+    check(doc.noticeLabel->accessibleName.find("Injected document dir sync failure") !=
+              std::string::npos,
+          "document notice surfaces dir sync failure");
+
+    failSync = false;
+    doc.retrySyncButton->activate(doc.session()->context());
+    check(!doc.durabilityPending, "retry sync cleared document durabilityPending");
+    check(!doc.retrySyncButton->visible, "retry sync button hidden after retry");
+
+    // Failed opens (oversized, invalid UTF-8) must never corrupt current document.
+    const fs::path badUtf8 = tmp.path / "corrupt.txt";
+    writeBytes(badUtf8, std::string("\xFF\xFE", 2));
+    const fs::path tooBig = tmp.path / "huge.txt";
+    writeBytes(tooBig, std::string(kMaxDocumentBytes + 5, 'x'));
+    check(doc.openDocumentPath(badUtf8).status == DocumentLoadStatus::InvalidUtf8,
+          "controller open rejected invalid UTF-8");
+    check(doc.editor->text() == "durable content", "invalid UTF-8 did not corrupt editor");
+    check(doc.currentPath == docPath, "invalid UTF-8 did not corrupt currentPath");
+    check(!doc.isDirty(), "invalid UTF-8 did not mark document dirty");
+    check(doc.openDocumentPath(tooBig).status == DocumentLoadStatus::Oversized,
+          "controller open rejected oversized file");
+    check(doc.editor->text() == "durable content", "oversized file did not corrupt editor");
+    check(doc.noticeBar->visible, "failed open shows inline notice");
+}
+
+void testWorkspaceFiveRouteActionsAndShadowing() {
+    TestWorkspaceApp host{SettingsStore::inMemory()};
+    auto& doc = *host.app.document;
+    auto& session = *doc.session();
+    auto& ctx = session.context();
+    auto& root = static_cast<OverlayStack&>(session.root());
+
+    int outerSaveHits = 0;
+    ActionRegistry outerGlobal;
+    outerGlobal.registerAction({"outer.save", "Outer Save", {}, {}, window::Key::S,
+                                ui_detail::kPrimaryModifier, true, false, false,
+                                [&] { ++outerSaveHits; }});
+    outerGlobal.bindShortcuts(ctx);
+
+    gfx::DrawList frame;
+    renderDocWindow(doc, frame);
+    auto* wrapTool = dynamic_cast<ToolButton*>(root.find("document/toolbar/view.wordWrap"));
+    auto* undoTool = dynamic_cast<ToolButton*>(root.find("document/toolbar/edit.undo"));
+    auto* redoTool = dynamic_cast<ToolButton*>(root.find("document/toolbar/edit.redo"));
+    check(wrapTool != nullptr, "toolbar wrap button present");
+    check(undoTool != nullptr, "toolbar undo button present");
+    check(redoTool != nullptr, "toolbar redo button present");
+    check(!undoTool->states.enabled, "undo starts disabled");
+    check(wrapTool->states.checked == doc.wordWrap, "toolbar checked matches action");
+
+    doc.editor->insert("hello world");
+    check(doc.editor->canUndo(), "editor canUndo after insert");
+    check(undoTool->states.enabled, "toolbar undo enabled after insert");
+
+    // Route 1: Keyboard shortcut while focus is on transient chrome (ToolBar button).
+    ctx.focus(wrapTool, FocusReason::Keyboard);
+    check(ctx.dispatch(root, window::KeyEvent{
+                                 window::Key::Z, 0, true, false, ui_detail::kPrimaryModifier, {}}),
+          "shortcut undo operated while toolbar focused");
+    check(doc.editor->text().empty(), "shortcut undo reverted editor text");
+    check(redoTool->states.enabled, "toolbar redo enabled after undo");
+
+    // Route 2: MenuBar popup trigger (highlightFirst skips disabled edit.undo to edit.redo).
+    check(doc.menuBar->openMenu("edit", ctx), "open Edit menu");
+    renderDocWindow(doc, frame);
+    ctx.dispatch(root, window::KeyEvent{window::Key::Return, 0, true, false, 0, {}});
+    check(doc.editor->text() == "hello world", "MenuBar Redo restored text");
+
+    // Route 3: ToolBar activation.
+    const bool wrapBefore = doc.wordWrap;
+    wrapTool->activate(ctx);
+    check(doc.wordWrap == !wrapBefore, "ToolBar toggled wordWrap");
+    check(doc.actions.find("view.wordWrap")->checked == doc.wordWrap,
+          "ActionRegistry checked synced with ToolBar");
+
+    // Route 4: CommandPalette execution preserves TextEdit target for Select All.
+    doc.actions.trigger("view.commandPalette");
+    renderDocWindow(doc, frame);
+    auto* palette = dynamic_cast<CommandPalette*>(root.top());
+    check(palette != nullptr, "CommandPalette opened");
+    palette->setQuery("Select All");
+    ctx.dispatch(root, window::KeyEvent{window::Key::Return, 0, true, false, 0, {}});
+    check(doc.editor->selectedText() == "hello world",
+          "CommandPalette Select All operated on TextEdit");
+
+    // Route 5: Semantic click on ToolBar button.
+    renderDocWindow(doc, frame);
+    SemanticActionRequest req;
+    req.windowGeneration = ctx.semanticSnapshot()->windowGeneration;
+    req.expectedRevision = ctx.semanticSnapshot()->revision;
+    req.targetId = wrapTool->nodeId();
+    req.action = SemanticAction::Click;
+    check(ctx.dispatchSemanticAction(root, req), "semantic click toggled wrap");
+    check(doc.wordWrap == wrapBefore, "semantic click restored wordWrap");
+
+    // Deterministic disabled shadowing during DrainingClose (no modal) and Confirming modal state.
+    check(!host.app.application.close(doc.handle), "dirty close starts drain");
+    check(doc.closeState == WindowCloseState::DrainingClose, "entered DrainingClose state");
+    check(!doc.actions.find("file.save")->enabled, "file.save disabled during DrainingClose");
+    ctx.focus(wrapTool);
+    check(ctx.dispatch(root, window::KeyEvent{
+                                 window::Key::S, 0, true, false, ui_detail::kPrimaryModifier, {}}),
+          "disabled file.save consumed shortcut during DrainingClose");
+    check(outerSaveHits == 0, "disabled file.save shadowed outer shortcut during DrainingClose");
+
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "entered Confirming state");
+    check(!doc.actions.find("file.save")->enabled, "file.save disabled during Confirming");
+    check(!wrapTool->states.enabled, "toolbar wrap disabled during Confirming");
+    (void)ctx.dispatch(root, window::KeyEvent{
+                                 window::Key::S, 0, true, false, ui_detail::kPrimaryModifier, {}});
+    check(outerSaveHits == 0, "disabled file.save shadowed outer shortcut during Confirming");
+    renderDocWindow(doc, frame);
+    req.expectedRevision = ctx.semanticSnapshot()->revision;
+    check(!ctx.dispatchSemanticAction(root, req), "semantic click blocked while disabled");
+
+    activateModalButton(session, "document/close-cancel", 860, 580);
+    check(doc.closeState == WindowCloseState::Open, "returned to Open after cancel");
+    check(wrapTool->states.enabled, "actions re-enabled after leaving Confirming");
+}
+
+void testWorkspaceQueuedEditAndImeCommitCloseDrainGuard() {
+    TestWorkspaceApp host{SettingsStore::inMemory()};
+    auto& doc = *host.app.document;
+    auto* s = doc.session();
+    auto* win = s->context().window;
+    s->context().focus(doc.editor, FocusReason::Programmatic);
+
+    // 1. Queued TextInputEvent immediately before synchronous close().
+    win->injectEvent(window::TextInputEvent{"queued-text"});
+    check(!host.app.application.close(doc.handle), "initial close vetoed into DrainingClose");
+    check(doc.closeState == WindowCloseState::DrainingClose, "state is DrainingClose");
+    host.loop.run();
+    check(doc.editor->text() == "queued-text", "queued text landed before dirty check");
+    check(doc.closeState == WindowCloseState::Confirming, "dirty drain opened confirmation");
+    activateModalButton(*s, "document/close-cancel", 860, 580);
+    check(doc.closeState == WindowCloseState::Open, "cancel returned to Open");
+
+    // 2. Queued IME preedit + commit immediately before close().
+    check(doc.actions.trigger("file.new"), "dirty file.new prompts confirmation");
+    activateModalButton(*s, "document/close-discard", 860, 580);
+    check(!doc.isDirty(), "new document starts clean");
+    s->context().focus(doc.editor, FocusReason::Programmatic);
+    win->injectEvent(window::ImePreeditEvent{"kan", 0, 3});
+    win->injectEvent(window::TextInputEvent{"漢"});
+    check(!host.app.application.close(doc.handle), "close vetoed before IME commit");
+    host.loop.run();
+    check(doc.editor->text() == "漢", "IME commit landed before dirty check");
+    check(doc.editor->preedit().empty(), "IME preedit cleared after commit");
+    check(doc.closeState == WindowCloseState::Confirming, "IME commit triggered confirmation");
+    activateModalButton(*s, "document/close-cancel", 860, 580);
+
+    // 3. Queued active IME preedit (no commit yet) vetoes close non-destructively without modal.
+    check(doc.actions.trigger("file.new"), "dirty file.new prompts before step 3");
+    activateModalButton(*s, "document/close-discard", 860, 580);
+    s->context().focus(doc.editor, FocusReason::Programmatic);
+    win->injectEvent(window::ImePreeditEvent{"composing", 0, 9});
+    check(!host.app.application.close(doc.handle), "close vetoed during active preedit");
+    host.loop.run();
+    check(!doc.isDirty(), "committed text remains clean during IME preview");
+    check(doc.closeState == WindowCloseState::Open, "active preedit returned to Open without modal");
+    check(!doc.modalActive, "active preedit did not open focus-stealing modal");
+    check(static_cast<OverlayStack&>(s->root()).top() == nullptr, "no overlay pushed on preedit");
+    check(s->context().focused() == doc.editor, "active preedit kept focus on editor");
+    check(doc.editor->preedit() == "composing", "active preedit preserved intact");
+    check(doc.noticeBar->visible, "active preedit displayed inline notice");
+    s->context().dispatch(s->root(), window::KeyEvent{window::Key::Escape, 0, true, false, 0, {}});
+    check(doc.editor->preedit().empty(), "Escape cancelled active preedit");
+    check(!host.app.application.close(doc.handle), "close after Escape drains cleanly");
+    host.loop.run();
+    check(!doc.isOpen(), "clean document closed after cancelling preedit");
+
+    // 4. Clean close freezes editor->readOnly = true during CloseAuthorized teardown.
+    check(host.app.openDocument(true), "reopen clean document");
+    bool frozeEditor = false;
+    auto* reopenedSession = doc.session();
+    auto* reopenedEditor = doc.editor;
+    auto prevClosing = std::move(reopenedSession->onClosing);
+    reopenedSession->onClosing = [reopenedEditor, &frozeEditor, prevClosing = std::move(prevClosing)] {
+        frozeEditor = reopenedEditor->readOnly;
+        if (prevClosing) prevClosing();
+    };
+    check(!host.app.application.close(doc.handle), "clean close drains first");
+    host.loop.run();
+    check(!doc.isOpen(), "clean document closed after drain");
+    check(frozeEditor, "editor->readOnly was frozen true during CloseAuthorized teardown");
+}
+
+void testWorkspaceEditDuringAsyncSaveAndFailedSaveRecovery() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "async_save";
+    const fs::path docPath = profile / "notes.txt";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+
+    std::function<void(DocumentSaveResult)> pendingDone;
+    std::string capturedPayload;
+    doc.saveWriter = [&](const fs::path& p, std::string content,
+                         std::function<void(DocumentSaveResult)> done) {
+        capturedPayload = std::move(content);
+        pendingDone = [thisDone = std::move(done), p](DocumentSaveResult res) {
+            res.path = p;
+            thisDone(std::move(res));
+        };
+    };
+
+    doc.editor->insert("v1");
+    check(!host.app.application.close(doc.handle), "close dirty doc");
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(doc.closeState == WindowCloseState::Saving, "entered Saving state");
+    check(!doc.actions.find("file.save")->enabled, "actions disabled during Saving");
+    check(doc.editor->readOnly, "editor readOnly during Saving");
+    check(capturedPayload == "v1", "async save snapshotted v1");
+
+    // Interactive insert is blocked while Saving; programmatic edit still triggers revision guard.
+    doc.editor->insert(" + blocked");
+    check(doc.editor->text() == "v1", "interactive insert blocked during Saving");
+    doc.editor->setText("v1 + v2");
+    check(doc.editor->text() == "v1 + v2", "programmatic edit updated buffer");
+    writeBytes(docPath, capturedPayload);
+    pendingDone({DocumentSaveStatus::Durable, docPath, {}, {}});
+
+    check(doc.isOpen(), "edit-during-async-save prevented close");
+    check(doc.closeState == WindowCloseState::Open, "returned to Open after edit-during-save");
+    check(doc.savedText == "v1", "savedText recorded exact persisted bytes");
+    check(doc.editor->text() == "v1 + v2", "newer edit preserved intact");
+    check(doc.isDirty(), "document remains dirty with newer edit");
+    check(doc.noticeBar->visible, "edit-during-save notice displayed");
+
+    // Failed save recovery.
+    doc.saveWriter = [](const fs::path& p, std::string,
+                        std::function<void(DocumentSaveResult)> done) {
+        done({DocumentSaveStatus::FailedBeforeReplace, p, "Disk full", {}});
+    };
+    check(!host.app.application.close(doc.handle), "close for failed-save test");
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(doc.isOpen(), "failed save kept document open");
+    check(doc.closeState == WindowCloseState::Open, "failed save returned to Open");
+    check(doc.noticeLabel->accessibleName.find("Disk full") != std::string::npos,
+          "failed save error surfaced");
+
+    // Recover with real durable save and close cleanly.
+    doc.saveWriter = {};
+    check(!host.app.application.close(doc.handle), "retry close with real save");
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    host.loop.run();
+    check(!doc.isOpen(), "recovered save closed document");
+    check(readBytes(docPath) == "v1 + v2", "recovered save persisted latest edits");
+}
+
+void testWorkspaceIndependentSurvivalReopenBothOrdersAndBounds() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "two_window_bounds";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    // Live appearance sync from Settings to Document + embedded preview.
+    set.controls[1]->activate(set.session()->context());
+    check(doc.session()->context().compactDesktop(), "compact applied live to document");
+    check(set.embeddedSummary->accessibleName.find("Compact") != std::string::npos,
+          "embedded preview updated live");
+    set.controls[2]->activate(set.session()->context());
+    check(!doc.tipsBanner->visible, "tips hidden live in document");
+    check(!set.embeddedTips->visible, "embedded preview tips hidden live");
+    set.cancelButton->activate(set.session()->context());
+    check(!doc.session()->context().compactDesktop(), "cancel reverted document compact");
+    check(doc.tipsBanner->visible, "cancel restored document tips");
+
+    // Resize both windows to distinct bounds.
+    check(doc.session()->context().window->requestSize(920, 620), "resize document to 920x620");
+    check(set.session()->context().window->requestSize(700, 520), "resize settings to 700x520");
+
+    // Order 1: Close Document first; Settings survives and reopens Document with saved bounds.
+    check(!host.app.application.close(doc.handle), "drain-close document first");
+    host.loop.run();
+    check(!doc.isOpen(), "document closed");
+    check(set.isOpen(), "settings survived document close");
+    check(host.app.windowState.stateFor("document") == SavedWindowState{920, 620, false},
+          "document bounds persisted on close");
+
+    check(set.actions.trigger("window.document"), "settings reopened document");
+    check(doc.isOpen(), "document reopened from settings");
+    check(doc.session()->context().window->logicalWidth() == 920, "document width restored");
+    check(doc.session()->context().window->logicalHeight() == 620, "document height restored");
+
+    // Order 2: Close Settings first; Document survives and reopens Settings with saved bounds.
+    check(!host.app.application.close(set.handle), "drain-close settings first");
+    host.loop.run();
+    check(!set.isOpen(), "settings closed");
+    check(doc.isOpen(), "document survived settings close");
+    check(host.app.windowState.stateFor("settings") == SavedWindowState{700, 520, false},
+          "settings bounds persisted on close");
+
+    check(doc.actions.trigger("window.settings"), "document reopened settings");
+    check(set.isOpen(), "settings reopened from document");
+    check(set.session()->context().window->logicalWidth() == 700, "settings width restored");
+    check(set.session()->context().window->logicalHeight() == 520, "settings height restored");
+}
+
+void testWorkspaceCoordinatedQuitAndReopenAfterDiscard() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "coordinated_quit";
+    const fs::path docPath = profile / "quit_doc.txt";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+
+    // Dirty both windows, then cancel Settings during Quit -> ENTIRE quit aborted!
+    doc.editor->insert("unsaved doc");
+    set.controls[0]->activate(set.session()->context());
+    check(doc.isDirty(), "document dirty before quit");
+    check(set.isDirty(), "settings dirty before quit");
+
+    host.app.requestQuit();
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "quit prompted document first");
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    check(doc.isOpen(), "document stayed open while settings confirms");
+    check(set.closeState == WindowCloseState::Confirming, "quit prompted settings second");
+    activateModalButton(*set.session(), "settings/close-cancel", 640, 480);
+
+    check(!host.app.quitInProgress, "cancelled quit cleared quitInProgress");
+    check(doc.isOpen(), "cancelled quit kept document open");
+    check(set.isOpen(), "cancelled quit kept settings open");
+    check(doc.editor->text() == "unsaved doc", "cancelled quit kept document text intact");
+    check(set.isDirty(), "cancelled quit kept settings draft intact");
+
+    // Failed save during Quit aborts ENTIRE quit leaving both open!
+    doc.saveWriter = [](const fs::path& p, std::string,
+                        std::function<void(DocumentSaveResult)> done) {
+        done({DocumentSaveStatus::FailedBeforeReplace, p, "Injected quit save fail", {}});
+    };
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(!host.app.quitInProgress, "failed save aborted quit");
+    check(doc.isOpen(), "failed quit save kept document open");
+    check(set.isOpen(), "failed quit save kept settings open");
+
+    // Full coordinated Quit with Save + Apply persists both and closes both!
+    doc.saveWriter = {};
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(doc.isOpen(), "document stayed open until settings confirmed");
+    activateModalButton(*set.session(), "settings/close-apply", 640, 480);
+    host.loop.run();
+    check(!doc.isOpen(), "full quit closed document");
+    check(!set.isOpen(), "full quit closed settings");
+    check(readBytes(docPath) == "unsaved doc", "full quit saved document");
+    SettingsStore verifySettings(profile);
+    check(verifySettings.load() == LoadState::Loaded, "full quit saved settings");
+    check(!verifySettings.options()[0], "full quit persisted dark=false");
+
+    // Reopen after discard starts clean and editable with restored bounds.
+    check(host.app.openBoth(true), "reopen workspace after full quit");
+    check(doc.session()->context().window->requestSize(880, 590), "set bounds before discard");
+    doc.editor->insert("discard me");
+    check(!host.app.application.close(doc.handle), "close dirty doc to discard");
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    host.loop.run();
+    check(!doc.isOpen(), "discarded document closed");
+    check(set.isOpen(), "settings survived discard close");
+    check(set.actions.trigger("window.document"), "reopen document after discard");
+    check(doc.editor->text().empty(), "reopened document after discard is clean");
+    check(!doc.isDirty(), "reopened document is not dirty");
+    check(!doc.editor->canUndo(), "reopened document has empty undo history");
+    check(!doc.editor->readOnly, "reopened document is editable");
+    check(doc.session()->context().window->logicalWidth() == 880,
+          "reopened document restored width after discard");
+}
+
+void testWorkspaceNewAndOpenDirtyConfirmAndEditDuringChooser() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "new_open_confirm";
+    const fs::path savedDoc = profile / "saved_first.txt";
+    const fs::path otherDoc = profile / "other.txt";
+    check(doc_detail::pathToUtf8(doc_detail::utf8ToPath("notes_日本語.txt")) == "notes_日本語.txt",
+          "UTF-8 path round-trip preserves non-ASCII names");
+    writeBytes(otherDoc, "loaded from disk");
+
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    doc.savePathChooser = [savedDoc](const window::FileDialogOptions&,
+                                     std::function<void(std::optional<fs::path>)> done) {
+        done(savedDoc);
+    };
+    int openChooserCalls = 0;
+    doc.openPathChooser = [&](const window::FileDialogOptions&,
+                              std::function<void(std::optional<fs::path>)> done) {
+        ++openChooserCalls;
+        done(otherDoc);
+    };
+
+    // Dirty File -> New: Cancel preserves, Discard clears, Save persists then clears.
+    doc.editor->insert("draft new");
+    check(doc.actions.trigger("file.new"), "dirty New opened confirm");
+    check(doc.modalActive, "New confirm modal active");
+    auto* docSess = doc.session();
+    auto& stack = static_cast<OverlayStack&>(docSess->root());
+    check(docSess->context().focused() == stack.top()->find("document/close-cancel"),
+          "New confirm focuses Cancel initially");
+    activateModalButton(*docSess, "document/close-cancel", 860, 580);
+    check(doc.editor->text() == "draft new", "New Cancel preserved edits");
+
+    check(doc.actions.trigger("file.new"), "dirty New for Discard");
+    activateModalButton(*docSess, "document/close-discard", 860, 580);
+    check(doc.editor->text().empty(), "New Discard cleared buffer");
+    check(!doc.isDirty(), "New Discard left clean buffer");
+
+    doc.editor->insert("save before new");
+    check(doc.actions.trigger("file.new"), "dirty New for Save");
+    activateModalButton(*docSess, "document/close-save", 860, 580);
+    check(readBytes(savedDoc) == "save before new", "New Save persisted prior document");
+    check(doc.editor->text().empty(), "New Save cleared buffer afterward");
+    check(!doc.currentPath.has_value(), "New Save reset currentPath");
+
+    // Dirty File -> Open: Cancel skips chooser, Discard loads, Save persists then loads.
+    doc.editor->insert("draft open");
+    check(doc.actions.trigger("file.open"), "dirty Open prompted");
+    activateModalButton(*docSess, "document/close-cancel", 860, 580);
+    check(openChooserCalls == 0, "Open Cancel never invoked chooser");
+    check(doc.editor->text() == "draft open", "Open Cancel preserved edits");
+
+    check(doc.actions.trigger("file.open"), "dirty Open for Discard");
+    activateModalButton(*docSess, "document/close-discard", 860, 580);
+    check(openChooserCalls == 1, "Open Discard launched chooser");
+    check(doc.editor->text() == "loaded from disk", "Open Discard loaded chosen file");
+    check(doc.currentPath == otherDoc, "Open Discard updated currentPath");
+
+    doc.editor->insert(" + saved");
+    doc.openPathChooser = [savedDoc](const window::FileDialogOptions&,
+                                     std::function<void(std::optional<fs::path>)> done) {
+        done(savedDoc);
+    };
+    check(doc.actions.trigger("file.open"), "dirty Open for Save");
+    activateModalButton(*docSess, "document/close-save", 860, 580);
+    check(readBytes(otherDoc) == "loaded from disk + saved", "Open Save persisted edits first");
+    check(doc.editor->text() == "save before new", "Open Save then loaded chosen file");
+    check(doc.currentPath == savedDoc, "Open Save updated currentPath to chosen file");
+
+    // Edit while async Open chooser is pending must confirm before replacing buffer.
+    writeBytes(otherDoc, "replacement file");
+    std::function<void(std::optional<fs::path>)> pendingOpenDone;
+    doc.openPathChooser = [&](const window::FileDialogOptions&,
+                              std::function<void(std::optional<fs::path>)> done) {
+        pendingOpenDone = std::move(done);
+    };
+    check(!doc.isDirty(), "document clean before async Open");
+    check(doc.actions.trigger("file.open"), "async Open started on clean doc");
+    check(doc.dialogPending, "async Open set dialogPending");
+    check(doc.editor->readOnly, "async Open froze editor");
+    doc.editor->setText("edited while chooser pending");
+    pendingOpenDone(otherDoc);
+    check(doc.modalActive, "edit during Open chooser prompted confirmation");
+    check(doc.editor->text() == "edited while chooser pending", "buffer not clobbered");
+    activateModalButton(*docSess, "document/close-cancel", 860, 580);
+    check(doc.editor->text() == "edited while chooser pending", "Cancel kept pending edit");
+    check(!doc.editor->readOnly, "Cancel restored editor writability");
+
+    // Save-before-replace on edit-during-Open-chooser persists edits, then loads chosen file.
+    check(doc.actions.trigger("file.save"), "save baseline before second async Open");
+    check(doc.actions.trigger("file.open"), "second async Open started on clean doc");
+    doc.editor->setText("save me before opening");
+    pendingOpenDone(otherDoc);
+    check(doc.modalActive, "second edit during Open chooser prompted confirmation");
+    activateModalButton(*docSess, "document/close-save", 860, 580);
+    check(readBytes(savedDoc) == "save me before opening", "edit-during-Open Save persisted edits");
+    check(doc.editor->text() == "replacement file", "edit-during-Open Save loaded target file");
+    check(doc.currentPath == otherDoc, "edit-during-Open Save switched currentPath");
+}
+
+void testWorkspaceQuitDiscardFreezeAndRevisionProtection() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "quit_freeze";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    doc.editor->insert("doc v1");
+    set.controls[0]->activate(set.session()->context());
+    host.app.requestQuit();
+    host.loop.run();
+
+    // Approve Discard on Document while Settings confirmation is still pending.
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    check(doc.quitFrozen, "Document frozen after Quit Discard approval");
+    check(doc.editor->readOnly, "Document editor readOnly while waiting on Settings");
+    check(!doc.actions.find("file.save")->enabled, "Document actions disabled while frozen");
+    doc.session()->context().focus(doc.editor, FocusReason::Programmatic);
+    doc.session()->context().dispatch(
+        doc.session()->root(),
+        window::KeyEvent{window::Key::Z, 0, true, false, ui_detail::kPrimaryModifier, {}});
+    doc.session()->context().dispatch(doc.session()->root(), window::TextInputEvent{"x"});
+    check(doc.editor->text() == "doc v1", "frozen Document ignored typing and Ctrl+Z");
+
+    // Cancel Settings -> abortQuit restores full writability on both windows.
+    activateModalButton(*set.session(), "settings/close-cancel", 640, 480);
+    check(!host.app.quitInProgress, "Quit aborted on Settings Cancel");
+    check(!doc.quitFrozen, "Document unfrozen after Quit Cancel");
+    check(!doc.editor->readOnly, "Document editor writable after Quit Cancel");
+    check(set.controls[0]->states.enabled, "Settings controls re-enabled after Quit Cancel");
+    doc.editor->insert(" + editable");
+    check(doc.editor->text() == "doc v1 + editable", "Document accepts edits after Quit Cancel");
+
+    // Final Quit revalidation catches programmatic edit after Document Discard approval.
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    doc.editor->setText("newer programmatic edit");
+    activateModalButton(*set.session(), "settings/close-apply", 640, 480);
+    host.loop.run();
+    check(!host.app.quitInProgress, "final Quit revalidation aborted Quit");
+    check(doc.isOpen(), "Document kept open when revision changed after Discard");
+    check(set.isOpen(), "Settings kept open when Quit aborted at final revalidation");
+    check(doc.editor->text() == "newer programmatic edit", "newer edit preserved");
+    check(!doc.editor->readOnly, "Document unfrozen after final Quit abort");
+}
+
+void testWorkspaceNativeImeReplacementRangeCloseAndQuitVeto() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "native_ime_veto";
+    const fs::path docPath = profile / "ime_commit.txt";
+    const fs::path docPath2 = profile / "ime_escape.txt";
+    const std::string sample = "A\xF0\x9F\x98\x80" "B\xC3\xA9" "C";
+    const std::string kanji = "\xE5\x90\x8D";
+    const std::string expectedCommit = "A\xE5\x90\x8D\xC3\xA9" "C";
+
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+
+    doc.editor->setText(sample);
+    check(doc.actions.trigger("file.save"), "save clean baseline before native IME test");
+    check(!doc.isDirty(), "baseline clean before native IME preview");
+
+    auto* docSess = doc.session();
+    auto* winBase = dynamic_cast<window::detail::WindowBase*>(docSess->context().window);
+    check(winBase != nullptr, "headless document window is WindowBase");
+    docSess->context().focus(doc.editor, FocusReason::Programmatic);
+    doc.editor->select(6, 8);
+    check(doc.editor->selectedText() == "\xC3\xA9", "selection [6,8) covers e-acute");
+
+    const auto tiCtx = winBase->textInputContext(window::TextInputQuery::Surrounding);
+    check(tiCtx.has_value(), "surrounding context available");
+    check(tiCtx->surrounding.has_value(), "surrounding payload available");
+    check(tiCtx->surrounding->text == sample, "surrounding text matches committed buffer");
+    check(tiCtx->surrounding->anchor == 6, "surrounding reports anchor 6");
+    check(tiCtx->surrounding->cursor == 8, "surrounding reports cursor 8");
+
+    // Native preedit replacing [1,6) differs from selection [6,8).
+    winBase->submitTextInput(window::TextInputEdit{
+        tiCtx->token, window::TextInputRange{1, 6}, {}, window::ImePreeditEvent{kanji, 3, 3}});
+    host.loop.run();
+    check(doc.editor->preedit() == kanji, "native preview active");
+    check(doc.editor->text() == sample, "native preview never mutates committed document");
+    check(doc.editor->selectedText() == "\xC3\xA9", "native preview preserved selection [6,8)");
+
+    // 1. Single-window Close vetoes non-destructively without modal or focus theft.
+    check(!host.app.application.close(doc.handle), "close drains with active native preview");
+    host.loop.run();
+    check(doc.isOpen(), "document stayed open on active native preview");
+    check(doc.closeState == WindowCloseState::Open, "close veto returned to Open");
+    check(!doc.modalActive, "close veto opened no modal dialog");
+    check(static_cast<OverlayStack&>(docSess->root()).top() == nullptr,
+          "close veto pushed no overlay");
+    check(docSess->context().focused() == doc.editor, "close veto kept focus on editor");
+    check(!doc.editor->readOnly, "close veto kept editor writable");
+    check(doc.editor->preedit() == kanji, "close veto preserved native preview");
+    check(doc.editor->selectedText() == "\xC3\xA9", "close veto preserved selection [6,8)");
+    check(doc.noticeBar->visible, "close veto showed inline notice");
+    check(doc.noticeLabel->accessibleName.find("composition") != std::string::npos,
+          "close veto notice explains active composition");
+
+    // 2. Coordinated Quit with dirty Settings aborts cleanly BEFORE prompting Settings.
+    set.controls[0]->activate(set.session()->context());
+    check(set.isDirty(), "settings dirty before coordinated Quit");
+    host.app.requestQuit();
+    host.loop.run();
+    check(!host.app.quitInProgress, "active preview aborted coordinated Quit");
+    check(doc.isOpen(), "Document stayed open after preview Quit veto");
+    check(set.isOpen(), "Settings stayed open after preview Quit veto");
+    check(doc.closeState == WindowCloseState::Open, "Document returned to Open");
+    check(set.closeState == WindowCloseState::Open, "Settings returned to Open");
+    check(!doc.modalActive, "Document opened no modal on preview Quit veto");
+    check(!set.modalActive, "Settings opened no modal on preview Quit veto");
+    check(static_cast<OverlayStack&>(set.session()->root()).top() == nullptr,
+          "Settings never prompted while Document had active preview");
+    check(docSess->context().focused() == doc.editor, "Quit veto kept focus on Document editor");
+    check(doc.editor->preedit() == kanji, "Quit veto preserved native preview");
+    check(doc.editor->selectedText() == "\xC3\xA9", "Quit veto preserved selection [6,8)");
+    check(set.isDirty(), "Settings remained dirty after Quit veto");
+    check(set.controls[0]->states.enabled, "Settings re-enabled after Quit veto");
+
+    // 3. Defensive programmatic New/Open/Save also veto without stealing focus or preview.
+    check(doc.actions.trigger("file.new"), "trigger file.new during preview");
+    check(doc.actions.trigger("file.open"), "trigger file.open during preview");
+    check(doc.actions.trigger("file.save"), "trigger file.save during preview");
+    check(!doc.modalActive, "defensive file actions opened no modal");
+    check(docSess->context().focused() == doc.editor, "defensive file actions kept editor focus");
+    check(doc.editor->preedit() == kanji, "defensive file actions left native preview intact");
+    check(doc.editor->text() == sample, "defensive file actions left committed text intact");
+
+    // 4. Native commit applies exact [1,6) replacement -> A名éC, clears notice, saves durably.
+    const auto liveId = winBase->textInputContext(window::TextInputQuery::Identity);
+    check(liveId.has_value(), "editor text-input identity still available");
+    check(liveId->token == tiCtx->token, "editor text-input token remained valid across vetoes");
+    winBase->submitTextInput(window::TextInputEdit{tiCtx->token, {}, kanji});
+    host.loop.run();
+    check(doc.editor->text() == expectedCommit,
+          "native commit applied exact [1,6) replacement range");
+    check(doc.editor->preedit().empty(), "native commit cleared preview");
+    check(!doc.noticeBar->visible, "native commit cleared active-composition notice");
+    check(doc.isDirty(), "native commit marked document dirty");
+
+    check(!host.app.application.close(doc.handle), "close after native commit drains");
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "dirty close opened confirm modal");
+    activateModalButton(*docSess, "document/close-save", 860, 580);
+    host.loop.run();
+    check(!doc.isOpen(), "Save closed Document cleanly after native commit");
+    check(readBytes(docPath) == expectedCommit, "saved bytes equal exact native commit");
+
+    // 5. Escape during native preview cancels cleanly, preserving A😀BéC + selection [6,8).
+    check(host.app.openDocument(true), "reopen Document for Escape preview test");
+    doc.savePathChooser = [docPath2](const window::FileDialogOptions&,
+                                     std::function<void(std::optional<fs::path>)> done) {
+        done(docPath2);
+    };
+    doc.editor->setText(sample);
+    check(doc.actions.trigger("file.save"), "save second clean baseline");
+    auto* docSess2 = doc.session();
+    auto* winBase2 = dynamic_cast<window::detail::WindowBase*>(docSess2->context().window);
+    check(winBase2 != nullptr, "reopened headless window is WindowBase");
+    docSess2->context().focus(doc.editor, FocusReason::Programmatic);
+    doc.editor->select(6, 8);
+    const auto tiCtx2 = winBase2->textInputContext(window::TextInputQuery::Surrounding);
+    check(tiCtx2.has_value(), "second surrounding context available");
+    winBase2->submitTextInput(window::TextInputEdit{
+        tiCtx2->token, window::TextInputRange{1, 6}, {}, window::ImePreeditEvent{kanji, 3, 3}});
+    host.loop.run();
+    check(!host.app.application.close(doc.handle), "close vetoed before Escape");
+    host.loop.run();
+    check(doc.noticeBar->visible, "second preview showed inline notice");
+    check(doc.editor->preedit() == kanji, "second preview intact after veto");
+
+    docSess2->context().dispatch(
+        docSess2->root(), window::KeyEvent{window::Key::Escape, 0, true, false, 0, {}});
+    check(doc.editor->preedit().empty(), "Escape dismissed native preview");
+    check(doc.noticeError.empty(), "Escape cleared active-composition noticeError immediately");
+    check(!doc.noticeBar->visible, "Escape hid active-composition notice bar immediately");
+    check(doc.editor->text() == sample, "Escape restored exact committed text");
+    check(doc.editor->anchor() == 6, "Escape preserved selection anchor 6");
+    check(doc.editor->cursor() == 8, "Escape preserved selection cursor 8");
+    check(doc.editor->selectedText() == "\xC3\xA9", "Escape preserved selected text");
+    check(!doc.isDirty(), "Escape left document clean");
+
+    // 6. Empty native TextInputEdit preedit clears inline notice immediately.
+    const auto tiCtx3 = winBase2->textInputContext(window::TextInputQuery::Surrounding);
+    check(tiCtx3.has_value(), "third surrounding context available");
+    winBase2->submitTextInput(window::TextInputEdit{
+        tiCtx3->token, window::TextInputRange{1, 6}, {}, window::ImePreeditEvent{kanji, 3, 3}});
+    host.loop.run();
+    check(!host.app.application.close(doc.handle), "close vetoed before empty native preedit");
+    host.loop.run();
+    check(doc.noticeBar->visible, "third preview showed inline notice");
+    check(doc.editor->preedit() == kanji, "third preview intact before empty native preedit");
+    winBase2->submitTextInput(
+        window::TextInputEdit{tiCtx3->token, {}, {}, window::ImePreeditEvent{"", 0, 0}});
+    host.loop.run();
+    check(doc.editor->preedit().empty(), "empty native preedit cleared preview");
+    check(doc.noticeError.empty(), "empty native preedit cleared noticeError immediately");
+    check(!doc.noticeBar->visible, "empty native preedit hid notice bar immediately");
+    check(doc.editor->text() == sample, "empty native preedit preserved committed text");
+
+    // 7. Focus blur clears active preview and hides active-composition notice immediately.
+    const auto tiCtx4 = winBase2->textInputContext(window::TextInputQuery::Surrounding);
+    check(tiCtx4.has_value(), "fourth surrounding context available");
+    winBase2->submitTextInput(window::TextInputEdit{
+        tiCtx4->token, window::TextInputRange{1, 6}, {}, window::ImePreeditEvent{kanji, 3, 3}});
+    host.loop.run();
+    check(!host.app.application.close(doc.handle), "close vetoed before focus blur");
+    host.loop.run();
+    check(doc.noticeBar->visible, "fourth preview showed inline notice");
+    check(doc.editor->preedit() == kanji, "fourth preview intact before focus blur");
+    auto* wrapBtn = dynamic_cast<ToolButton*>(docSess2->root().find("document/toolbar/view.wordWrap"));
+    check(wrapBtn != nullptr, "toolbar button found for blur target");
+    docSess2->context().focus(wrapBtn, FocusReason::Keyboard);
+    check(docSess2->context().focused() == wrapBtn, "focus moved away from editor");
+    check(doc.editor->preedit().empty(), "focus blur cleared native preview");
+    check(doc.noticeError.empty(), "focus blur cleared noticeError immediately");
+    check(!doc.noticeBar->visible, "focus blur hid notice bar immediately");
+    check(doc.editor->text() == sample, "focus blur preserved committed text");
+
+    check(!host.app.application.close(doc.handle), "clean close after Escape drains");
+    host.loop.run();
+    check(!doc.isOpen(), "clean Document closed after Escape cancelled preview");
+}
+
+void testWorkspaceImmediateReopenGenerationGuard() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "gen_guard";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    check(doc.session()->context().window->requestSize(910, 610), "resize doc to 910x610");
+    const auto oldDocHandle = doc.handle;
+    const auto oldDocGen = doc.generation;
+    doc.authorizeAndClose();
+    check(doc.session() == nullptr, "old doc closing before loop retirement");
+
+    // Reopen Document BEFORE the retiring Document's CloseEvent runs onClosing.
+    check(set.actions.trigger("window.document"), "reopen doc before old retirement");
+    const auto newDocHandle = doc.handle;
+    const auto newDocGen = doc.generation;
+    auto* newDocEditor = doc.editor;
+    auto* newDocWin = doc.session()->context().window;
+    check(newDocGen != oldDocGen, "reopened doc got fresh windowGeneration");
+    check(newDocHandle != oldDocHandle, "reopened doc handle differs from retiring handle");
+    check(newDocWin != nullptr, "reopened doc window present");
+    check(newDocWin->logicalWidth() == 910, "immediate reopen doc restored width 910");
+    check(newDocWin->logicalHeight() == 610, "immediate reopen doc restored height 610");
+    check(newDocWin->normalLogicalSize().width == 910.f,
+          "immediate reopen doc normal width equals 910");
+    check(newDocWin->normalLogicalSize().height == 610.f,
+          "immediate reopen doc normal height equals 610");
+
+    host.loop.run();
+    check(doc.isOpen(), "old doc onClosing did not clobber reopened doc");
+    check(doc.handle == newDocHandle, "reopened doc handle intact after old retirement");
+    check(doc.generation == newDocGen, "reopened doc generation intact");
+    check(doc.editor == newDocEditor, "reopened doc widgets intact");
+    check(host.app.windowState.stateFor("document") == SavedWindowState{910, 610, false},
+          "retiring doc still persisted its bounds");
+    doc.editor->insert("alive");
+    check(doc.editor->text() == "alive", "reopened doc fully functional");
+
+    // Repeat the same immediate-reopen guard for Settings.
+    check(set.session()->context().window->requestSize(680, 500), "resize settings to 680x500");
+    const auto oldSetGen = set.generation;
+    set.authorizeAndClose();
+    check(doc.actions.trigger("window.settings"), "reopen settings before old retirement");
+    const auto newSetHandle = set.handle;
+    const auto newSetGen = set.generation;
+    auto* newSetWin = set.session()->context().window;
+    check(newSetGen != oldSetGen, "reopened settings got fresh windowGeneration");
+    check(newSetWin != nullptr, "reopened settings window present");
+    check(newSetWin->logicalWidth() == 680, "immediate reopen settings restored width 680");
+    check(newSetWin->logicalHeight() == 500, "immediate reopen settings restored height 500");
+    check(newSetWin->normalLogicalSize().width == 680.f,
+          "immediate reopen settings normal width equals 680");
+    check(newSetWin->normalLogicalSize().height == 500.f,
+          "immediate reopen settings normal height equals 500");
+    host.loop.run();
+    check(set.isOpen(), "old settings onClosing did not clobber reopened settings");
+    check(set.handle == newSetHandle, "reopened settings handle intact");
+    check(host.app.windowState.stateFor("settings") == SavedWindowState{680, 500, false},
+          "retiring settings still persisted its bounds");
+}
+
+void testWorkspaceFocusedEditorCtrlZBlockedDuringAsyncChooserAndSave() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "ctrlz_lockstep";
+    const fs::path docPath = profile / "doc.txt";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+    doc.editor->insert("abc");
+    check(doc.actions.trigger("file.save"), "save baseline so clean with undo history");
+    doc.editor->insert("d");
+    doc.editor->undo();
+    check(doc.editor->text() == "abc", "baseline back to abc with both undo and redo available");
+    check(doc.editor->canUndo(), "undo history available on clean doc");
+    check(doc.editor->canRedo(), "redo history available on clean doc");
+
+    auto* docSess = doc.session();
+    auto& ctx = docSess->context();
+    auto& root = docSess->root();
+    const window::KeyEvent ctrlZ{
+        window::Key::Z, 0, true, false, ui_detail::kPrimaryModifier, {}};
+    const window::KeyEvent ctrlShiftZ{
+        window::Key::Z, 0, true, false,
+        static_cast<std::uint8_t>(ui_detail::kPrimaryModifier | window::ModShift), {}};
+    const window::KeyEvent ctrlY{
+        window::Key::Y, 0, true, false, ui_detail::kPrimaryModifier, {}};
+    const window::KeyEvent ctrlA{
+        window::Key::A, 0, true, false, ui_detail::kPrimaryModifier, {}};
+
+    // 1. Async Open chooser pending blocks focused editor Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, Ctrl+A, and typing.
+    std::function<void(std::optional<fs::path>)> pendingOpen;
+    doc.openPathChooser = [&](const window::FileDialogOptions&,
+                              std::function<void(std::optional<fs::path>)> done) {
+        pendingOpen = std::move(done);
+    };
+    check(doc.actions.trigger("file.open"), "start async Open chooser");
+    check(doc.editor->readOnly, "editor readOnly during async Open chooser");
+    check(!doc.actions.find("edit.undo")->enabled, "edit.undo disabled during async Open");
+    check(!doc.actions.find("edit.redo")->enabled, "edit.redo disabled during async Open");
+    check(!doc.actions.find("edit.selectAll")->enabled, "edit.selectAll disabled during async Open");
+    ctx.focus(doc.editor, FocusReason::Programmatic);
+    (void)ctx.dispatch(root, ctrlZ);
+    (void)ctx.dispatch(root, ctrlShiftZ);
+    (void)ctx.dispatch(root, ctrlY);
+    (void)ctx.dispatch(root, ctrlA);
+    (void)ctx.dispatch(root, window::TextInputEvent{"!"});
+    check(doc.editor->text() == "abc", "focused editor undo/redo/typing blocked during Open");
+    check(doc.editor->selectedText().empty(), "focused editor Ctrl+A blocked during async Open");
+    pendingOpen(std::nullopt);
+    check(!doc.editor->readOnly, "editor writable after Open chooser cancelled");
+
+    // 2. Async Save in flight blocks focused editor Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y, and Ctrl+A.
+    std::function<void(DocumentSaveResult)> pendingSave;
+    doc.saveWriter = [&](const fs::path& p, std::string,
+                         std::function<void(DocumentSaveResult)> done) {
+        pendingSave = [d = std::move(done), p](DocumentSaveResult r) {
+            r.path = p;
+            d(std::move(r));
+        };
+    };
+    check(doc.actions.trigger("file.save"), "start async Save");
+    check(doc.editor->readOnly, "editor readOnly during async Save");
+    check(!doc.actions.find("edit.undo")->enabled, "edit.undo disabled during async Save");
+    check(!doc.actions.find("edit.redo")->enabled, "edit.redo disabled during async Save");
+    check(!doc.actions.find("edit.selectAll")->enabled, "edit.selectAll disabled during async Save");
+    ctx.focus(doc.editor, FocusReason::Programmatic);
+    (void)ctx.dispatch(root, ctrlZ);
+    (void)ctx.dispatch(root, ctrlShiftZ);
+    (void)ctx.dispatch(root, ctrlY);
+    (void)ctx.dispatch(root, ctrlA);
+    check(doc.editor->text() == "abc", "focused editor undo/redo blocked during async Save");
+    check(doc.editor->selectedText().empty(), "focused editor Ctrl+A blocked during async Save");
+    pendingSave({DocumentSaveStatus::Durable, docPath, {}, {}});
+    check(!doc.editor->readOnly, "editor writable after async Save completes");
+    (void)ctx.dispatch(root, ctrlA);
+    check(doc.editor->selectedText() == "abc", "Ctrl+A works again once async Save finishes");
+    doc.editor->select(3, 3);
+    (void)ctx.dispatch(root, ctrlShiftZ);
+    check(doc.editor->text() == "abcd", "Ctrl+Shift+Z works again once async Save finishes");
+    (void)ctx.dispatch(root, ctrlZ);
+    check(doc.editor->text() == "abc", "Ctrl+Z works again once async Save finishes");
+}
+
+void testWorkspaceFsyncDirFailureAbortsSaveAndQuit() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "quit_fsync_fail";
+    const fs::path docPath = profile / "doc.txt";
+    bool failDocSync = true;
+    bool failSetSync = false;
+    DurableIoOps docOps;
+    docOps.fsyncDir = [&](const fs::path& dir, std::string* err) {
+        if (failDocSync && dir == profile) {
+            if (err) *err = "Injected doc quit fsyncDir failure";
+            return false;
+        }
+        return core::fsyncDir(dir, err);
+    };
+    DurableIoOps setOps;
+    setOps.fsyncDir = [&](const fs::path& dir, std::string* err) {
+        if (failSetSync && dir == profile) {
+            if (err) *err = "Injected settings quit fsyncDir failure";
+            return false;
+        }
+        return core::fsyncDir(dir, err);
+    };
+
+    TestWorkspaceApp host{SettingsStore(profile, setOps), WindowStateStore(profile),
+                          DocumentStore(docOps)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+
+    // Document fsyncDir failure during Save-and-Quit aborts Quit with Retry Sync visible.
+    doc.editor->insert("must sync");
+    set.controls[0]->activate(set.session()->context());
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(!host.app.quitInProgress, "doc fsyncDir failure aborted Quit");
+    check(doc.isOpen(), "doc remained open on ReplacedSyncFailed during Quit");
+    check(set.isOpen(), "settings remained open on doc ReplacedSyncFailed during Quit");
+    check(doc.closeState == WindowCloseState::Open, "doc returned to Open");
+    check(doc.durabilityPending, "doc durabilityPending set");
+    check(doc.retrySyncButton->visible, "doc Retry Sync button visible");
+    check(!doc.isDirty(), "doc savedText updated after atomic replace");
+
+    failDocSync = false;
+    doc.retrySyncButton->activate(doc.session()->context());
+    check(!doc.durabilityPending, "doc Retry Sync cleared pending sync");
+
+    // Settings fsyncDir failure during Apply-and-Quit also aborts Quit with Retry Sync visible.
+    failSetSync = true;
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*set.session(), "settings/close-apply", 640, 480);
+    check(!host.app.quitInProgress, "settings fsyncDir failure aborted Quit");
+    check(doc.isOpen(), "doc stayed open on settings ReplacedSyncFailed during Quit");
+    check(set.isOpen(), "settings stayed open on ReplacedSyncFailed during Quit");
+    check(set.durabilityPending, "settings durabilityPending set");
+    check(set.retrySyncButton->visible, "settings Retry Sync button visible");
+
+    failSetSync = false;
+    set.retrySyncButton->activate(set.session()->context());
+    check(!set.durabilityPending, "settings Retry Sync cleared pending sync");
+    host.app.requestQuit();
+    host.loop.run();
+    check(!doc.isOpen(), "clean Quit closed doc after sync recovered");
+    check(!set.isOpen(), "clean Quit closed settings after sync recovered");
+}
+
+void testWorkspaceEditDuringDeferredSaveAsChooserAbortsQuit() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "edit_during_save_as";
+    const fs::path docPath = profile / "never_stale.txt";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    std::function<void(std::optional<fs::path>)> pendingSavePath;
+    doc.savePathChooser = [&](const window::FileDialogOptions&,
+                              std::function<void(std::optional<fs::path>)> done) {
+        pendingSavePath = std::move(done);
+    };
+
+    // 1. Coordinated Quit -> Save -> deferred Save As chooser -> programmatic setText("new").
+    doc.editor->insert("old");
+    set.controls[0]->activate(set.session()->context());
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(doc.dialogPending, "deferred Save As chooser dialogPending");
+    check(doc.saveInFlight, "deferred Save As chooser saveInFlight");
+
+    doc.editor->setText("new");
+    pendingSavePath(docPath);
+
+    check(!host.app.quitInProgress, "edit during Save As chooser aborted Quit");
+    check(doc.isOpen(), "Document remained open after chooser edit abort");
+    check(set.isOpen(), "Settings remained open after chooser edit abort");
+    check(doc.closeState == WindowCloseState::Open, "Document returned to Open");
+    check(set.closeState == WindowCloseState::Open, "Settings returned to Open");
+    check(!doc.dialogPending, "chooser dialogPending cleared on abort");
+    check(!doc.saveInFlight, "chooser saveInFlight cleared on abort");
+    check(!doc.quitFrozen, "Document quitFrozen cleared on abort");
+    check(!doc.editor->readOnly, "Document editable after chooser edit abort");
+    check(!fs::exists(docPath), "stale text was NOT written to disk");
+    check(!doc.currentPath.has_value(), "currentPath remained unset on aborted Save As");
+    check(doc.editor->text() == "new", "newer edit preserved after chooser abort");
+    check(doc.isDirty(), "newer edit remained dirty after chooser abort");
+    check(doc.noticeBar->visible, "inline notice shown for edit during Save As chooser");
+    check(set.controls[0]->states.enabled, "Settings unfrozen after Quit abort");
+
+    // 2. Direct Save As also aborts without writing stale data if modified while chooser is open.
+    check(doc.actions.trigger("file.saveAs"), "direct Save As opened deferred chooser");
+    check(doc.dialogPending, "direct Save As chooser pending");
+    doc.editor->setText("newer still");
+    pendingSavePath(docPath);
+    check(!fs::exists(docPath), "direct Save As did not write stale snapshot");
+    check(doc.editor->text() == "newer still", "direct Save As preserved newer edit");
+    check(doc.isDirty(), "direct Save As kept document dirty");
+    check(doc.noticeBar->visible, "direct Save As surfaced revision change notice");
+}
+
+void testWorkspaceDiscardedDurabilityDoesNotResurfaceOnReopen() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "discard_durability_reopen";
+    const fs::path docPath = profile / "pending_sync.txt";
+    bool failDocSync = true;
+    DurableIoOps docOps;
+    docOps.fsyncDir = [&](const fs::path& dir, std::string* err) {
+        if (failDocSync && dir == profile) {
+            if (err) *err = "Injected abandoned dir sync failure";
+            return false;
+        }
+        return core::fsyncDir(dir, err);
+    };
+
+    TestWorkspaceApp host{SettingsStore(profile), WindowStateStore(profile),
+                          DocumentStore(docOps)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+    int saveChooserCalls = 0;
+    doc.savePathChooser = [docPath, &saveChooserCalls](
+                              const window::FileDialogOptions&,
+                              std::function<void(std::optional<fs::path>)> done) {
+        ++saveChooserCalls;
+        done(docPath);
+    };
+
+    // 1. Force fsyncDir failure -> Save -> Close -> Discard -> reopen blank Untitled Document.
+    doc.editor->insert("will discard sync");
+    check(doc.actions.trigger("file.save"), "save with failing fsyncDir");
+    check(saveChooserCalls == 1, "initial Save invoked chooser once");
+    check(doc.durabilityPending, "durabilityPending set after ReplacedSyncFailed");
+    check(doc.documentStore->hasPendingDurabilitySync(), "store tracked pending sync dir");
+
+    check(!host.app.application.close(doc.handle), "close with pending durability prompts");
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "pending durability prompted close");
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    host.loop.run();
+    check(!doc.isOpen(), "Discard closed Document");
+    check(!doc.documentStore->hasPendingDurabilitySync(),
+          "Discard cleared abandoned pending durability sync");
+
+    check(set.actions.trigger("window.document"), "reopen blank Untitled Document from Settings");
+    check(doc.isOpen(), "blank Untitled Document reopened");
+    check(!doc.currentPath.has_value(), "reopened blank doc has no path");
+    check(doc.editor->text().empty(), "reopened blank doc is empty");
+    check(!doc.durabilityPending, "reopened blank doc did NOT inherit durabilityPending");
+    check(!doc.retrySyncButton->visible, "reopened blank doc hides Retry Sync");
+    check(!doc.noticeBar->visible, "reopened blank doc shows no stale durability warning");
+
+    check(!host.app.application.close(doc.handle), "closing clean reopened blank doc drains");
+    host.loop.run();
+    check(!doc.isOpen(), "reopened blank doc closed cleanly without prompting");
+    check(saveChooserCalls == 1, "closing blank doc never opened spurious Save As");
+
+    // 2. Full Quit with Discard on pending durability also clears abandoned sync on reopen.
+    check(set.actions.trigger("window.document"), "reopen Document for Quit Discard check");
+    doc.editor->insert("quit discard sync");
+    check(doc.actions.trigger("file.save"), "second save with failing fsyncDir");
+    check(doc.durabilityPending, "second save set durabilityPending");
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    host.loop.run();
+    check(!doc.isOpen(), "full Quit with Discard closed Document");
+    check(!set.isOpen(), "full Quit with Discard closed Settings");
+    check(!host.app.documentStore.hasPendingDurabilitySync(),
+          "full Quit Discard cleared abandoned pending durability sync");
+    check(host.app.openBoth(true), "reopen workspace after Quit Discard");
+    check(!doc.durabilityPending, "reopened Document after Quit Discard clears durabilityPending");
+    check(!doc.noticeBar->visible, "reopened Document after Quit Discard hides notice bar");
+}
+
+void testWorkspaceLineEndingCrLfPreservedOnOpenAndSave() {
+    check(doc_detail::detectLineEnding("") == doc_detail::LineEnding::Lf, "empty defaults to LF");
+    check(doc_detail::detectLineEnding("single line") == doc_detail::LineEnding::Lf,
+          "no newlines defaults to LF");
+    check(doc_detail::detectLineEnding("a\nb\n") == doc_detail::LineEnding::Lf, "pure LF detected");
+    check(doc_detail::detectLineEnding("a\r\nb\r\n") == doc_detail::LineEnding::CrLf,
+          "pure CRLF detected");
+    check(doc_detail::detectLineEnding("a\nb\r\n") == doc_detail::LineEnding::Lf,
+          "mixed LF+CRLF falls back to LF");
+    check(doc_detail::serializeLineEnding("a\nb\n", doc_detail::LineEnding::CrLf) == "a\r\nb\r\n",
+          "serializeLineEnding expands LF to CRLF");
+    check(doc_detail::serializeLineEnding("a\nb\n", doc_detail::LineEnding::Lf) == "a\nb\n",
+          "serializeLineEnding preserves LF");
+
+    TempDir tmp;
+    const fs::path profile = tmp.path / "crlf_preserve";
+    const fs::path crlfPath = profile / "windows.txt";
+    const fs::path lfPath = profile / "unix.txt";
+    const fs::path mixedPath = profile / "mixed.txt";
+    writeBytes(crlfPath, "line1\r\nline2\r\n");
+    writeBytes(mixedPath, "line1\nline2\r\n");
+
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+
+    check(doc.openDocumentPath(crlfPath).ok(), "open CRLF file");
+    check(doc.editor->text() == "line1\nline2\n", "editor displays LF-normalized text");
+    check(!doc.isDirty(), "unmodified opened CRLF file is NOT dirty");
+    check(doc.lineEnding == doc_detail::LineEnding::CrLf, "controller recorded CrLf line ending");
+
+    doc.editor->insert("line3");
+    check(doc.isDirty(), "appending line3 marks CRLF document dirty");
+    check(doc.actions.trigger("file.save"), "save edited CRLF file");
+    check(!doc.isDirty(), "saved CRLF file is clean");
+    check(readBytes(crlfPath) == "line1\r\nline2\r\nline3",
+          "saved CRLF file preserved exact CRLF line endings");
+
+    doc.editor->insert("\nline4\n");
+    check(doc.actions.trigger("file.save"), "save CRLF file with newly inserted newlines");
+    check(readBytes(crlfPath) == "line1\r\nline2\r\nline3\r\nline4\r\n",
+          "newly inserted newlines serialized as CRLF");
+
+    check(doc.actions.trigger("file.new"), "New resets lineEnding to LF");
+    check(doc.lineEnding == doc_detail::LineEnding::Lf, "New document uses LF");
+    doc.savePathChooser = [lfPath](const window::FileDialogOptions&,
+                                   std::function<void(std::optional<fs::path>)> done) {
+        done(lfPath);
+    };
+    doc.editor->insert("unix1\nunix2\n");
+    check(doc.actions.trigger("file.save"), "save new LF document");
+    check(readBytes(lfPath) == "unix1\nunix2\n", "new document serialized as LF");
+
+    check(doc.openDocumentPath(mixedPath).ok(), "open mixed line ending file");
+    check(!doc.isDirty(), "unmodified mixed file is clean");
+    check(doc.lineEnding == doc_detail::LineEnding::Lf, "mixed file uses LF");
+}
+
+void testWorkspaceCleanWindowsFrozenDuringCoordinatedQuit() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "clean_quit_freeze";
+    const fs::path docPath = profile / "clean.txt";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+
+    doc.editor->insert("saved text");
+    check(doc.actions.trigger("file.save"), "save clean baseline document");
+    check(!doc.isDirty(), "document is clean before Quit");
+    set.controls[0]->activate(set.session()->context());
+    check(set.isDirty(), "settings is dirty before Quit");
+
+    // 1. Clean Document must be frozen while dirty Settings confirms Quit.
+    host.app.requestQuit();
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::QuitApproved,
+          "clean Document transitioned to QuitApproved");
+    check(doc.quitFrozen, "clean Document quitFrozen during Quit");
+    check(doc.editor->readOnly, "clean Document editor readOnly while Settings confirms");
+    check(!doc.actions.find("edit.selectAll")->enabled,
+          "clean Document Select All disabled while frozen");
+    auto* docSess = doc.session();
+    docSess->context().focus(doc.editor, FocusReason::Programmatic);
+    docSess->context().dispatch(docSess->root(), window::TextInputEvent{"!"});
+    docSess->context().dispatch(
+        docSess->root(),
+        window::KeyEvent{window::Key::A, 0, true, false, ui_detail::kPrimaryModifier, {}});
+    check(doc.editor->text() == "saved text", "clean frozen Document ignored typing");
+    check(doc.editor->selectedText().empty(), "clean frozen Document blocked Ctrl+A");
+
+    activateModalButton(*set.session(), "settings/close-cancel", 640, 480);
+    check(!doc.quitFrozen, "Document unfrozen after Quit Cancel");
+    check(!doc.editor->readOnly, "Document writable again after Quit Cancel");
+    docSess->context().dispatch(
+        docSess->root(),
+        window::KeyEvent{window::Key::A, 0, true, false, ui_detail::kPrimaryModifier, {}});
+    check(doc.editor->selectedText() == "saved text", "Ctrl+A works again after Quit Cancel");
+    doc.editor->select(10, 10);
+
+    // 2. Clean Settings must be frozen while dirty Document confirms Quit.
+    set.cancelButton->activate(set.session()->context());
+    check(!set.isDirty(), "settings clean before second Quit");
+    doc.editor->insert(" + dirty");
+    host.app.requestQuit();
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "dirty Document confirming Quit");
+    check(!set.controls[0]->states.enabled, "clean Settings toggles disabled during Quit");
+    check(set.search->readOnly, "clean Settings search readOnly during Quit");
+    check(!set.applyButton->states.enabled, "clean Settings Apply disabled during Quit");
+    activateModalButton(*docSess, "document/close-cancel", 860, 580);
+    check(set.controls[0]->states.enabled, "Settings toggles re-enabled after Quit Cancel");
+    check(!set.search->readOnly, "Settings search editable again after Quit Cancel");
+}
+
+void testWorkspacePendingDurabilityBlocksSecondCloseAndQuit() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "durability_reclose";
+    const fs::path docPath = profile / "durable.txt";
+    bool failDocSync = true;
+    bool failSetSync = false;
+    DurableIoOps docOps;
+    docOps.fsyncDir = [&](const fs::path& dir, std::string* err) {
+        if (failDocSync && dir == profile) {
+            if (err) *err = "Persistent doc fsyncDir failure";
+            return false;
+        }
+        return core::fsyncDir(dir, err);
+    };
+    DurableIoOps setOps;
+    setOps.fsyncDir = [&](const fs::path& dir, std::string* err) {
+        if (failSetSync && dir == profile) {
+            if (err) *err = "Persistent settings fsyncDir failure";
+            return false;
+        }
+        return core::fsyncDir(dir, err);
+    };
+
+    TestWorkspaceApp host{SettingsStore(profile, setOps), WindowStateStore(profile),
+                          DocumentStore(docOps)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+
+    // 1. Document single Close: first Save fails fsyncDir -> second Close STILL prompts!
+    doc.editor->insert("sync me");
+    check(!host.app.application.close(doc.handle), "first dirty close drains");
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(doc.isOpen(), "first Save aborted close on fsyncDir failure");
+    check(!doc.isDirty(), "first Save advanced savedText after atomic replace");
+    check(doc.durabilityPending, "first Save set durabilityPending");
+
+    check(!host.app.application.close(doc.handle), "second close with pending durability drains");
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming,
+          "second close did NOT bypass pending durability");
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(doc.isOpen(), "still-failing retry kept Document open");
+    check(doc.durabilityPending, "still-failing retry kept durabilityPending set");
+
+    failDocSync = false;
+    check(!host.app.application.close(doc.handle), "third close after clearing fsync failure");
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "third close prompted for sync");
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    host.loop.run();
+    check(!doc.isOpen(), "durable retry closed Document cleanly");
+
+    // 2. Coordinated Quit: discarding Document durability then cancelling Settings preserves it!
+    check(host.app.openDocument(true), "reopen Document for Quit durability test");
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+    failDocSync = true;
+    doc.editor->insert("quit sync");
+    check(doc.actions.trigger("file.save"), "save doc with failing fsyncDir");
+    check(!doc.isDirty(), "doc clean after replace");
+    check(doc.durabilityPending, "doc durabilityPending set");
+    set.controls[0]->activate(set.session()->context());
+
+    host.app.requestQuit();
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "Quit prompted Document for durability");
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    check(set.closeState == WindowCloseState::Confirming, "Quit prompted Settings");
+    activateModalButton(*set.session(), "settings/close-cancel", 640, 480);
+    check(doc.durabilityPending,
+          "cancelled Quit preserved Document durabilityPending after provisional Discard");
+
+    // 3. Settings pending durability blocks second Quit until sync succeeds!
+    failDocSync = false;
+    failSetSync = true;
+    host.app.requestQuit();
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming,
+          "second Quit still prompted Document for preserved durabilityPending");
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(!doc.durabilityPending, "Document sync succeeded durably");
+    check(set.closeState == WindowCloseState::Confirming, "Settings prompted during Quit");
+    activateModalButton(*set.session(), "settings/close-apply", 640, 480);
+    check(!host.app.quitInProgress, "Settings fsyncDir failure aborted Quit");
+    check(set.isOpen(), "Settings stayed open on fsyncDir failure");
+    check(!set.isDirty(), "Settings saved advanced after replace");
+    check(set.durabilityPending, "Settings durabilityPending set");
+
+    host.app.requestQuit();
+    host.loop.run();
+    check(set.closeState == WindowCloseState::Confirming,
+          "subsequent Quit did NOT bypass Settings durabilityPending");
+    failSetSync = false;
+    activateModalButton(*set.session(), "settings/close-apply", 640, 480);
+    host.loop.run();
+    check(!doc.isOpen(), "durable Settings sync retry closed Document");
+    check(!set.isOpen(), "durable Settings sync retry closed Settings");
+}
+
+void testWorkspaceDeferredAsyncSaveAsChooserDuringQuit() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "deferred_save_as_quit";
+    const fs::path docPath = profile / "chosen_on_quit.txt";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    std::function<void(std::optional<fs::path>)> pendingSavePath;
+    doc.savePathChooser = [&](const window::FileDialogOptions&,
+                              std::function<void(std::optional<fs::path>)> done) {
+        pendingSavePath = std::move(done);
+    };
+
+    doc.editor->insert("deferred quit payload");
+    set.controls[0]->activate(set.session()->context());
+    auto* docSess = doc.session();
+
+    // 1. Start Quit -> choose Save -> deferred Save As chooser blocks editor & Ctrl+A -> Cancel.
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*docSess, "document/close-save", 860, 580);
+    check(doc.dialogPending, "deferred Save As chooser dialogPending");
+    check(doc.saveInFlight, "deferred Save As chooser saveInFlight");
+    check(doc.editor->readOnly, "editor frozen while deferred Save As chooser pending");
+    check(!doc.actions.find("edit.selectAll")->enabled,
+          "Select All disabled while deferred Save As chooser pending");
+    docSess->context().focus(doc.editor, FocusReason::Programmatic);
+    docSess->context().dispatch(
+        docSess->root(),
+        window::KeyEvent{window::Key::A, 0, true, false, ui_detail::kPrimaryModifier, {}});
+    docSess->context().dispatch(docSess->root(), window::TextInputEvent{"!"});
+    check(doc.editor->selectedText().empty(), "Ctrl+A blocked while Save As chooser open");
+    check(doc.editor->text() == "deferred quit payload", "typing blocked while Save As open");
+
+    pendingSavePath(std::nullopt);
+    check(!host.app.quitInProgress, "cancelling deferred Save As chooser aborted Quit");
+    check(doc.isOpen(), "Document survived cancelled Save As chooser");
+    check(set.isOpen(), "Settings survived cancelled Save As chooser");
+    check(!doc.dialogPending, "chooser dialogPending cleared on cancel");
+    check(!doc.saveInFlight, "chooser saveInFlight cleared on cancel");
+    check(!doc.editor->readOnly, "Document unfrozen after cancelled Save As chooser");
+    check(set.controls[0]->states.enabled, "Settings unfrozen after cancelled Save As chooser");
+
+    // 2. Start Quit again -> choose Save -> resolve deferred Save As chooser -> Apply Settings.
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*docSess, "document/close-save", 860, 580);
+    check(doc.dialogPending, "second deferred Save As chooser pending");
+    pendingSavePath(docPath);
+    check(!doc.dialogPending, "resolved Save As cleared dialogPending");
+    check(!doc.saveInFlight, "resolved Save As cleared saveInFlight");
+    check(readBytes(docPath) == "deferred quit payload", "resolved Save As wrote file");
+    check(doc.isOpen(), "Document stayed open waiting for Settings confirmation");
+    check(doc.quitFrozen, "Document stayed frozen waiting for Settings confirmation");
+    check(set.closeState == WindowCloseState::Confirming, "Quit advanced to Settings");
+    activateModalButton(*set.session(), "settings/close-apply", 640, 480);
+    host.loop.run();
+    check(!doc.isOpen(), "resolved deferred Save As closed Document");
+    check(!set.isOpen(), "resolved deferred Save As closed Settings");
+}
+
+void testWorkspaceDirectValueMutationGuardedAcrossQuitSaveAndOpen() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "direct_value_guard";
+    const fs::path docPath = profile / "guarded.txt";
+    const fs::path otherPath = profile / "other.txt";
+    writeBytes(otherPath, "from disk");
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    // 1. Direct editor->value mutation after Document Quit Discard aborts Quit cleanly.
+    doc.editor->insert("initial");
+    set.controls[0]->activate(set.session()->context());
+    host.app.requestQuit();
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    doc.editor->value = "newer edit";
+    activateModalButton(*set.session(), "settings/close-apply", 640, 480);
+    host.loop.run();
+    check(!host.app.quitInProgress, "direct value mutation aborted Quit at final revalidation");
+    check(doc.isOpen(), "Document remained open after direct value mutation during Quit");
+    check(set.isOpen(), "Settings remained open after direct value mutation during Quit");
+    check(doc.editor->text() == "newer edit", "direct value edit preserved after Quit abort");
+    check(!doc.editor->readOnly, "Document unfrozen after direct value Quit abort");
+
+    // 2. Direct editor->value mutation while deferred Save As chooser is open aborts Save.
+    std::function<void(std::optional<fs::path>)> pendingSavePath;
+    doc.savePathChooser = [&](const window::FileDialogOptions&,
+                              std::function<void(std::optional<fs::path>)> done) {
+        pendingSavePath = std::move(done);
+    };
+    check(doc.actions.trigger("file.saveAs"), "start deferred Save As chooser");
+    check(doc.dialogPending, "Save As chooser pending");
+    doc.editor->value = "newer save-as edit";
+    pendingSavePath(docPath);
+    check(!fs::exists(docPath), "direct value mutation prevented stale Save As write");
+    check(doc.editor->text() == "newer save-as edit", "direct value edit preserved on Save As");
+    check(doc.isDirty(), "document remained dirty after Save As direct value abort");
+    check(doc.noticeBar->visible, "notice displayed on Save As direct value abort");
+
+    // 3. Direct editor->value mutation while async saveWriter is in flight prevents close.
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+    std::function<void(DocumentSaveResult)> pendingSaveDone;
+    doc.saveWriter = [&](const fs::path& p, std::string content,
+                         std::function<void(DocumentSaveResult)> done) {
+        writeBytes(p, content);
+        pendingSaveDone = [d = std::move(done), p](DocumentSaveResult r) {
+            r.path = p;
+            d(std::move(r));
+        };
+    };
+    check(!host.app.application.close(doc.handle), "start close for async save value check");
+    host.loop.run();
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(doc.saveInFlight, "async save in flight");
+    doc.editor->value = "newer async-save edit";
+    pendingSaveDone({DocumentSaveStatus::Durable, docPath, {}, {}});
+    check(doc.isOpen(), "direct value mutation during async save prevented close");
+    check(doc.editor->text() == "newer async-save edit", "direct value edit preserved after save");
+    check(doc.isDirty(), "newer direct value edit remained dirty after save");
+    doc.saveWriter = {};
+    check(doc.actions.trigger("file.save"), "save clean baseline before Open chooser check");
+    check(!doc.isDirty(), "document clean before deferred Open chooser");
+
+    // 4. Direct editor->value mutation while deferred Open chooser is open prompts confirmation.
+    std::function<void(std::optional<fs::path>)> pendingOpenPath;
+    doc.openPathChooser = [&](const window::FileDialogOptions&,
+                              std::function<void(std::optional<fs::path>)> done) {
+        pendingOpenPath = std::move(done);
+    };
+    check(doc.actions.trigger("file.open"), "start deferred Open chooser");
+    check(doc.dialogPending, "Open chooser pending");
+    doc.editor->value = "newer open edit";
+    pendingOpenPath(otherPath);
+    check(doc.modalActive, "direct value mutation during Open chooser prompted confirmation");
+    check(doc.editor->text() == "newer open edit", "direct value edit not clobbered by Open");
+    activateModalButton(*doc.session(), "document/close-cancel", 860, 580);
+    check(doc.editor->text() == "newer open edit", "Open Cancel kept direct value edit");
+
+    // 5. Even after Open Discard approval, direct editor->value mutation during chooser re-prompts.
+    check(doc.actions.trigger("file.open"), "dirty Open prompts before Discard");
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    check(doc.dialogPending, "Open chooser launched after Discard");
+    doc.editor->value = "post-discard open edit";
+    pendingOpenPath(otherPath);
+    check(doc.modalActive, "direct value mutation after Open Discard re-prompted confirmation");
+    check(doc.editor->text() == "post-discard open edit",
+          "post-discard direct value edit not clobbered by Open");
+    activateModalButton(*doc.session(), "document/close-cancel", 860, 580);
+    check(doc.editor->text() == "post-discard open edit",
+          "Cancel preserved post-discard direct value edit");
+}
+
+void testWorkspaceDrainingCloseBlocksCtrlHistoryWhileDrainingText() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "drain_history_block";
+    const fs::path docPath = profile / "baseline.txt";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+
+    doc.editor->insert("a");
+    doc.editor->insert("b");
+    doc.editor->undo();
+    check(doc.editor->text() == "a", "undo baseline text");
+    check(doc.editor->canUndo(), "undo stack populated");
+    check(doc.editor->canRedo(), "redo stack populated");
+    check(doc.actions.trigger("file.save"), "save clean baseline with live undo/redo stacks");
+    check(!doc.isDirty(), "document clean before DrainingClose");
+
+    auto* docSess = doc.session();
+    auto* win = docSess->context().window;
+    docSess->context().focus(doc.editor, FocusReason::Programmatic);
+
+    const window::KeyEvent ctrlZ{
+        window::Key::Z, 0, true, false, ui_detail::kPrimaryModifier, {}};
+    const window::KeyEvent ctrlShiftZ{
+        window::Key::Z, 0, true, false,
+        static_cast<std::uint8_t>(ui_detail::kPrimaryModifier | window::ModShift), {}};
+    const window::KeyEvent ctrlY{
+        window::Key::Y, 0, true, false, ui_detail::kPrimaryModifier, {}};
+    const window::KeyEvent ctrlShiftY{
+        window::Key::Y, 0, true, false,
+        static_cast<std::uint8_t>(ui_detail::kPrimaryModifier | window::ModShift), {}};
+
+    // Queue a TextInputEvent commit and initiate close -> enters DrainingClose.
+    win->injectEvent(window::TextInputEvent{"!"});
+    check(!host.app.application.close(doc.handle), "close entered DrainingClose");
+    check(doc.closeState == WindowCloseState::DrainingClose, "state is DrainingClose");
+    check(!doc.editor->readOnly, "editor accepts queued native text commits during DrainingClose");
+
+    // Focused-editor Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y / Ctrl+Shift+Y must be blocked during DrainingClose.
+    check(docSess->context().dispatch(docSess->root(), ctrlZ),
+          "Ctrl+Z consumed without mutating during DrainingClose");
+    check(docSess->context().dispatch(docSess->root(), ctrlShiftZ),
+          "Ctrl+Shift+Z consumed without mutating during DrainingClose");
+    check(docSess->context().dispatch(docSess->root(), ctrlY),
+          "Ctrl+Y consumed without mutating during DrainingClose");
+    check(docSess->context().dispatch(docSess->root(), ctrlShiftY),
+          "Ctrl+Shift+Y consumed without mutating during DrainingClose");
+    check(doc.editor->text() == "a", "history keys did not mutate buffer during DrainingClose");
+
+    // Drain loop: queued TextInputEvent lands and triggers unsaved close confirmation.
+    host.loop.run();
+    check(doc.editor->text() == "a!", "queued TextInputEvent landed during DrainingClose");
+    check(doc.isDirty(), "queued commit marked document dirty");
+    check(doc.closeState == WindowCloseState::Confirming,
+          "queued commit triggered unsaved confirmation");
+    activateModalButton(*docSess, "document/close-cancel", 860, 580);
+    check(doc.closeState == WindowCloseState::Open, "returned to Open after Cancel");
+    docSess->context().focus(doc.editor, FocusReason::Programmatic);
+    check(docSess->context().dispatch(docSess->root(), ctrlZ), "Ctrl+Z works again after Open");
+    check(doc.editor->text() == "a", "Ctrl+Z undid queued commit once back in Open");
+}
+
+void testWorkspaceCoordinatedQuitSurfacesHiddenDirtyWindow() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "quit_surface_hidden";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    // 1. Dirty hidden/minimized Settings is surfaced when Quit starts from Document.
+    set.controls[0]->activate(set.session()->context());
+    check(set.isDirty(), "Settings dirty before hiding");
+    set.session()->hide();
+    set.session()->context().window->minimize();
+    check(!set.session()->context().window->isVisible(), "Settings hidden before Quit");
+
+    check(doc.actions.trigger("app.quit"), "initiate coordinated Quit from Document");
+    host.loop.run();
+    check(set.closeState == WindowCloseState::Confirming, "Settings entered Confirming");
+    check(set.session()->context().window->isVisible(),
+          "coordinated Quit surfaced hidden Settings window before modal");
+    check(static_cast<OverlayStack&>(set.session()->root()).top() != nullptr,
+          "Settings confirmation modal pushed");
+
+    activateModalButton(*set.session(), "settings/close-cancel", 640, 480);
+    check(!host.app.quitInProgress, "Cancel aborted Quit cleanly");
+    check(doc.isOpen() && set.isOpen(), "both windows remained open after Cancel");
+    check(set.isDirty(), "Settings kept dirty draft after Cancel");
+
+    // 2. Both dirty & hidden: Quit starting in Settings surfaces Document, then updates
+    // quitSourceHandle to Document so Settings receives a fresh activation token from Document.
+    doc.editor->insert("hidden doc edit");
+    doc.session()->hide();
+    set.session()->hide();
+    check(!doc.session()->context().window->isVisible(), "Document hidden before Quit");
+    check(!set.session()->context().window->isVisible(), "Settings hidden before Quit");
+
+    check(set.actions.trigger("app.quit"), "initiate coordinated Quit from Settings");
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "Document entered Confirming");
+    check(host.app.quitSourceHandle == set.handle,
+          "initial quitSourceHandle tracks initiating Settings window");
+    check(doc.session()->context().window->isVisible(),
+          "coordinated Quit surfaced hidden Document window before modal");
+    activateModalButton(*doc.session(), "document/close-discard", 860, 580);
+    check(set.closeState == WindowCloseState::Confirming,
+          "Settings entered Confirming after Document confirmed");
+    check(host.app.quitSourceHandle == doc.handle,
+          "quitSourceHandle updated to confirmed Document before surfacing Settings");
+    check(set.session()->context().window->isVisible(),
+          "coordinated Quit surfaced hidden Settings window after Document confirmed");
+    activateModalButton(*set.session(), "settings/close-discard", 640, 480);
+    host.loop.run();
+    check(!doc.isOpen() && !set.isOpen(), "coordinated Quit closed both windows after Discard");
+    check(!host.app.quitSourceHandle, "quitSourceHandle cleared after Quit finalized");
+}
+
+void testWorkspaceAsyncSaveWriterReplacedSyncFailedImportsPendingDirsAndRetries() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "async_writer_sync_retry";
+    const fs::path docPath = profile / "async_doc.txt";
+    const fs::path docPath2 = profile / "async_doc_empty_dirs.txt";
+    bool failDocSync = true;
+    int fsyncCalls = 0;
+    DurableIoOps docOps;
+    docOps.fsyncDir = [&](const fs::path& dir, std::string* err) {
+        if (dir == profile) {
+            ++fsyncCalls;
+            if (failDocSync) {
+                if (err) *err = "Injected async saveWriter fsyncDir failure";
+                return false;
+            }
+        }
+        return core::fsyncDir(dir, err);
+    };
+
+    TestWorkspaceApp host{SettingsStore(profile), WindowStateStore(profile),
+                          DocumentStore(docOps)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+    fs::path nextPath = docPath;
+    doc.savePathChooser = [&nextPath](const window::FileDialogOptions&,
+                                      std::function<void(std::optional<fs::path>)> done) {
+        done(nextPath);
+    };
+    std::function<void(DocumentSaveResult)> pendingSaveDone;
+    int saveWriterCalls = 0;
+    doc.saveWriter = [&](const fs::path& p, std::string content,
+                         std::function<void(DocumentSaveResult)> done) {
+        ++saveWriterCalls;
+        writeBytes(p, content);
+        pendingSaveDone = std::move(done);
+    };
+
+    // 1. Deferred saveWriter returns ReplacedSyncFailed with explicit pendingSyncDirs = {profile}.
+    doc.editor->insert("async writer content");
+    check(doc.actions.trigger("file.save"), "start deferred async saveWriter");
+    check(doc.saveInFlight, "deferred async saveWriter in flight");
+    check(saveWriterCalls == 1, "saveWriter invoked once");
+    pendingSaveDone({DocumentSaveStatus::ReplacedSyncFailed, docPath,
+                     "async writer dir sync failed", {profile}});
+
+    check(!doc.saveInFlight, "deferred async saveWriter completed");
+    check(!doc.isDirty(), "savedText advanced after async ReplacedSyncFailed");
+    check(doc.durabilityPending, "durabilityPending set after async ReplacedSyncFailed");
+    check(doc.documentStore->hasPendingDurabilitySync(),
+          "DocumentStore imported pendingSyncDirs from async saveWriter");
+    check(doc.retrySyncButton->visible, "Retry Sync button shown after async ReplacedSyncFailed");
+
+    // Retry Sync while fsyncDir still fails must actually run fsyncDir and keep pending state.
+    doc.retrySyncButton->activate(doc.session()->context());
+    check(fsyncCalls == 1, "Retry Sync invoked fsyncDir on imported pending directory");
+    check(doc.durabilityPending, "durabilityPending stayed true while fsyncDir still fails");
+    check(doc.documentStore->hasPendingDurabilitySync(),
+          "pending sync directory retained after failed retry");
+
+    // Choosing Save in Close confirmation while fsyncDir fails retries imported pending dirs directly.
+    check(!host.app.application.close(doc.handle), "close with failed async sync drains");
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming,
+          "close still prompted while async saveWriter durability remained pending");
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    check(fsyncCalls == 2, "Close-Save retried imported pending dir directly via fsyncDir");
+    check(saveWriterCalls == 1, "Close-Save on durabilityPending did not re-invoke saveWriter");
+    check(doc.isOpen(), "failed Close-Save retry kept Document open");
+    check(doc.closeState == WindowCloseState::Open, "failed Close-Save retry returned to Open");
+    check(doc.durabilityPending, "failed Close-Save retry kept durabilityPending set");
+    check(!doc.noticeError.empty(), "failed Close-Save retry updated noticeError");
+
+    // Clear fsyncDir failure and choose Save directly inside Close confirmation dialog -> closes cleanly.
+    failDocSync = false;
+    check(!host.app.application.close(doc.handle), "second close after clearing fsync failure");
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming,
+          "second close prompted before retrying imported pending dirs");
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    host.loop.run();
+    check(fsyncCalls == 3, "Close-Save retried imported pending dir and succeeded");
+    check(saveWriterCalls == 1, "durable Close-Save retry did not re-invoke saveWriter");
+    check(!doc.durabilityPending, "durable Close-Save retry cleared durabilityPending");
+    check(!doc.documentStore->hasPendingDurabilitySync(),
+          "durable Close-Save retry cleared DocumentStore pending dirs");
+    check(!doc.isOpen(), "Document closed cleanly via Close-Save once sync succeeded");
+
+    // 2. ReplacedSyncFailed with empty pendingSyncDirs falls back to path.parent_path().
+    check(set.actions.trigger("window.document"), "reopen Document for empty-dirs fallback check");
+    failDocSync = true;
+    fsyncCalls = 0;
+    nextPath = docPath2;
+    doc.editor->insert("fallback parent dir");
+    check(doc.actions.trigger("file.save"), "start second deferred async saveWriter");
+    pendingSaveDone({DocumentSaveStatus::ReplacedSyncFailed, docPath2,
+                     "empty pending dirs fallback", {}});
+    check(doc.durabilityPending, "durabilityPending set on empty-dirs ReplacedSyncFailed");
+    check(doc.documentStore->hasPendingDurabilitySync(),
+          "DocumentStore recorded path.parent_path() when pendingSyncDirs was empty");
+    doc.retrySyncButton->activate(doc.session()->context());
+    check(fsyncCalls == 1, "Retry Sync invoked fsyncDir on fallback parent directory");
+    check(doc.durabilityPending, "fallback parent Retry Sync stayed pending while failing");
+    failDocSync = false;
+    doc.retrySyncButton->activate(doc.session()->context());
+    check(fsyncCalls == 2, "fallback parent Retry Sync ran and succeeded");
+    check(!doc.durabilityPending, "fallback parent Retry Sync cleared durabilityPending");
+
+    // 3. Subsequent Durable write from injected saveWriter clears previously imported pending dirs.
+    failDocSync = true;
+    doc.editor->insert(" stale");
+    check(doc.actions.trigger("file.save"), "start third deferred async saveWriter");
+    pendingSaveDone({DocumentSaveStatus::ReplacedSyncFailed, docPath2,
+                     "sync failed before durable save", {profile}});
+    check(doc.durabilityPending, "durabilityPending set before subsequent Durable write");
+    check(doc.documentStore->hasPendingDurabilitySync(),
+          "DocumentStore holds pending dirs before subsequent Durable write");
+    doc.editor->insert(" durable");
+    check(doc.actions.trigger("file.save"), "start fourth deferred async saveWriter");
+    pendingSaveDone({DocumentSaveStatus::Durable, docPath2, {}, {}});
+    check(!doc.durabilityPending, "subsequent Durable write cleared durabilityPending");
+    check(!doc.documentStore->hasPendingDurabilitySync(),
+          "subsequent Durable write cleared previously imported DocumentStore pending dirs");
+    check(!doc.retrySyncButton->visible, "subsequent Durable write hid Retry Sync button");
+}
+
+void testWorkspaceGeometrySaveRetriesOnTransientFailure() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "geom_retry_once";
+    bool failNextWrite = false;
+    int writeCalls = 0;
+    DurableIoOps winOps;
+    winOps.writeAtomic = [&](const fs::path& path, std::string_view bytes,
+                             std::string* err, bool syncParent) {
+        ++writeCalls;
+        if (failNextWrite) {
+            failNextWrite = false;
+            if (err) *err = "Injected one-shot window-state write failure";
+            return false;
+        }
+        return core::AtomicFile::write(path, bytes, err, syncParent);
+    };
+
+    TestWorkspaceApp host{SettingsStore(profile), WindowStateStore(profile, winOps),
+                          DocumentStore()};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    check(doc.session()->context().window->requestSize(920, 620), "resize doc to 920x620");
+    failNextWrite = true;
+    writeCalls = 0;
+    doc.authorizeAndClose();
+    check(writeCalls == 1, "authorizeAndClose attempted initial doc geometry save");
+    check(!host.app.windowState.stateFor("document").has_value(),
+          "failed initial doc geometry save left state absent");
+    host.loop.run();
+    check(writeCalls == 2, "onWindowClosing retried doc geometry save after transient failure");
+    check(host.app.windowState.stateFor("document") == SavedWindowState{920, 620, false},
+          "retried doc geometry save persisted 920x620");
+
+    check(set.session()->context().window->requestSize(700, 510), "resize settings to 700x510");
+    failNextWrite = true;
+    writeCalls = 0;
+    set.authorizeAndClose();
+    check(writeCalls == 1, "authorizeAndClose attempted initial settings geometry save");
+    host.loop.run();
+    check(writeCalls == 2, "onWindowClosing retried settings geometry save after transient failure");
+    check(host.app.windowState.stateFor("settings") == SavedWindowState{700, 510, false},
+          "retried settings geometry save persisted 700x510");
+}
+
+void testWorkspaceStaleRetiringGeometryDoesNotOverwriteReplacement() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "geom_stale_guard";
+    bool failNextWrite = false;
+    DurableIoOps winOps;
+    winOps.writeAtomic = [&](const fs::path& path, std::string_view bytes,
+                             std::string* err, bool syncParent) {
+        if (failNextWrite) {
+            failNextWrite = false;
+            if (err) *err = "Injected one-shot window-state write failure";
+            return false;
+        }
+        return core::AtomicFile::write(path, bytes, err, syncParent);
+    };
+
+    TestWorkspaceApp host{SettingsStore(profile), WindowStateStore(profile, winOps),
+                          DocumentStore()};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+
+    // 1. Document: one-shot write failure -> immediate reopen -> resize -> close -> pump retirements.
+    check(doc.session()->context().window->requestSize(910, 610), "resize stale doc to 910x610");
+    failNextWrite = true;
+    doc.authorizeAndClose();
+    check(!host.app.windowState.stateFor("document").has_value(),
+          "stale doc initial geometry save failed");
+    check(set.actions.trigger("window.document"), "reopen replacement doc before stale retirement");
+    check(doc.session()->context().window->requestSize(980, 660),
+          "resize replacement doc to 980x660");
+    doc.authorizeAndClose();
+    check(host.app.windowState.stateFor("document") == SavedWindowState{980, 660, false},
+          "replacement doc saved 980x660");
+    host.loop.run();
+    check(host.app.windowState.stateFor("document") == SavedWindowState{980, 660, false},
+          "stale retiring doc did NOT overwrite replacement doc 980x660 bounds");
+
+    // 2. Settings: symmetric one-shot write failure -> immediate reopen -> resize -> close -> pump.
+    check(host.app.openDocument(true), "reopen doc to trigger settings reopen");
+    check(set.session()->context().window->requestSize(700, 510),
+          "resize stale settings to 700x510");
+    failNextWrite = true;
+    set.authorizeAndClose();
+    check(!host.app.windowState.stateFor("settings").has_value(),
+          "stale settings initial geometry save failed");
+    check(doc.actions.trigger("window.settings"),
+          "reopen replacement settings before stale retirement");
+    check(set.session()->context().window->requestSize(740, 540),
+          "resize replacement settings to 740x540");
+    set.authorizeAndClose();
+    check(host.app.windowState.stateFor("settings") == SavedWindowState{740, 540, false},
+          "replacement settings saved 740x540");
+    host.loop.run();
+    check(host.app.windowState.stateFor("settings") == SavedWindowState{740, 540, false},
+          "stale retiring settings did NOT overwrite replacement settings 740x540 bounds");
+}
+
+void testWorkspacePerActionUndoRedoBlocking() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "per_action_history_block";
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+    doc.editor->insert("one");
+    doc.editor->insert("two");
+    doc.editor->undo();
+    check(doc.editor->text() == "one", "baseline text is one");
+    check(doc.editor->canUndo(), "undo available");
+    check(doc.editor->canRedo(), "redo available");
+
+    auto* docSess = doc.session();
+    auto& ctx = docSess->context();
+    auto& root = docSess->root();
+    ctx.focus(doc.editor, FocusReason::Programmatic);
+
+    const window::KeyEvent ctrlZ{
+        window::Key::Z, 0, true, false, ui_detail::kPrimaryModifier, {}};
+    const window::KeyEvent ctrlShiftZ{
+        window::Key::Z, 0, true, false,
+        static_cast<std::uint8_t>(ui_detail::kPrimaryModifier | window::ModShift), {}};
+    const window::KeyEvent ctrlY{
+        window::Key::Y, 0, true, false, ui_detail::kPrimaryModifier, {}};
+    const window::KeyEvent ctrlShiftY{
+        window::Key::Y, 0, true, false,
+        static_cast<std::uint8_t>(ui_detail::kPrimaryModifier | window::ModShift), {}};
+
+    // Disable only edit.undo: Ctrl+Z is blocked while Redo still works.
+    check(doc.actions.setEnabled("edit.undo", false), "disable edit.undo");
+    check(ctx.dispatch(root, ctrlZ), "Ctrl+Z consumed when edit.undo disabled");
+    check(doc.editor->text() == "one", "Ctrl+Z did not mutate buffer when edit.undo disabled");
+    check(ctx.dispatch(root, ctrlShiftZ), "Ctrl+Shift+Z still works when only edit.undo disabled");
+    check(doc.editor->text() == "onetwo", "Ctrl+Shift+Z redid while edit.redo remained enabled");
+    check(ctx.dispatch(root, ctrlZ), "Ctrl+Z works again after redo re-synced edit.undo enabled");
+    check(doc.editor->text() == "one", "Ctrl+Z undid back to one");
+
+    // Disable only edit.redo: Ctrl+Shift+Z, Ctrl+Y, and Ctrl+Shift+Y are all blocked while Undo works.
+    check(doc.actions.setEnabled("edit.redo", false), "disable edit.redo");
+    check(ctx.dispatch(root, ctrlShiftZ), "Ctrl+Shift+Z consumed when edit.redo disabled");
+    check(ctx.dispatch(root, ctrlY), "Ctrl+Y consumed when edit.redo disabled");
+    check(ctx.dispatch(root, ctrlShiftY), "Ctrl+Shift+Y consumed when edit.redo disabled");
+    check(doc.editor->text() == "one",
+          "redo shortcuts did not mutate buffer when edit.redo disabled");
+    check(ctx.dispatch(root, ctrlZ), "Ctrl+Z still works when only edit.redo disabled");
+    check(doc.editor->text().empty(), "Ctrl+Z undid to empty while edit.undo remained enabled");
+
+    // Chrome-focused Ctrl+Y routes through edit.redo when enabled and shadows when disabled.
+    auto* wrapBtn = dynamic_cast<ToolButton*>(root.find("document/toolbar/view.wordWrap"));
+    check(wrapBtn != nullptr, "toolbar button found for chrome Ctrl+Y test");
+    ctx.focus(wrapBtn, FocusReason::Keyboard);
+    check(ctx.focused() == wrapBtn, "toolbar button received focus");
+    check(doc.actions.find("edit.redo")->enabled, "edit.redo enabled after undo");
+    check(ctx.dispatch(root, ctrlY), "chrome-focused Ctrl+Y performed redo when enabled");
+    check(doc.editor->text() == "one", "chrome-focused Ctrl+Y redid to one");
+    check(doc.editor->canRedo(), "second redo step still available");
+
+    check(doc.actions.setEnabled("edit.redo", false),
+          "disable edit.redo while toolbar button focused");
+    check(ctx.dispatch(root, ctrlY), "chrome-focused Ctrl+Y consumed when edit.redo disabled");
+    check(ctx.dispatch(root, ctrlShiftY),
+          "chrome-focused Ctrl+Shift+Y consumed when edit.redo disabled");
+    check(doc.editor->text() == "one",
+          "chrome-focused Ctrl+Y did not mutate buffer when edit.redo disabled");
+    check(doc.actions.setEnabled("edit.redo", true), "re-enable edit.redo");
+    check(ctx.dispatch(root, ctrlY), "re-enabled chrome-focused Ctrl+Y performed redo");
+    check(doc.editor->text() == "onetwo", "re-enabled chrome-focused Ctrl+Y redid to onetwo");
+}
+
+void testWorkspaceEditDuringDurabilityRetryAbortsCloseAndQuit() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "durability_retry_edit";
+    const fs::path docPath = profile / "doc.txt";
+    bool failSync = true;
+    std::function<void()> onSyncSuccess;
+    DurableIoOps docOps;
+    docOps.fsyncDir = [&](const fs::path& dir, std::string* err) {
+        if (failSync && dir == profile) {
+            if (err) *err = "Injected initial fsyncDir failure";
+            return false;
+        }
+        if (onSyncSuccess) {
+            auto cb = std::exchange(onSyncSuccess, {});
+            cb();
+        }
+        return core::fsyncDir(dir, err);
+    };
+
+    TestWorkspaceApp host{SettingsStore(profile), WindowStateStore(profile),
+                          DocumentStore(docOps)};
+    auto& doc = *host.app.document;
+    auto& set = *host.app.settings;
+    doc.savePathChooser = [docPath](const window::FileDialogOptions&,
+                                    std::function<void(std::optional<fs::path>)> done) {
+        done(docPath);
+    };
+
+    // 1. Single-window Close -> Save retries durability; setText inside fsyncDir aborts close.
+    doc.editor->insert("baseline");
+    check(doc.actions.trigger("file.save"), "initial save with failing fsyncDir");
+    check(!doc.isDirty(), "document clean after atomic replace");
+    check(doc.durabilityPending, "durabilityPending set before close retry");
+
+    failSync = false;
+    onSyncSuccess = [&] { doc.editor->setText("newer edit"); };
+    check(!host.app.application.close(doc.handle), "close with pending durability drains");
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "close opened confirm dialog");
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    host.loop.run();
+    check(doc.isOpen(), "edit during durability retry aborted Close");
+    check(doc.closeState == WindowCloseState::Open, "Document returned to Open");
+    check(!doc.durabilityPending, "directory sync itself completed");
+    check(doc.editor->text() == "newer edit", "newer edit preserved after retry abort");
+    check(doc.isDirty(), "newer edit remained dirty");
+    check(!doc.editor->readOnly, "Document remained writable after retry abort");
+    check(doc.noticeBar->visible, "inline notice shown for edit during durability retry");
+
+    // 2. Coordinated Quit -> Save retries durability; direct value edit inside fsyncDir aborts Quit.
+    failSync = true;
+    check(doc.actions.trigger("file.save"), "save newer edit with failing fsyncDir");
+    check(!doc.isDirty() && doc.durabilityPending, "clean with durabilityPending before Quit");
+    failSync = false;
+    onSyncSuccess = [&] { doc.editor->value = "direct quit edit"; };
+    host.app.requestQuit();
+    host.loop.run();
+    check(doc.closeState == WindowCloseState::Confirming, "Quit opened confirm dialog");
+    activateModalButton(*doc.session(), "document/close-save", 860, 580);
+    host.loop.run();
+    check(!host.app.quitInProgress, "direct edit during durability retry aborted Quit");
+    check(doc.isOpen() && set.isOpen(), "both windows remained open after Quit retry abort");
+    check(doc.editor->text() == "direct quit edit", "direct edit preserved after Quit retry abort");
+    check(doc.isDirty(), "direct edit remained dirty after Quit retry abort");
+}
+
+void testWorkspaceUnmodifiedUtf8RoundTripPreservesExactBytes() {
+    TempDir tmp;
+    const fs::path profile = tmp.path / "utf8_exact_roundtrip";
+    const fs::path rawPath = profile / "special_breaks.txt";
+    const fs::path copyPath = profile / "special_breaks_copy.txt";
+    const std::string exactBytes = "A\xE2\x80\xA8" "B\rC";
+    writeBytes(rawPath, exactBytes);
+
+    TestWorkspaceApp host{SettingsStore(profile)};
+    auto& doc = *host.app.document;
+
+    check(doc.openDocumentPath(rawPath).ok(), "open UTF-8 file with U+2028 and standalone CR");
+    check(!doc.isDirty(), "unmodified U+2028 + CR file is clean");
+    check(doc.editor->text() == "A\nB\nC", "editor shows normalized lines");
+
+    check(doc.actions.trigger("file.save"), "immediately save unmodified special-break file");
+    check(!doc.isDirty(), "file remains clean after unmodified save");
+    check(readBytes(rawPath) == exactBytes, "immediate save preserved exact raw bytes");
+
+    check(doc.actions.trigger("file.save"), "second immediate save without edits");
+    check(readBytes(rawPath) == exactBytes, "second unmodified save stayed byte-identical");
+
+    doc.savePathChooser = [copyPath](const window::FileDialogOptions&,
+                                     std::function<void(std::optional<fs::path>)> done) {
+        done(copyPath);
+    };
+    check(doc.actions.trigger("file.saveAs"), "Save As unmodified file");
+    check(readBytes(copyPath) == exactBytes, "unmodified Save As preserved exact raw bytes");
+
+    doc.editor->insert("D");
+    check(doc.isDirty(), "editing marks document dirty");
+    check(doc.actions.trigger("file.save"), "save edited document");
+    check(readBytes(copyPath) == "A\nB\nCD", "edited document serialized updated content");
+    check(doc.actions.trigger("file.save"), "second save of edited document");
+    check(readBytes(copyPath) == "A\nB\nCD", "subsequent unmodified save preserved written bytes");
+}
+
+void testWorkspaceHeadlessAuditInProcess() {
+    WorkspaceApp auditApp(SettingsStore::inMemory());
+    auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    check(bool(font), "load font for workspace audit");
+    check(auditApp.setFont(std::move(*font)), "set font for workspace audit");
+    check(auditApp.openBoth(true), "open both audit windows");
+    gfx::DrawList docFrame;
+    gfx::DrawList setFrame;
+    renderDocWindow(*auditApp.document, docFrame);
+    renderSettingsWindow(*auditApp.settings, setFrame);
+    auto* docSess = auditApp.document->session();
+    auto* setSess = auditApp.settings->session();
+    const auto docReport = agent::runAudits(docSess->root(), docSess->context(), docFrame);
+    const auto setReport = agent::runAudits(setSess->root(), setSess->context(), setFrame);
+    check(docReport.passed && docReport.violations.empty(), "document window passed audits");
+    check(setReport.passed && setReport.violations.empty(), "settings window passed audits");
+    check(auditApp.verifyAuditActions(), "audit workflow actions passed");
+    check(auditApp.verifyAuditCloseVetoAndReopen(), "audit workflow close veto and reopen passed");
+    check(auditApp.verifyAuditLiveSyncAndQuit(), "audit workflow live sync and quit passed");
+}
+
 fs::path envSettingsBinary() {
 #ifdef _WIN32
     char* raw = nullptr;
@@ -2768,6 +4906,35 @@ int main(int argc, char** argv) {
     testStartupRefitWorkAreaExpansionThenDelayed2xScaleRender();
     testStartupRefitIndependentPhysicalOversizeShrink();
     testPostExpiryResizeClearsSeedTruncatedNormalBounds();
+    testDocumentStoreUtf8CapsAndSymlinks();
+    testDocumentDurabilityRetryAndFailedOpenIntegrity();
+    testWorkspaceFiveRouteActionsAndShadowing();
+    testWorkspaceQueuedEditAndImeCommitCloseDrainGuard();
+    testWorkspaceEditDuringAsyncSaveAndFailedSaveRecovery();
+    testWorkspaceIndependentSurvivalReopenBothOrdersAndBounds();
+    testWorkspaceCoordinatedQuitAndReopenAfterDiscard();
+    testWorkspaceNewAndOpenDirtyConfirmAndEditDuringChooser();
+    testWorkspaceQuitDiscardFreezeAndRevisionProtection();
+    testWorkspaceNativeImeReplacementRangeCloseAndQuitVeto();
+    testWorkspaceImmediateReopenGenerationGuard();
+    testWorkspaceFocusedEditorCtrlZBlockedDuringAsyncChooserAndSave();
+    testWorkspaceFsyncDirFailureAbortsSaveAndQuit();
+    testWorkspaceEditDuringDeferredSaveAsChooserAbortsQuit();
+    testWorkspaceDiscardedDurabilityDoesNotResurfaceOnReopen();
+    testWorkspaceLineEndingCrLfPreservedOnOpenAndSave();
+    testWorkspaceCleanWindowsFrozenDuringCoordinatedQuit();
+    testWorkspacePendingDurabilityBlocksSecondCloseAndQuit();
+    testWorkspaceDeferredAsyncSaveAsChooserDuringQuit();
+    testWorkspaceDirectValueMutationGuardedAcrossQuitSaveAndOpen();
+    testWorkspaceDrainingCloseBlocksCtrlHistoryWhileDrainingText();
+    testWorkspaceCoordinatedQuitSurfacesHiddenDirtyWindow();
+    testWorkspaceAsyncSaveWriterReplacedSyncFailedImportsPendingDirsAndRetries();
+    testWorkspaceGeometrySaveRetriesOnTransientFailure();
+    testWorkspaceStaleRetiringGeometryDoesNotOverwriteReplacement();
+    testWorkspacePerActionUndoRedoBlocking();
+    testWorkspaceEditDuringDurabilityRetryAbortsCloseAndQuit();
+    testWorkspaceUnmodifiedUtf8RoundTripPreservesExactBytes();
+    testWorkspaceHeadlessAuditInProcess();
     testCliIsolation(resolveSettingsBinary(argc, argv));
     return 0;
 }

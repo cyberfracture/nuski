@@ -1397,7 +1397,7 @@ public:
         } else {
             ShowWindow(hwnd, SW_SHOWNORMAL);
         }
-        if (self.alive() && hwnd && !isClosed() && IsZoomed(hwnd))
+        if (self.alive() && hwnd && !isClosed() && (!IsWindowVisible(hwnd) || IsZoomed(hwnd)))
             ShowWindow(hwnd, SW_SHOWNORMAL);
     }
     void presentWindow() {

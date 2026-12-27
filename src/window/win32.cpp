@@ -1415,7 +1415,6 @@ public:
         ShowWindow(hwnd, SW_MINIMIZE);
     }
     void clearMaximizedRestore() {
-        pendingMaximized_ = false;
         WINDOWPLACEMENT placement{};
         placement.length = sizeof placement;
         if (GetWindowPlacement(hwnd, &placement)) {
@@ -1424,6 +1423,7 @@ public:
             SetWindowPlacement(hwnd, &placement);
             if (!self.alive() || !hwnd || isClosed()) return;
         }
+        pendingMaximized_ = false;
         syncPlacement();
     }
     void setMaximized(bool maximized) override {
@@ -1433,11 +1433,11 @@ public:
             syncPlacement();
             return;
         }
+        if (IsIconic(hwnd) && !maximized) return clearMaximizedRestore();
         if (!IsWindowVisible(hwnd)) {
             pendingMaximized_ = maximized;
             return;
         }
-        if (IsIconic(hwnd) && !maximized) return clearMaximizedRestore();
         pendingMaximized_.reset();
         ShowWindow(hwnd, maximized ? SW_MAXIMIZE : SW_SHOWNORMAL);
     }

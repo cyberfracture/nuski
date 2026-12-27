@@ -31,7 +31,7 @@ REQUIRED = SMOKE | {
     "property_docking", "property_drag", "property_reducer",
     "api_spec_check", "api_compatibility", "license_check", "source_contracts", "test_quality", "test_api_spec_tools",
     "test_scaffold", "test_nuski_mcp", "apex_sweep", "gallery_audit_matrix", "gallery_headless_audit",
-    "gallery_apex_headless_audit", "settings_audit",
+    "gallery_apex_headless_audit", "settings_audit", "test_settings_state",
 }
 
 

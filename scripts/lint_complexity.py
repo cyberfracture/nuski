@@ -12,7 +12,7 @@ import sys
 LIMIT = 10
 LIZARD_VERSION = "1.24.1"
 ROOT = Path(__file__).resolve().parents[1]
-SCAN_DIRS = ("include", "src", "tests", "scripts")
+SCAN_DIRS = ("include", "src", "tests", "scripts", "examples/settings")
 SCAN_SUFFIXES = (".cpp", ".h", ".hpp", ".mm", ".py")
 
 

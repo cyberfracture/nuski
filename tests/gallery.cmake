@@ -26,3 +26,14 @@ endif()
 
 add_test(NAME settings_audit COMMAND nuski_settings --headless-audit)
 set_tests_properties(settings_audit PROPERTIES TIMEOUT 30)
+
+add_executable(test_settings_state tests/test_settings_state.cpp)
+target_link_libraries(test_settings_state PRIVATE Nuski::app Nuski::agent nuski_warnings)
+target_include_directories(test_settings_state PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/examples/settings")
+target_compile_definitions(test_settings_state PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_dependencies(test_settings_state nuski_settings)
+add_test(NAME test_settings_state COMMAND test_settings_state $<TARGET_FILE:nuski_settings>)
+set_tests_properties(test_settings_state PROPERTIES
+  TIMEOUT 60
+  ENVIRONMENT "NUSKI_SETTINGS_BIN=$<TARGET_FILE:nuski_settings>")

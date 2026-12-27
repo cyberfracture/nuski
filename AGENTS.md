@@ -17,7 +17,7 @@ Nuski is a zero-dependency, GPU-first, pure standard C++20 native desktop applic
 - **Strict Linux runtime contract**:
   - `DT_NEEDED` allowlist (`readelf -d`): `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`.
   - Runtime `dlopen` allowlist: `libwayland-client.so.0`, `libxcb.so.1`, `libxkbcommon.so.0`, `libvulkan.so.1`.
-- **Cyclomatic complexity <= 10**: Every function across `include/`, `src/`, `tests/`, and `scripts/` (C++, ObjC++, and Python) must have cyclomatic complexity `<= 10` under `lizard==1.24.1` (`scripts/lint_complexity.py`, zero exemptions).
+- **Cyclomatic complexity <= 10**: Every function across `include/`, `src/`, `tests/`, `scripts/`, and `examples/settings/` (C++, ObjC++, and Python) must have cyclomatic complexity `<= 10` under `lizard==1.24.1` (`scripts/lint_complexity.py`, zero exemptions).
 - **Zero compiler warnings & sanitizer clean**: Clean under `-Wall -Wextra -Wpedantic` (GCC/Clang) and `/W4 /utf-8 /permissive-` (MSVC); 100% ASan + UBSan + LSan clean under the `sanitize` preset.
 - **Minimal binary size budget**: `nuski_minimal` stripped Release LTO binary must stay `<= 1.5 MiB` (see the Linux Release `binary-sizes.json` report). Do not add unnecessary virtuals or heavy includes to `include/nuski/ui/widget.h`.
 - **Pure Python 3 stdlib tooling**: Scripts in `scripts/` must use Python 3 standard library only (zero pip packages).

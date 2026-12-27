@@ -22,6 +22,7 @@ import check_api_compat as compat
 import check_contracts as contracts
 import compile_shaders as shaders
 import compare_frames as frames
+import lint_complexity
 import package_sdk
 import quality
 import test_apex_sweep as apex
@@ -333,6 +334,11 @@ class QualityTests(unittest.TestCase):
             with patch.object(sys, "argv", ["quality.py", "smoke", "--jobs", "3"]):
                 self.assertEqual(quality.main(), 0)
                 suite.assert_called_with("smoke", 3, False)
+
+    def test_complexity_lint_covers_settings_example(self):
+        self.assertIn("examples/settings", lint_complexity.SCAN_DIRS)
+        files = lint_complexity.source_files(ROOT)
+        self.assertIn(ROOT / "examples/settings/main.cpp", files)
 
     def test_missing_and_skipped_tests(self):
         root = ET.Element("testsuite")

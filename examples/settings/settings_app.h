@@ -3,6 +3,7 @@
 #pragma once
 
 #include "settings_store.h"
+#include "window_state.h"
 
 #include <nuski/agent/audits.h>
 #include <nuski/app/application.h>
@@ -46,7 +47,11 @@ struct ScopedFlag {
 struct SettingsApp {
     using Options = AppearanceOptions;
 
+    static constexpr WindowSizeBounds kMainWindowBounds{640, 480, 460, 400};
+    static constexpr std::string_view kMainWindowId = "settings";
+
     SettingsStore store;
+    WindowStateStore windowState;
     Options saved = kDefaultAppearance;
     std::array<ui::ToggleSwitch*, 3> controls{};
     ui::LineEdit* search{};
@@ -68,12 +73,31 @@ struct SettingsApp {
     app::Application application;
 
     explicit SettingsApp(SettingsStore initialStore)
-        : store(std::move(initialStore)), application() {
+        : store(std::move(initialStore)),
+          windowState(defaultWindowStateStoreFor(store)),
+          application() {
         initFromStore();
     }
 
     SettingsApp(SettingsStore initialStore, EventLoop& borrowedLoop)
-        : store(std::move(initialStore)), application(borrowedLoop) {
+        : store(std::move(initialStore)),
+          windowState(defaultWindowStateStoreFor(store)),
+          application(borrowedLoop) {
+        initFromStore();
+    }
+
+    SettingsApp(SettingsStore initialStore, WindowStateStore initialWindowState)
+        : store(std::move(initialStore)),
+          windowState(std::move(initialWindowState)),
+          application() {
+        initFromStore();
+    }
+
+    SettingsApp(SettingsStore initialStore, WindowStateStore initialWindowState,
+                EventLoop& borrowedLoop)
+        : store(std::move(initialStore)),
+          windowState(std::move(initialWindowState)),
+          application(borrowedLoop) {
         initFromStore();
     }
 
@@ -83,6 +107,7 @@ struct SettingsApp {
 
     void initFromStore() {
         store.load();
+        windowState.load();
         saved = store.options();
         lastSaveFailed = false;
         saveError.clear();
@@ -397,20 +422,33 @@ struct SettingsApp {
         ctx.shortcut(window::Key::P, ui_detail::kPrimaryModifier, [this] { showPreview(); });
     }
 
+    window::WindowHandle createMainHandle(bool audit, const window::WindowConfig& config) {
+        return audit ? application.createHeadless(build(), config)
+                     : application.createWindow(build(), config);
+    }
+
     bool openMain(bool audit) {
         headless = audit;
         auto config = app::defaultWindowConfig();
         config.title = "Settings";
-        config.minWidth = 460;
-        config.minHeight = 400;
-        main = audit ? application.createHeadless(build(), config)
-                     : application.createWindow(build(), config);
+        const auto savedState = windowState.stateFor(kMainWindowId);
+        const SavedWindowState* savedPtr = savedState ? &*savedState : nullptr;
+        main = createWindowWithSeedFallback(
+            config, savedPtr, kMainWindowBounds,
+            [this, audit](const window::WindowConfig& cfg) {
+                return createMainHandle(audit, cfg);
+            });
         auto* session = application.session(main);
         if (!session) return false;
         bindShortcuts(session->context());
+        auto seedCtx = std::make_shared<std::shared_ptr<WindowSeedContext>>();
         session->onCloseRequested = [this] { return requestClose(); };
-        session->onClosing = [this] { application.close(preview); };
+        session->onClosing = [this, session, seedCtx] {
+            (void)saveSessionWindowState(windowState, kMainWindowId, session, (*seedCtx).get());
+            application.close(preview);
+        };
         refresh();
+        *seedCtx = fitAndShowWindow(*session, savedPtr, kMainWindowBounds).seedContext;
         return true;
     }
 

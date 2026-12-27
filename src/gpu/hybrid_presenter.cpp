@@ -255,16 +255,25 @@ public:
         return gpu ? gpu->backendName() : "Software";
     }
 
+    static bool validHybridExtent(unsigned w, unsigned h, bool hasGpu) noexcept {
+        return detail::validSize(w, h) && (!hasGpu || (w <= 16384u && h <= 16384u));
+    }
+
     bool resize(unsigned w, unsigned h, float scale) override {
-        digest.reset();
-        handle.widthPx = w;
-        handle.heightPx = h;
-        handle.scale = scale;
         if (w == 0 || h == 0) {
+            digest.reset();
+            handle.widthPx = w;
+            handle.heightPx = h;
+            handle.scale = scale;
             paused = true;
             if (gpu) (void)gpu->resize(0, 0, scale);
             return true;
         }
+        if (!validHybridExtent(w, h, bool(gpu))) return false;
+        digest.reset();
+        handle.widthPx = w;
+        handle.heightPx = h;
+        handle.scale = scale;
         if (paused) softwareStale = true;
         paused = false;
         if (gpu && !gpu->resize(w, h, scale)) gpu.reset();

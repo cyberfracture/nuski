@@ -248,6 +248,11 @@ void verifyMinimizedCycle(TestSuite& t, window::Presenter& presenter, const char
     t.expect(presenter.resize(w, h, 1.0f), "G1: resize(128, 96, 1.0f) after minimize must succeed");
     const auto rRestored = presenter.present(list, masks, sprites, clear);
     t.expect(rRestored.ok, "G1: present() after restoring from 0x0 must succeed");
+    t.expect(!presenter.resize(12000, 8000, 2.0f),
+             "G1: oversized >64Mi-px resize must fail cleanly");
+    t.expect(presenter.resize(w, h, 1.0f), "G1: valid resize after oversized reject must succeed");
+    const auto rRecovered = presenter.present(list, masks, sprites, clear);
+    t.expect(rRecovered.ok, "G1: present() after recovering from oversized reject must succeed");
     verifyRestoredPixels(t, presenter, list, masks, sprites, clear, w, h,
                          "G1: restored frame pixels must match SoftwareBackend reference");
 }

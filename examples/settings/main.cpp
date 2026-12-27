@@ -70,10 +70,17 @@ settings::SettingsStore makeStore(const CliConfig& config) {
     return settings::SettingsStore();
 }
 
+settings::WindowStateStore makeWindowStateStore(const CliConfig& config) {
+    if (config.headlessAudit) return settings::WindowStateStore::inMemory();
+    if (config.profileDir) return settings::WindowStateStore(*config.profileDir);
+    return settings::WindowStateStore();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const auto cli = parseCli(argc, argv);
     if (cli.exitEarly) return cli.exitCode;
-    return nuski::settings::SettingsApp{makeStore(cli)}.run(cli.headlessAudit);
+    return nuski::settings::SettingsApp{makeStore(cli), makeWindowStateStore(cli)}
+        .run(cli.headlessAudit);
 }

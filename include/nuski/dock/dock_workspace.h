@@ -99,6 +99,8 @@ struct DockChromeStyle {
     ThemeTokens colors{};
     float tabRadius = 4.f;
     float tabFontSize = 13.f;
+    bool showTabStrip = true;
+    bool showLeafBorder = true;
 };
 
 class DockWorkspace : public ui::Widget {

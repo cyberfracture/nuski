@@ -678,7 +678,8 @@ void DockWorkspace::setChromeStyle(DockChromeStyle style) {
     style.tabRadius = std::clamp(style.tabRadius, 0.f, kTabStripHeight / 2);
     style.tabFontSize = std::clamp(style.tabFontSize, 1.f, kTabStripHeight);
     chrome_ = style;
-    for (auto& leaf : committedLeaves_) layoutTabStrip(leaf);
+    if (!bounds.empty()) arrange(bounds);
+    else for (auto& leaf : committedLeaves_) layoutTabStrip(leaf);
     requestFrame();
 }
 
@@ -944,7 +945,7 @@ void DockWorkspace::arrangeNode(const DockNode& node, gfx::RectF box,
 }
 
 void DockWorkspace::arrangeLeaf(const DockTabs& tabs, gfx::RectF box) {
-    const float stripH = std::min(kTabStripHeight, std::max(0.f, box.height));
+    const float stripH = chrome_.showTabStrip ? std::min(kTabStripHeight, std::max(0.f, box.height)) : 0.f;
     CommittedLeaf leaf;
     leaf.leafId = tabs.leafId;
     leaf.activePanelId = tabs.activePanelId;
@@ -953,7 +954,7 @@ void DockWorkspace::arrangeLeaf(const DockTabs& tabs, gfx::RectF box) {
     leaf.contentBounds = {box.x, box.y + stripH, box.width, std::max(0.f, box.height - stripH)};
     leaf.tabs.reserve(tabs.panelIds.size());
     for (const auto& pid : tabs.panelIds) leaf.tabs.push_back({pid, {}, {}});
-    layoutTabStrip(leaf);
+    if (stripH > 0.f) layoutTabStrip(leaf);
     if (auto* host = findLeafHost(tabs.leafId)) host->arrange(leaf.contentBounds);
     committedLeaves_.push_back(std::move(leaf));
 }
@@ -1080,8 +1081,10 @@ void DockWorkspace::paint(gfx::Painter& p, ui::UiContext& c) {
     if (!perLeaf) c.fill(p, bounds, chromeColors(c).window);
     for (const auto& leaf : committedLeaves_) {
         const auto background = perLeaf && transparentContent(leaf) ? leaf.tabStripBounds : leaf.bounds;
-        if (perLeaf) c.fill(p, background, chromeColors(c).window);
-        c.fill(p, background, chromeColors(c).surface);
+        if (!background.empty()) {
+            if (perLeaf) c.fill(p, background, chromeColors(c).window);
+            c.fill(p, background, chromeColors(c).surface);
+        }
         paintLeafChrome(p, c, leaf);
     }
     for (const auto& s : committedSplitters_) {
@@ -1093,15 +1096,17 @@ void DockWorkspace::paint(gfx::Painter& p, ui::UiContext& c) {
 void DockWorkspace::paintLeafChrome(gfx::Painter& p, ui::UiContext& c,
                                     const CommittedLeaf& leaf) const {
     const auto& t = chromeColors(c);
-    c.fill(p, leaf.tabStripBounds, t.surfaceSunken);
-    c.fill(p, {leaf.tabStripBounds.x, leaf.tabStripBounds.bottom() - 1.f,
-               leaf.tabStripBounds.width, 1.f}, t.divider);
-    for (const auto& tab : leaf.tabs) {
-        const bool active = (tab.panelId == leaf.activePanelId);
-        const bool isHovered = (hovered && tab.panelId == hoveredTabId_);
-        paintTab(p, c, tab, active, isHovered);
+    if (chrome_.showTabStrip && !leaf.tabStripBounds.empty()) {
+        c.fill(p, leaf.tabStripBounds, t.surfaceSunken);
+        c.fill(p, {leaf.tabStripBounds.x, leaf.tabStripBounds.bottom() - 1.f,
+                   leaf.tabStripBounds.width, 1.f}, t.divider);
+        for (const auto& tab : leaf.tabs) {
+            const bool active = (tab.panelId == leaf.activePanelId);
+            const bool isHovered = (hovered && tab.panelId == hoveredTabId_);
+            paintTab(p, c, tab, active, isHovered);
+        }
     }
-    c.outline(p, leaf.bounds, t.border);
+    if (chrome_.showLeafBorder) c.outline(p, leaf.bounds, t.border);
 }
 
 void DockWorkspace::paintTabCloseButton(gfx::Painter& p, ui::UiContext& c,
@@ -1131,13 +1136,27 @@ void DockWorkspace::paintTab(gfx::Painter& p, ui::UiContext& c, const CommittedT
     paintTabCloseButton(p, c, tab);
 }
 
+static void paintFlatDivider(gfx::Painter& p, ui::UiContext& c, ui::Direction axis,
+                             gfx::RectF box, Color lineColor) {
+    if (axis == ui::Direction::Row) {
+        c.fill(p, {box.x + std::floor(box.width * 0.5f), box.y, 1.f, box.height}, lineColor);
+    } else {
+        c.fill(p, {box.x, box.y + std::floor(box.height * 0.5f), box.width, 1.f}, lineColor);
+    }
+}
+
 void DockWorkspace::paintSplitter(gfx::Painter& p, ui::UiContext& c,
                                   const CommittedSplitter& s) const {
     const auto& t = chromeColors(c);
     const bool dragging = (dragMode_ == DragMode::Splitter && dragSplitterPath_ == s.path);
     const bool hover = (hovered && !dragging && hasHoveredSplitter_ &&
                         hoveredSplitterPath_ == s.path);
-    if (dragging || hover) c.fill(p, s.handleBounds, t.surfaceHover);
+    const bool lit = dragging || hover;
+    if (lit) c.fill(p, s.handleBounds, t.surfaceHover);
+    if (!chrome_.showLeafBorder) {
+        paintFlatDivider(p, c, s.axis, s.handleBounds, lit ? t.accent : t.divider);
+        return;
+    }
     const Color grip = splitterGripColor(t, dragging, hover);
     if (s.axis == ui::Direction::Row) {
         const float h = std::min(32.f, std::max(8.f, s.handleBounds.height * 0.3f));

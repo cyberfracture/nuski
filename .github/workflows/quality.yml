@@ -34,6 +34,9 @@ jobs:
       - name: Preserve the 0.4 API in patch releases
         if: startsWith(github.ref, 'refs/tags/v0.4.') || startsWith(github.ref, 'refs/heads/release/0.4.')
         run: python scripts/check_api_compat.py --exact v0.4.0
+      - name: Preserve the 0.5 API in patch releases
+        if: startsWith(github.ref, 'refs/tags/v0.5.') || startsWith(github.ref, 'refs/heads/release/0.5.')
+        run: python scripts/check_api_compat.py --exact v0.5.0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

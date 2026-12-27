@@ -89,6 +89,7 @@ def consumer(work, package, compiler, generator):
         "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_COMPILE_WARNING_AS_ERROR=ON")
     run("cmake", "--build", build, "--parallel", "2")
     run(executable(build / "installed_composition"))
+    run(executable(build / "frozen_v050"))
     for name in ("app/nuski_consumer", "frozen_consumer", "frozen_app", "installed_settings"):
         audit(executable(build / name))
 

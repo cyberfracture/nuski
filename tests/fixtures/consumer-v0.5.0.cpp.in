@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone source-compatibility probe for Nuski v0.5.0. Only use installed public headers.
+#include <nuski/core/event_loop.h>
+#include <nuski/dock/dock_workspace.h>
+#include <nuski/gfx/font.h>
+#include <nuski/richtext/editor.h>
+#include <nuski/ui/semantics.h>
+#include <nuski/ui/text_controls.h>
+#include <nuski/ui/text_input.h>
+#include <nuski/ui/ui_context.h>
+#include <nuski/window/text_input.h>
+#include <nuski/window/window.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+namespace nuski_sdk_v050 {
+namespace ui = nuski::ui;
+namespace win = nuski::window;
+namespace dock = nuski::dock;
+namespace rt = nuski::richtext;
+
+static_assert(std::is_convertible_v<ui::LineEdit*, ui::TextInputTarget*>);
+static_assert(std::is_convertible_v<rt::RichTextEditor*, ui::TextInputTarget*>);
+
+class CustomTextTarget final : public ui::TextInputTarget {
+public:
+    std::string content{"abc"};
+    std::size_t selAnchor{0};
+    std::size_t selCursor{3};
+    std::uint64_t rev{1};
+
+    ui::TextInputDocument textInputDocument() const override {
+        return {content, selAnchor, selCursor, rev, false, false};
+    }
+
+    bool applyTextInput(const win::TextInputEdit& edit, ui::UiContext&) override {
+        if (!edit.changesDocument()) return false;
+        if (!edit.replacement) {
+            content.append(*edit.commit);
+        } else if (edit.replacement->start <= edit.replacement->end &&
+                   edit.replacement->end <= content.size()) {
+            content.replace(edit.replacement->start,
+                            edit.replacement->end - edit.replacement->start, *edit.commit);
+        } else {
+            return false;
+        }
+        ++rev;
+        return true;
+    }
+
+    bool setTextInputSelection(std::size_t anchor, std::size_t cursor) override {
+        selAnchor = anchor;
+        selCursor = cursor;
+        return true;
+    }
+};
+
+win::TextInputContext makeContext(const win::TextInputToken& token,
+                                  const ui::TextInputDocument& doc,
+                                  win::TextInputQuery query) {
+    win::TextInputContext ctx{token, std::nullopt};
+    if (query == win::TextInputQuery::Surrounding || query == win::TextInputQuery::Utf16) {
+        ctx.surrounding = win::SurroundingText{
+            std::string(doc.text), 0, 0, doc.anchor, doc.cursor};
+    }
+    return ctx;
+}
+
+bool validQueryResults(const std::optional<win::TextInputContext>& identity,
+                       const std::optional<win::TextInputContext>& surrounding,
+                       const std::optional<win::TextInputContext>& utf16,
+                       const win::TextInputToken& token) {
+    return identity && identity->token == token && surrounding &&
+           surrounding->surrounding && utf16;
+}
+
+bool checkTextInputClient(win::Window& window, ui::UiContext& uiCtx) {
+    CustomTextTarget target;
+    win::TextInputToken token{uiCtx.windowGeneration, 1, 1, target.rev, false, false, false, false};
+    win::TextInputClient client;
+    client.query = [&](win::TextInputQuery q) -> std::optional<win::TextInputContext> {
+        return makeContext(token, target.textInputDocument(), q);
+    };
+    client.apply = [&](const win::TextInputEdit& edit) {
+        return target.applyTextInput(edit, uiCtx);
+    };
+
+    const auto identity = client.query(win::TextInputQuery::Identity);
+    const auto surrounding = client.query(win::TextInputQuery::Surrounding);
+    const auto utf16 = client.query(win::TextInputQuery::Utf16);
+    if (!validQueryResults(identity, surrounding, utf16, token)) return false;
+
+    window.setTextInputClient(client);
+    window.textInputChanged();
+    const win::TextInputEdit edit{
+        token, win::TextInputRange{0, 1}, std::string{"z"}, std::nullopt, false, false};
+    const bool applied = client.apply(edit);
+    window.setTextInputClient({});
+    return applied && target.content == "zbc" && target.setTextInputSelection(1, 2);
+}
+
+bool checkRichEditor(rt::RichTextEditor& rich) {
+    ui::TextInputTarget* richTarget = &rich;
+    if (richTarget->textInputDocument().text != "world") return false;
+    const auto required = ui::actionBit(ui::SemanticAction::SetTextSelection);
+    if ((rich.semanticActions() & required) == 0) return false;
+    const std::optional<ui::A11yTextInfo> info = rich.semanticTextInfo();
+    return info.has_value() && info->lengthBytes == 5;
+}
+
+bool checkDockTransparency(std::unique_ptr<rt::RichTextEditor> editor) {
+    dock::DockWorkspace workspace;
+    if (workspace.setPanelTransparent("missing", true)) return false;
+    if (!workspace.addPanel("editor", "Editor", std::move(editor))) return false;
+    return workspace.setPanelTransparent("editor", true) &&
+           workspace.setPanelTransparent("editor", false);
+}
+
+bool checkEditorsAndTransparency(ui::UiContext& uiCtx) {
+    ui::LineEdit line("hello");
+    ui::TextInputTarget* lineTarget = &line;
+    if (lineTarget->textInputDocument().text != "hello") return false;
+
+    auto editor = std::make_unique<rt::RichTextEditor>();
+    editor->setPlainText("world");
+    if (!checkRichEditor(*editor)) return false;
+
+    uiCtx.setTransparentRoot(true);
+    uiCtx.setTransparentRoot(false);
+    return checkDockTransparency(std::move(editor));
+}
+
+} // namespace nuski_sdk_v050
+
+int main() {
+    auto font = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    if (!font) return 2;
+    nuski::HeadlessEventLoop loop;
+    auto window = nuski::window::Window::createHeadless({}, loop);
+    if (!window) return 2;
+    nuski::ui::UiContext ctx(std::move(*font), nuski::themeTokens(), &loop);
+    ctx.window = window.get();
+    if (!nuski_sdk_v050::checkTextInputClient(*window, ctx)) return 1;
+    if (!nuski_sdk_v050::checkEditorsAndTransparency(ctx)) return 1;
+    return 0;
+}

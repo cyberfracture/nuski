@@ -1135,14 +1135,24 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         retirePrimary(previous);
         if (!flush()) releasePrimary();
     }
+    static bool isFallbackTextMime(std::string_view type) noexcept {
+        return type.starts_with("text/") && type != detail::utf8Mime && type != detail::plainMime;
+    }
     std::string primaryText() const {
         if (primarySource) return std::string(detail::byteView(primaryData.entries.front()));
         auto it = primaryOffers.find(primarySelection);
         if (it == primaryOffers.end()) return {};
         const auto& offered = it->second.types;
-        for (auto type : {detail::utf8Mime, detail::plainMime}) {
+        constexpr std::string_view preferred[] = {
+            detail::utf8Mime, detail::plainMime, "UTF8_STRING", "TEXT", "STRING"};
+        for (auto type : preferred) {
             if (std::ranges::find(offered, type) == offered.end()) continue;
             if (auto bytes = receiveSelection(primarySelection, 0, type.data()))
+                return std::move(*bytes);
+        }
+        for (const auto& type : offered) {
+            if (!isFallbackTextMime(type)) continue;
+            if (auto bytes = receiveSelection(primarySelection, 0, type.c_str()))
                 return std::move(*bytes);
         }
         return {};
@@ -1957,7 +1967,9 @@ public:
             if (top) setupRemap();
             if (layerSurface && unmapped_) applyLayerState();
             unmapped_ = false;
-            if (!config_.externalPresent) api.send(surface, 6);
+            // Solicit initial/remap configure via bufferless commit (safe even in
+            // externalPresent mode because no swapchain buffer is attached yet).
+            api.send(surface, 6);
             flush();
         }
         WeakRef<WaylandWindow> self(*this);

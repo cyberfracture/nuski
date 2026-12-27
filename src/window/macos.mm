@@ -1006,10 +1006,6 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     if (_owner) _owner->beginZoomTransition(!sender.isZoomed, contentSize, [sender animationResizeTime:newFrame]);
     return YES;
 }
-- (void)windowWillStartLiveResize:(NSNotification*)notification {
-    (void)notification;
-    if (_owner) _owner->finishZoomTransition();
-}
 - (void)windowDidEndLiveResize:(NSNotification*)notification {
     (void)notification;
     if (_owner) _owner->finishZoomTransition();

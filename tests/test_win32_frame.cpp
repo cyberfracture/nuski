@@ -259,6 +259,22 @@ void checkMinimum(bool horizontal) {
     }
 }
 
+void checkMinimizedUnmaximize(Window& window, HWND hwnd) {
+    window.setMaximized(false);
+    const auto unmaximized = window.presentationState();
+    require(IsIconic(hwnd) != FALSE && !IsZoomed(hwnd), "unmaximize keeps window iconic");
+    require(unmaximized.minimized && !unmaximized.maximized, "clear maximized restore state");
+    require(window.normalLogicalSize().width == 400, "unmaximize retains normal size");
+    window.show();
+    const auto restored = window.presentationState();
+    require(IsWindowVisible(hwnd) && !IsIconic(hwnd) && !IsZoomed(hwnd),
+            "restore after minimized unmaximize lands floating");
+    require(!restored.minimized && !restored.maximized,
+            "floating presentation state after minimized unmaximize");
+    require(window.logicalWidth() == 400 && window.logicalHeight() == 260,
+            "floating client dimensions match normal size");
+}
+
 void checkPlacement() {
     EventLoop loop;
     WindowConfig config;
@@ -279,11 +295,7 @@ void checkPlacement() {
     const auto minimized = window->presentationState();
     require(minimized.minimized && minimized.maximized, "minimized restores maximized");
     require(window->normalLogicalSize().width == 400, "minimizing retains normal size");
-    window->setMaximized(false);
-    const auto unmaximized = window->presentationState();
-    require(IsIconic(hwnd) != FALSE && !IsZoomed(hwnd), "unmaximize keeps window iconic");
-    require(unmaximized.minimized && !unmaximized.maximized, "clear maximized restore state");
-    require(window->normalLogicalSize().width == 400, "unmaximize retains normal size");
+    checkMinimizedUnmaximize(*window, hwnd);
 }
 
 void checkHiddenFullscreenUnmaximize() {

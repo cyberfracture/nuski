@@ -922,15 +922,30 @@ class WinWindow final : public detail::MimeWindow {
         normalWidth_ = detail::logicalFromPhysical(unsigned(width), factor);
         normalHeight_ = detail::logicalFromPhysical(unsigned(height), factor);
     }
+    bool maximizedState(bool iconic, bool placed, const WINDOWPLACEMENT& placement) const noexcept {
+        if (fullscreen_) return pendingMaximized_.value_or((savedStyle_ & WS_MAXIMIZE) != 0);
+        if (iconic) {
+            const bool restoreMax = placed && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0;
+            return pendingMaximized_.value_or(restoreMax);
+        }
+        return IsZoomed(hwnd) != FALSE;
+    }
+    bool applyPendingRestore(bool iconic) {
+        if (iconic || fullscreen_ || !IsWindowVisible(hwnd) || !pendingMaximized_.has_value())
+            return false;
+        const bool wantMax = *std::exchange(pendingMaximized_, {});
+        if (wantMax || !IsZoomed(hwnd)) return false;
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        return true;
+    }
     void syncPlacement() {
         if (fullscreenTransition_) return;
         WINDOWPLACEMENT placement{};
         placement.length = sizeof placement;
         const bool placed = GetWindowPlacement(hwnd, &placement) != FALSE;
         const bool iconic = IsIconic(hwnd) != FALSE;
-        const bool maximized = fullscreen_
-            ? pendingMaximized_.value_or((savedStyle_ & WS_MAXIMIZE) != 0)
-            : IsZoomed(hwnd) || (iconic && placed && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
+        if (applyPendingRestore(iconic)) return;
+        const bool maximized = maximizedState(iconic, placed, placement);
         // The borderless fullscreen frame has its own native restore rectangle.
         if (placed && !fullscreen_ && !owner)
             sampleNormalBounds(placement.rcNormalPosition, safeWindowDpi(hwnd));
@@ -1400,6 +1415,7 @@ public:
         ShowWindow(hwnd, SW_MINIMIZE);
     }
     void clearMaximizedRestore() {
+        pendingMaximized_ = false;
         WINDOWPLACEMENT placement{};
         placement.length = sizeof placement;
         if (GetWindowPlacement(hwnd, &placement)) {
@@ -1422,6 +1438,7 @@ public:
             return;
         }
         if (IsIconic(hwnd) && !maximized) return clearMaximizedRestore();
+        pendingMaximized_.reset();
         ShowWindow(hwnd, maximized ? SW_MAXIMIZE : SW_SHOWNORMAL);
     }
     bool requestSize(unsigned width, unsigned height) override {

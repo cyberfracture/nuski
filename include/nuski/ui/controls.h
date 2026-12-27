@@ -77,6 +77,7 @@ public:
     void paint(Painter&, UiContext&) override;
 
 private:
+    friend class ToolBar;
     std::string glyph_;
 };
 

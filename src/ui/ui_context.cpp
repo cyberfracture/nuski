@@ -120,6 +120,27 @@ template <class Handler> Widget* bubble(Widget* w, Handler send) {
     return nullptr;
 }
 
+template <class Handler> bool bubbleWithin(Widget* w, Widget& scope, Handler send) {
+    const WeakRef<Widget> scopeRef(scope);
+    while (w) {
+        auto* boundary = observe(scopeRef);
+        if (!boundary || !w->within(*boundary)) return false;
+        const bool atBoundary = w == boundary;
+        auto parent = atBoundary ? WeakRef<Widget>{} : weak(w->parent());
+        if (w->interactive() && send(*w)) return true;
+        w = observe(parent);
+    }
+    return false;
+}
+
+bool handleOverlayEscape(UiContext& ctx, Widget* scope, Widget& root, NodeId scopeId,
+                         const KeyEvent& e) {
+    if (e.key != Key::Escape || !scope || scope == &root) return false;
+    auto* stack = OverlayStack::ancestor(*scope);
+    if (!stack || !stack->within(root) || !stack->interactive()) return false;
+    return stack->onKey(e, ctx) || root.focusScope()->nodeId() != scopeId;
+}
+
 template <class Image> bool validPixels(const Image& image, unsigned channels) {
     return image.width <= gfx::SkylineAtlas::maxSize && image.height <= gfx::SkylineAtlas::maxSize &&
            image.pixels.size() == image.width * image.height * channels;
@@ -2103,7 +2124,10 @@ bool UiContext::handle(Widget& root, const KeyEvent& e) {
         // A key handler may have dismissed the previous focus scope.
         return traverse(*root.focusScope(), e.mods & window::ModShift);
     }
-    if (dispatchKey(*scope, e)) return true;
+    const NodeId scopeId = scope->nodeId();
+    const auto scopeRef = weak(scope);
+    if (dispatchKey(*scope, e) || root.focusScope()->nodeId() != scopeId) return true;
+    if (handleOverlayEscape(*this, observe(scopeRef), root, scopeId, e)) return true;
     return dispatchShortcut(root, e);
 }
 
@@ -2121,7 +2145,7 @@ bool UiContext::dispatchKey(Widget& scope, const KeyEvent& e) {
     auto* target = focused();
     const NodeId beforeId = target ? target->nodeId() : 0;
     if (!target || !target->within(scope)) target = &scope;
-    const bool handled = bubble(target, [&](Widget& w) { return w.onKey(e, *this); }) != nullptr;
+    const bool handled = bubbleWithin(target, scope, [&](Widget& w) { return w.onKey(e, *this); });
     if (auto* after = focused(); isNavigation(e) && after && after->nodeId() != beforeId) {
         setFocusVisible(true);
         focusReason_ = FocusReason::Keyboard;

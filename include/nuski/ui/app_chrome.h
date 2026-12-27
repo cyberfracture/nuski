@@ -12,8 +12,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace nuski::ui {
@@ -50,7 +52,58 @@ public:
     Signal<std::string> actionChanged;
 
 private:
+    friend class UndoStack;
+    friend class PopupMenu;
+    static void retireLater(UiContext& c, std::unique_ptr<Widget> w) {
+        c.retireLater(std::move(w));
+    }
+    struct ConnectionPair {
+        ScopedConnection connection;
+        bool bound{true};
+        void disconnect() noexcept {
+            bound = false;
+            connection.disconnect();
+        }
+        bool active() const noexcept { return bound; }
+    };
+    struct ButtonBinding {
+        NodeId id{};
+        std::string actionId;
+        WeakRef<Button> target;
+        std::shared_ptr<ConnectionPair> connections;
+    };
+    struct MenuBinding {
+        NodeId id{};
+        WeakRef<PopupMenu> target;
+        std::shared_ptr<ConnectionPair> connections;
+    };
+    struct UndoOwner {
+        std::string actionId;
+        std::uint64_t token{};
+    };
+    struct ActionNotify {
+        std::string id;
+        std::uint64_t undoToken{0};
+    };
+    static std::shared_ptr<ConnectionPair> claimTargetBinding(
+        bool menuSlot, Widget& target, ScopedConnection connection = {});
+    static PopupMenu::ManagedEntryState managedEntryState(const Action* action);
+    void installActionQuiet(Action action);
+    bool setEnabledQuiet(std::string_view id, bool enabled);
+    void syncBoundTargets(const std::string& id, std::vector<WeakRef<Widget>>& dirty);
+    void notifyActionsChanged(std::span<const ActionNotify> items);
+    void notifyActionChanged(const std::string& id);
+    std::vector<std::string> resolveMenuIds(const std::vector<std::string>& ids) const;
+    bool syncMenuAction(PopupMenu& menu, std::string_view id) const;
+    void syncManagedMenuItems(PopupMenu& menu, const std::vector<std::string>& resolved) const;
+    void buildManagedMenuItems(PopupMenu& menu, const std::vector<std::string>& resolved) const;
+    std::uint64_t claimUndoAction(std::string_view id);
+    bool ownsUndoAction(std::string_view id, std::uint64_t token) const noexcept;
     std::vector<Action> actions_;
+    std::vector<ButtonBinding> buttonBindings_;
+    std::vector<MenuBinding> menuBindings_;
+    std::uint64_t nextUndoToken_{0};
+    std::vector<UndoOwner> undoOwners_;
 };
 
 class UndoStack : public WeakAnchor {
@@ -67,11 +120,34 @@ public:
 
 private:
     struct Entry { std::function<void()> apply, revert; };
+    struct Binding {
+        WeakRef<ActionRegistry> registry;
+        std::string undoId, redoId;
+        std::uint64_t undoToken{}, redoToken{};
+        ScopedConnection connection;
+    };
+    static void installAction(ActionRegistry& registry, WeakRef<UndoStack> self,
+                              WeakRef<ActionRegistry> regRef, const std::string& id,
+                              std::uint64_t token, const char* label, bool undoing, bool enabled);
+    static bool syncQuietAction(ActionRegistry& registry, const std::string& id,
+                                std::uint64_t token, bool enabled,
+                                std::vector<ActionRegistry::ActionNotify>& changed);
+    static bool syncPair(WeakRef<UndoStack> self, WeakRef<ActionRegistry> regRef,
+                         const std::string& undoId, std::uint64_t undoToken,
+                         const std::string& redoId, std::uint64_t redoToken);
+    static void syncAndPrune(WeakRef<UndoStack> self, WeakRef<ActionRegistry> regRef,
+                             const std::string& undoId, std::uint64_t undoToken,
+                             const std::string& redoId, std::uint64_t redoToken);
+    static bool ownsAction(WeakRef<ActionRegistry> regRef, std::string_view id,
+                           std::uint64_t token) noexcept;
+    static bool bindingActive(const Binding& binding) noexcept;
+    void pruneBindings();
     void execute(const std::function<void()>& fn);
     std::size_t limit_, cursor_{};
+    std::uint64_t epoch_{0};
     bool executing_{};
     std::vector<Entry> entries_;
-    std::vector<ScopedConnection> bindings_;
+    std::vector<Binding> bindings_;
 };
 
 class MenuBar : public FlexBox {

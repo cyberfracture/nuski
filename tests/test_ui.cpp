@@ -3723,6 +3723,2039 @@ void dialogWrappedBodyHeight(gfx::FontFace face) {
     check(text.bounds.height >= 90.f);
     check(card.bounds.height > 200.f);
 }
+
+void modalKeyClampAndEscape(gfx::FontFace face) {
+    struct SpyStack final : OverlayStack {
+        int leakedKeys{};
+        bool onKey(const KeyEvent& e, UiContext& c) override {
+            if (e.key != Key::Escape) ++leakedKeys;
+            return OverlayStack::onKey(e, c);
+        }
+    };
+    struct DismissingChild final : Widget {
+        explicit DismissingChild(OverlayStack& s) : stack(s) { states.focusable = true; }
+        OverlayStack& stack;
+        bool onKey(const KeyEvent& e, UiContext& c) override {
+            if (e.key == Key::S) stack.close(c);
+            return false;
+        }
+    };
+    UiContext c(face);
+    SpyStack root;
+    gfx::DrawList list;
+    auto& bgBtn = root.emplace<Button>("Background");
+    int shortcutHits = 0;
+    c.shortcut(Key::S, window::ModCtrl, [&] { ++shortcutHits; });
+    c.RenderFrame(root, list, 480, 320);
+    c.focus(&bgBtn);
+
+    auto modal = std::make_unique<Widget>(SemanticRole::Dialog);
+    auto& child = modal->emplace<DismissingChild>(root);
+    root.push(std::move(modal), c);
+    c.RenderFrame(root, list, 480, 320);
+    c.focus(&child);
+    check(!c.dispatch(root, KeyEvent{Key::F3, 0, true, false, 0, {}}));
+    check(root.leakedKeys == 0);
+    check(root.top() != nullptr);
+    check(c.dispatch(root, KeyEvent{Key::Escape, 0, true, false, 0, {}}));
+    check(root.top() == nullptr);
+    check(c.focused() == &bgBtn);
+
+    auto menu = std::make_unique<PopupMenu>();
+    menu->addItem("one", "One");
+    root.push(std::move(menu), c, RectF{10, 10, 0, 0});
+    c.RenderFrame(root, list, 480, 320);
+    check(c.dispatch(root, KeyEvent{Key::Escape, 0, true, false, 0, {}}));
+    check(root.top() == nullptr);
+    check(c.focused() == &bgBtn);
+
+    auto modal2 = std::make_unique<Widget>(SemanticRole::Dialog);
+    auto& closer = modal2->emplace<DismissingChild>(root);
+    root.push(std::move(modal2), c);
+    c.RenderFrame(root, list, 480, 320);
+    c.focus(&closer);
+    check(c.dispatch(root, KeyEvent{Key::S, 0, true, false, window::ModCtrl, {}}));
+    check(root.top() == nullptr);
+    check(shortcutHits == 0);
+}
+
+void submenuPopulateAndBindIdempotency(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    int toggleHits = 0, copyHits = 0;
+    reg.registerAction({"fmt.wrap", "Wrap", {}, {}, Key::Unknown, window::ModNone,
+                        true, true, false, [&] { ++toggleHits; }});
+    reg.registerAction({"fmt.copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++copyHits; }});
+
+    auto& btn = s.root.emplace<Button>("Wrap");
+    reg.bind(btn, "fmt.wrap");
+    reg.bind(btn, "fmt.wrap");
+    btn.activate(s.c);
+    check(toggleHits == 1);
+    check(reg.find("fmt.wrap")->checked);
+    reg.bind(btn, "fmt.copy");
+    btn.activate(s.c);
+    check(toggleHits == 1);
+    check(copyHits == 1);
+
+    auto popup = std::make_unique<PopupMenu>();
+    reg.populate(*popup, {"fmt.copy"});
+    reg.populate(*popup, {""});
+    popup->addSubmenu("more", "More", [&](PopupMenu& sub) { reg.populate(sub, {"fmt.wrap"}); });
+    std::string manualBubbled;
+    auto manualConn = popup->triggered.connect([&](const std::string& id) { manualBubbled = id; });
+    s.root.push(std::move(popup), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Down);
+    s.key(Key::Right);
+    s.key(Key::Return);
+    check(toggleHits == 2);
+    check(!reg.find("fmt.wrap")->checked);
+    check(manualBubbled == "fmt.wrap");
+}
+
+void toolbarResetAndGlyphSync(gfx::FontFace face) {
+    HeadlessEventLoop loop;
+    auto win = window::Window::createHeadless({}, loop);
+    int frameRequests = 0;
+    win->setEventCallback([&](const window::InputEvent& ev) {
+        if (std::holds_alternative<window::PaintEvent>(ev)) ++frameRequests;
+    });
+    UiContext c(face, themeTokens(), &loop);
+    c.window = win.get();
+    OverlayStack root;
+    ActionRegistry reg1, reg2;
+    reg1.registerAction({"zoom", "Zoom", {}, std::string(icons::search), Key::Unknown,
+                         window::ModNone, true, true, true, {}});
+    auto& bar = root.emplace<ToolBar>(&reg1);
+    auto& btn = bar.addAction("zoom");
+    gfx::DrawList list;
+    c.RenderFrame(root, list, 320, 60);
+    check(btn.states.enabled);
+    check(btn.states.checked);
+    check(btn.accessibleName == "Zoom");
+    check(btn.tooltip == "Zoom");
+    check(btn.hasMask());
+
+    reg1.registerAction({"zoom", "Alpha", {}, {}, Key::Unknown, window::ModNone,
+                         false, false, false, {}});
+    check(!btn.hasMask());
+    check(btn.accessibleName == "Alpha");
+    gfx::SoftwareBackend backend;
+    check(backend.resize(320, 60, gfx::FramebufferFormat::RGBA8));
+    auto raster = [&](Widget& tree) {
+        c.RenderFrame(tree, list, 320, 60);
+        backend.render(list, c.glyphs.atlas, c.sprites.atlas);
+        return std::vector<uint8_t>(backend.pixels().begin(), backend.pixels().end());
+    };
+    const auto alphaPixels = raster(root);
+
+    loop.run();
+    frameRequests = 0;
+    bar.setRegistry(&reg2);
+    loop.run();
+    check(frameRequests > 0);
+    check(!btn.states.enabled);
+    check(!btn.states.checked);
+    check(btn.accessibleName == "zoom");
+    check(btn.tooltip == "zoom");
+    check(!btn.hasMask());
+    const auto resetPixels = raster(root);
+
+    OverlayStack refRoot;
+    auto& refBar = refRoot.emplace<ToolBar>(nullptr);
+    auto& refBtn = refBar.addAction("zoom");
+    check(!refBtn.states.enabled);
+    const auto refPixels = raster(refRoot);
+    check(resetPixels == refPixels);
+    check(resetPixels != alphaPixels);
+
+    ActionRegistry alphaRefReg;
+    alphaRefReg.registerAction({"zoom", "Alpha", {}, {}, Key::Unknown, window::ModNone,
+                                false, false, false, {}});
+    OverlayStack alphaRefRoot;
+    auto& alphaRefBar = alphaRefRoot.emplace<ToolBar>(&alphaRefReg);
+    auto& alphaRefBtn = alphaRefBar.addAction("zoom");
+    check(!alphaRefBtn.states.enabled);
+    const auto alphaRefPixels = raster(alphaRefRoot);
+    check(alphaPixels == alphaRefPixels);
+
+    bar.setRegistry(&reg1);
+    check(!btn.states.enabled);
+    reg1.setEnabled("zoom", true);
+    check(btn.states.enabled);
+    bar.setRegistry(nullptr);
+    check(!btn.states.enabled);
+    check(!btn.states.checked);
+    check(btn.accessibleName == "zoom");
+    check(btn.tooltip == "zoom");
+    check(!btn.hasMask());
+}
+
+void modalReparentDoesNotLeakKey(gfx::FontFace face) {
+    struct SpyParent final : Widget {
+        int keys{};
+        bool onKey(const KeyEvent&, UiContext&) override {
+            ++keys;
+            return false;
+        }
+    };
+    struct ReparentChild final : Widget {
+        ReparentChild(Widget& m, Widget& p, Widget& b) : modal(m), panel(p), bg(b) {
+            states.focusable = true;
+        }
+        Widget& modal;
+        Widget& panel;
+        Widget& bg;
+        bool onKey(const KeyEvent&, UiContext&) override {
+            bg.add(modal.take(panel));
+            return false;
+        }
+    };
+    UiContext c(face);
+    OverlayStack root;
+    auto& bgParent = root.emplace<SpyParent>();
+    auto modal = std::make_unique<Widget>(SemanticRole::Dialog);
+    auto& modalRef = *modal;
+    auto& panel = modalRef.emplace<SpyParent>();
+    auto& child = panel.emplace<ReparentChild>(modalRef, panel, bgParent);
+    root.push(std::move(modal), c);
+    gfx::DrawList list;
+    c.RenderFrame(root, list, 480, 320);
+    c.focus(&child);
+    check(!c.dispatch(root, KeyEvent{Key::F4, 0, true, false, 0, {}}));
+    check(panel.parent() == &bgParent);
+    check(panel.keys == 0);
+    check(bgParent.keys == 0);
+}
+
+void crossRegistryBindAndDirectMenuPopulate(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry regA, regB;
+    int aHits = 0, bHits = 0;
+    regA.registerAction({"act.a", "Alpha", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++aHits; }});
+    regA.registerAction({"shared", "SharedA", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++aHits; }});
+    regB.registerAction({"act.b", "Beta", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++bHits; }});
+    regB.registerAction({"shared", "SharedB", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++bHits; }});
+
+    auto& btn = s.root.emplace<Button>("Init");
+    regA.bind(btn, "act.a");
+    regB.bind(btn, "act.b");
+    check(btn.accessibleName == "Beta");
+    check(btn.states.enabled);
+    regA.setEnabled("act.a", false);
+    check(btn.states.enabled);
+    btn.activate(s.c);
+    check(aHits == 0);
+    check(bHits == 1);
+
+    auto crossMenu = std::make_unique<PopupMenu>();
+    regA.populate(*crossMenu, {"shared"});
+    check(crossMenu->children().size() == 1);
+    regB.populate(*crossMenu, {"shared"});
+    check(crossMenu->children().size() == 1);
+    check(crossMenu->children()[0]->accessibleName == "SharedB");
+    check(crossMenu->children()[0]->states.enabled);
+    regA.setEnabled("shared", false);
+    check(crossMenu->children()[0]->states.enabled);
+    check(crossMenu->children()[0]->accessibleName == "SharedB");
+    s.root.push(std::move(crossMenu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Return);
+    check(aHits == 0);
+    check(bHits == 2);
+
+    auto directMenu = std::make_unique<PopupMenu>();
+    regB.populate(*directMenu, {"act.b", "", "shared"});
+    check(directMenu->children().size() == 3);
+    const NodeId betaId = directMenu->children()[0]->nodeId();
+    directMenu->addSubmenu("more", "More", [&](PopupMenu& sub) { regB.populate(sub, {"shared"}); });
+    check(directMenu->children().size() == 4);
+    regB.populate(*directMenu, {"act.b", "", "shared"});
+    check(directMenu->children().size() == 4);
+    check(directMenu->children()[0]->nodeId() == betaId);
+    check(directMenu->children()[0]->accessibleName == "Beta");
+    check(directMenu->children()[3]->accessibleName == "More");
+    s.root.push(std::move(directMenu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Return);
+    check(bHits == 3);
+}
+
+void crossRegistryMenuSwap(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry regA, regB;
+    int saveHits = 0, copyHits = 0;
+    regA.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++saveHits; }});
+    regB.registerAction({"copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++copyHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    regA.populate(*menu, {"save", ""});
+    menu->addSubmenu("more", "More", [&](PopupMenu& sub) { regB.populate(sub, {"copy"}); });
+    check(menu->children().size() == 3);
+    regB.populate(*menu, {"copy"});
+    check(menu->children().size() == 2);
+    check(menu->children()[0]->accessibleName == "More");
+    check(menu->children()[1]->accessibleName == "Copy");
+    regA.setEnabled("save", false);
+    check(menu->children()[1]->states.enabled);
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Down);
+    s.key(Key::Return);
+    check(saveHits == 0);
+    check(copyHits == 1);
+
+    auto menu2 = std::make_unique<PopupMenu>();
+    regA.populate(*menu2, {"save"});
+    menu2->addSubmenu("more", "More", [&](PopupMenu& sub) { regB.populate(sub, {"copy"}); });
+    regB.populate(*menu2, {"copy"});
+    check(menu2->children().size() == 2);
+    s.root.push(std::move(menu2), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Right);
+    s.key(Key::Return);
+    check(saveHits == 0);
+    check(copyHits == 2);
+}
+
+void verifyPopulateSyncPaintReset(gfx::FontFace face, bool prePopulate,
+                                  const std::vector<std::string>& nextIds) {
+    auto win = window::Window::createHeadless({});
+    UiContext c(face);
+    c.window = win.get();
+    OverlayStack root;
+    auto& menu = root.emplace<PopupMenu>();
+    ActionRegistry seed;
+    seed.registerAction({"copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, {}});
+    seed.registerAction({"save", "SaveSeed", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, {}});
+    if (prePopulate) seed.populate(menu, {"save"});
+    gfx::DrawList list;
+    c.RenderFrame(root, list, 320, 180);
+
+    auto heapReg = std::make_unique<ActionRegistry>();
+    heapReg->registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                             true, false, false, {}});
+    heapReg->registerAction({"copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                             true, false, false, {}});
+    win->setEventCallback([&](const window::InputEvent& ev) {
+        if (std::holds_alternative<window::PaintEvent>(ev)) heapReg.reset();
+    });
+    heapReg->populate(menu, nextIds);
+    check(!heapReg);
+    win->setEventCallback({});
+}
+
+void popupMenuDismissalAndLifetimeGuards(gfx::FontFace face) {
+    {
+        Scene s(face);
+        auto heapReg = std::make_unique<ActionRegistry>();
+        heapReg->registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                                 true, false, false, {}});
+        auto menu = std::make_unique<PopupMenu>();
+        auto& menuRef = *menu;
+        heapReg->populate(menuRef, {"save"});
+        ScopedConnection subDismissConn;
+        menuRef.addSubmenu("more", "More", [&](PopupMenu& sub) {
+            sub.addItem("leaf", "Leaf");
+            subDismissConn = sub.dismissed.connect([&] { heapReg.reset(); });
+        });
+        s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+        s.frame();
+        s.key(Key::Down);
+        s.key(Key::Down);
+        s.key(Key::Right);
+        check(s.root.top() != &menuRef);
+        heapReg->populate(menuRef, {"save"});
+        check(!heapReg);
+    }
+
+    {
+        Scene s(face);
+        ActionRegistry regA, regB;
+        int aHits = 0, bHits = 0;
+        regA.registerAction({"save", "SaveA", {}, {}, Key::Unknown, window::ModNone,
+                             true, false, false, [&] { ++aHits; }});
+        regB.registerAction({"save", "SaveB", {}, {}, Key::Unknown, window::ModNone,
+                             true, false, false, [&] { ++bHits; }});
+        auto menu = std::make_unique<PopupMenu>();
+        auto& menuRef = *menu;
+        regA.populate(menuRef, {"save"});
+        auto dismissConn = menuRef.dismissed.connect([&] { regB.populate(menuRef, {"save"}); });
+        s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+        s.frame();
+        s.key(Key::Down);
+        s.key(Key::Return);
+        check(aHits == 1);
+        check(bHits == 0);
+    }
+
+    {
+        Scene s(face);
+        ActionRegistry regA, regB;
+        int aHits = 0, bHits = 0;
+        regA.registerAction({"save", "SaveA", {}, {}, Key::Unknown, window::ModNone,
+                             true, false, false, [&] { ++aHits; }});
+        regB.registerAction({"save", "SaveB", {}, {}, Key::Unknown, window::ModNone,
+                             true, false, false, [&] { ++bHits; }});
+        auto menu = std::make_unique<PopupMenu>();
+        auto& parentRef = *menu;
+        ScopedConnection subDismissConn;
+        parentRef.addSubmenu("more", "More", [&](PopupMenu& sub) {
+            sub.addItem("leaf", "Leaf");
+            subDismissConn = sub.dismissed.connect([&] { regB.populate(parentRef, {"save"}); });
+        });
+        regA.populate(parentRef, {"save"});
+        s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+        s.frame();
+        s.key(Key::Down);
+        s.key(Key::Right);
+        s.frame();
+        check(s.root.top() != &parentRef);
+        const auto saveBounds = parentRef.children()[1]->bounds;
+        check(s.send(PointerButtonEvent{saveBounds.x + saveBounds.width * 0.5f,
+                                        saveBounds.y + saveBounds.height * 0.5f,
+                                        MouseButton::Left, true}));
+        check(aHits == 1);
+        check(bHits == 0);
+    }
+
+    verifyPopulateSyncPaintReset(face, false, {"save"});
+    verifyPopulateSyncPaintReset(face, true, {"save"});
+    verifyPopulateSyncPaintReset(face, true, {"copy"});
+}
+
+void buttonBindSyncPaintReset(gfx::FontFace face) {
+    auto win = window::Window::createHeadless({});
+    UiContext c(face);
+    c.window = win.get();
+    OverlayStack root;
+    auto& button = root.emplace<Button>("Init");
+    gfx::DrawList list;
+    c.RenderFrame(root, list, 320, 180);
+
+    auto heapReg = std::make_unique<ActionRegistry>();
+    heapReg->registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                             true, false, false, {}});
+    win->setEventCallback([&](const window::InputEvent& ev) {
+        if (std::holds_alternative<window::PaintEvent>(ev)) heapReg.reset();
+    });
+    heapReg->bind(button, "save");
+    check(!heapReg);
+    check(button.accessibleName == "Save");
+    check(button.states.enabled);
+    win->setEventCallback({});
+}
+
+void popupMenuDisabledRowClickWhileSubmenuOpen(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry regA, regB;
+    int bHits = 0;
+    regA.registerAction({"save", "SaveA", {}, {}, Key::Unknown, window::ModNone,
+                         false, false, false, {}});
+    regB.registerAction({"copy", "CopyB", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++bHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& parentRef = *menu;
+    ScopedConnection subDismissConn;
+    parentRef.addSubmenu("more", "More", [&](PopupMenu& sub) {
+        sub.addItem("leaf", "Leaf");
+        subDismissConn = sub.dismissed.connect([&] { regB.populate(parentRef, {"copy"}); });
+    });
+    regA.populate(parentRef, {"save"});
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Right);
+    s.frame();
+    check(s.root.top() != &parentRef);
+
+    const auto disabledBounds = parentRef.children()[1]->bounds;
+    check(s.send(PointerButtonEvent{disabledBounds.x + disabledBounds.width * 0.5f,
+                                    disabledBounds.y + disabledBounds.height * 0.5f,
+                                    MouseButton::Left, true}));
+    check(s.root.top() == &parentRef);
+    check(parentRef.children()[1]->accessibleName == "CopyB");
+    check(bHits == 0);
+}
+
+void toolbarReentrantSetRegistryPreservesIcon(gfx::FontFace face) {
+    auto win = window::Window::createHeadless({});
+    UiContext c(face);
+    c.window = win.get();
+    OverlayStack root;
+    ActionRegistry regA, regB;
+    regA.registerAction({"zoom", "ZoomA", {}, std::string(icons::search), Key::Unknown,
+                         window::ModNone, true, false, false, {}});
+    regB.registerAction({"zoom", "ZoomB", {}, std::string(icons::close), Key::Unknown,
+                         window::ModNone, true, false, false, {}});
+    auto& bar = root.emplace<ToolBar>(&regA);
+    auto& btn = bar.addAction("zoom");
+    gfx::DrawList list;
+    c.RenderFrame(root, list, 320, 60);
+    check(btn.hasMask());
+    check(btn.accessibleName == "ZoomA");
+
+    bool switched = false;
+    win->setEventCallback([&](const window::InputEvent& ev) {
+        if (!switched && std::holds_alternative<window::PaintEvent>(ev)) {
+            switched = true;
+            bar.setRegistry(&regB);
+        }
+    });
+    bar.setRegistry(nullptr);
+    check(switched);
+    check(btn.hasMask());
+    check(btn.accessibleName == "ZoomB");
+    check(btn.states.enabled);
+    win->setEventCallback({});
+}
+
+void checkableSubmenuSyncRenderDeliversTriggered(gfx::FontFace face) {
+    auto win = window::Window::createHeadless({});
+    UiContext c(face);
+    c.window = win.get();
+    OverlayStack root;
+    gfx::DrawList list;
+    ActionRegistry reg;
+    int hits = 0;
+    reg.registerAction({"fmt.wrap", "Word Wrap", {}, {}, Key::Unknown, window::ModNone,
+                        true, true, false, [&] { ++hits; }});
+
+    auto popup = std::make_unique<PopupMenu>();
+    popup->addSubmenu("more", "More", [&](PopupMenu& sub) { reg.populate(sub, {"fmt.wrap"}); });
+    std::string manualBubbled;
+    int manualCount = 0;
+    auto manualConn = popup->triggered.connect([&](const std::string& id) {
+        manualBubbled = id;
+        ++manualCount;
+    });
+    root.push(std::move(popup), c, RectF{12, 12, 0, 0});
+    c.RenderFrame(root, list, 320, 240);
+
+    bool painting = false;
+    win->setEventCallback([&](const window::InputEvent& ev) {
+        if (!painting && std::holds_alternative<window::PaintEvent>(ev)) {
+            painting = true;
+            c.RenderFrame(root, list, 320, 240);
+            painting = false;
+        }
+    });
+    c.dispatch(root, KeyEvent{Key::Down, 0, true, false, 0, {}});
+    c.dispatch(root, KeyEvent{Key::Right, 0, true, false, 0, {}});
+    c.RenderFrame(root, list, 320, 240);
+    c.dispatch(root, KeyEvent{Key::Return, 0, true, false, 0, {}});
+    win->setEventCallback({});
+
+    check(hits == 1);
+    check(reg.find("fmt.wrap")->checked);
+    check(manualBubbled == "fmt.wrap");
+    check(manualCount == 1);
+}
+
+void popupMenuPopulateSnapshotsIds(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    int copyHits = 0;
+    reg.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, {}});
+    reg.registerAction({"copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++copyHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& menuRef = *menu;
+    auto heapIds = std::make_unique<std::vector<std::string>>(std::vector<std::string>{"copy"});
+    ScopedConnection subDismissConn;
+    menuRef.addSubmenu("more", "More", [&](PopupMenu& sub) {
+        sub.addItem("leaf", "Leaf");
+        subDismissConn = sub.dismissed.connect([&] { heapIds.reset(); });
+    });
+    reg.populate(menuRef, {"save"});
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Right);
+    check(s.root.top() != &menuRef);
+
+    reg.populate(menuRef, *heapIds);
+    check(!heapIds);
+    check(menuRef.children().size() == 2);
+    check(menuRef.children()[0]->accessibleName == "More");
+    check(menuRef.children()[1]->accessibleName == "Copy");
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Down);
+    s.key(Key::Return);
+    check(copyHits == 1);
+}
+
+void submenuDismissSyncDestroyDeliversParentTriggered(gfx::FontFace face) {
+    auto win = window::Window::createHeadless({});
+    UiContext c(face);
+    c.window = win.get();
+    OverlayStack root;
+    gfx::DrawList list;
+    ActionRegistry reg;
+    int hits = 0;
+    reg.registerAction({"fmt.wrap", "Word Wrap", {}, {}, Key::Unknown, window::ModNone,
+                        true, true, false, [&] { ++hits; }});
+    reg.registerAction({"file.save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, {}});
+
+    auto popup = std::make_unique<PopupMenu>();
+    auto& parentRef = *popup;
+    ScopedConnection subDismissConn;
+    WeakRef<PopupMenu> leafRef;
+    parentRef.addSubmenu("more", "More", [&](PopupMenu& sub) {
+        leafRef = WeakRef<PopupMenu>(sub);
+        reg.populate(sub, {"fmt.wrap"});
+        subDismissConn = sub.dismissed.connect([&] { reg.populate(parentRef, {"file.save"}); });
+    });
+    std::string manualBubbled;
+    int parentTriggeredCount = 0;
+    auto parentConn = parentRef.triggered.connect([&](const std::string& id) {
+        manualBubbled = id;
+        ++parentTriggeredCount;
+    });
+    root.push(std::move(popup), c, RectF{12, 12, 0, 0});
+    c.RenderFrame(root, list, 320, 240);
+
+    bool painting = false;
+    win->setEventCallback([&](const window::InputEvent& ev) {
+        if (!painting && std::holds_alternative<window::PaintEvent>(ev)) {
+            painting = true;
+            c.RenderFrame(root, list, 320, 240);
+            painting = false;
+        }
+    });
+    c.dispatch(root, KeyEvent{Key::Down, 0, true, false, 0, {}});
+    c.dispatch(root, KeyEvent{Key::Right, 0, true, false, 0, {}});
+    c.RenderFrame(root, list, 320, 240);
+    check(leafRef.alive());
+    c.dispatch(root, KeyEvent{Key::Return, 0, true, false, 0, {}});
+    win->setEventCallback({});
+
+    check(!leafRef.alive());
+    check(hits == 1);
+    check(reg.find("fmt.wrap")->checked);
+    check(parentTriggeredCount == 1);
+    check(manualBubbled == "fmt.wrap");
+}
+
+void popupMenuAtomicSyncBeforeSyncPaint(gfx::FontFace face) {
+    auto win = window::Window::createHeadless({});
+    UiContext c(face);
+    c.window = win.get();
+    OverlayStack root;
+    gfx::DrawList list;
+    ActionRegistry reg;
+    reg.registerAction({"save", "Save", "Ctrl+S", {}, Key::S, window::ModCtrl,
+                        true, false, false, {}});
+    auto& menu = root.emplace<PopupMenu>();
+    reg.populate(menu, {"save"});
+    c.RenderFrame(root, list, 320, 180);
+    check(menu.children().size() == 1);
+    check(menu.children()[0]->semanticDescription() == "Ctrl+S");
+
+    std::vector<std::string> paintedHints;
+    std::vector<std::string> paintedLabels;
+    std::vector<bool> paintedChecked;
+    bool painting = false;
+    win->setEventCallback([&](const window::InputEvent& ev) {
+        if (!painting && std::holds_alternative<window::PaintEvent>(ev)) {
+            painting = true;
+            c.RenderFrame(root, list, 320, 180);
+            paintedHints.push_back(menu.children()[0]->semanticDescription());
+            paintedLabels.push_back(menu.children()[0]->accessibleName);
+            paintedChecked.push_back(menu.children()[0]->states.checked);
+            painting = false;
+        }
+    });
+
+    check(reg.setShortcut("save", Key::K, window::ModCtrl, "Ctrl+K"));
+    check(paintedHints.size() == 1);
+    check(paintedHints[0] == "Ctrl+K");
+
+    reg.registerAction({"save", "Save As", "Ctrl+Shift+S", {}, Key::S,
+                        window::ModCtrl | window::ModShift, true, true, true, {}});
+    check(paintedHints.size() == 2);
+    check(paintedHints[1] == "Ctrl+Shift+S");
+    check(paintedLabels[1] == "Save As");
+    check(paintedChecked[1]);
+
+    check(reg.setShortcut("save", Key::K, window::ModCtrl));
+    check(paintedHints.size() == 3);
+    check(paintedHints[2].empty());
+    win->setEventCallback({});
+}
+
+void sharedButtonAndPopupMenuSyncBeforePaint(gfx::FontFace face) {
+    auto win = window::Window::createHeadless({});
+    UiContext c(face);
+    c.window = win.get();
+    OverlayStack root;
+    gfx::DrawList list;
+    ActionRegistry reg;
+    reg.registerAction({"save", "Save", "Ctrl+S", {}, Key::S, window::ModCtrl,
+                        true, false, false, {}});
+    auto& btn = root.emplace<Button>("Init");
+    auto& menu = root.emplace<PopupMenu>();
+    reg.bind(btn, "save");
+    reg.populate(menu, {"save"});
+    c.RenderFrame(root, list, 320, 180);
+    check(menu.children().size() == 1);
+    check(menu.children()[0]->semanticDescription() == "Ctrl+S");
+
+    std::vector<std::string> paintedHints;
+    std::vector<std::string> paintedButtonLabels;
+    bool painting = false;
+    win->setEventCallback([&](const window::InputEvent& ev) {
+        if (!painting && std::holds_alternative<window::PaintEvent>(ev)) {
+            painting = true;
+            c.RenderFrame(root, list, 320, 180);
+            paintedHints.push_back(menu.children()[0]->semanticDescription());
+            paintedButtonLabels.push_back(btn.accessibleName);
+            painting = false;
+        }
+    });
+
+    check(reg.setShortcut("save", Key::K, window::ModCtrl, "Ctrl+K"));
+    check(!paintedHints.empty());
+    check(paintedHints.front() == "Ctrl+K");
+    for (const auto& hint : paintedHints) check(hint == "Ctrl+K");
+
+    const std::size_t before = paintedHints.size();
+    reg.registerAction({"save", "Save As", "Ctrl+Shift+S", {}, Key::S,
+                        window::ModCtrl | window::ModShift, true, true, true, {}});
+    check(paintedHints.size() > before);
+    check(paintedHints[before] == "Ctrl+Shift+S");
+    check(paintedButtonLabels[before] == "Save As");
+    win->setEventCallback({});
+}
+
+void modalConsumedEscapeSelfDestroyKeepsModalOpen(gfx::FontFace face) {
+    struct SelfDestroyingEscapeChild final : Widget {
+        SelfDestroyingEscapeChild(OverlayStack& r, gfx::DrawList& l) : root(r), list(l) {
+            states.focusable = true;
+        }
+        OverlayStack& root;
+        gfx::DrawList& list;
+        bool onKey(const KeyEvent& e, UiContext& c) override {
+            if (e.key != Key::Escape) return false;
+            c.destroyLater(*this);
+            c.RenderFrame(root, list, 480, 320);
+            return true;
+        }
+    };
+    UiContext c(face);
+    OverlayStack root;
+    gfx::DrawList list;
+    auto& bgBtn = root.emplace<Button>("Background");
+    c.RenderFrame(root, list, 480, 320);
+    c.focus(&bgBtn);
+
+    auto modal = std::make_unique<Widget>(SemanticRole::Dialog);
+    auto& child = modal->emplace<SelfDestroyingEscapeChild>(root, list);
+    WeakRef<Widget> childRef(child);
+    root.push(std::move(modal), c);
+    c.RenderFrame(root, list, 480, 320);
+    c.focus(&child);
+
+    check(c.dispatch(root, KeyEvent{Key::Escape, 0, true, false, 0, {}}));
+    check(!childRef.alive());
+    check(root.top() != nullptr);
+
+    check(c.dispatch(root, KeyEvent{Key::Escape, 0, true, false, 0, {}}));
+    check(root.top() == nullptr);
+    check(c.focused() == &bgBtn);
+}
+
+void undoStackReentrantTriggerDuringBindDoesNotRunOldRedo(gfx::FontFace) {
+    ActionRegistry reg;
+    UndoStack stackA(4), stackB(4);
+    int aVal = 0;
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(stackA.undo());
+    stackA.bind(reg);
+    auto staleRedo = reg.find("edit.redo")->trigger;
+    check(reg.find("edit.redo")->enabled);
+
+    bool fired = false;
+    bool redoTriggered = false;
+    auto conn = reg.actionChanged.connect([&](const std::string& id) {
+        if (!fired && id == "edit.undo") {
+            fired = true;
+            redoTriggered = reg.trigger("edit.redo");
+        }
+    });
+    stackB.bind(reg);
+    check(fired);
+    check(!redoTriggered);
+    check(aVal == 0);
+    if (staleRedo) staleRedo();
+    check(aVal == 0);
+
+    ActionRegistry reg2;
+    UndoStack stackC(4), stackD(4);
+    int cVal = 0, dVal = 0;
+    check(stackC.push([&] { ++cVal; }, [&] { --cVal; }));
+    check(stackC.undo());
+    check(stackD.push([&] { ++dVal; }, [&] { --dVal; }));
+    check(stackD.undo());
+    stackC.bind(reg2);
+
+    bool fired2 = false;
+    bool redoTriggered2 = false;
+    auto conn2 = reg2.actionChanged.connect([&](const std::string& id) {
+        if (!fired2 && id == "edit.undo") {
+            fired2 = true;
+            redoTriggered2 = reg2.trigger("edit.redo");
+        }
+    });
+    stackD.bind(reg2);
+    check(fired2);
+    check(redoTriggered2);
+    check(cVal == 0);
+    check(dVal == 1);
+    check(reg2.find("edit.undo")->enabled);
+    check(!reg2.find("edit.redo")->enabled);
+}
+
+void coveredSubmenuPreservedAcrossModalAndRepopulate(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    int pasteHits = 0;
+    reg.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, {}});
+    reg.registerAction({"paste", "Paste", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++pasteHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& parentRef = *menu;
+    reg.populate(parentRef, {"save"});
+    WeakRef<PopupMenu> subRef;
+    parentRef.addSubmenu("more", "More", [&](PopupMenu& sub) {
+        subRef = WeakRef<PopupMenu>(sub);
+        sub.addItem("leaf", "Leaf");
+    });
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Down);
+    s.key(Key::Right);
+    s.frame();
+    check(subRef.alive());
+    check(s.root.top() != &parentRef);
+
+    auto dialog = std::make_unique<ModalDialog>("Cover");
+    auto& dialogRef = *dialog;
+    s.root.push(std::move(dialog), s.c);
+    s.frame();
+    check(s.root.top() == &dialogRef);
+
+    reg.populate(parentRef, {"paste"});
+    check(parentRef.children().size() == 2);
+    check(parentRef.children()[0]->accessibleName == "More");
+    check(parentRef.children()[1]->accessibleName == "Paste");
+    check(subRef.alive());
+
+    s.key(Key::Escape);
+    s.frame();
+    check(s.root.top() != &dialogRef);
+    check(subRef.alive());
+    check(s.root.top() != &parentRef);
+
+    const auto moreBounds = parentRef.children()[0]->bounds;
+    s.send(PointerMoveEvent{moreBounds.x + moreBounds.width * 0.5f,
+                            moreBounds.y + moreBounds.height * 0.5f});
+    s.frame();
+    check(subRef.alive());
+    check(s.root.top() != &parentRef);
+
+    const auto pasteBounds = parentRef.children()[1]->bounds;
+    check(s.send(PointerButtonEvent{pasteBounds.x + pasteBounds.width * 0.5f,
+                                    pasteBounds.y + pasteBounds.height * 0.5f,
+                                    MouseButton::Left, true}));
+    s.frame();
+    check(!subRef.alive());
+    check(s.root.top() == nullptr);
+    check(pasteHits == 1);
+}
+
+void popupMenuReusePreservesNodeIds(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry regA, regB;
+    int saveA = 0, copyA = 0, saveB = 0, copyB = 0;
+    regA.registerAction({"save", "SaveA", "Ctrl+S", {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++saveA; }});
+    regA.registerAction({"copy", "CopyA", "Ctrl+C", {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++copyA; }});
+    regB.registerAction({"save", "SaveB", "Ctrl+Shift+S", {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++saveB; }});
+    regB.registerAction({"copy", "CopyB", "Ctrl+Shift+C", {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++copyB; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& menuRef = *menu;
+    regA.populate(menuRef, {"save", "", "copy"});
+    check(menuRef.children().size() == 3);
+    const NodeId saveId = menuRef.children()[0]->nodeId();
+    const NodeId copyId = menuRef.children()[2]->nodeId();
+
+    regA.populate(menuRef, {"save", "", "copy"});
+    check(menuRef.children().size() == 3);
+    check(menuRef.children()[0]->nodeId() == saveId);
+    check(menuRef.children()[2]->nodeId() == copyId);
+
+    regB.populate(menuRef, {"save", "", "copy"});
+    check(menuRef.children().size() == 3);
+    check(menuRef.children()[0]->nodeId() == saveId);
+    check(menuRef.children()[2]->nodeId() == copyId);
+    check(menuRef.children()[0]->accessibleName == "SaveB");
+    check(menuRef.children()[2]->accessibleName == "CopyB");
+    check(menuRef.children()[0]->semanticDescription() == "Ctrl+Shift+S");
+    check(menuRef.children()[2]->semanticDescription() == "Ctrl+Shift+C");
+    regA.setEnabled("save", false);
+    check(menuRef.children()[0]->states.enabled);
+
+    auto* saveBtn = dynamic_cast<Button*>(menuRef.children()[0].get());
+    check(saveBtn != nullptr);
+    saveBtn->activate(s.c);
+    check(saveA == 0);
+    check(saveB == 1);
+
+    regB.populate(menuRef, {"copy"});
+    check(menuRef.children().size() == 1);
+    check(menuRef.children()[0]->accessibleName == "CopyB");
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Return);
+    check(copyA == 0);
+    check(copyB == 1);
+}
+
+void undoStackMultiRegistryOwnership(gfx::FontFace) {
+    ActionRegistry reg1, reg2;
+    UndoStack stackA(4), stackB(4);
+    int aVal = 0, bVal = 0, enableSyncs = 0;
+    bool flipBack = false;
+    auto watch = reg1.actionChanged.connect([&](const std::string& id) {
+        if (flipBack && id == "edit.undo" && reg1.find("edit.undo")->enabled) {
+            ++enableSyncs;
+            reg1.setEnabled("edit.undo", false);
+        }
+    });
+    stackA.bind(reg1);
+    stackA.bind(reg1);
+    stackA.bind(reg1);
+    flipBack = true;
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    flipBack = false;
+    check(enableSyncs == 1);
+    reg1.setEnabled("edit.undo", true);
+    check(reg1.trigger("edit.undo"));
+    check(aVal == 0);
+    check(reg1.trigger("edit.redo"));
+    check(aVal == 1);
+    check(reg1.find("edit.undo")->enabled);
+
+    stackB.bind(reg1);
+    check(!reg1.find("edit.undo")->enabled);
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(!reg1.find("edit.undo")->enabled);
+    check(stackB.push([&] { ++bVal; }, [&] { --bVal; }));
+    check(reg1.find("edit.undo")->enabled);
+    check(reg1.trigger("edit.undo"));
+    check(bVal == 0);
+    check(aVal == 2);
+
+    stackA.bind(reg1);
+    stackA.bind(reg2);
+    check(reg1.find("edit.undo")->enabled);
+    check(reg2.find("edit.undo")->enabled);
+    check(reg1.trigger("edit.undo"));
+    check(aVal == 1);
+    check(reg1.find("edit.redo")->enabled);
+    check(reg2.find("edit.redo")->enabled);
+}
+
+void verifyUndoStackReentrantBind(std::string_view hijackId) {
+    ActionRegistry reg;
+    UndoStack stackA(4), stackB(4);
+    int aVal = 0, bVal = 0;
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(stackA.undo());
+    check(stackB.push([&] { ++bVal; }, [&] { --bVal; }));
+    check(stackB.push([&] { ++bVal; }, [&] { --bVal; }));
+    check(stackB.undo());
+
+    bool reentered = false;
+    auto hijack = reg.actionChanged.connect([&](const std::string& id) {
+        if (!reentered && id == hijackId) {
+            reentered = true;
+            stackB.bind(reg);
+        }
+    });
+    stackA.bind(reg);
+    check(reentered);
+    check(reg.trigger("edit.undo"));
+    check(bVal == 0);
+    check(aVal == 1);
+    check(reg.trigger("edit.redo"));
+    check(bVal == 1);
+    check(aVal == 1);
+    check(reg.trigger("edit.redo"));
+    check(bVal == 2);
+    check(!reg.find("edit.redo")->enabled);
+    check(stackA.undo());
+    check(!reg.find("edit.redo")->enabled);
+}
+
+void undoStackReentrantBind(gfx::FontFace) {
+    verifyUndoStackReentrantBind("edit.undo");
+    verifyUndoStackReentrantBind("edit.redo");
+}
+
+void undoStackReentrantPushAndDestroy(gfx::FontFace) {
+    ActionRegistry reg;
+    UndoStack stack(4);
+    int val = 0;
+    stack.bind(reg);
+    check(!reg.find("edit.undo")->enabled);
+
+    bool pushed = false;
+    auto pushOnUndo = reg.actionChanged.connect([&](const std::string& id) {
+        if (!pushed && id == "edit.undo") {
+            pushed = true;
+            check(stack.push([&] { ++val; }, [&] { --val; }));
+        }
+    });
+    stack.bind(reg);
+    check(pushed);
+    check(val == 1);
+    check(reg.find("edit.undo")->enabled);
+    check(reg.trigger("edit.undo"));
+    check(val == 0);
+
+    ActionRegistry regStackDestroy;
+    auto heapStack = std::make_unique<UndoStack>(4);
+    heapStack->bind(regStackDestroy);
+    auto destroyStack = regStackDestroy.actionChanged.connect([&](const std::string& id) {
+        if (id == "edit.undo") heapStack.reset();
+    });
+    check(heapStack->push([&] { ++val; }, [&] { --val; }));
+    check(!heapStack);
+    check(val == 1);
+
+    auto heapReg = std::make_unique<ActionRegistry>();
+    UndoStack liveStack(4);
+    liveStack.bind(*heapReg);
+    auto destroyReg = heapReg->actionChanged.connect([&](const std::string& id) {
+        if (id == "edit.undo") heapReg.reset();
+    });
+    check(liveStack.push([&] { ++val; }, [&] { --val; }));
+    check(!heapReg);
+    check(val == 2);
+}
+
+void undoStackReentrantUndoAndOverlap(gfx::FontFace) {
+    ActionRegistry reg;
+    UndoStack stack(4);
+    int val = 0;
+    stack.bind(reg);
+    bool undid = false;
+    auto onUndo = reg.actionChanged.connect([&](const std::string& id) {
+        if (!undid && id == "edit.undo" && reg.find("edit.undo")->enabled) {
+            undid = true;
+            check(stack.undo());
+        }
+    });
+    check(stack.push([&] { ++val; }, [&] { --val; }));
+    check(undid);
+    check(val == 0);
+    check(!stack.canUndo());
+    check(stack.canRedo());
+    check(!reg.find("edit.undo")->enabled);
+    check(reg.find("edit.redo")->enabled);
+    check(reg.trigger("edit.redo"));
+    check(val == 1);
+    check(reg.find("edit.undo")->enabled);
+    check(!reg.find("edit.redo")->enabled);
+
+    ActionRegistry overlapReg;
+    UndoStack stackA(4), stackB(4);
+    int aVal = 0, bVal = 0;
+    check(stackB.push([&] { ++bVal; }, [&] { --bVal; }));
+    bool hijacked = false;
+    auto hijackRedo = overlapReg.actionChanged.connect([&](const std::string& id) {
+        if (!hijacked && id == "edit.undo") {
+            hijacked = true;
+            stackB.bind(overlapReg, "other.undo", "edit.redo");
+        }
+    });
+    stackA.bind(overlapReg, "edit.undo", "edit.redo");
+    check(hijacked);
+    check(!overlapReg.find("edit.undo")->enabled);
+    check(overlapReg.find("other.undo")->enabled);
+    check(!overlapReg.find("edit.redo")->enabled);
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(overlapReg.find("edit.undo")->enabled);
+    check(overlapReg.trigger("edit.undo"));
+    check(aVal == 0);
+    check(!overlapReg.find("edit.undo")->enabled);
+    check(!overlapReg.find("edit.redo")->enabled);
+    check(overlapReg.trigger("other.undo"));
+    check(bVal == 0);
+    check(overlapReg.find("edit.redo")->enabled);
+    check(overlapReg.trigger("edit.redo"));
+    check(bVal == 1);
+
+    ActionRegistry overlapReg2;
+    UndoStack stackC(4), stackD(4);
+    int cVal = 0;
+    bool hijacked2 = false;
+    auto hijackUndo = overlapReg2.actionChanged.connect([&](const std::string& id) {
+        if (!hijacked2 && id == "edit.undo") {
+            hijacked2 = true;
+            stackD.bind(overlapReg2, "edit.undo", "other.redo");
+        }
+    });
+    stackC.bind(overlapReg2, "edit.undo", "edit.redo");
+    check(hijacked2);
+    check(stackC.push([&] { ++cVal; }, [&] { --cVal; }));
+    check(stackC.undo());
+    check(!overlapReg2.find("edit.undo")->enabled);
+    check(overlapReg2.find("edit.redo")->enabled);
+    check(overlapReg2.trigger("edit.redo"));
+    check(cVal == 1);
+    check(!overlapReg2.find("edit.redo")->enabled);
+}
+
+void popupMenuRepopulateCancelsPressedManagedRow(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry regA, regB;
+    int aHits = 0, bHits = 0;
+    regA.registerAction({"save", "SaveA", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++aHits; }});
+    regB.registerAction({"save", "SaveB", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++bHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& menuRef = *menu;
+    regA.populate(menuRef, {"save"});
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+
+    const auto rowBounds = menuRef.children()[0]->bounds;
+    const float cx = rowBounds.x + rowBounds.width * 0.5f;
+    const float cy = rowBounds.y + rowBounds.height * 0.5f;
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, true}));
+    check(s.c.captured() == menuRef.children()[0].get());
+    check(menuRef.children()[0]->states.pressed);
+
+    regB.populate(menuRef, {"save"});
+    check(s.c.captured() == nullptr);
+    check(!menuRef.children()[0]->states.pressed);
+    check(menuRef.children()[0]->accessibleName == "SaveB");
+
+    s.send(PointerMoveEvent{cx, cy});
+    s.send(PointerButtonEvent{cx, cy, MouseButton::Left, false});
+    check(aHits == 0);
+    check(bHits == 0);
+
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, true}));
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, false}));
+    check(aHits == 0);
+    check(bHits == 1);
+}
+
+void popupMenuSyncRenderInSubmenuTriggeredKeepsParentAlive(gfx::FontFace face) {
+    Scene s(face);
+    auto popup = std::make_unique<PopupMenu>();
+    auto& parentRef = *popup;
+    WeakRef<PopupMenu> parentWeak(parentRef);
+    int subHits = 0, parentHits = 0;
+    ScopedConnection subConn;
+    parentRef.addSubmenu("more", "More", [&](PopupMenu& sub) {
+        sub.addItem("leaf", "Leaf");
+        subConn = sub.triggered.connect([&](const std::string& id) {
+            check(id == "leaf");
+            ++subHits;
+            s.c.RenderFrame(s.root, s.list, 320, 240);
+            check(parentWeak.alive());
+        });
+    });
+    auto parentConn = parentRef.triggered.connect([&](const std::string& id) {
+        check(id == "leaf");
+        ++parentHits;
+    });
+
+    s.root.push(std::move(popup), s.c, RectF{12, 12, 0, 0});
+    s.frame(320, 240);
+    s.key(Key::Down);
+    s.key(Key::Right);
+    s.frame(320, 240);
+    s.key(Key::Return);
+
+    check(subHits == 1);
+    check(parentHits == 1);
+    check(parentWeak.alive());
+    check(s.root.top() == nullptr);
+    s.frame(320, 240);
+    check(!parentWeak.alive());
+}
+
+void popupMenuExternalTakeDropsStaleMetadata(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry regA;
+    int saveHits = 0, copyHits = 0;
+    regA.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++saveHits; }});
+    regA.registerAction({"copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++copyHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& menuRef = *menu;
+    regA.populate(menuRef, {"save"});
+    check(menuRef.children().size() == 1);
+    (void)menuRef.take(*menuRef.children()[0]);
+    check(menuRef.children().empty());
+
+    regA.populate(menuRef, {"copy"});
+    check(menuRef.children().size() == 1);
+    check(menuRef.children()[0]->accessibleName == "Copy");
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+
+    const auto rowBounds = menuRef.children()[0]->bounds;
+    const float cx = rowBounds.x + rowBounds.width * 0.5f;
+    const float cy = rowBounds.y + rowBounds.height * 0.5f;
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, true}));
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, false}));
+    check(saveHits == 0);
+    check(copyHits == 1);
+}
+
+void popupMenuExternalTakeRemapsHighlight(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    int saveHits = 0, copyHits = 0, deleteHits = 0;
+    reg.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++saveHits; }});
+    reg.registerAction({"copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++copyHits; }});
+    reg.registerAction({"delete", "Delete", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++deleteHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& menuRef = *menu;
+    reg.populate(menuRef, {"save", "copy", "delete"});
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    s.key(Key::Down);
+    check(menuRef.children()[1]->states.selected);
+
+    (void)menuRef.take(*menuRef.children()[0]);
+    check(menuRef.children().size() == 2);
+    reg.populate(menuRef, {"copy", "delete"});
+    s.key(Key::Return);
+    check(copyHits == 1);
+    check(deleteHits == 0);
+    check(saveHits == 0);
+
+    auto menu2 = std::make_unique<PopupMenu>();
+    auto& menu2Ref = *menu2;
+    reg.populate(menu2Ref, {"save", "copy", "delete"});
+    s.root.push(std::move(menu2), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+    s.key(Key::Down);
+    check(menu2Ref.children()[0]->states.selected);
+
+    (void)menu2Ref.take(*menu2Ref.children()[0]);
+    reg.populate(menu2Ref, {"copy", "delete"});
+    s.key(Key::Return);
+    check(copyHits == 1);
+    check(deleteHits == 0);
+    check(saveHits == 0);
+    check(s.root.top() == &menu2Ref);
+}
+
+void popupMenuHighlightAfterExternalTake(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    int saveHits = 0, copyHits = 0, deleteHits = 0;
+    reg.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++saveHits; }});
+    reg.registerAction({"copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++copyHits; }});
+    reg.registerAction({"delete", "Delete", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++deleteHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& menuRef = *menu;
+    reg.populate(menuRef, {"save", "copy", "delete"});
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+
+    (void)menuRef.take(*menuRef.children()[0]);
+    check(menuRef.children().size() == 2);
+    menuRef.highlight(1);
+    check(menuRef.children()[1]->states.selected);
+    s.key(Key::Return);
+    check(deleteHits == 1);
+    check(copyHits == 0);
+    check(saveHits == 0);
+}
+
+void popupMenuExternalTakeAddReorder(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    int saveHits = 0, deleteHits = 0;
+    reg.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++saveHits; }});
+    reg.registerAction({"delete", "Delete", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++deleteHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& menuRef = *menu;
+    reg.populate(menuRef, {"save", "delete"});
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+
+    auto saved = menuRef.take(*menuRef.children()[0]);
+    menuRef.add(std::move(saved));
+    check(menuRef.children().size() == 2);
+    check(menuRef.children()[0]->accessibleName == "Delete");
+    check(menuRef.children()[1]->accessibleName == "Save");
+
+    menuRef.highlight(1);
+    check(menuRef.children()[1]->states.selected);
+    s.key(Key::Return);
+    check(saveHits == 1);
+    check(deleteHits == 0);
+}
+
+void popupMenuThrowingTriggeredStillDefersRetirement(gfx::FontFace face) {
+    Scene s(face);
+    auto popup = std::make_unique<PopupMenu>();
+    auto& menuRef = *popup;
+    WeakRef<PopupMenu> menuWeak(menuRef);
+    menuRef.addItem("boom", "Boom");
+    auto conn = menuRef.triggered.connect([](const std::string&) {
+        throw std::runtime_error("boom");
+    });
+
+    s.root.push(std::move(popup), s.c, RectF{12, 12, 0, 0});
+    s.frame(320, 240);
+    s.key(Key::Down);
+
+    bool caught = false;
+    try {
+        s.key(Key::Return);
+    } catch (const std::runtime_error& e) {
+        caught = std::string_view(e.what()) == "boom";
+    }
+    check(caught);
+    check(menuWeak.alive());
+    check(s.root.top() == nullptr);
+    s.frame(320, 240);
+    check(!menuWeak.alive());
+}
+
+void popupMenuParentDismissFlushKeepsTriggeredAlive(gfx::FontFace face) {
+    Scene s(face);
+    auto popup = std::make_unique<PopupMenu>();
+    auto& parentRef = *popup;
+    WeakRef<PopupMenu> parentWeak(parentRef);
+    WeakRef<PopupMenu> subWeak;
+    int subHits = 0, parentHits = 0, dismissHits = 0;
+    ScopedConnection subConn;
+    parentRef.addSubmenu("more", "More", [&](PopupMenu& sub) {
+        subWeak = WeakRef<PopupMenu>(sub);
+        sub.addItem("leaf", "Leaf");
+        subConn = sub.triggered.connect([&](const std::string& id) {
+            check(id == "leaf");
+            ++subHits;
+        });
+    });
+    auto parentDismissConn = parentRef.dismissed.connect([&] {
+        ++dismissHits;
+        s.c.flushDeferred();
+        s.c.RenderFrame(s.root, s.list, 320, 240);
+        check(parentWeak.alive());
+        check(subWeak.alive());
+    });
+    auto parentTrigConn = parentRef.triggered.connect([&](const std::string& id) {
+        check(id == "leaf");
+        ++parentHits;
+    });
+
+    s.root.push(std::move(popup), s.c, RectF{12, 12, 0, 0});
+    s.frame(320, 240);
+    s.key(Key::Down);
+    s.key(Key::Right);
+    s.frame(320, 240);
+    check(subWeak.alive());
+    s.key(Key::Return);
+
+    check(dismissHits == 1);
+    check(subHits == 1);
+    check(parentHits == 1);
+    check(parentWeak.alive());
+    check(subWeak.alive());
+    check(s.root.top() == nullptr);
+    s.frame(320, 240);
+    check(!parentWeak.alive());
+    check(!subWeak.alive());
+}
+
+void popupMenuRepopulateInTriggeredDefersRowRetirement(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    int saveHits = 0, copyHits = 0;
+    reg.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++saveHits; }});
+    reg.registerAction({"copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++copyHits; }});
+
+    auto& menu = s.root.emplace<PopupMenu>();
+    reg.populate(menu, {"save"});
+    auto trigConn = menu.triggered.connect([&](const std::string& id) {
+        check(id == "save");
+        reg.populate(menu, {"copy"});
+    });
+    s.frame(320, 240);
+
+    const WeakRef<Widget> oldRow(*menu.children()[0]);
+    const auto rowBounds = menu.children()[0]->bounds;
+    const float cx = rowBounds.x + rowBounds.width * 0.5f;
+    const float cy = rowBounds.y + rowBounds.height * 0.5f;
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, true}));
+    check(s.c.captured() == menu.children()[0].get());
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, false}));
+
+    check(saveHits == 1);
+    check(copyHits == 0);
+    check(oldRow.alive());
+    s.frame(320, 240);
+    check(!oldRow.alive());
+    check(menu.children().size() == 1);
+    check(menu.children()[0]->accessibleName == "Copy");
+
+    auto overlay = std::make_unique<PopupMenu>();
+    auto& overlayRef = *overlay;
+    reg.populate(overlayRef, {"save"});
+    auto overlayTrig = overlayRef.triggered.connect([&](const std::string& id) {
+        check(id == "save");
+        reg.populate(overlayRef, {"copy"});
+    });
+    s.root.push(std::move(overlay), s.c, RectF{12, 12, 0, 0});
+    s.frame(320, 240);
+
+    const WeakRef<Widget> overlayOldRow(*overlayRef.children()[0]);
+    const auto ob = overlayRef.children()[0]->bounds;
+    const float ox = ob.x + ob.width * 0.5f;
+    const float oy = ob.y + ob.height * 0.5f;
+    check(s.send(PointerButtonEvent{ox, oy, MouseButton::Left, true}));
+    check(s.send(PointerButtonEvent{ox, oy, MouseButton::Left, false}));
+    check(saveHits == 2);
+    check(overlayOldRow.alive());
+    check(overlayRef.children().size() == 1);
+    check(overlayRef.children()[0]->accessibleName == "Copy");
+    s.frame(320, 240);
+    check(!overlayOldRow.alive());
+}
+
+void popupMenuSubmenuPopulateTakeDoesNotMisattribute(gfx::FontFace face) {
+    Scene s(face);
+    auto popup = std::make_unique<PopupMenu>();
+    auto& parent = *popup;
+    int subAPopulated = 0, subBPopulated = 0;
+    parent.addSubmenu("subA", "Sub A", [&](PopupMenu& sub) {
+        ++subAPopulated;
+        sub.addItem("leafA", "Leaf A");
+        (void)parent.take(*parent.children()[0]);
+    });
+    parent.addSubmenu("subB", "Sub B", [&](PopupMenu& sub) {
+        ++subBPopulated;
+        sub.addItem("leafB", "Leaf B");
+    });
+
+    s.root.push(std::move(popup), s.c, RectF{12, 12, 0, 0});
+    s.frame(320, 240);
+    s.key(Key::Down);
+    s.key(Key::Right);
+
+    check(subAPopulated == 1);
+    check(subBPopulated == 0);
+    check(parent.children().size() == 1);
+    check(parent.children()[0]->accessibleName == "Sub B");
+    check(s.root.top() == &parent);
+
+    s.key(Key::Home);
+    s.key(Key::Right);
+    check(subBPopulated == 1);
+    check(s.root.top() != &parent);
+
+    Scene s2(face);
+    auto popup2 = std::make_unique<PopupMenu>();
+    auto& p2 = *popup2;
+    int xPop = 0, aPop = 0, bPop = 0;
+    ScopedConnection xDismiss;
+    p2.addSubmenu("subX", "Sub X", [&](PopupMenu& sub) {
+        ++xPop;
+        sub.addItem("leafX", "Leaf X");
+        xDismiss = sub.dismissed.connect([&] {
+            if (p2.children().size() > 1) (void)p2.take(*p2.children()[1]);
+        });
+    });
+    p2.addSubmenu("subA", "Sub A", [&](PopupMenu& sub) {
+        ++aPop;
+        sub.addItem("leafA", "Leaf A");
+    });
+    p2.addSubmenu("subB", "Sub B", [&](PopupMenu& sub) {
+        ++bPop;
+        sub.addItem("leafB", "Leaf B");
+    });
+    s2.root.push(std::move(popup2), s2.c, RectF{12, 12, 0, 0});
+    s2.frame(320, 240);
+    s2.key(Key::Down);
+    s2.key(Key::Right);
+    s2.frame(320, 240);
+    check(xPop == 1);
+    check(s2.root.top() != &p2);
+
+    const auto subABounds = p2.children()[1]->bounds;
+    check(s2.send(PointerMoveEvent{subABounds.x + subABounds.width * 0.5f,
+                                   subABounds.y + subABounds.height * 0.5f}));
+    check(aPop == 0);
+    check(bPop == 0);
+    check(s2.root.top() == &p2);
+}
+
+void popupMenuDetachedRepopulateReattachCancelsCapture(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry regA, regB;
+    int aHits = 0, bHits = 0;
+    regA.registerAction({"save", "SaveA", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++aHits; }});
+    regB.registerAction({"save", "SaveB", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++bHits; }});
+
+    auto& menu = s.root.emplace<PopupMenu>();
+    regA.populate(menu, {"save"});
+    s.frame();
+
+    const auto rowBounds = menu.children()[0]->bounds;
+    const float cx = rowBounds.x + rowBounds.width * 0.5f;
+    const float cy = rowBounds.y + rowBounds.height * 0.5f;
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, true}));
+    check(s.c.captured() == menu.children()[0].get());
+    check(menu.children()[0]->states.pressed);
+
+    auto detached = s.root.take(menu);
+    check(detached != nullptr);
+    check(menu.parent() == nullptr);
+    regB.populate(menu, {"save"});
+    check(menu.children()[0]->accessibleName == "SaveB");
+    check(!menu.children()[0]->states.pressed);
+
+    s.root.add(std::move(detached));
+    check(s.c.captured() == menu.children()[0].get());
+
+    s.send(PointerMoveEvent{cx, cy});
+    check(!menu.children()[0]->states.pressed);
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, false}));
+    check(aHits == 0);
+    check(bHits == 0);
+
+    s.frame();
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, true}));
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, false}));
+    check(aHits == 0);
+    check(bHits == 1);
+}
+
+void popupMenuTakeOpenSubmenuRowStillClosesSubmenu(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    reg.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, {}});
+    auto popup = std::make_unique<PopupMenu>();
+    auto& parent = *popup;
+    reg.populate(parent, {"save"});
+    WeakRef<PopupMenu> subAWeak;
+    parent.addSubmenu("subA", "Sub A", [&](PopupMenu& sub) {
+        subAWeak = WeakRef<PopupMenu>(sub);
+        sub.addItem("leafA", "Leaf A");
+    });
+    s.root.push(std::move(popup), s.c, RectF{12, 12, 0, 0});
+    s.frame(320, 240);
+    s.key(Key::Down);
+    s.key(Key::Down);
+    s.key(Key::Right);
+    s.frame(320, 240);
+    check(subAWeak.alive());
+    check(s.root.top() != &parent);
+
+    (void)parent.take(*parent.children()[1]);
+    s.frame(320, 240);
+    check(subAWeak.alive());
+    check(s.root.top() != &parent);
+
+    reg.populate(parent, {"save"});
+    check(s.root.top() == &parent);
+    s.frame(320, 240);
+    check(!subAWeak.alive());
+
+    Scene s2(face);
+    auto popup2 = std::make_unique<PopupMenu>();
+    auto& p2 = *popup2;
+    WeakRef<PopupMenu> subA2Weak;
+    WeakRef<PopupMenu> subB2Weak;
+    p2.addSubmenu("subA", "Sub A", [&](PopupMenu& sub) {
+        subA2Weak = WeakRef<PopupMenu>(sub);
+        sub.addItem("leafA", "Leaf A");
+    });
+    p2.addSubmenu("subB", "Sub B", [&](PopupMenu& sub) {
+        subB2Weak = WeakRef<PopupMenu>(sub);
+        sub.addItem("leafB", "Leaf B");
+    });
+    s2.root.push(std::move(popup2), s2.c, RectF{12, 12, 0, 0});
+    s2.frame(320, 240);
+    s2.key(Key::Down);
+    s2.key(Key::Right);
+    s2.frame(320, 240);
+    check(subA2Weak.alive());
+    check(s2.root.top() != &p2);
+
+    (void)p2.take(*p2.children()[0]);
+    s2.frame(320, 240);
+    check(subA2Weak.alive());
+    check(p2.children().size() == 1);
+
+    const auto bBounds = p2.children()[0]->bounds;
+    check(s2.send(PointerMoveEvent{bBounds.x + bBounds.width * 0.5f,
+                                   bBounds.y + bBounds.height * 0.5f}));
+    s2.frame(320, 240);
+    check(!subA2Weak.alive());
+    check(subB2Weak.alive());
+    check(s2.root.top() != &p2);
+}
+
+void popupMenuDeferredHoverTracksRowNodeId(gfx::FontFace face) {
+    HeadlessEventLoop loop;
+    Scene s(face);
+    s.c.loop = &loop;
+    auto popup = std::make_unique<PopupMenu>();
+    auto& parent = *popup;
+    WeakRef<PopupMenu> subXWeak;
+    int xPop = 0, aPop = 0, bPop = 0;
+    parent.addSubmenu("subX", "Sub X", [&](PopupMenu& sub) {
+        ++xPop;
+        subXWeak = WeakRef<PopupMenu>(sub);
+        sub.addItem("x1", "X One");
+        sub.addItem("x2", "X Two");
+        sub.addItem("x3", "X Three");
+        sub.addItem("x4", "X Four");
+    });
+    parent.addSubmenu("subA", "Sub A", [&](PopupMenu& sub) {
+        ++aPop;
+        sub.addItem("a1", "A One");
+    });
+    parent.addSubmenu("subB", "Sub B", [&](PopupMenu& sub) {
+        ++bPop;
+        sub.addItem("b1", "B One");
+    });
+
+    s.root.push(std::move(popup), s.c, RectF{12, 12, 0, 0});
+    s.frame(480, 320);
+
+    const auto xb = parent.children()[0]->bounds;
+    check(s.send(PointerMoveEvent{xb.x + 10.f, xb.y + xb.height * 0.5f}));
+    s.frame(480, 320);
+    check(xPop == 1);
+    check(subXWeak.alive());
+    check(s.root.top() != &parent);
+
+    const auto ab = parent.children()[1]->bounds;
+    check(s.send(PointerMoveEvent{ab.right() - 6.f, ab.y + ab.height * 0.5f}));
+    check(loop.activeTimerCount() == 1);
+    check(aPop == 0);
+    check(bPop == 0);
+
+    (void)parent.take(*parent.children()[1]);
+    check(parent.children().size() == 2);
+    check(parent.children()[1]->accessibleName == "Sub B");
+
+    loop.advance(Clock::Time(250));
+    loop.run();
+    check(loop.activeTimerCount() == 0);
+    check(aPop == 0);
+    check(bPop == 0);
+    check(subXWeak.alive());
+    check(s.root.top() != &parent);
+}
+
+void popupMenuNestedBucketScopeRestoresOuterBucket(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    int aHits = 0;
+    reg.registerAction({"a", "A", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++aHits; }});
+    reg.registerAction({"b", "B", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, {}});
+
+    auto popup = std::make_unique<PopupMenu>();
+    auto& parent = *popup;
+    reg.populate(parent, {"a"});
+    const WeakRef<Widget> oldRow(*parent.children()[0]);
+    ScopedConnection subConn;
+    int leafHits = 0;
+    parent.addSubmenu("more", "More", [&](PopupMenu& sub) {
+        sub.addItem("leaf", "Leaf");
+        subConn = sub.triggered.connect([&](const std::string& id) {
+            check(id == "leaf");
+            ++leafHits;
+            parent.visible = true;
+            static_cast<Button*>(parent.children()[0].get())->activate(s.c);
+            parent.visible = false;
+            reg.populate(parent, {"b"});
+            check(oldRow.alive());
+        });
+    });
+
+    s.root.push(std::move(popup), s.c, RectF{12, 12, 0, 0});
+    s.frame(320, 240);
+    s.key(Key::Down);
+    s.key(Key::Down);
+    s.key(Key::Right);
+    s.frame(320, 240);
+    s.key(Key::Return);
+
+    check(leafHits == 1);
+    check(aHits == 1);
+    check(oldRow.alive());
+    s.frame(320, 240);
+    check(!oldRow.alive());
+}
+
+void popupMenuOutermostBucketSurvivesNestedDismissFlush(gfx::FontFace face) {
+    Scene s(face);
+    auto popup = std::make_unique<PopupMenu>();
+    auto& parent = *popup;
+    const WeakRef<PopupMenu> parentWeak(parent);
+    parent.addItem("leaf", "Leaf");
+    int parentLeafTriggered = 0;
+    int parentSubTriggered = 0;
+    auto parentConn = parent.triggered.connect([&](const std::string& id) {
+        if (id == "leaf") ++parentLeafTriggered;
+        else if (id == "subLeaf") ++parentSubTriggered;
+    });
+    ScopedConnection dismissConn;
+    bool nestedRan = false;
+    parent.addSubmenu("more", "More", [&](PopupMenu& sub) {
+        sub.addItem("subLeaf", "Sub Leaf");
+        dismissConn = sub.dismissed.connect([&] {
+            if (nestedRan) return;
+            nestedRan = true;
+            static_cast<Button*>(parent.children()[0].get())->activate(s.c);
+            s.c.flushDeferred();
+            check(parentWeak.alive());
+        });
+    });
+
+    s.root.push(std::move(popup), s.c, RectF{12, 12, 0, 0});
+    s.frame(320, 240);
+    s.key(Key::Down);
+    s.key(Key::Down);
+    s.key(Key::Right);
+    s.frame(320, 240);
+    s.key(Key::Return);
+
+    check(nestedRan);
+    check(parentLeafTriggered == 1);
+    check(parentSubTriggered == 1);
+    check(parentWeak.alive());
+    s.frame(320, 240);
+    check(!parentWeak.alive());
+}
+
+void popupMenuManagedRepopulateDoesNotCancelManualItemPress(gfx::FontFace face) {
+    Scene s(face);
+    ActionRegistry reg;
+    int saveHits = 0, manualHits = 0;
+    reg.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++saveHits; }});
+
+    auto menu = std::make_unique<PopupMenu>();
+    auto& menuRef = *menu;
+    menuRef.addItem("manual", "Manual");
+    reg.populate(menuRef, {"save"});
+    auto conn = menuRef.triggered.connect([&](const std::string& id) {
+        if (id == "manual") ++manualHits;
+    });
+    s.root.push(std::move(menu), s.c, RectF{12, 12, 0, 0});
+    s.frame();
+
+    const auto manualBounds = menuRef.children()[0]->bounds;
+    const float cx = manualBounds.x + manualBounds.width * 0.5f;
+    const float cy = manualBounds.y + manualBounds.height * 0.5f;
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, true}));
+    check(s.c.captured() == menuRef.children()[0].get());
+    check(menuRef.children()[0]->states.pressed);
+
+    reg.populate(menuRef, {"save"});
+    check(s.c.captured() == menuRef.children()[0].get());
+    check(menuRef.children()[0]->states.pressed);
+
+    check(s.send(PointerMoveEvent{cx, cy}));
+    check(s.send(PointerButtonEvent{cx, cy, MouseButton::Left, false}));
+    check(manualHits == 1);
+    check(saveHits == 0);
+}
+
+void verifyUndoStackAtomicBind(ActionRegistry& reg, Button& undoBtn, Button& redoBtn, PopupMenu& menu) {
+    UndoStack stackA(4);
+    int aVal = 0;
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(stackA.undo());
+    stackA.bind(reg);
+    reg.bind(undoBtn, "edit.undo");
+    reg.bind(redoBtn, "edit.redo");
+    reg.populate(menu, {"edit.undo", "edit.redo"});
+    check(!undoBtn.states.enabled);
+    check(redoBtn.states.enabled);
+    check(!menu.children()[0]->states.enabled);
+    check(menu.children()[1]->states.enabled);
+
+    auto heapStackB = std::make_unique<UndoStack>(4);
+    int undoCallbacks = 0;
+    int redoCallbacks = 0;
+    bool sawAtomicBind = false;
+    auto watchBind = reg.actionChanged.connect([&](const std::string& id) {
+        if (id == "edit.undo") {
+            ++undoCallbacks;
+            sawAtomicBind = !undoBtn.states.enabled && !redoBtn.states.enabled &&
+                            !menu.children()[0]->states.enabled &&
+                            !menu.children()[1]->states.enabled;
+            heapStackB.reset();
+        } else if (id == "edit.redo") {
+            ++redoCallbacks;
+        }
+    });
+    heapStackB->bind(reg);
+    check(!heapStackB);
+    check(undoCallbacks == 1);
+    check(redoCallbacks == 1);
+    check(sawAtomicBind);
+    check(!undoBtn.states.enabled);
+    check(!redoBtn.states.enabled);
+    check(!menu.children()[0]->states.enabled);
+    check(!menu.children()[1]->states.enabled);
+}
+
+void verifyUndoStackDestructiveSyncPair(ActionRegistry& reg, Button& undoBtn, Button& redoBtn,
+                                        PopupMenu& menu) {
+    auto heapStack = std::make_unique<UndoStack>(4);
+    int value = 0;
+    heapStack->bind(reg);
+    check(heapStack->push([&] { ++value; }, [&] { --value; }));
+    check(undoBtn.states.enabled);
+    check(!redoBtn.states.enabled);
+    check(menu.children()[0]->states.enabled);
+    check(!menu.children()[1]->states.enabled);
+
+    int undoEvents = 0;
+    int redoEvents = 0;
+    auto watchDestroy = reg.actionChanged.connect([&](const std::string& id) {
+        if (id == "edit.undo") {
+            ++undoEvents;
+            check(!undoBtn.states.enabled);
+            check(redoBtn.states.enabled);
+            check(!menu.children()[0]->states.enabled);
+            check(menu.children()[1]->states.enabled);
+            heapStack.reset();
+        } else if (id == "edit.redo") {
+            ++redoEvents;
+        }
+    });
+    check(heapStack->undo());
+    check(!heapStack);
+    check(undoEvents == 1);
+    check(redoEvents == 1);
+    check(!undoBtn.states.enabled);
+    check(redoBtn.states.enabled);
+    check(!menu.children()[0]->states.enabled);
+    check(menu.children()[1]->states.enabled);
+}
+
+void verifyUndoStackAtomicSyncPair(ActionRegistry& reg, Button& undoBtn, Button& redoBtn, PopupMenu& menu) {
+    UndoStack stackC(4);
+    int cVal = 0;
+    stackC.bind(reg);
+    check(stackC.push([&] { ++cVal; }, [&] { --cVal; }));
+    check(undoBtn.states.enabled);
+    check(!redoBtn.states.enabled);
+
+    bool expectedUndo = false;
+    bool expectedRedo = true;
+    int atomicSyncs = 0;
+    auto watchSync = reg.actionChanged.connect([&](const std::string& id) {
+        if (id != "edit.undo") return;
+        check(undoBtn.states.enabled == expectedUndo);
+        check(redoBtn.states.enabled == expectedRedo);
+        check(menu.children()[0]->states.enabled == expectedUndo);
+        check(menu.children()[1]->states.enabled == expectedRedo);
+        ++atomicSyncs;
+    });
+    check(stackC.undo());
+    check(atomicSyncs == 1);
+    expectedUndo = true;
+    expectedRedo = false;
+    check(stackC.redo());
+    check(atomicSyncs == 2);
+    check(undoBtn.states.enabled);
+    check(!redoBtn.states.enabled);
+    watchSync.disconnect();
+    verifyUndoStackDestructiveSyncPair(reg, undoBtn, redoBtn, menu);
+}
+
+void undoStackBindAndSyncPairAreAtomic(gfx::FontFace) {
+    ActionRegistry reg;
+    Button undoBtn("Undo"), redoBtn("Redo");
+    PopupMenu menu;
+    verifyUndoStackAtomicBind(reg, undoBtn, redoBtn, menu);
+    verifyUndoStackAtomicSyncPair(reg, undoBtn, redoBtn, menu);
+}
+
+void undoStackSupersededRedoSkipsStaleNotification(gfx::FontFace) {
+    ActionRegistry reg;
+    UndoStack stackA(4), stackB(4);
+    int aVal = 0, bVal = 0;
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(stackB.push([&] { ++bVal; }, [&] { --bVal; }));
+
+    int redoNotifies = 0;
+    bool claimedInBind = false;
+    auto watchBind = reg.actionChanged.connect([&](const std::string& id) {
+        if (id == "edit.undo" && !claimedInBind) {
+            claimedInBind = true;
+            stackB.bind(reg, "other.undo", "edit.redo");
+        } else if (id == "edit.redo") {
+            ++redoNotifies;
+        }
+    });
+    stackA.bind(reg, "edit.undo", "edit.redo");
+    check(claimedInBind);
+    check(redoNotifies == 1);
+    watchBind.disconnect();
+
+    ActionRegistry regSync;
+    UndoStack syncA(4), syncB(4);
+    int sa = 0, sb = 0;
+    syncA.bind(regSync, "edit.undo", "edit.redo");
+    check(syncA.push([&] { ++sa; }, [&] { --sa; }));
+    check(syncB.push([&] { ++sb; }, [&] { --sb; }));
+
+    int syncRedoNotifies = 0;
+    bool claimedInSync = false;
+    auto watchSync = regSync.actionChanged.connect([&](const std::string& id) {
+        if (id == "edit.undo" && !claimedInSync) {
+            claimedInSync = true;
+            syncB.bind(regSync, "other.undo", "edit.redo");
+        } else if (id == "edit.redo") {
+            ++syncRedoNotifies;
+        }
+    });
+    check(syncA.undo());
+    check(claimedInSync);
+    check(syncRedoNotifies == 1);
+    check(!regSync.find("edit.redo")->enabled);
+}
+
+void lineEditReadOnlyAndPasswordHistory(gfx::FontFace face) {
+    Scene s(face);
+    auto& col = s.root.emplace<FlexBox>(Direction::Column);
+    auto& roLine = col.emplace<LineEdit>("readonly");
+    roLine.readOnly = true;
+    auto& roText = col.emplace<TextEdit>("multiline");
+    roText.readOnly = true;
+    auto& pwLine = col.emplace<LineEdit>("secret");
+    pwLine.passwordMode = true;
+    auto& edLine = col.emplace<LineEdit>();
+    ActionRegistry reg;
+    int docUndo = 0, docRedo = 0;
+    reg.registerAction({"undo", "Undo", {}, {}, Key::Z, window::ModCtrl, true, false, false,
+                        [&] { ++docUndo; }});
+    reg.registerAction({"redo", "Redo", {}, {}, Key::Z, window::ModCtrl | window::ModShift,
+                        true, false, false, [&] { ++docRedo; }});
+    reg.registerAction({"redoY", "RedoY", {}, {}, Key::Y, window::ModCtrl, true, false, false,
+                        [&] { ++docRedo; }});
+    reg.bindShortcuts(s.c, s.root);
+    s.frame();
+
+    s.c.focus(&roLine);
+    s.key(Key::Z, window::ModCtrl);
+    s.key(Key::Z, window::ModCtrl | window::ModShift);
+    s.key(Key::Y, window::ModCtrl);
+    check(docUndo == 1);
+    check(docRedo == 2);
+
+    s.c.focus(&roText);
+    s.key(Key::Z, window::ModCtrl);
+    s.key(Key::Z, window::ModCtrl | window::ModShift);
+    s.key(Key::Y, window::ModCtrl);
+    check(docUndo == 2);
+    check(docRedo == 4);
+
+    s.c.focus(&pwLine);
+    s.key(Key::Z, window::ModCtrl);
+    s.key(Key::Z, window::ModCtrl | window::ModShift);
+    s.key(Key::Y, window::ModCtrl);
+    pwLine.readOnly = true;
+    s.key(Key::Z, window::ModCtrl);
+    s.key(Key::Y, window::ModCtrl);
+    check(docUndo == 2);
+    check(docRedo == 4);
+
+    s.c.focus(&edLine);
+    edLine.insert("ab");
+    s.key(Key::Z, window::ModCtrl);
+    check(edLine.text().empty());
+    s.key(Key::Z, window::ModCtrl | window::ModShift);
+    check(edLine.text() == "ab");
+    s.key(Key::Z, window::ModSuper);
+    check(edLine.text().empty());
+    s.key(Key::Y, window::ModSuper);
+    check(edLine.text() == "ab");
+    check(s.send(window::ImePreeditEvent{"xy", 0, 2}));
+    s.key(Key::Z, window::ModCtrl);
+    check(edLine.text() == "ab");
+    s.key(Key::Escape);
+    check(s.send(KeyEvent{Key::Z, 0, true, false, window::ModCtrl | window::ModAlt, "z"}));
+    check(edLine.text() == "abz");
+    check(docUndo == 2);
+    check(docRedo == 4);
+}
 } // namespace
 
 int main() {
@@ -3758,7 +5791,41 @@ int main() {
                           framedDialog, dialogArrangeChrome, dialogInitialFocus,
                           containerFocusPolicy, splitterDividerFocus, retainedFocusFields,
                           selectedGhostFeedback, darkDialogBands, paletteFocusContrast, overlayShadowAndScrim,
-                          dialogWrappedBodyHeight})
+                          dialogWrappedBodyHeight, modalKeyClampAndEscape, modalReparentDoesNotLeakKey,
+                          submenuPopulateAndBindIdempotency, crossRegistryBindAndDirectMenuPopulate,
+                          crossRegistryMenuSwap, popupMenuDismissalAndLifetimeGuards,
+                          buttonBindSyncPaintReset, popupMenuDisabledRowClickWhileSubmenuOpen,
+                          toolbarReentrantSetRegistryPreservesIcon,
+                          checkableSubmenuSyncRenderDeliversTriggered,
+                          popupMenuPopulateSnapshotsIds,
+                          submenuDismissSyncDestroyDeliversParentTriggered,
+                          popupMenuAtomicSyncBeforeSyncPaint,
+                          sharedButtonAndPopupMenuSyncBeforePaint,
+                          modalConsumedEscapeSelfDestroyKeepsModalOpen,
+                          undoStackReentrantTriggerDuringBindDoesNotRunOldRedo,
+                          coveredSubmenuPreservedAcrossModalAndRepopulate,
+                          popupMenuReusePreservesNodeIds, toolbarResetAndGlyphSync,
+                          undoStackMultiRegistryOwnership, undoStackReentrantBind,
+                          undoStackReentrantPushAndDestroy, undoStackReentrantUndoAndOverlap,
+                          popupMenuRepopulateCancelsPressedManagedRow,
+                          popupMenuSyncRenderInSubmenuTriggeredKeepsParentAlive,
+                          popupMenuExternalTakeDropsStaleMetadata,
+                          popupMenuExternalTakeRemapsHighlight,
+                          popupMenuHighlightAfterExternalTake,
+                          popupMenuExternalTakeAddReorder,
+                          popupMenuThrowingTriggeredStillDefersRetirement,
+                          popupMenuParentDismissFlushKeepsTriggeredAlive,
+                          popupMenuRepopulateInTriggeredDefersRowRetirement,
+                          popupMenuSubmenuPopulateTakeDoesNotMisattribute,
+                          popupMenuDetachedRepopulateReattachCancelsCapture,
+                          popupMenuTakeOpenSubmenuRowStillClosesSubmenu,
+                          popupMenuDeferredHoverTracksRowNodeId,
+                          popupMenuNestedBucketScopeRestoresOuterBucket,
+                          popupMenuOutermostBucketSurvivesNestedDismissFlush,
+                          popupMenuManagedRepopulateDoesNotCancelManualItemPress,
+                          undoStackBindAndSyncPairAreAtomic,
+                          undoStackSupersededRedoSkipsStaleNotification,
+                          lineEditReadOnlyAndPasswordHistory})
             test(*face);
     } catch (const std::exception& e) {
         std::cerr << "test_ui failed at " << e.what() << '\n';

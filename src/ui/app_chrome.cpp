@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace nuski::ui {
@@ -121,14 +122,18 @@ public:
 
 // --- ActionRegistry ---
 
-void ActionRegistry::registerAction(Action action) {
-    const std::string actionId = action.id;
-    if (auto* existing = find(actionId)) {
+void ActionRegistry::installActionQuiet(Action action) {
+    if (auto* existing = find(action.id)) {
         *existing = std::move(action);
     } else {
         actions_.push_back(std::move(action));
     }
-    actionChanged.emit(actionId);
+}
+
+void ActionRegistry::registerAction(Action action) {
+    const std::string actionId = action.id;
+    installActionQuiet(std::move(action));
+    notifyActionChanged(actionId);
 }
 
 Action* ActionRegistry::find(std::string_view id) noexcept {
@@ -152,9 +157,16 @@ bool ActionRegistry::trigger(std::string_view id) {
     const std::string actionId = action->id;
     if (action->checkable) {
         action->checked = !action->checked;
-        actionChanged.emit(actionId);
+        notifyActionChanged(actionId);
     }
     if (callback) callback();
+    return true;
+}
+
+bool ActionRegistry::setEnabledQuiet(std::string_view id, bool enabled) {
+    auto* action = find(id);
+    if (!action || action->enabled == enabled) return false;
+    action->enabled = enabled;
     return true;
 }
 
@@ -164,7 +176,7 @@ bool ActionRegistry::setEnabled(std::string_view id, bool enabled) {
     if (action->enabled == enabled) return true;
     action->enabled = enabled;
     const std::string actionId = action->id;
-    actionChanged.emit(actionId);
+    notifyActionChanged(actionId);
     return true;
 }
 
@@ -174,7 +186,7 @@ bool ActionRegistry::setChecked(std::string_view id, bool checked) {
     if (action->checked == checked) return true;
     action->checked = checked;
     const std::string actionId = action->id;
-    actionChanged.emit(actionId);
+    notifyActionChanged(actionId);
     return true;
 }
 
@@ -202,12 +214,16 @@ bool handleShortcut(WeakRef<ActionRegistry> weak, const KeyEvent& e) {
     return matched;
 }
 
-void syncButton(Button& button, const Action* action) {
-    button.requestFrame();
+void syncButtonState(Button& button, const Action* action) {
     button.states.enabled = action && action->enabled;
     if (!action) return;
     button.accessibleName = action->label;
     button.states.checked = action->checkable && action->checked;
+}
+
+template <class Binding>
+bool bindingLive(const Binding& entry) noexcept {
+    return entry.target.alive() && entry.connections && entry.connections->active();
 }
 } // namespace
 
@@ -247,41 +263,178 @@ bool ActionRegistry::setShortcut(std::string_view id, Key key, std::uint8_t mods
     action->key = key;
     action->mods = key == Key::Unknown ? std::uint8_t(window::ModNone) : mods;
     action->shortcutHint = key == Key::Unknown ? std::string{} : std::move(hint);
-    actionChanged.emit(action->id);
+    const std::string actionId = action->id;
+    notifyActionChanged(actionId);
     return true;
 }
 
+PopupMenu::ManagedEntryState ActionRegistry::managedEntryState(const Action* action) {
+    if (!action) return {};
+    return {action->enabled, action->label, action->checkable,
+            action->checkable && action->checked, action->shortcutHint};
+}
+
+void ActionRegistry::syncBoundTargets(const std::string& id, std::vector<WeakRef<Widget>>& dirty) {
+    const Action* action = find(id);
+    const auto state = managedEntryState(action);
+    for (const auto& entry : buttonBindings_) {
+        if (entry.actionId != id || !bindingLive(entry)) continue;
+        entry.target.invoke([&](Button& btn) {
+            syncButtonState(btn, action);
+            dirty.emplace_back(btn);
+        });
+    }
+    for (const auto& entry : menuBindings_) {
+        if (!bindingLive(entry)) continue;
+        entry.target.invoke([&](PopupMenu& menu) {
+            if (menu.syncManagedEntry(id, state)) dirty.emplace_back(menu);
+        });
+    }
+}
+
+void ActionRegistry::notifyActionsChanged(std::span<const ActionNotify> items) {
+    if (items.empty()) return;
+    const std::vector<ActionNotify> copy(items.begin(), items.end());
+    const WeakRef<ActionRegistry> self(*this);
+    std::vector<WeakRef<Widget>> dirty;
+    for (const auto& item : copy) syncBoundTargets(item.id, dirty);
+    std::erase_if(buttonBindings_, [](const ButtonBinding& b) { return !bindingLive(b); });
+    std::erase_if(menuBindings_, [](const MenuBinding& m) { return !bindingLive(m); });
+    for (const auto& item : copy) {
+        if (!self.alive()) break;
+        if (item.undoToken != 0 && !ownsUndoAction(item.id, item.undoToken)) continue;
+        actionChanged.emit(item.id);
+    }
+    for (auto& widget : dirty) {
+        widget.invoke([](Widget& w) { w.requestFrame(); });
+    }
+}
+
+void ActionRegistry::notifyActionChanged(const std::string& id) {
+    const ActionNotify item{id, 0};
+    notifyActionsChanged(std::span<const ActionNotify>(&item, 1));
+}
+
+std::uint64_t ActionRegistry::claimUndoAction(std::string_view id) {
+    const std::uint64_t token = ++nextUndoToken_;
+    for (auto& owner : undoOwners_) {
+        if (owner.actionId == id) {
+            owner.token = token;
+            return token;
+        }
+    }
+    undoOwners_.push_back({std::string(id), token});
+    return token;
+}
+
+bool ActionRegistry::ownsUndoAction(std::string_view id, std::uint64_t token) const noexcept {
+    for (const auto& owner : undoOwners_) {
+        if (owner.actionId == id) return owner.token == token;
+    }
+    return false;
+}
+
+std::shared_ptr<ActionRegistry::ConnectionPair> ActionRegistry::claimTargetBinding(
+    bool menuSlot, Widget& target, ScopedConnection connection) {
+    struct SlotEntry {
+        WeakRef<Widget> target;
+        std::weak_ptr<ConnectionPair> connections;
+    };
+    struct Table {
+        std::unordered_map<NodeId, SlotEntry> entries;
+        std::size_t pruneAt{64};
+    };
+    // ActionRegistry/Widget bindings are UI-thread affine.
+    thread_local Table tables[2];
+    auto& table = tables[menuSlot ? 1 : 0];
+    if (table.entries.size() >= table.pruneAt) {
+        std::erase_if(table.entries, [](const auto& kv) {
+            return !kv.second.target.alive() || kv.second.connections.expired();
+        });
+        table.pruneAt = std::max<std::size_t>(64, table.entries.size() * 2);
+    }
+    const NodeId id = target.nodeId();
+    if (auto it = table.entries.find(id); it != table.entries.end()) {
+        if (auto prev = it->second.connections.lock()) prev->disconnect();
+    }
+    auto pair = std::make_shared<ConnectionPair>(ConnectionPair{std::move(connection), true});
+    table.entries[id] = SlotEntry{WeakRef<Widget>(target), pair};
+    return pair;
+}
+
 void ActionRegistry::bind(Button& button, std::string id) {
-    auto self = WeakRef<ActionRegistry>(*this);
+    const WeakRef<ActionRegistry> self(*this);
+    const WeakRef<Button> btnRef(button);
     if (button.semanticId.empty()) button.semanticId = id;
-    syncButton(button, find(id));
-    button.keep(actionChanged.connect(WeakRef<Button>(button), [self, id](Button& b, const auto& key) {
-        if (key == id) self.invoke([&](ActionRegistry& r) { syncButton(b, r.find(id)); });
-    }));
-    button.keep(button.clicked.connect(self, [id](ActionRegistry& r) { r.trigger(id); }));
+    syncButtonState(button, find(id));
+    auto clickConn = button.clicked.connect(self, [id](ActionRegistry& r) { r.trigger(id); });
+    auto pair = claimTargetBinding(false, button, std::move(clickConn));
+    std::erase_if(buttonBindings_, [&](const ButtonBinding& entry) {
+        return entry.id == button.nodeId() || !bindingLive(entry);
+    });
+    buttonBindings_.push_back({button.nodeId(), std::move(id), btnRef, std::move(pair)});
+    btnRef.invoke([](Button& b) { b.requestFrame(); });
+}
+
+std::vector<std::string> ActionRegistry::resolveMenuIds(const std::vector<std::string>& ids) const {
+    std::vector<std::string> resolved;
+    resolved.reserve(ids.size());
+    for (const auto& id : ids) {
+        if (id.empty() || find(id) != nullptr) resolved.push_back(id);
+    }
+    return resolved;
+}
+
+bool ActionRegistry::syncMenuAction(PopupMenu& menu, std::string_view id) const {
+    return menu.syncManagedEntry(id, managedEntryState(find(id)));
+}
+
+void ActionRegistry::syncManagedMenuItems(PopupMenu& menu,
+                                          const std::vector<std::string>& resolved) const {
+    for (const auto& id : resolved) {
+        if (!id.empty()) (void)syncMenuAction(menu, id);
+    }
+}
+
+void ActionRegistry::buildManagedMenuItems(PopupMenu& menu,
+                                           const std::vector<std::string>& resolved) const {
+    for (const auto& id : resolved) {
+        if (id.empty()) {
+            menu.addManagedSeparator();
+            continue;
+        }
+        const auto* action = find(id);
+        if (!action) continue;
+        auto& item = menu.addManagedItem(id, action->label, action->checkable, action->checked,
+                                         action->shortcutHint);
+        syncButtonState(item, action);
+    }
 }
 
 void ActionRegistry::populate(PopupMenu& menu, const std::vector<std::string>& ids) {
-    auto self = WeakRef<ActionRegistry>(*this);
-    for (const auto& id : ids) {
-        if (id.empty()) {
-            menu.addSeparator();
-            continue;
-        }
-        auto* action = find(id);
-        if (!action) continue;
-        auto& item = menu.addItem(id, action->label, action->checkable, action->checked, action->shortcutHint);
-        syncButton(item, action);
-        item.keep(actionChanged.connect(WeakRef<Button>(item), [self, id](Button& b, const auto& key) {
-            if (key == id) self.invoke([&](ActionRegistry& r) { syncButton(b, r.find(id)); });
-        }));
+    const std::vector<std::string> requestedIds(ids);
+    const WeakRef<ActionRegistry> self(*this);
+    const WeakRef<PopupMenu> menuRef(menu);
+    menu.dismissOpenSubmenus();
+    if (!self.alive() || !menuRef.alive()) return;
+    const auto resolved = resolveMenuIds(requestedIds);
+    if (menu.matchesManagedLayout(resolved)) {
+        menu.cancelManagedPresses();
+        syncManagedMenuItems(menu, resolved);
+    } else {
+        menu.clearManagedItems();
+        if (!self.alive() || !menuRef.alive()) return;
+        buildManagedMenuItems(menu, resolved);
     }
-    menu.keep(actionChanged.connect(WeakRef<PopupMenu>(menu), [self](PopupMenu& m, const auto& id) {
-        self.invoke([&](ActionRegistry& r) {
-            if (auto* a = r.find(id)) m.syncItem(id, a->checkable, a->shortcutHint);
-        });
-    }));
-    menu.keep(menu.triggered.connect(self, [](ActionRegistry& r, const auto& id) { r.trigger(id); }));
+    menu.setManagedTrigger([self](std::string_view id) {
+        self.invoke([&](ActionRegistry& r) { r.trigger(id); });
+    });
+    auto pair = claimTargetBinding(true, menu);
+    std::erase_if(menuBindings_, [&](const MenuBinding& entry) {
+        return entry.id == menu.nodeId() || !bindingLive(entry);
+    });
+    menuBindings_.push_back({menu.nodeId(), menuRef, std::move(pair)});
+    menuRef.invoke([](PopupMenu& m) { m.requestFrame(); });
 }
 
 void UndoStack::execute(const std::function<void()>& fn) {
@@ -303,6 +456,7 @@ bool UndoStack::push(std::function<void()> apply, std::function<void()> revert) 
     entries_.push_back({std::move(apply), std::move(revert)});
     if (entries_.size() > limit_) entries_.erase(entries_.begin());
     cursor_ = entries_.size();
+    ++epoch_;
     changed.emit();
     return true;
 }
@@ -311,6 +465,7 @@ bool UndoStack::undo() {
     if (!canUndo() || executing_) return false;
     execute(entries_[cursor_ - 1].revert);
     --cursor_;
+    ++epoch_;
     changed.emit();
     return true;
 }
@@ -319,6 +474,7 @@ bool UndoStack::redo() {
     if (!canRedo() || executing_) return false;
     execute(entries_[cursor_].apply);
     ++cursor_;
+    ++epoch_;
     changed.emit();
     return true;
 }
@@ -327,33 +483,109 @@ void UndoStack::clear() {
     if (executing_) return;
     entries_.clear();
     cursor_ = 0;
+    ++epoch_;
     changed.emit();
 }
 
-void UndoStack::bind(ActionRegistry& registry, std::string undoId, std::string redoId) {
-    auto self = WeakRef<UndoStack>(*this);
-    auto install = [&](const std::string& id, const char* label, bool undoing) {
-        Action action;
-        if (auto* existing = registry.find(id)) action = *existing;
-        else {
-            action.id = id;
-            action.label = label;
-        }
-        action.enabled = undoing ? canUndo() : canRedo();
-        action.trigger = [self, undoing] {
-            self.invoke([&](UndoStack& stack) { undoing ? stack.undo() : stack.redo(); });
-        };
-        registry.registerAction(std::move(action));
+bool UndoStack::syncQuietAction(ActionRegistry& registry, const std::string& id,
+                                std::uint64_t token, bool enabled,
+                                std::vector<ActionRegistry::ActionNotify>& changed) {
+    if (!registry.ownsUndoAction(id, token)) return false;
+    if (registry.setEnabledQuiet(id, enabled)) changed.push_back({id, token});
+    return true;
+}
+
+bool UndoStack::syncPair(WeakRef<UndoStack> self, WeakRef<ActionRegistry> regRef,
+                         const std::string& undoId, std::uint64_t undoToken,
+                         const std::string& redoId, std::uint64_t redoToken) {
+    std::uint64_t expectedEpoch = 0;
+    bool undoAvail = false;
+    bool redoAvail = false;
+    if (!self.invoke([&](const UndoStack& stack) {
+            expectedEpoch = stack.epoch_;
+            undoAvail = stack.canUndo();
+            redoAvail = stack.canRedo();
+        })) {
+        return false;
+    }
+    bool owned = false;
+    regRef.invoke([&](ActionRegistry& r) {
+        std::vector<ActionRegistry::ActionNotify> changed;
+        const bool u =
+            undoId != redoId && syncQuietAction(r, undoId, undoToken, undoAvail, changed);
+        const bool rd = syncQuietAction(r, redoId, redoToken, redoAvail, changed);
+        owned = u || rd;
+        if (!changed.empty()) r.notifyActionsChanged(changed);
+    });
+    bool epochUnchanged = false;
+    self.invoke([&](const UndoStack& stack) { epochUnchanged = stack.epoch_ == expectedEpoch; });
+    return owned && epochUnchanged && regRef.alive();
+}
+
+void UndoStack::syncAndPrune(WeakRef<UndoStack> self, WeakRef<ActionRegistry> regRef,
+                             const std::string& undoId, std::uint64_t undoToken,
+                             const std::string& redoId, std::uint64_t redoToken) {
+    if (!syncPair(self, regRef, undoId, undoToken, redoId, redoToken)) {
+        self.invoke([](UndoStack& stack) { stack.pruneBindings(); });
+    }
+}
+
+bool UndoStack::ownsAction(WeakRef<ActionRegistry> regRef, std::string_view id,
+                           std::uint64_t token) noexcept {
+    bool owned = false;
+    regRef.invoke([&](const ActionRegistry& r) { owned = r.ownsUndoAction(id, token); });
+    return owned;
+}
+
+bool UndoStack::bindingActive(const Binding& binding) noexcept {
+    bool active = false;
+    binding.registry.invoke([&](const ActionRegistry& r) {
+        active = r.ownsUndoAction(binding.undoId, binding.undoToken) ||
+                 r.ownsUndoAction(binding.redoId, binding.redoToken);
+    });
+    return active;
+}
+
+void UndoStack::pruneBindings() {
+    std::erase_if(bindings_, [](const Binding& b) { return !bindingActive(b); });
+}
+
+void UndoStack::installAction(ActionRegistry& registry, WeakRef<UndoStack> self,
+                              WeakRef<ActionRegistry> regRef, const std::string& id,
+                              std::uint64_t token, const char* label, bool undoing, bool enabled) {
+    Action action;
+    if (auto* existing = registry.find(id)) action = *existing;
+    else {
+        action.id = id;
+        action.label = label;
+    }
+    action.enabled = enabled;
+    action.trigger = [self, regRef, id, token, undoing] {
+        if (!UndoStack::ownsAction(regRef, id, token)) return;
+        self.invoke([&](UndoStack& stack) { undoing ? stack.undo() : stack.redo(); });
     };
-    install(undoId, "Undo", true);
-    install(redoId, "Redo", false);
-    bindings_.push_back(changed.connect(WeakRef<ActionRegistry>(registry),
-        [self, undoId, redoId](ActionRegistry& r) {
-            self.invoke([&](UndoStack& stack) {
-                r.setEnabled(undoId, stack.canUndo());
-                r.setEnabled(redoId, stack.canRedo());
-            });
-        }));
+    registry.installActionQuiet(std::move(action));
+}
+
+void UndoStack::bind(ActionRegistry& registry, std::string undoId, std::string redoId) {
+    const auto self = WeakRef<UndoStack>(*this);
+    const auto regRef = WeakRef<ActionRegistry>(registry);
+    const std::uint64_t undoToken = registry.claimUndoAction(undoId);
+    const std::uint64_t redoToken = registry.claimUndoAction(redoId);
+    pruneBindings();
+    installAction(registry, self, regRef, undoId, undoToken, "Undo", true, canUndo());
+    installAction(registry, self, regRef, redoId, redoToken, "Redo", false, canRedo());
+    std::vector<ActionRegistry::ActionNotify> notify;
+    if (undoId != redoId) notify.push_back({undoId, undoToken});
+    notify.push_back({redoId, redoToken});
+    registry.notifyActionsChanged(notify);
+    if (!self.alive() || !regRef.alive()) return;
+    if (!ownsAction(regRef, undoId, undoToken) && !ownsAction(regRef, redoId, redoToken)) return;
+    auto conn = changed.connect([self, regRef, undoId, redoId, undoToken, redoToken] {
+        syncAndPrune(self, regRef, undoId, undoToken, redoId, redoToken);
+    });
+    bindings_.push_back({regRef, undoId, redoId, undoToken, redoToken, std::move(conn)});
+    syncAndPrune(self, regRef, undoId, undoToken, redoId, redoToken);
 }
 // --- MenuBar ---
 
@@ -480,36 +712,56 @@ ToolBar::ToolBar(ActionRegistry* registry)
 }
 
 void ToolBar::setRegistry(ActionRegistry* registry) {
+    const WeakRef<ToolBar> self(*this);
     registry_ = weakRegistry(registry);
     connectRegistry();
     syncFromRegistry();
+    self.invoke([](ToolBar& bar) { bar.requestFrame(); });
 }
 
 void ToolBar::connectRegistry() {
     registryConn_.disconnect();
     registry_.invoke([this](ActionRegistry& reg) {
         registryConn_ = reg.actionChanged.connect(
-            WeakRef<ToolBar>(*this), [](ToolBar& bar, std::string) { bar.syncFromRegistry(); bar.requestFrame(); });
+            WeakRef<ToolBar>(*this), [](ToolBar& bar, std::string) {
+                const WeakRef<ToolBar> self(bar);
+                bar.syncFromRegistry();
+                self.invoke([](ToolBar& live) { live.requestFrame(); });
+            });
     });
 }
 
 void ToolBar::syncItem(Item& item) {
-    registry_.invoke([&item](const ActionRegistry& reg) {
+    bool found = false;
+    registry_.invoke([&](const ActionRegistry& reg) {
         const auto* action = reg.find(item.actionId);
         if (!action) return;
+        found = true;
         item.button.invoke([&](ToolButton& btn) {
             btn.states.enabled = action->enabled;
             btn.states.checked = action->checkable && action->checked;
             btn.accessibleName = action->label;
             btn.tooltip = action->label;
+            btn.glyph_ = fallbackGlyph(*action);
             applyToolButtonIcon(btn, item.actionId, action->iconSvg, item.lastIconSvg);
         });
+    });
+    if (found) return;
+    item.button.invoke([&](ToolButton& btn) {
+        btn.states.enabled = false;
+        btn.states.checked = false;
+        btn.accessibleName = item.actionId;
+        btn.tooltip = item.actionId;
+        btn.glyph_ = "*";
+        item.lastIconSvg.clear();
+        if (btn.hasMask()) btn.setMaskProvider({}, {});
     });
 }
 
 void ToolBar::syncFromRegistry() {
+    const WeakRef<ToolBar> self(*this);
     std::erase_if(items_, [](const Item& item) { return !item.button.alive(); });
-    for (auto& item : items_) syncItem(item);
+    for (std::size_t i = 0; self.alive() && i < items_.size(); ++i) syncItem(items_[i]);
 }
 
 ToolButton& ToolBar::addAction(std::string actionId) {

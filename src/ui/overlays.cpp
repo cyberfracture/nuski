@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/overlays.h>
+#include <nuski/ui/app_chrome.h>
 #include <nuski/ui/icons.h>
 #include "chrome.h"
 #include "vertical_bar.h"
 
+#include <algorithm>
+#include <unordered_map>
 #include <utility>
 
 namespace nuski::ui {
@@ -40,12 +43,53 @@ float itemHeight(const Widget& w, bool compact) {
     if (w.role != SemanticRole::MenuItem) return 9.f;
     return compact ? 24.f : 28.f;
 }
+
+float menuScrollbarGutter(bool compact, float contentHeight, float height) {
+    return (compact && contentHeight > height) ? detail::VerticalBar::gutter : 0.f;
+}
+
+bool sameWidget(WeakRef<Widget> ref, const Widget* ptr) {
+    bool same = false;
+    ref.invoke([&](const Widget& w) { same = &w == ptr; });
+    return same;
+}
+
+template <class Row>
+NodeId rowIdAt(const std::vector<Row>& rows, std::size_t index) noexcept {
+    return index < rows.size() ? rows[index].id : 0;
+}
+
+template <class Row>
+void rebuildRowsForChildren(std::vector<Row>& rows,
+                            const std::vector<std::unique_ptr<Widget>>& kids) {
+    std::unordered_map<NodeId, Row> byId;
+    byId.reserve(rows.size());
+    for (auto& row : rows) byId.emplace(row.id, std::move(row));
+    rows.clear();
+    rows.reserve(kids.size());
+    for (const auto& child : kids) {
+        const NodeId id = child->nodeId();
+        if (auto it = byId.find(id); it != byId.end())
+            rows.push_back(std::move(it->second));
+        else
+            rows.push_back({id, {}, false, false, {}});
+    }
+}
+
+template <class Row>
+std::size_t findRowIndexById(const std::vector<Row>& rows, NodeId id) noexcept {
+    if (id == 0) return PopupMenu::kNoHighlight;
+    const auto it = std::find_if(rows.begin(), rows.end(),
+                                 [id](const Row& row) { return row.id == id; });
+    return it == rows.end() ? PopupMenu::kNoHighlight
+                            : static_cast<std::size_t>(it - rows.begin());
+}
 } // namespace
 
 class PopupMenu::MenuEntry final : public Button {
 public:
-    MenuEntry(std::string caption, std::function<void(UiContext&)> fire)
-        : Button(std::move(caption), ButtonVariant::Ghost), fire_(std::move(fire)) {
+    explicit MenuEntry(std::string caption)
+        : Button(std::move(caption), ButtonVariant::Ghost) {
         role = SemanticRole::MenuItem;
         states.focusable = false;
     }
@@ -53,9 +97,41 @@ public:
     std::string shortcut;
     IconMask arrow;
     MenuColumns columns;
+    std::uint64_t pressEpoch_{0};
+    bool managedPress_{false};
 
     std::string semanticDescription() const override { return shortcut; }
-    void activate(UiContext& c) override { fire_(c); }
+    void activate(UiContext& c) override {
+        if (auto* menu = dynamic_cast<PopupMenu*>(parent())) menu->chooseEntry(*this, c);
+    }
+
+    bool staleManagedPress(const PopupMenu* menu) const noexcept {
+        return managedPress_ && menu && pressEpoch_ != menu->managedEpoch_;
+    }
+
+    bool onPointer(const PointerButtonEvent& e, UiContext& c) override {
+        const auto* menu = dynamic_cast<const PopupMenu*>(parent());
+        if (e.button == MouseButton::Left && e.pressed) {
+            managedPress_ = menu && menu->isWidgetManaged(*this);
+            pressEpoch_ = menu ? menu->managedEpoch_ : 0;
+        } else if (e.button == MouseButton::Left) {
+            const bool stale = staleManagedPress(menu);
+            managedPress_ = false;
+            if (stale) {
+                states.pressed = false;
+                return true;
+            }
+        }
+        return Button::onPointer(e, c);
+    }
+
+    bool onMove(const PointerMoveEvent& e, UiContext& c) override {
+        if (staleManagedPress(dynamic_cast<const PopupMenu*>(parent()))) {
+            states.pressed = false;
+            return false;
+        }
+        return Button::onMove(e, c);
+    }
 
     void paint(Painter& p, UiContext& c) override {
         const auto& t = c.theme;
@@ -93,9 +169,79 @@ private:
         textTruncated |= c.text(p, {right - shortcutWidth, box.y, shortcutWidth, box.height},
                                 shortcut, muted, 12);
     }
-
-    std::function<void(UiContext&)> fire_;
 };
+
+struct PopupMenu::RetireGuard {
+    WeakRef<UiContext> ctx;
+    std::vector<std::unique_ptr<Widget>> menus;
+    void detachClosed(const std::vector<WeakRef<PopupMenu>>& chain) {
+        for (const auto& target : chain) {
+            target.invoke([&](PopupMenu& menu) {
+                if (menu.visible) return;
+                if (auto* stack = dynamic_cast<OverlayStack*>(menu.parent())) {
+                    if (auto owned = stack->take(menu)) {
+                        auto& dest = menu.retireBucket_ ? *menu.retireBucket_ : menus;
+                        dest.push_back(std::move(owned));
+                    }
+                }
+            });
+        }
+    }
+    ~RetireGuard() {
+        ctx.invoke([&](UiContext& live) {
+            for (auto& w : menus) PopupMenu::retireWidget(live, std::move(w));
+        });
+    }
+};
+
+struct PopupMenu::BucketScope {
+    std::vector<WeakRef<PopupMenu>> claimed;
+    void claim(const WeakRef<PopupMenu>& target, std::vector<std::unique_ptr<Widget>>* bucket) {
+        target.invoke([&](PopupMenu& menu) {
+            if (menu.retireBucket_) return;
+            menu.retireBucket_ = bucket;
+            claimed.push_back(target);
+        });
+    }
+    BucketScope(const std::vector<WeakRef<PopupMenu>>& chain,
+                std::vector<std::unique_ptr<Widget>>* bucket) {
+        claimed.reserve(chain.size());
+        for (const auto& target : chain) claim(target, bucket);
+    }
+    BucketScope(PopupMenu& menu, std::vector<std::unique_ptr<Widget>>* bucket) {
+        claim(WeakRef<PopupMenu>(menu), bucket);
+    }
+    ~BucketScope() {
+        for (auto it = claimed.rbegin(); it != claimed.rend(); ++it) {
+            it->invoke([](PopupMenu& menu) { menu.retireBucket_ = nullptr; });
+        }
+    }
+};
+
+void PopupMenu::retireWidget(UiContext& c, std::unique_ptr<Widget> w) {
+    ActionRegistry::retireLater(c, std::move(w));
+}
+
+void PopupMenu::deferRemoval(UiContext* c, std::unique_ptr<Widget> removed) {
+    if (!removed) return;
+    if (retireBucket_) {
+        removed->visible = false;
+        retireBucket_->push_back(std::move(removed));
+    } else if (c) {
+        retireWidget(*c, std::move(removed));
+    }
+}
+
+size_t PopupMenu::resolveSubmenuRow(NodeId rowId) {
+    syncRowsWithChildren();
+    const size_t idx = findRowIndexById(rows_, rowId);
+    return idx != kNoHighlight && hasSubmenu(idx) ? idx : kNoHighlight;
+}
+
+OverlayStack* PopupMenu::activeOverlayStack() {
+    auto* stack = OverlayStack::ancestor(*this);
+    return stack && stack->top() == this ? stack : nullptr;
+}
 
 PopupMenu::PopupMenu() : Widget(SemanticRole::Menu) {
     states.focusable = true;
@@ -104,25 +250,158 @@ PopupMenu::PopupMenu() : Widget(SemanticRole::Menu) {
 
 Button& PopupMenu::addItem(std::string key, std::string title, bool checkable, bool checked,
                            std::string shortcutHint) {
-    size_t index = keys_.size();
-    auto& item =
-        emplace<MenuEntry>(std::move(title), [owner = WeakRef<PopupMenu>(*this), index](UiContext& c) {
-            owner.invoke([&](PopupMenu& menu) { menu.choose(index, c); });
-        });
+    syncRowsWithChildren();
+    auto& item = emplace<MenuEntry>(std::move(title));
     item.semanticId = semanticId + "/" + key;
     item.states.checked = checked;
     item.shortcut = std::move(shortcutHint);
-    keys_.push_back(std::move(key));
-    checkable_.push_back(checkable);
-    submenus_.emplace_back();
+    rows_.push_back({item.nodeId(), std::move(key), checkable, false, {}});
+    syncedStructureVersion_ = structureVersion();
     return item;
 }
 
-void PopupMenu::syncItem(std::string_view key, bool checkable, const std::string& hint) {
-    for (std::size_t i = 0; i < keys_.size(); ++i) {
-        if (keys_[i] != key) continue;
-        checkable_[i] = checkable;
-        if (auto* entry = dynamic_cast<MenuEntry*>(children()[i].get())) entry->shortcut = hint;
+Button& PopupMenu::addManagedItem(std::string key, std::string title, bool checkable, bool checked,
+                                  std::string shortcutHint) {
+    auto& item = addItem(std::move(key), std::move(title), checkable, checked, std::move(shortcutHint));
+    rows_.back().managed = true;
+    return item;
+}
+
+void PopupMenu::addManagedSeparator() {
+    addSeparator();
+    rows_.back().managed = true;
+}
+
+bool PopupMenu::submenuStillMounted() const noexcept {
+    bool mounted = false;
+    openSubmenu_.invoke([&](PopupMenu& child) {
+        mounted = child.visible && OverlayStack::ancestor(child) != nullptr;
+    });
+    return mounted;
+}
+
+void PopupMenu::dismissOpenSubmenus() {
+    const WeakRef<PopupMenu> self(*this);
+    auto* c = contextPtr();
+    cancelHover(c ? c->loop : nullptr);
+    lastMove_.reset();
+    if (c) closeSubmenus(*c);
+    if (!self.alive()) return;
+    if (!submenuStillMounted()) {
+        openIndex_ = kNoHighlight;
+        openSubmenu_ = {};
+    }
+}
+
+void PopupMenu::syncRowsWithChildren() {
+    if (syncedStructureVersion_ == structureVersion()) {
+        if (!submenuStillMounted()) {
+            openIndex_ = kNoHighlight;
+            openSubmenu_ = {};
+        }
+        return;
+    }
+    const NodeId highlightedId = rowIdAt(rows_, current_);
+    const NodeId openId = rowIdAt(rows_, openIndex_);
+    rebuildRowsForChildren(rows_, children());
+    syncedStructureVersion_ = structureVersion();
+    current_ = findRowIndexById(rows_, highlightedId);
+    if (!submenuStillMounted()) {
+        openIndex_ = kNoHighlight;
+        openSubmenu_ = {};
+    } else {
+        openIndex_ = findRowIndexById(rows_, openId);
+    }
+}
+
+bool PopupMenu::isCheckable(size_t index) const noexcept {
+    return index < rows_.size() && rows_[index].checkable;
+}
+
+bool PopupMenu::isWidgetManaged(const Widget& w) const noexcept {
+    const std::size_t idx = findRowIndexById(rows_, w.nodeId());
+    return idx != kNoHighlight && rows_[idx].managed;
+}
+
+void PopupMenu::cancelManagedPresses() {
+    ++managedEpoch_;
+    syncRowsWithChildren();
+    auto* c = contextPtr();
+    const std::size_t n = std::min(rows_.size(), children().size());
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!rows_[i].managed) continue;
+        if (c && c->captured() == children()[i].get()) c->cancelCapture();
+        else children()[i]->onCancel();
+    }
+}
+
+void PopupMenu::setManagedTrigger(std::function<void(std::string_view)> trigger) {
+    managedTrigger_ = std::move(trigger);
+}
+
+bool PopupMenu::matchesManagedLayout(const std::vector<std::string>& resolved) {
+    syncRowsWithChildren();
+    if (children().size() != rows_.size()) return false;
+    std::size_t pos = 0;
+    for (std::size_t i = 0; i < rows_.size(); ++i) {
+        if (!rows_[i].managed) continue;
+        if (pos >= resolved.size()) return false;
+        const bool isEntry = dynamic_cast<const MenuEntry*>(children()[i].get()) != nullptr;
+        if (isEntry == resolved[pos].empty() || rows_[i].key != resolved[pos]) return false;
+        ++pos;
+    }
+    return pos == resolved.size();
+}
+
+void PopupMenu::clearManagedItems() {
+    const WeakRef<PopupMenu> self(*this);
+    dismissOpenSubmenus();
+    if (!self.alive()) return;
+    ++managedEpoch_;
+    syncRowsWithChildren();
+    managedTrigger_ = {};
+    auto* c = contextPtr();
+    const NodeId openId = rowIdAt(rows_, openIndex_);
+    for (std::size_t i = std::min(children().size(), rows_.size()); i > 0; --i) {
+        const std::size_t idx = i - 1;
+        if (!rows_[idx].managed) continue;
+        deferRemoval(c, take(*children()[idx]));
+    }
+    std::erase_if(rows_, [](const RowMeta& row) { return row.managed; });
+    syncedStructureVersion_ = structureVersion();
+    if (submenuStillMounted()) {
+        openIndex_ = findRowIndexById(rows_, openId);
+    } else {
+        openIndex_ = kNoHighlight;
+        openSubmenu_ = {};
+    }
+    current_ = kNoHighlight;
+}
+
+bool PopupMenu::syncManagedEntry(std::string_view key, const ManagedEntryState& state) {
+    syncRowsWithChildren();
+    bool matched = false;
+    const std::size_t n = std::min(rows_.size(), children().size());
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!rows_[i].managed || rows_[i].key != key) continue;
+        rows_[i].checkable = state.checkable;
+        if (auto* entry = dynamic_cast<MenuEntry*>(children()[i].get())) {
+            entry->shortcut = state.shortcut;
+            entry->states.enabled = state.enabled;
+            entry->accessibleName = state.label;
+            entry->states.checked = state.checkable && state.checked;
+            matched = true;
+        }
+    }
+    return matched;
+}
+
+void PopupMenu::chooseEntry(const Widget& entry, UiContext& c) {
+    for (size_t i = 0; i < children().size(); ++i) {
+        if (children()[i].get() == &entry) {
+            choose(i, c);
+            return;
+        }
     }
 }
 
@@ -132,37 +411,38 @@ Button& PopupMenu::addSubmenu(std::string key, std::string title,
     item.arrow.setProvider("menu/chevronRight", [](unsigned px) {
         return icons::render(icons::chevronRight, px);
     });
-    submenus_.back() = std::move(populate);
+    rows_.back().submenu = std::move(populate);
     return item;
 }
 
 void PopupMenu::addSeparator() {
-    emplace<Divider>();
-    keys_.emplace_back();
-    checkable_.push_back(false);
-    submenus_.emplace_back();
+    syncRowsWithChildren();
+    auto& div = emplace<Divider>();
+    rows_.push_back({div.nodeId(), {}, false, false, {}});
+    syncedStructureVersion_ = structureVersion();
 }
 
 SizeF PopupMenu::measure(float, float height) {
+    syncRowsWithChildren();
     MenuColumns columns;
     contentHeight_ = 2 * padding;
     for (size_t i = 0; i < children().size(); ++i) {
         contentHeight_ += itemHeight(*children()[i], compactMetrics());
         auto* item = dynamic_cast<MenuEntry*>(children()[i].get());
         if (!item) continue;
-        if (checkable_[i] || item->states.checked) columns.check = 22;
+        if (isCheckable(i) || item->states.checked) columns.check = 22;
         if (item->arrow) columns.arrow = 18;
         columns.title = std::max(columns.title, textWidth(item->accessibleName, menuTextSize(compactMetrics())));
         columns.shortcut = std::max(columns.shortcut, textWidth(item->shortcut, 12));
     }
     for (auto& child : children())
         if (auto* item = dynamic_cast<MenuEntry*>(child.get())) item->columns = columns;
-    const bool scrolling = compactMetrics() && contentHeight_ > height;
-    const float gutter = scrolling ? detail::VerticalBar::gutter : 0.f;
+    const float gutter = menuScrollbarGutter(compactMetrics(), contentHeight_, height);
     return sized({std::max(minimumWidth, columns.width() + gutter), contentHeight_});
 }
 
 void PopupMenu::layoutItems() {
+    syncRowsWithChildren();
     const bool scrolling = compactMetrics() && contentHeight_ > bounds.height;
     const auto margin = compactMetrics() ? 2.f : padding;
     float y = bounds.y + padding - offset_;
@@ -179,6 +459,7 @@ void PopupMenu::layoutItems() {
 }
 
 void PopupMenu::arrange(RectF b) {
+    syncRowsWithChildren();
     bool resized = b.height != bounds.height;
     setBounds(b);
     offset_ = std::clamp(offset_, 0.f, std::max(0.f, contentHeight_ - bounds.height));
@@ -201,15 +482,21 @@ bool PopupMenu::selectable(size_t i) const {
 }
 
 bool PopupMenu::hasSubmenu(size_t i) const {
-    return i < submenus_.size() && submenus_[i] && selectable(i);
+    return i < rows_.size() && rows_[i].submenu && selectable(i);
+}
+
+bool PopupMenu::isLeafItem(size_t i) const {
+    return i != kNoHighlight && selectable(i) && i < rows_.size() && !rows_[i].submenu;
 }
 
 void PopupMenu::highlight(size_t i) {
+    syncRowsWithChildren();
     keyboardCue_ = i != kNoHighlight;
     setHighlight(i);
 }
 
 void PopupMenu::setHighlight(size_t i) {
+    syncRowsWithChildren();
     if (i != kNoHighlight && !selectable(i)) return;
     current_ = i;
     if (i == kNoHighlight || bounds.empty()) {
@@ -226,11 +513,13 @@ void PopupMenu::setHighlight(size_t i) {
 }
 
 void PopupMenu::highlightFirst() {
+    syncRowsWithChildren();
     current_ = kNoHighlight;
     step(1);
 }
 
 void PopupMenu::step(int dir) {
+    syncRowsWithChildren();
     const size_t n = children().size();
     if (!n) return;
     size_t i = current_;
@@ -255,16 +544,14 @@ void PopupMenu::closeSubmenus(UiContext& c) {
 
 std::unique_ptr<PopupMenu> PopupMenu::makeSubmenu(size_t index, bool keyboard) {
     const WeakRef<PopupMenu> self(*this);
+    const NodeId rowId = rowIdAt(rows_, index);
     auto child = std::make_unique<PopupMenu>();
-    child->semanticId = semanticId + "/" + keys_[index] + "/submenu";
+    child->semanticId = semanticId + "/" + rows_[index].key + "/submenu";
     child->parentMenu_ = self;
-    auto populate = submenus_[index];
+    auto populate = rows_[index].submenu;
     populate(*child);
-    if (!self.alive() || !hasSubmenu(index)) return {};
+    if (!self.alive() || resolveSubmenuRow(rowId) == kNoHighlight) return {};
     if (keyboard) child->highlightFirst();
-    child->keep(child->triggered.connect(self, [](PopupMenu& parent, std::string key) {
-        parent.triggered.emit(key);
-    }));
     child->keep(child->crossed.connect(self, [](PopupMenu& parent, int direction) {
         if (direction > 0) parent.crossed.emit(direction);
     }));
@@ -272,21 +559,26 @@ std::unique_ptr<PopupMenu> PopupMenu::makeSubmenu(size_t index, bool keyboard) {
 }
 
 void PopupMenu::openSubmenu(size_t index, UiContext& c, bool keyboard) {
+    syncRowsWithChildren();
     if (openIndex_ == index && openSubmenu_.alive()) return;
+    const NodeId rowId = rowIdAt(rows_, index);
     WeakRef<PopupMenu> self(*this);
     // Dismissing the previous child clears its corridor. Keep the new row's origin.
     const auto origin = lastMove_;
     closeSubmenus(c);
-    if (!self.alive() || !hasSubmenu(index)) return;
+    if (!self.alive()) return;
+    const size_t idx = resolveSubmenuRow(rowId);
+    if (idx == kNoHighlight) return;
     lastMove_ = origin;
-    auto child = makeSubmenu(index, keyboard);
+    auto child = makeSubmenu(idx, keyboard);
     if (!child) return;
-    auto* stack = OverlayStack::ancestor(*this);
-    if (!stack || stack->top() != this) return;
-    auto anchor = children()[index]->bounds;
+    const size_t finalIdx = resolveSubmenuRow(rowId);
+    auto* stack = activeOverlayStack();
+    if (finalIdx == kNoHighlight || !stack) return;
+    auto anchor = children()[finalIdx]->bounds;
     anchor = {anchor.right(), anchor.y - padding, 0, 0};
     openSubmenu_ = WeakRef<PopupMenu>(*child);
-    openIndex_ = index;
+    openIndex_ = finalIdx;
     stack->push(std::move(child), c, anchor, WeakRef<Widget>(*this));
 }
 
@@ -304,18 +596,57 @@ void PopupMenu::closeMenuChain(UiContext& c) {
     }
 }
 
+std::vector<WeakRef<PopupMenu>> PopupMenu::ancestorChain() {
+    std::vector<WeakRef<PopupMenu>> chain;
+    for (WeakRef<PopupMenu> cur(*this); cur.alive() && chain.size() < 64;) {
+        chain.push_back(cur);
+        WeakRef<PopupMenu> next;
+        cur.invoke([&](const PopupMenu& menu) { next = menu.parentMenu_; });
+        cur = next;
+    }
+    return chain;
+}
+
+void PopupMenu::chooseLeaf(size_t i, UiContext& c) {
+    syncRowsWithChildren();
+    if (!isLeafItem(i)) return;
+    if (rows_[i].checkable) children()[i]->states.checked = !children()[i]->states.checked;
+    auto key = rows_[i].key;
+    auto fireManaged =
+        rows_[i].managed ? managedTrigger_ : std::function<void(std::string_view)>{};
+    auto chain = ancestorChain();
+    const WeakRef<PopupMenu> self(*this);
+    RetireGuard keepAlive{WeakRef<UiContext>(c), {}};
+    BucketScope scope{chain, &keepAlive.menus};
+    closeSubmenus(c);
+    self.invoke([&](PopupMenu& menu) { menu.closeMenuChain(c); });
+    keepAlive.detachClosed(chain);
+    for (auto& target : chain) target.invoke([&](PopupMenu& menu) { menu.triggered.emit(key); });
+    if (fireManaged) fireManaged(key);
+}
+
+void PopupMenu::reopenSubmenuRow(size_t i, UiContext& c) {
+    const WeakRef<PopupMenu> self(*this);
+    const WeakRef<Widget> clickedRow(*children()[i]);
+    closeSubmenus(c);
+    self.invoke([&](PopupMenu& menu) {
+        menu.syncRowsWithChildren();
+        if (!menu.visible || !menu.hasSubmenu(i)) return;
+        if (!sameWidget(clickedRow, menu.children()[i].get())) return;
+        menu.keyboardCue_ = false;
+        menu.setHighlight(i);
+        menu.openSubmenu(i, c, false);
+    });
+}
+
 void PopupMenu::choose(size_t i, UiContext& c, bool keyboard) {
-    if (!selectable(i) || i >= keys_.size()) return;
-    auto& item = *children()[i];
-    if (submenus_[i]) {
+    syncRowsWithChildren();
+    if (!selectable(i) || i >= rows_.size()) return;
+    if (rows_[i].submenu) {
         openSubmenu(i, c, keyboard);
         return;
     }
-    if (checkable_[i]) item.states.checked = !item.states.checked;
-    auto key = keys_[i];
-    WeakRef<PopupMenu> self(*this);
-    closeMenuChain(c);
-    self.invoke([&](PopupMenu& menu) { menu.triggered.emit(key); });
+    chooseLeaf(i, c);
 }
 
 void PopupMenu::paint(Painter& p, UiContext& c) {
@@ -353,6 +684,7 @@ void PopupMenu::cross(int direction, UiContext& c) {
 }
 
 bool PopupMenu::onKey(const KeyEvent& e, UiContext& c) {
+    syncRowsWithChildren();
     lastMove_.reset();
     cancelAncestorHover(c);
     cancelHover(c.loop);
@@ -371,6 +703,7 @@ void PopupMenu::cancelHover(EventLoop* loop) {
     if (hoverTimer_ && loop) loop->cancelTimer(hoverTimer_);
     hoverTimer_ = 0;
     pendingIndex_ = kNoHighlight;
+    pendingRowId_ = 0;
 }
 
 void PopupMenu::cancelAncestorHover(UiContext& c) {
@@ -393,7 +726,17 @@ void PopupMenu::onDismiss(UiContext& c) {
     lastMove_.reset();
     cancelHover(c.loop);
     cancelAncestorHover(c);
-    parentMenu_.invoke([](PopupMenu& parent) { parent.openSubmenu_ = {}; });
+    parentMenu_.invoke([](PopupMenu& parent) {
+        parent.openSubmenu_ = {};
+        parent.openIndex_ = kNoHighlight;
+    });
+    RetireGuard local{WeakRef<UiContext>(c), {}};
+    BucketScope localScope{*this, &local.menus};
+    if (!visible) {
+        if (auto* stack = dynamic_cast<OverlayStack*>(parent())) {
+            if (auto owned = stack->take(*this)) retireBucket_->push_back(std::move(owned));
+        }
+    }
     dismissed.emit();
 }
 
@@ -420,24 +763,31 @@ bool PopupMenu::ownsSubmenu(const Widget* target) const {
     return found;
 }
 
+void PopupMenu::fireDeferredHover(std::uint64_t generation, WeakRef<UiContext> ctx) {
+    if (generation != hoverGeneration_) return;
+    hoverTimer_ = 0;
+    pendingIndex_ = kNoHighlight;
+    const NodeId targetId = std::exchange(pendingRowId_, 0);
+    syncRowsWithChildren();
+    const size_t idx = findRowIndexById(rows_, targetId);
+    // A modal or an unrelated popup may now cover the submenu chain.
+    auto* stack = OverlayStack::ancestor(*this);
+    if (idx == kNoHighlight || !interactive() || !stack || !ownsSubmenu(stack->top())) return;
+    ctx.invoke([&](UiContext& live) {
+        hoverItem(idx, live);
+        if (live.window) live.window->requestFrame();
+    });
+}
+
 void PopupMenu::deferHover(size_t i, UiContext& c) {
-    if (hoverTimer_ && pendingIndex_ == i) return;
+    const NodeId rowId = rowIdAt(rows_, i);
+    if (hoverTimer_ && pendingIndex_ == i && pendingRowId_ == rowId) return;
     cancelHover(c.loop);
     pendingIndex_ = i;
+    pendingRowId_ = rowId;
     hoverTimer_ = c.loop->addTimer(200, false, [self = WeakRef<PopupMenu>(*this),
                                                ctx = WeakRef<UiContext>(c), generation = hoverGeneration_] {
-        self.invoke([&](PopupMenu& menu) {
-            if (generation != menu.hoverGeneration_) return;
-            menu.hoverTimer_ = 0;
-            const auto index = std::exchange(menu.pendingIndex_, kNoHighlight);
-            // A modal or an unrelated popup may now cover the submenu chain.
-            auto* stack = OverlayStack::ancestor(menu);
-            if (!menu.interactive() || !stack || !menu.ownsSubmenu(stack->top())) return;
-            ctx.invoke([&](UiContext& live) {
-                menu.hoverItem(index, live);
-                if (live.window) live.window->requestFrame();
-            });
-        });
+        self.invoke([&](PopupMenu& menu) { menu.fireDeferredHover(generation, ctx); });
     });
 }
 
@@ -457,6 +807,7 @@ void PopupMenu::scrollFromPointer(float y) {
 }
 
 bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext& c) {
+    syncRowsWithChildren();
     if (scrollGrab_ >= 0) {
         scrollFromPointer(e.y);
         return true;
@@ -476,26 +827,29 @@ bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext& c) {
     return true;
 }
 
+bool PopupMenu::handleScrollPointer(const PointerButtonEvent& e, UiContext& c) {
+    if (!c.compactMetrics()) return false;
+    const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
+    if (!bar.pointer(e, scrollGrab_)) return false;
+    cancelHover(c.loop);
+    if (e.pressed) scrollFromPointer(e.y);
+    return true;
+}
+
 bool PopupMenu::onPointer(const PointerButtonEvent& e, UiContext& c) {
-    if (c.compactMetrics()) {
-        const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
-        if (bar.pointer(e, scrollGrab_)) {
-            cancelHover(c.loop);
-            if (e.pressed) scrollFromPointer(e.y);
-            return true;
-        }
-    }
+    syncRowsWithChildren();
+    if (handleScrollPointer(e, c)) return true;
     if (!e.pressed || e.button != MouseButton::Left || !openSubmenu_.alive()) return false;
     const auto i = itemAt(e.x, e.y);
     cancelHover(c.loop);
-    const WeakRef<PopupMenu> self(*this);
-    closeSubmenus(c);
-    self.invoke([&](PopupMenu& menu) {
-        if (!menu.visible || !menu.selectable(i)) return;
-        menu.keyboardCue_ = false;
-        menu.setHighlight(i);
-        menu.choose(i, c);
-    });
+    if (isLeafItem(i)) {
+        keyboardCue_ = false;
+        setHighlight(i);
+        chooseLeaf(i, c);
+        return true;
+    }
+    if (hasSubmenu(i)) reopenSubmenuRow(i, c);
+    else closeSubmenus(c);
     return true;
 }
 

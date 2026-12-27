@@ -585,6 +585,7 @@ bool LineEdit::ctrlClipboard(const KeyEvent& e, UiContext& c) {
 }
 
 bool LineEdit::ctrlHistory(const KeyEvent& e) {
+    if (readOnly && !passwordMode) return false;
     if (e.key == Key::Z) {
         if (e.mods & window::ModShift)
             redo();

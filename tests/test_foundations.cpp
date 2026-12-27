@@ -182,6 +182,463 @@ void history(ActionRegistry& commands) {
     check(!commands.trigger("edit.undo"));
 }
 
+void historyOwnership() {
+    ActionRegistry reg1, reg2;
+    UndoStack stackA(4), stackB(4);
+    int aVal = 0, bVal = 0, enableSyncs = 0;
+    bool flipBack = false;
+    auto watch = reg1.actionChanged.connect([&](const std::string& id) {
+        if (flipBack && id == "edit.undo" && reg1.find("edit.undo")->enabled) {
+            ++enableSyncs;
+            reg1.setEnabled("edit.undo", false);
+        }
+    });
+    stackA.bind(reg1);
+    stackA.bind(reg1);
+    stackA.bind(reg1);
+    flipBack = true;
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    flipBack = false;
+    check(aVal == 1);
+    check(enableSyncs == 1);
+    reg1.setEnabled("edit.undo", true);
+    check(reg1.trigger("edit.undo"));
+    check(aVal == 0);
+    check(reg1.trigger("edit.redo"));
+    check(aVal == 1);
+    check(reg1.find("edit.undo")->enabled);
+
+    stackB.bind(reg1);
+    check(!reg1.find("edit.undo")->enabled);
+    check(!reg1.find("edit.redo")->enabled);
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(stackA.undo());
+    check(!reg1.find("edit.undo")->enabled);
+    check(!reg1.find("edit.redo")->enabled);
+    check(stackB.push([&] { ++bVal; }, [&] { --bVal; }));
+    check(reg1.find("edit.undo")->enabled);
+    check(reg1.trigger("edit.undo"));
+    check(bVal == 0);
+    check(aVal == 1);
+
+    stackA.bind(reg1);
+    stackA.bind(reg2);
+    check(reg1.find("edit.undo")->enabled);
+    check(reg2.find("edit.undo")->enabled);
+    check(reg2.trigger("edit.undo"));
+    check(aVal == 0);
+    check(!reg1.find("edit.undo")->enabled);
+    check(reg1.find("edit.redo")->enabled);
+    check(!reg2.find("edit.undo")->enabled);
+    check(reg2.find("edit.redo")->enabled);
+    stackB.bind(reg1);
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(!reg1.find("edit.undo")->enabled);
+    check(reg2.find("edit.undo")->enabled);
+}
+
+void historyReentrantBind(std::string_view hijackId) {
+    ActionRegistry reg;
+    UndoStack stackA(4), stackB(4);
+    int aVal = 0, bVal = 0;
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(stackA.undo());
+    check(stackB.push([&] { ++bVal; }, [&] { --bVal; }));
+    check(stackB.push([&] { ++bVal; }, [&] { --bVal; }));
+    check(stackB.undo());
+
+    bool reentered = false;
+    auto hijack = reg.actionChanged.connect([&](const std::string& id) {
+        if (!reentered && id == hijackId) {
+            reentered = true;
+            stackB.bind(reg);
+        }
+    });
+    stackA.bind(reg);
+    check(reentered);
+    check(reg.trigger("edit.undo"));
+    check(bVal == 0);
+    check(aVal == 1);
+    check(reg.trigger("edit.redo"));
+    check(bVal == 1);
+    check(aVal == 1);
+    check(reg.trigger("edit.redo"));
+    check(bVal == 2);
+    check(!reg.find("edit.redo")->enabled);
+    check(stackA.undo());
+    check(!reg.find("edit.redo")->enabled);
+}
+
+void historyReentrantPushAndDestroy() {
+    ActionRegistry reg;
+    UndoStack stack(4);
+    int val = 0;
+    stack.bind(reg);
+    check(!reg.find("edit.undo")->enabled);
+
+    bool pushed = false;
+    auto pushOnUndo = reg.actionChanged.connect([&](const std::string& id) {
+        if (!pushed && id == "edit.undo") {
+            pushed = true;
+            check(stack.push([&] { ++val; }, [&] { --val; }));
+        }
+    });
+    stack.bind(reg);
+    check(pushed);
+    check(val == 1);
+    check(reg.find("edit.undo")->enabled);
+    check(reg.trigger("edit.undo"));
+    check(val == 0);
+
+    ActionRegistry regStackDestroy;
+    auto heapStack = std::make_unique<UndoStack>(4);
+    heapStack->bind(regStackDestroy);
+    auto destroyStack = regStackDestroy.actionChanged.connect([&](const std::string& id) {
+        if (id == "edit.undo") heapStack.reset();
+    });
+    check(heapStack->push([&] { ++val; }, [&] { --val; }));
+    check(!heapStack);
+    check(val == 1);
+
+    auto heapReg = std::make_unique<ActionRegistry>();
+    UndoStack liveStack(4);
+    liveStack.bind(*heapReg);
+    auto destroyReg = heapReg->actionChanged.connect([&](const std::string& id) {
+        if (id == "edit.undo") heapReg.reset();
+    });
+    check(liveStack.push([&] { ++val; }, [&] { --val; }));
+    check(!heapReg);
+    check(val == 2);
+}
+
+void historyReentrantUndoAndOverlap() {
+    ActionRegistry reg;
+    UndoStack stack(4);
+    int val = 0;
+    stack.bind(reg);
+    bool undid = false;
+    auto onUndo = reg.actionChanged.connect([&](const std::string& id) {
+        if (!undid && id == "edit.undo" && reg.find("edit.undo")->enabled) {
+            undid = true;
+            check(stack.undo());
+        }
+    });
+    check(stack.push([&] { ++val; }, [&] { --val; }));
+    check(undid);
+    check(val == 0);
+    check(!stack.canUndo());
+    check(stack.canRedo());
+    check(!reg.find("edit.undo")->enabled);
+    check(reg.find("edit.redo")->enabled);
+    check(reg.trigger("edit.redo"));
+    check(val == 1);
+    check(reg.find("edit.undo")->enabled);
+    check(!reg.find("edit.redo")->enabled);
+
+    ActionRegistry overlapReg;
+    UndoStack stackA(4), stackB(4);
+    int aVal = 0, bVal = 0;
+    check(stackB.push([&] { ++bVal; }, [&] { --bVal; }));
+    bool hijacked = false;
+    auto hijackRedo = overlapReg.actionChanged.connect([&](const std::string& id) {
+        if (!hijacked && id == "edit.undo") {
+            hijacked = true;
+            stackB.bind(overlapReg, "other.undo", "edit.redo");
+        }
+    });
+    stackA.bind(overlapReg, "edit.undo", "edit.redo");
+    check(hijacked);
+    check(!overlapReg.find("edit.undo")->enabled);
+    check(overlapReg.find("other.undo")->enabled);
+    check(!overlapReg.find("edit.redo")->enabled);
+    check(stackA.push([&] { ++aVal; }, [&] { --aVal; }));
+    check(overlapReg.find("edit.undo")->enabled);
+    check(overlapReg.trigger("edit.undo"));
+    check(aVal == 0);
+    check(!overlapReg.find("edit.undo")->enabled);
+    check(!overlapReg.find("edit.redo")->enabled);
+    check(overlapReg.trigger("other.undo"));
+    check(bVal == 0);
+    check(overlapReg.find("edit.redo")->enabled);
+    check(overlapReg.trigger("edit.redo"));
+    check(bVal == 1);
+
+    ActionRegistry overlapReg2;
+    UndoStack stackC(4), stackD(4);
+    int cVal = 0;
+    bool hijacked2 = false;
+    auto hijackUndo = overlapReg2.actionChanged.connect([&](const std::string& id) {
+        if (!hijacked2 && id == "edit.undo") {
+            hijacked2 = true;
+            stackD.bind(overlapReg2, "edit.undo", "other.redo");
+        }
+    });
+    stackC.bind(overlapReg2, "edit.undo", "edit.redo");
+    check(hijacked2);
+    check(stackC.push([&] { ++cVal; }, [&] { --cVal; }));
+    check(stackC.undo());
+    check(!overlapReg2.find("edit.undo")->enabled);
+    check(overlapReg2.find("edit.redo")->enabled);
+    check(overlapReg2.trigger("edit.redo"));
+    check(cVal == 1);
+    check(!overlapReg2.find("edit.redo")->enabled);
+}
+
+void crossRegistryBindings(UiContext& ctx) {
+    ActionRegistry regA, regB;
+    int aHits = 0, bHits = 0;
+    regA.registerAction({"act.a", "Alpha", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++aHits; }});
+    regA.registerAction({"shared", "SharedA", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++aHits; }});
+    regB.registerAction({"act.b", "Beta", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++bHits; }});
+    regB.registerAction({"shared", "SharedB", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++bHits; }});
+
+    Button btn;
+    regA.bind(btn, "act.a");
+    regB.bind(btn, "act.b");
+    check(btn.states.enabled);
+    check(btn.accessibleName == "Beta");
+    regA.setEnabled("act.a", false);
+    check(btn.states.enabled);
+    btn.activate(ctx);
+    check(aHits == 0);
+    check(bHits == 1);
+
+    OverlayStack root;
+    gfx::DrawList frame;
+    auto crossMenu = std::make_unique<PopupMenu>();
+    regA.populate(*crossMenu, {"shared"});
+    check(crossMenu->children().size() == 1);
+    regB.populate(*crossMenu, {"shared"});
+    check(crossMenu->children().size() == 1);
+    check(crossMenu->children()[0]->accessibleName == "SharedB");
+    check(crossMenu->children()[0]->states.enabled);
+    regA.setEnabled("shared", false);
+    check(crossMenu->children()[0]->states.enabled);
+    check(crossMenu->children()[0]->accessibleName == "SharedB");
+    root.push(std::move(crossMenu), ctx);
+    ctx.RenderFrame(root, frame, 400, 240, 1);
+    ctx.dispatch(root, KeyEvent{Key::Down, 0, true, false, 0, {}});
+    ctx.dispatch(root, KeyEvent{Key::Return, 0, true, false, 0, {}});
+    check(aHits == 0);
+    check(bHits == 2);
+
+    auto directMenu = std::make_unique<PopupMenu>();
+    regB.populate(*directMenu, {"act.b", "", "shared"});
+    check(directMenu->children().size() == 3);
+    const NodeId betaId = directMenu->children()[0]->nodeId();
+    directMenu->addSubmenu("more", "More", [&](PopupMenu& sub) { regB.populate(sub, {"shared"}); });
+    check(directMenu->children().size() == 4);
+    regB.populate(*directMenu, {"act.b", "", "shared"});
+    check(directMenu->children().size() == 4);
+    check(directMenu->children()[0]->nodeId() == betaId);
+    check(directMenu->children()[0]->accessibleName == "Beta");
+    check(directMenu->children()[3]->accessibleName == "More");
+    root.push(std::move(directMenu), ctx);
+    ctx.RenderFrame(root, frame, 400, 240, 1);
+    ctx.dispatch(root, KeyEvent{Key::Down, 0, true, false, 0, {}});
+    ctx.dispatch(root, KeyEvent{Key::Return, 0, true, false, 0, {}});
+    check(bHits == 3);
+}
+
+void crossRegistryMenuSwap(UiContext& ctx) {
+    ActionRegistry regA, regB;
+    int saveHits = 0, copyHits = 0;
+    regA.registerAction({"save", "Save", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++saveHits; }});
+    regB.registerAction({"copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                         true, false, false, [&] { ++copyHits; }});
+
+    OverlayStack root;
+    gfx::DrawList frame;
+    auto menu = std::make_unique<PopupMenu>();
+    regA.populate(*menu, {"save", ""});
+    menu->addSubmenu("more", "More", [&](PopupMenu& sub) { regB.populate(sub, {"copy"}); });
+    check(menu->children().size() == 3);
+    regB.populate(*menu, {"copy"});
+    check(menu->children().size() == 2);
+    check(menu->children()[0]->accessibleName == "More");
+    check(menu->children()[1]->accessibleName == "Copy");
+    regA.setEnabled("save", false);
+    check(menu->children()[1]->states.enabled);
+    root.push(std::move(menu), ctx);
+    ctx.RenderFrame(root, frame, 400, 240, 1);
+    ctx.dispatch(root, KeyEvent{Key::Down, 0, true, false, 0, {}});
+    ctx.dispatch(root, KeyEvent{Key::Down, 0, true, false, 0, {}});
+    ctx.dispatch(root, KeyEvent{Key::Return, 0, true, false, 0, {}});
+    check(saveHits == 0);
+    check(copyHits == 1);
+
+    auto menu2 = std::make_unique<PopupMenu>();
+    regA.populate(*menu2, {"save"});
+    menu2->addSubmenu("more", "More", [&](PopupMenu& sub) { regB.populate(sub, {"copy"}); });
+    regB.populate(*menu2, {"copy"});
+    check(menu2->children().size() == 2);
+    root.push(std::move(menu2), ctx);
+    ctx.RenderFrame(root, frame, 400, 240, 1);
+    ctx.dispatch(root, KeyEvent{Key::Down, 0, true, false, 0, {}});
+    ctx.dispatch(root, KeyEvent{Key::Right, 0, true, false, 0, {}});
+    ctx.dispatch(root, KeyEvent{Key::Return, 0, true, false, 0, {}});
+    check(saveHits == 0);
+    check(copyHits == 2);
+}
+
+void modalReparentKeyClamp(UiContext& ctx) {
+    struct SpyParent final : Widget {
+        int keys{};
+        bool onKey(const KeyEvent&, UiContext&) override {
+            ++keys;
+            return false;
+        }
+    };
+    struct ReparentChild final : Widget {
+        ReparentChild(Widget& m, Widget& p, Widget& b) : modal(m), panel(p), bg(b) {
+            states.focusable = true;
+        }
+        Widget& modal;
+        Widget& panel;
+        Widget& bg;
+        bool onKey(const KeyEvent&, UiContext&) override {
+            bg.add(modal.take(panel));
+            return false;
+        }
+    };
+    OverlayStack root;
+    auto& bgParent = root.emplace<SpyParent>();
+    auto modal = std::make_unique<Widget>(SemanticRole::Dialog);
+    auto& modalRef = *modal;
+    auto& panel = modalRef.emplace<SpyParent>();
+    auto& child = panel.emplace<ReparentChild>(modalRef, panel, bgParent);
+    root.push(std::move(modal), ctx);
+    gfx::DrawList frame;
+    ctx.RenderFrame(root, frame, 400, 200, 1);
+    ctx.focus(&child);
+    check(!ctx.dispatch(root, KeyEvent{Key::F4, 0, true, false, 0, {}}));
+    check(panel.parent() == &bgParent);
+    check(panel.keys == 0);
+    check(bgParent.keys == 0);
+}
+
+void submenuAndToolbarResets(UiContext& ctx) {
+    ActionRegistry reg, empty;
+    int boldHits = 0, copyHits = 0;
+    reg.registerAction({"fmt.bold", "Bold", {}, std::string(icons::search), Key::Unknown,
+                        window::ModNone, true, true, false, [&] { ++boldHits; }});
+    reg.registerAction({"fmt.copy", "Copy", {}, {}, Key::Unknown, window::ModNone,
+                        true, false, false, [&] { ++copyHits; }});
+
+    Button btn;
+    reg.bind(btn, "fmt.bold");
+    reg.bind(btn, "fmt.bold");
+    btn.activate(ctx);
+    check(boldHits == 1);
+    check(reg.find("fmt.bold")->checked);
+    reg.bind(btn, "fmt.copy");
+    btn.activate(ctx);
+    check(boldHits == 1);
+    check(copyHits == 1);
+
+    OverlayStack root;
+    gfx::DrawList frame;
+    auto popup = std::make_unique<PopupMenu>();
+    reg.populate(*popup, {"fmt.copy"});
+    reg.populate(*popup, {""});
+    popup->addSubmenu("more", "More", [&](PopupMenu& sub) { reg.populate(sub, {"fmt.bold"}); });
+    std::string bubbled;
+    auto conn = popup->triggered.connect([&](const std::string& id) { bubbled = id; });
+    root.push(std::move(popup), ctx);
+    ctx.RenderFrame(root, frame, 400, 240, 1);
+    for (Key k : {Key::Down, Key::Down, Key::Right, Key::Return}) {
+        ctx.dispatch(root, KeyEvent{k, 0, true, false, 0, {}});
+    }
+    check(boldHits == 2);
+    check(!reg.find("fmt.bold")->checked);
+    check(bubbled == "fmt.bold");
+
+    ToolBar bar(&reg);
+    auto& tool = bar.addAction("fmt.bold");
+    reg.setChecked("fmt.bold", true);
+    check(tool.states.enabled);
+    check(tool.states.checked);
+    check(tool.hasMask());
+    check(tool.accessibleName == "Bold");
+    bar.setRegistry(&empty);
+    check(!tool.states.enabled);
+    check(!tool.states.checked);
+    check(!tool.hasMask());
+    check(tool.accessibleName == "fmt.bold");
+    check(tool.tooltip == "fmt.bold");
+    bar.setRegistry(&reg);
+    check(tool.states.enabled);
+    check(tool.states.checked);
+    check(tool.hasMask());
+    bar.setRegistry(nullptr);
+    check(!tool.states.enabled);
+    check(!tool.states.checked);
+    check(!tool.hasMask());
+}
+
+void modalAndReadOnlyHistory(UiContext& ctx) {
+    struct SpyStack final : OverlayStack {
+        int keys{};
+        bool onKey(const KeyEvent& e, UiContext& c) override {
+            if (e.key != Key::Escape) ++keys;
+            return OverlayStack::onKey(e, c);
+        }
+    };
+    struct CloseReturnFalse final : Widget {
+        explicit CloseReturnFalse(OverlayStack& s) : stack(s) { states.focusable = true; }
+        OverlayStack& stack;
+        bool onKey(const KeyEvent& e, UiContext& c) override {
+            if (e.key == Key::S) stack.close(c);
+            return false;
+        }
+    };
+    SpyStack root;
+    auto& editor = root.emplace<LineEdit>("keep");
+    editor.readOnly = true;
+    int undoHits = 0, redoHits = 0, saveHits = 0;
+    ActionRegistry reg;
+    reg.registerAction({"edit.undo", "Undo", {}, {}, Key::Z, window::ModCtrl, true, false, false,
+                        [&] { ++undoHits; }});
+    reg.registerAction({"edit.redo", "Redo", {}, {}, Key::Z, window::ModCtrl | window::ModShift,
+                        true, false, false, [&] { ++redoHits; }});
+    reg.registerAction({"edit.redoY", "RedoY", {}, {}, Key::Y, window::ModCtrl, true, false, false,
+                        [&] { ++redoHits; }});
+    reg.registerAction({"save", "Save", {}, {}, Key::S, window::ModCtrl, true, false, false,
+                        [&] { ++saveHits; }});
+    reg.bindShortcuts(ctx, root);
+    gfx::DrawList frame;
+    ctx.RenderFrame(root, frame, 400, 200, 1);
+    ctx.focus(&editor);
+    check(ctx.dispatch(root, KeyEvent{Key::Z, 0, true, false, window::ModCtrl, {}}));
+    check(ctx.dispatch(root, KeyEvent{Key::Z, 0, true, false, window::ModCtrl | window::ModShift, {}}));
+    check(ctx.dispatch(root, KeyEvent{Key::Y, 0, true, false, window::ModCtrl, {}}));
+    check(undoHits == 1);
+    check(redoHits == 2);
+    editor.passwordMode = true;
+    check(ctx.dispatch(root, KeyEvent{Key::Z, 0, true, false, window::ModCtrl, {}}));
+    check(undoHits == 1);
+    check(redoHits == 2);
+
+    const int keysBeforeModal = root.keys;
+    auto modal = std::make_unique<Widget>(SemanticRole::Dialog);
+    auto& closer = modal->emplace<CloseReturnFalse>(root);
+    root.push(std::move(modal), ctx);
+    ctx.RenderFrame(root, frame, 400, 200, 1);
+    ctx.focus(&closer);
+    check(!ctx.dispatch(root, KeyEvent{Key::F2, 0, true, false, 0, {}}));
+    check(root.keys == keysBeforeModal);
+    check(root.top() != nullptr);
+    check(ctx.dispatch(root, KeyEvent{Key::S, 0, true, false, window::ModCtrl, {}}));
+    check(root.top() == nullptr);
+    check(saveHits == 0);
+}
+
 void actions() {
     UiContext ctx(gfx::FontFace::loadFile(NUSKI_TEST_FONT).value());
     OverlayStack root;
@@ -239,6 +696,16 @@ void actions() {
     check(globalHits == 1);
     check(root.close(ctx));
     history(global);
+    historyOwnership();
+    historyReentrantBind("edit.undo");
+    historyReentrantBind("edit.redo");
+    historyReentrantPushAndDestroy();
+    historyReentrantUndoAndOverlap();
+    submenuAndToolbarResets(ctx);
+    crossRegistryBindings(ctx);
+    crossRegistryMenuSwap(ctx);
+    modalAndReadOnlyHistory(ctx);
+    modalReparentKeyClamp(ctx);
 }
 
 void windowLifetime(HeadlessEventLoop& loop) {

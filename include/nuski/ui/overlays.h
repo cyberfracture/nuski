@@ -33,11 +33,46 @@ public:
 private:
     friend class MenuBar;
     friend class ActionRegistry;
-    void syncItem(std::string_view key, bool checkable, const std::string& hint);
+    struct ManagedEntryState {
+        bool enabled{};
+        std::string label;
+        bool checkable{};
+        bool checked{};
+        std::string shortcut;
+    };
+    struct RowMeta {
+        NodeId id{};
+        std::string key;
+        bool checkable{};
+        bool managed{};
+        std::function<void(PopupMenu&)> submenu;
+    };
+    struct RetireGuard;
+    struct BucketScope;
+    static void retireWidget(UiContext& c, std::unique_ptr<Widget> w);
+    void deferRemoval(UiContext* c, std::unique_ptr<Widget> removed);
+    size_t resolveSubmenuRow(NodeId rowId);
+    OverlayStack* activeOverlayStack();
+    std::function<void(std::string_view)> managedTrigger_;
+    Button& addManagedItem(std::string key, std::string title, bool checkable, bool checked,
+                           std::string shortcutHint);
+    void addManagedSeparator();
+    bool submenuStillMounted() const noexcept;
+    void dismissOpenSubmenus();
+    void syncRowsWithChildren();
+    bool isCheckable(size_t index) const noexcept;
+    bool isWidgetManaged(const Widget& w) const noexcept;
+    void cancelManagedPresses();
+    void setManagedTrigger(std::function<void(std::string_view)> trigger);
+    bool matchesManagedLayout(const std::vector<std::string>& resolved);
+    void clearManagedItems();
+    bool syncManagedEntry(std::string_view key, const ManagedEntryState& state);
+    void chooseEntry(const Widget& entry, UiContext& c);
     class MenuEntry;
     size_t itemAt(float x, float y) const;
     bool selectable(size_t index) const;
     bool hasSubmenu(size_t index) const;
+    bool isLeafItem(size_t index) const;
     void setHighlight(size_t index);
     void step(int direction);
     bool navigate(Key key);
@@ -46,19 +81,24 @@ private:
     void cancelHover(EventLoop*);
     void cancelAncestorHover(UiContext&);
     void deferHover(size_t index, UiContext&);
+    void fireDeferredHover(std::uint64_t generation, WeakRef<UiContext> ctx);
     bool ownsSubmenu(const Widget* target) const;
     bool towardChild(const PointerMoveEvent&) const;
+    std::vector<WeakRef<PopupMenu>> ancestorChain();
+    void chooseLeaf(size_t index, UiContext& c);
+    void reopenSubmenuRow(size_t index, UiContext& c);
     void choose(size_t index, UiContext&, bool keyboard = false);
     void layoutItems();
     std::unique_ptr<PopupMenu> makeSubmenu(size_t index, bool keyboard);
     void openSubmenu(size_t index, UiContext&, bool keyboard = false);
     void closeSubmenus(UiContext&);
     void closeMenuChain(UiContext&);
-    std::vector<std::string> keys_;
-    std::vector<bool> checkable_;
-    std::vector<std::function<void(PopupMenu&)>> submenus_;
+    std::vector<RowMeta> rows_;
+    std::uint64_t syncedStructureVersion_{0};
+    std::uint64_t managedEpoch_{0};
+    std::vector<std::unique_ptr<Widget>>* retireBucket_{nullptr};
     WeakRef<PopupMenu> openSubmenu_;
-    size_t openIndex_{};
+    size_t openIndex_{kNoHighlight};
     WeakRef<PopupMenu> parentMenu_;
     size_t current_{kNoHighlight};
     bool keyboardCue_{};
@@ -66,8 +106,10 @@ private:
     EventLoop::TimerId hoverTimer_{};
     std::uint64_t hoverGeneration_{};
     size_t pendingIndex_{kNoHighlight};
+    NodeId pendingRowId_{0};
     float offset_{}, contentHeight_{};
     float scrollGrab_{-1};
+    bool handleScrollPointer(const PointerButtonEvent& e, UiContext& c);
     void scrollFromPointer(float y);
 };
 

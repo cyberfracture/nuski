@@ -72,7 +72,7 @@ gfx::RectF placePopup(const PopupConfig& config, gfx::RectF area) {
 
 WindowBase::WindowBase(const WindowConfig& config, EventLoop* loop)
     : config_(config), loop_(loop),
-      decorationMode_(config.role == WindowRole::NotificationToast || !config.decorated
+      decorationMode_(config.role != WindowRole::TopLevel || !config.decorated
                           ? WindowDecorationMode::None
                           : WindowDecorationMode::Client) {
     resize({config.width, config.height, 0, 0, config.scale});
@@ -335,6 +335,7 @@ bool WindowBase::commitSoftwarePixels(std::span<const std::uint8_t> bytes, unsig
 
 class HeadlessWindow final : public MimeWindow {
     ClipboardMimeData selection_;
+    std::string primary_;
     struct Drag {
         ClipboardMimeData data;
         std::vector<std::string> types;
@@ -378,7 +379,16 @@ class HeadlessWindow final : public MimeWindow {
 
 public:
     using MimeWindow::MimeWindow;
-    ~HeadlessWindow() override { wipeData(selection_); }
+    ~HeadlessWindow() override {
+        wipeData(selection_);
+        wipeString(primary_);
+    }
+    void setPrimarySelectionText(std::string_view text) override {
+        if (isClosed() || text.size() > ClipboardMimeData::kMaxBytes) return;
+        wipeString(primary_);
+        primary_ = text;
+    }
+    std::string primarySelectionText() const override { return primary_; }
     bool requestSize(std::uint32_t width, std::uint32_t height) override {
         if (isClosed() || width == 0 || height == 0) return false;
         injectEvent(ResizeEvent{width, height, 0, 0, scale()});
@@ -492,6 +502,7 @@ void WindowBase::resize(ResizeEvent size) {
     config_.width = size.logicalWidth;
     config_.height = size.logicalHeight;
     handle_.scale = config_.scale = nextScale;
+    handle_.scale120 = static_cast<unsigned>(std::lround(nextScale * 120.f));
     handle_.widthPx = nextPhysW;
     handle_.heightPx = nextPhysH;
     if (!unchanged) framebuffer_.clear();

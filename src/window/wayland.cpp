@@ -37,7 +37,7 @@ static Key evdevCode(U code) {
         result[87] = Key::F11;
         result[88] = Key::F12;
         result[1] = Key::Escape;
-        result[28] = result[96] = Key::Return;
+        result[28] = Key::Return;
         result[14] = Key::Backspace;
         result[15] = Key::Tab;
         result[57] = Key::Space;
@@ -50,16 +50,20 @@ static Key evdevCode(U code) {
         result[106] = Key::Right;
         result[104] = Key::PageUp;
         result[109] = Key::PageDown;
-        result[82] = Key::Digit0;
-        result[79] = Key::Digit1;
-        result[80] = Key::Digit2;
-        result[81] = Key::Digit3;
-        result[75] = Key::Digit4;
-        result[76] = Key::Digit5;
-        result[77] = Key::Digit6;
-        result[71] = Key::Digit7;
-        result[72] = Key::Digit8;
-        result[73] = Key::Digit9;
+        constexpr std::pair<U, Key> extra[]{
+            {12, Key::Minus}, {13, Key::Equal}, {26, Key::LeftBracket}, {27, Key::RightBracket},
+            {29, Key::LeftCtrl}, {39, Key::Semicolon}, {40, Key::Apostrophe}, {41, Key::Grave},
+            {42, Key::LeftShift}, {43, Key::Backslash}, {51, Key::Comma}, {52, Key::Period},
+            {53, Key::Slash}, {54, Key::RightShift}, {55, Key::KpMultiply}, {56, Key::LeftAlt},
+            {58, Key::CapsLock}, {69, Key::NumLock}, {70, Key::ScrollLock}, {71, Key::Kp7},
+            {72, Key::Kp8}, {73, Key::Kp9}, {74, Key::KpSubtract}, {75, Key::Kp4},
+            {76, Key::Kp5}, {77, Key::Kp6}, {78, Key::KpAdd}, {79, Key::Kp1},
+            {80, Key::Kp2}, {81, Key::Kp3}, {82, Key::Kp0}, {83, Key::KpDecimal},
+            {96, Key::KpEnter}, {97, Key::RightCtrl}, {98, Key::KpDivide}, {99, Key::PrintScreen},
+            {100, Key::RightAlt}, {110, Key::Insert}, {119, Key::Pause}, {125, Key::LeftSuper},
+            {126, Key::RightSuper}, {127, Key::Menu},
+        };
+        for (auto [scan, key] : extra) result[scan] = key;
         return result;
     }();
     return code < keys.size() ? keys[code] : Key::Unknown;
@@ -96,7 +100,7 @@ struct Interface {
 struct Array { std::size_t size, alloc; void* data; };
 union Arg { int i; U u; const char* s; Proxy* object; Array* a; int fd; };
 using Dispatcher = int (*)(const void*, void*, U, const Message*, Arg*);
-constexpr const Interface* emptyTypes[6]{};
+constexpr const Interface* emptyTypes[7]{};
 constexpr Message destroy{"destroy", "", emptyTypes};
 constexpr Message configure{"configure", "u", emptyTypes};
 constexpr Message shellOps[] = {destroy, {"create_positioner","n",emptyTypes},
@@ -140,6 +144,25 @@ constexpr Message layerSurfaceOps[] = {{"set_size","uu",emptyTypes},
     destroy, {"set_layer","2u",emptyTypes}};
 constexpr Message layerSurfaceEvents[] = {{"configure","uuu",emptyTypes}, {"closed","",emptyTypes}};
 constexpr Interface layerSurfaceType{"zwlr_layer_surface_v1",4,9,layerSurfaceOps,2,layerSurfaceEvents};
+
+constexpr Message primaryManagerOps[] = {{"create_source","n",emptyTypes},
+    {"get_device","no",emptyTypes}, destroy};
+constexpr Interface primaryManagerType{"zwp_primary_selection_device_manager_v1",1,3,primaryManagerOps,0,nullptr};
+constexpr Message primarySourceOps[] = {{"offer","s",emptyTypes}, destroy};
+constexpr Message primarySourceEvents[] = {{"send","sh",emptyTypes}, {"cancelled","",emptyTypes}};
+constexpr Interface primarySourceType{"zwp_primary_selection_source_v1",1,2,primarySourceOps,2,primarySourceEvents};
+constexpr Message primaryOfferOps[] = {{"receive","sh",emptyTypes}, destroy};
+constexpr Message primaryOfferEvent{"offer","s",emptyTypes};
+constexpr Interface primaryOfferType{"zwp_primary_selection_offer_v1",1,2,primaryOfferOps,1,&primaryOfferEvent};
+constexpr const Interface* primaryOfferTypes[]{&primaryOfferType};
+constexpr Message primaryDeviceOps[] = {{"set_selection","?ou",emptyTypes}, destroy};
+constexpr Message primaryDeviceEvents[] = {{"data_offer","n",primaryOfferTypes},
+    {"selection","?o",primaryOfferTypes}};
+constexpr Interface primaryDeviceType{"zwp_primary_selection_device_v1",1,2,primaryDeviceOps,2,primaryDeviceEvents};
+
+constexpr Message presentationOps[] = {destroy, {"feedback","on",emptyTypes}};
+constexpr Message clockEvent{"clock_id","u",emptyTypes};
+constexpr Interface presentationType{"wp_presentation",1,2,presentationOps,1,&clockEvent};
 
 constexpr Message fractionalOps[] = {destroy, {"get_fractional_scale","no",emptyTypes}};
 constexpr Interface fractionalManager{"wp_fractional_scale_manager_v1",1,2,fractionalOps,0,nullptr};
@@ -200,7 +223,7 @@ struct Api {
     U (*version)(Proxy*){};
     void (*drop)(Proxy*){};
     const Interface *registry{}, *compositor{}, *surface{}, *shm{}, *pool{}, *buffer{},
-                    *seat{}, *pointer{}, *keyboard{}, *dataManager{}, *device{}, *source{};
+                    *output{}, *seat{}, *pointer{}, *keyboard{}, *dataManager{}, *device{}, *source{};
 
     ~Api() { if (lib) dlclose(lib); }
     bool init() {
@@ -214,7 +237,7 @@ struct Api {
             {"wl_registry_interface",&registry}, {"wl_compositor_interface",&compositor},
             {"wl_surface_interface",&surface}, {"wl_shm_interface",&shm},
             {"wl_shm_pool_interface",&pool}, {"wl_buffer_interface",&buffer},
-            {"wl_seat_interface",&seat}, {"wl_pointer_interface",&pointer},
+            {"wl_output_interface",&output}, {"wl_seat_interface",&seat}, {"wl_pointer_interface",&pointer},
             {"wl_keyboard_interface",&keyboard}, {"wl_data_device_manager_interface",&dataManager},
             {"wl_data_device_interface",&device}, {"wl_data_source_interface",&source}});
     }
@@ -427,6 +450,13 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         {"preedit_string","?sii",emptyTypes}, {"commit_string","?s",emptyTypes},
         {"delete_surrounding_text","uu",emptyTypes}, {"done","u",emptyTypes}};
     const Interface textType{"zwp_text_input_v3",1,8,textOps,6,textEvents};
+    const Message feedbackEvents[3] = {
+        {"sync_output","o",&api.output}, {"presented","uuuuuuu",emptyTypes},
+        {"discarded","",emptyTypes}};
+    const Interface feedbackType{"wp_presentation_feedback",1,0,nullptr,3,feedbackEvents};
+    Proxy *presentation{}, *primaryMgr{}, *primaryDevice{}, *primarySource{}, *primarySelection{};
+    std::map<Proxy*, detail::WaylandOffer> primaryOffers;
+    ClipboardMimeData primaryData;
     detail::XkbHelper keys;
     Proxy *display{}, *registry{}, *compositor{}, *shm{}, *wm{};
     Proxy *fractionMgr{}, *views{}, *activationMgr{}, *decorMgr{}, *kdeDecorMgr{}, *layerShell{};
@@ -484,6 +514,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         const Binding bindings[] = {
             {api.compositor,&compositor,4}, {api.shm,&shm}, {&shell,&wm,6},
             {&fractionalManager,&fractionMgr}, {&viewporter,&views}, {&activation,&activationMgr},
+            {&presentationType,&presentation}, {&primaryManagerType,&primaryMgr},
             {&exporterType,&exporter}, {&layerShellType,&layerShell,4},
             {&decoManager,&decorMgr}, {&kdeDecorManager,&kdeDecorMgr},
             {api.seat,&seat,5}, {&inputManager,&inputMgr},
@@ -503,6 +534,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
                             entry.type->name, entry.version, nullptr);
         if (!*slot) return;
         entry.bound = true;
+        if (slot == &presentation) listen<nullptr>(presentation);
         if (slot == &wm) listen<&WaylandDisplay::pong>(wm);
         if (slot == &seat) listen<&WaylandDisplay::capabilities, nullptr>(seat);
         setupInput();
@@ -542,11 +574,17 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         releaseKeyboard();
         releaseTextInput();
         releaseDataDevice();
+        releasePrimaryDevice();
         serial = 0;
         releaseInput(seat, 3, 5);
     }
 
     void handleGlobalRemoved(Proxy** slot) {
+        if (slot == &primaryMgr) {
+            releasePrimaryDevice();
+            return api.release(primaryMgr, 2);
+        }
+        if (slot == &presentation) return api.release(presentation);
         if (slot == &seat) return releaseSeat();
         if (slot == &layerShell) {
             for (const auto& target : snapshotTargets()) {
@@ -826,8 +864,9 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     }
     void format(Proxy* object, Arg* args) {
         if (!args[0].s || !detail::validMime(args[0].s)) return;
-        auto it = offers.find(object);
-        if (it == offers.end()) return;
+        auto& table = primaryOffers.contains(object) ? primaryOffers : offers;
+        auto it = table.find(object);
+        if (it == table.end()) return;
         auto& types = it->second.types;
         if (types.size() < ClipboardMimeData::kMaxFormats &&
             std::ranges::find(types, args[0].s) == types.end()) types.emplace_back(args[0].s);
@@ -1052,6 +1091,62 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     void dragFinished(Proxy* object, Arg*) {
         if (object == dragSource_) releaseDrag(DragOutcome::Finished);
     }
+    void retirePrimary(Proxy* previous) {
+        if (!previous) return;
+        // Timer cancellation may re-enter setPrimary. Retire only the old source.
+        cancelTransfers(previous);
+        api.release(previous, 1);
+    }
+    void releasePrimary() {
+        detail::wipeData(primaryData);
+        retirePrimary(std::exchange(primarySource, nullptr));
+    }
+    void discardPrimary(Proxy* offerProxy) {
+        if (offerProxy && primaryOffers.erase(offerProxy)) api.release(offerProxy, 1);
+    }
+    void releasePrimaryDevice() {
+        primarySelection = nullptr;
+        while (!primaryOffers.empty()) discardPrimary(primaryOffers.begin()->first);
+        api.release(primaryDevice, 1);
+        releasePrimary();
+    }
+    void primaryOffer(Proxy*, Arg* args) {
+        auto* proxy = args[0].object;
+        if (!proxy || !primaryOffers.try_emplace(proxy).second) return;
+        listen<&WaylandDisplay::format>(proxy);
+    }
+    void primarySelected(Proxy*, Arg* args) {
+        if (primarySelection != args[0].object)
+            discardPrimary(std::exchange(primarySelection, args[0].object));
+    }
+    void setPrimary(std::string_view textValue) {
+        if (!primaryDevice || !serial || keyboardIdle()) return;
+        auto data = detail::singleMime(detail::plainMime, textValue);
+        if (!data.valid()) return;
+        auto* proxy = api.make(primaryMgr, 0, &primarySourceType);
+        if (!proxy) return;
+        listen<&WaylandDisplay::sendSelection, &WaylandDisplay::cancelled>(proxy);
+        api.send(proxy, 0, detail::utf8Mime.data());
+        api.send(proxy, 0, detail::plainMime.data());
+        auto* previous = std::exchange(primarySource, proxy);
+        detail::wipeData(primaryData);
+        primaryData = std::move(data);
+        api.send(primaryDevice, 0, primarySource, serial);
+        retirePrimary(previous);
+        if (!flush()) releasePrimary();
+    }
+    std::string primaryText() const {
+        if (primarySource) return std::string(detail::byteView(primaryData.entries.front()));
+        auto it = primaryOffers.find(primarySelection);
+        if (it == primaryOffers.end()) return {};
+        const auto& offered = it->second.types;
+        for (auto type : {detail::utf8Mime, detail::plainMime}) {
+            if (std::ranges::find(offered, type) == offered.end()) continue;
+            if (auto bytes = receiveSelection(primarySelection, 0, type.data()))
+                return std::move(*bytes);
+        }
+        return {};
+    }
     void releaseClipboard() {
         if (source) cancelTransfers(source);
         detail::wipeData(clipboard_);
@@ -1062,6 +1157,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         selection = args[0].object;
     }
     void cancelled(Proxy* object, Arg*) {
+        if (primarySource == object) releasePrimary();
         if (source == object) releaseClipboard();
         if (dragSource_ == object) releaseDrag();
     }
@@ -1090,14 +1186,20 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         int fd;
     };
 
+    const ClipboardMimeData* sourceData(Proxy* object) const {
+        if (object == primarySource) return &primaryData;
+        if (object == source) return &clipboard_;
+        if (object == dragSource_ && dragOrigin_) return &drag_.immediate;
+        return nullptr;
+    }
     void sendSelection(Proxy* object, Arg* args) {
         const int fd = args[1].fd;
         if (fd < 0) return;
         auto pending = std::make_shared<SendFd>(fd);
-        if (object != source && (object != dragSource_ || !dragOrigin_)) return;
+        const auto* data = sourceData(object);
+        if (!data) return;
         if (!args[0].s || transfers.size() + deferred_.size() >= 8) return;
-        const auto& data = object == source ? clipboard_ : drag_.immediate;
-        if (auto* entry = detail::findMime(data, args[0].s))
+        if (auto* entry = detail::findMime(*data, args[0].s))
             return startTransfer(object, *pending, detail::byteView(*entry));
         if (object == dragSource_) sendDeferred(object, args[0].s, std::move(pending));
     }
@@ -1222,6 +1324,10 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     // any one can disappear and be replaced after the initial round trip.
     void setupInput() {
         if (!seat) return;
+        if (primaryMgr && !primaryDevice) {
+            primaryDevice = api.make(primaryMgr, 1, &primaryDeviceType, seat);
+            listen<&WaylandDisplay::primaryOffer, &WaylandDisplay::primarySelected>(primaryDevice);
+        }
         if (inputMgr && !input) {
             input = api.make(inputMgr, 1, &textType, seat);
             listen<&WaylandDisplay::textEnter, &WaylandDisplay::textLeave, &WaylandDisplay::textPreedit,
@@ -1326,12 +1432,12 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         auto it = offers.find(selection);
         if (it == offers.end()) return {};
         return detail::receivePreferred(preferred, it->second.types,
-            [this](const char* type) { return receiveClipboard(type); });
+            [this](const char* type) { return receiveSelection(selection, 1, type); });
     }
-    std::optional<std::string> receiveClipboard(const char* type) const {
+    std::optional<std::string> receiveSelection(Proxy* proxy, U opcode, const char* type) const {
         int fds[2];
         if (!detail::createNonBlockingReadPipe(fds)) return {};
-        api.marshal(selection, 1, nullptr, api.version(selection), 0, type, fds[1]);
+        api.marshal(proxy, opcode, nullptr, api.version(proxy), 0, type, fds[1]);
         ::close(fds[1]);
         std::optional<std::string> result;
         if (flushSelectionRequest())
@@ -1366,6 +1472,8 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (!display) return;
         releaseSeat();
         cancelTransfers(nullptr);
+        api.release(primaryMgr, 2);
+        api.release(presentation);
         releaseInput(layerShell, 1, 3);
         for (auto p : {exporter, cursorMgr, inputMgr, decorMgr, kdeDecorMgr, activationMgr, fractionMgr,
                        views, wm, dataMgr, shm, compositor, registry})
@@ -1379,7 +1487,45 @@ class WaylandWindow final : public WaylandTarget {
     Api& api;
     Proxy *surface{}, *xdg{}, *top{}, *popup{}, *decor{}, *fraction{}, *view{}, *layerSurface{};
     U nextWidth{}, nextHeight{}, scale120_{};
-    U toastWidth_{}, toastHeight_{};
+    U layerWidth_{}, layerHeight_{};
+    std::optional<U> pendingSerial_;
+    std::map<Proxy*, std::function<void(std::uint64_t)>> feedback_;
+    bool unmapped_{};
+    bool customLayer() const { return config_.role == WindowRole::LayerSurface; }
+    bool layerActive() const { return customLayer() && layerSurface && !isClosed(); }
+
+    void finishFeedback(Proxy* proxy, std::uint64_t timestamp) {
+        auto entry = feedback_.extract(proxy);
+        api.forget(proxy); // Both terminal events are protocol destructors.
+        if (entry.empty() || isClosed()) return;
+        try {
+            entry.mapped()(timestamp);
+        } catch (...) {
+            // User callbacks cannot unwind through libwayland.
+        }
+    }
+    void presented(Proxy* proxy, Arg* args) {
+        const auto seconds = (std::uint64_t(args[0].u) << 32) | args[1].u;
+        const auto ns = args[2].u;
+        constexpr auto billion = 1'000'000'000ull;
+        if (ns >= billion || seconds > (UINT64_MAX - ns) / billion)
+            return finishFeedback(proxy, 0);
+        finishFeedback(proxy, seconds * billion + ns);
+    }
+    void discarded(Proxy* proxy, Arg*) { finishFeedback(proxy, 0); }
+
+    void configureSerial(Proxy* role, U opcode, U serial) {
+        if (config_.externalPresent) pendingSerial_ = serial;
+        else api.send(role, opcode, serial);
+    }
+    void setDestination(U w, U h) {
+        if (view && w && h && w <= INT32_MAX && h <= INT32_MAX)
+            api.send(view, 2, int(w), int(h));
+    }
+    bool canInteract() const {
+        return top && isVisible() && session->seat && session->pointerPress_ &&
+               session->pointerFocus == this && !isLocalDragActive();
+    }
     bool mapped{}, grabbed{}, pendingResize_{};
     bool suspended_{};
     bool usingKdeDecoration_{};
@@ -1407,33 +1553,34 @@ class WaylandWindow final : public WaylandTarget {
     static int toastMargin(U margin) noexcept {
         return int(std::min(margin, U(INT32_MAX)));
     }
+    void finishConfigure(bool first, bool repaint) {
+        const WeakRef<WaylandWindow> self(*this);
+        if (first && onConfigured) onConfigured();
+        if (!self.alive() || isClosed()) return;
+        if (config_.visible) submitPending();
+        if (repaint && self.alive()) requestFrame();
+    }
     void layerConfigure(Proxy*, Arg* args) {
-        if (isClosed() || !layerSurface) return;
-        api.send(layerSurface, 6, args[0].u);
+        if (isClosed() || !layerSurface || unmapped_) return;
+        configureSerial(layerSurface, 6, args[0].u);
         const bool first = !ready_;
-        const U w = args[1].u ? args[1].u : toastWidth_;
-        const U h = args[2].u ? args[2].u : toastHeight_;
+        const U w = args[1].u ? args[1].u : layerWidth_;
+        const U h = args[2].u ? args[2].u : layerHeight_;
         pendingResize_ = false;
         ready_ = true;
-        if (first && onConfigured) onConfigured();
+        const WeakRef<WaylandWindow> self(*this);
         updateSize(w, h, scale());
-        if (config_.visible) submitPending();
-        requestFrame();
+        if (self.alive()) finishConfigure(first, true);
     }
-    void destroyLayerSurface() {
+    void layerClosed(Proxy*, Arg*) { layerShellRemoved(); }
+    void layerShellRemoved() override {
         if (!layerSurface) return;
-        session->remove(surface);
+        const WeakRef<WaylandWindow> self(*this);
+        auto display = session;
         api.release(layerSurface, 7);
         mapped = ready_ = pendingResize_ = false;
-    }
-    void layerClosed(Proxy*, Arg*) {
-        destroyLayerSurface();
-        finishClose();
-    }
-    void layerShellRemoved() override {
-        if (!isToast()) return;
-        destroyLayerSurface();
-        if (!isClosed()) finishClose();
+        display->remove(surface);
+        if (self.alive()) finishClose();
     }
 
     void configureBounds(Proxy*, Arg* args) {
@@ -1450,6 +1597,7 @@ class WaylandWindow final : public WaylandTarget {
         if (std::exchange(decorationMode_, nextDecorationMode_) != nextDecorationMode_) requestFrame();
     }
     void sizeHint(Proxy*, Arg* args) {
+        if (unmapped_) return;
         nextWidth = args[0].i > 0 ? U(args[0].i) : logicalWidth();
         nextHeight = args[1].i > 0 ? U(args[1].i) : logicalHeight();
         suspended_ = false;
@@ -1480,28 +1628,29 @@ class WaylandWindow final : public WaylandTarget {
         const float nextScale = detail::validScale(factor);
         const U physW = scale120_ ? scaledPixels120(w, scale120_) : detail::pixels(w, nextScale);
         const U physH = scale120_ ? scaledPixels120(h, scale120_) : detail::pixels(h, nextScale);
-        if (view && w > 0 && h > 0) api.send(view, 2, int(w), int(h));
+        if (!config_.externalPresent) setDestination(w, h);
         if (sameGeometry(w, h, physW, physH, nextScale)) return;
         pending.clear();
         for (auto& b : buffers) {
             b.fullDamage = true;
             b.pendingDamage.clear();
         }
+        const WeakRef<WaylandWindow> self(*this);
         injectEvent(ResizeEvent{w, h, physW, physH, nextScale});
-        requestFrame();
+        if (self.alive()) requestFrame();
     }
     void acknowledge(Proxy*, Arg* args) {
-        if (isClosed()) return;
-        api.send(xdg, 4, args[0].u);
-        applyDecoration(); // xdg-decoration.configure is latched by xdg_surface.configure.
+        if (isClosed() || unmapped_) return;
+        configureSerial(xdg, 4, args[0].u);
+        const WeakRef<WaylandWindow> self(*this);
         const bool first = !ready_;
         ready_ = true;
-        if (first && onConfigured) onConfigured();
-        if (first) requestFrame();
+        // Latch decoration and geometry together before requesting a presentation.
+        const bool changed = std::exchange(decorationMode_, nextDecorationMode_) != nextDecorationMode_;
         const U w = std::exchange(nextWidth, 0u);
         const U h = std::exchange(nextHeight, 0u);
         if (w && h) updateSize(w, h, scale());
-        if (config_.visible) submitPending();
+        if (self.alive()) finishConfigure(first, first || changed || config_.externalPresent);
     }
     void preferredScale(Proxy*, Arg* args) {
         if (!args[0].u) return;
@@ -1656,20 +1805,54 @@ class WaylandWindow final : public WaylandTarget {
     std::string parentHandle_;
     void handleExport(Proxy*, Arg* args) { parentHandle_ = detail::waylandParent(args[0].s); }
 
-    bool setupToast() {
-        if (!session->layerShell || !logicalWidth() || !logicalHeight()) return false;
-        const std::string ns = config_.appId + ".notification";
+    void configureToast() {
+        auto& options = config_.layerShell;
+        options = {};
+        options.namespaceName = config_.appId + ".notification";
+        options.anchor = LayerAnchor(toastAnchorMask(config_.toastAnchor));
+        options.marginTop = options.marginBottom = toastMargin(config_.toastMarginY);
+        options.marginLeft = options.marginRight = toastMargin(config_.toastMarginX);
+    }
+    bool validLayerSize(U w, U h) const {
+        const U anchors = U(config_.layerShell.anchor);
+        if (w > INT32_MAX || h > INT32_MAX) return false;
+        return (w || (anchors & 12) == 12) && (h || (anchors & 3) == 3);
+    }
+    bool validKeyboardMode(LayerKeyboardMode mode) const {
+        return U(mode) < 2 || (mode == LayerKeyboardMode::OnDemand &&
+                               api.version(session->layerShell) >= 4);
+    }
+    void applyLayerState() {
+        const auto& options = config_.layerShell;
+        api.send(layerSurface, 0, layerWidth_, layerHeight_);
+        api.send(layerSurface, 1, U(options.anchor));
+        api.send(layerSurface, 2, options.exclusiveZone);
+        api.send(layerSurface, 3, options.marginTop, options.marginRight,
+                 options.marginBottom, options.marginLeft);
+        api.send(layerSurface, 4, U(options.keyboardMode));
+    }
+    bool setupLayer() {
+        if (!session->layerShell) return false;
+        if (isToast()) configureToast();
+        const auto& options = config_.layerShell;
+        if (U(options.layer) > 3 || U(options.anchor) > 15 || !validKeyboardMode(options.keyboardMode))
+            return false;
+        if (!validLayerSize(layerWidth_, layerHeight_)) return false;
+        const auto& ns = options.namespaceName.empty() ? config_.appId : options.namespaceName;
         layerSurface = api.make(session->layerShell, 0, &layerSurfaceType, surface,
-                                static_cast<Proxy*>(nullptr), 2u, ns.c_str());
+                                static_cast<Proxy*>(nullptr), U(options.layer), ns.c_str());
         if (!layerSurface) return false;
         listen<&WaylandWindow::layerConfigure, &WaylandWindow::layerClosed>(layerSurface);
-        api.send(layerSurface, 0, logicalWidth(), logicalHeight());
-        api.send(layerSurface, 1, toastAnchorMask(config_.toastAnchor));
-        api.send(layerSurface, 2, 0);
-        api.send(layerSurface, 3, toastMargin(config_.toastMarginY), toastMargin(config_.toastMarginX),
-                 toastMargin(config_.toastMarginY), toastMargin(config_.toastMarginX));
-        api.send(layerSurface, 4, 0u);
+        applyLayerState();
         return true;
+    }
+    bool commitLayerState() {
+        if (unmapped_) return true;
+        applyLayerState();
+        if (!config_.externalPresent) api.send(surface, 6);
+        const bool sent = flush();
+        if (config_.externalPresent) requestFrame();
+        return sent;
     }
 
     bool setupTop() {
@@ -1689,9 +1872,7 @@ class WaylandWindow final : public WaylandTarget {
         if (view) {
             fraction = api.make(session->fractionMgr, 1, &fractional, surface);
             listen<&WaylandWindow::preferredScale>(fraction);
-            if (logicalWidth() > 0 && logicalHeight() > 0) {
-                api.send(view, 2, int(logicalWidth()), int(logicalHeight()));
-            }
+            if (!config_.externalPresent) setDestination(logicalWidth(), logicalHeight());
         } else {
             scale120_ = 0u;
             updateSize(logicalWidth(), logicalHeight(), 1.f);
@@ -1700,7 +1881,7 @@ class WaylandWindow final : public WaylandTarget {
 
     std::unique_ptr<WindowBase> makePopup(const WindowConfig& c, const PopupConfig& config,
                                               EventLoop& loop) const override {
-        if (isToast() || !logicalWidth() || !logicalHeight()) return {};
+        if (layerSurface || !logicalWidth() || !logicalHeight()) return {};
         auto child = std::make_unique<WaylandWindow>(c, loop, session);
         if (!child->init(this, &config)) return {};
         return child;
@@ -1711,13 +1892,14 @@ public:
         : WaylandTarget(c, &loop), session(std::move(display)), api(session->api),
           nextDecorationMode_(decorationMode_) {
         ready_ = false;
-        toastWidth_ = c.width;
-        toastHeight_ = c.height;
+        layerWidth_ = c.width;
+        layerHeight_ = c.height;
     }
     ~WaylandWindow() override {
         dismissChildren();
         detachLifetime();
         session->remove(surface);
+        for (auto& entry : feedback_) api.drop(entry.first);
         for (auto& entry : tokens) {
             auto proxy = entry.first;
             api.release(proxy, 4);
@@ -1738,8 +1920,8 @@ public:
     bool init(const WaylandWindow* parent = nullptr, const PopupConfig* config = nullptr) {
         surface = api.make(session->compositor, 0, api.surface);
         if (!surface) return false;
-        if (isToast()) {
-            if (parent || !setupToast()) return false;
+        if (isToast() || customLayer()) {
+            if (parent || !setupLayer()) return false;
         } else {
             xdg = api.make(session->wm, 2, &xdgSurface, surface);
             if (!xdg) return false;
@@ -1773,11 +1955,14 @@ public:
     void show() override {
         if (!ready_ && !isClosed()) {
             if (top) setupRemap();
-            api.send(surface, 6);
+            if (layerSurface && unmapped_) applyLayerState();
+            unmapped_ = false;
+            if (!config_.externalPresent) api.send(surface, 6);
             flush();
         }
+        WeakRef<WaylandWindow> self(*this);
         WindowBase::show();
-        submitPending();
+        if (self.alive()) submitPending();
     }
     void hide() override {
         WindowBase::hide();
@@ -1789,12 +1974,21 @@ public:
         // Finish teardown first. The leave callback may destroy or re-show us.
         if (leave) injectPlatformEvent(DragLeaveEvent{});
     }
-    void unmap() {
+    void resetPendingSurfaceState() {
         pending.clear();
+        unmapped_ = layerSurface || config_.externalPresent;
+        pendingSerial_.reset();
+        if (config_.externalPresent) {
+            mapped = ready_ = false;
+            nextWidth = nextHeight = 0;
+        }
         for (auto& b : buffers) {
             b.fullDamage = true;
             b.pendingDamage.clear();
         }
+    }
+    void unmap() {
+        resetPendingSurfaceState();
         if (isClosed() && popup) {
             api.release(popup);
             mapped = ready_ = false;
@@ -1807,12 +2001,85 @@ public:
             flush();
             return;
         }
+        if (config_.externalPresent) return;
         // A GPU presenter may have mapped the surface without using SHM.
         if (!mapped && !ready_) return;
         api.send(surface, 1, nullptr, 0, 0);
         api.send(surface, 6);
         mapped = ready_ = false;
         flush();
+    }
+    bool setLayerKeyboardInteractivity(LayerKeyboardMode mode) override {
+        if (!layerActive() || !validKeyboardMode(mode)) return false;
+        config_.layerShell.keyboardMode = mode;
+        return commitLayerState();
+    }
+    bool setLayerSize(U w, U h) override {
+        if (!layerActive() || !validLayerSize(w, h)) return false;
+        layerWidth_ = w;
+        layerHeight_ = h;
+        return commitLayerState();
+    }
+    bool setLayerMargins(int t, int r, int b, int l) override {
+        if (!layerActive()) return false;
+        auto& options = config_.layerShell;
+        options.marginTop = t;
+        options.marginRight = r;
+        options.marginBottom = b;
+        options.marginLeft = l;
+        return commitLayerState();
+    }
+    bool unmapLayerSurface() override {
+        if (!layerActive()) return false;
+        if (!unmapped_) hide();
+        return true;
+    }
+    bool remapLayerSurface() override {
+        if (!layerActive()) return false;
+        if (!isVisible()) show();
+        return true;
+    }
+    U pendingConfigureSerial() const noexcept override { return pendingSerial_.value_or(0); }
+    bool flushPendingExternalPresent(U w, U h) override {
+        if (!config_.externalPresent || !isExposed()) return false;
+        if (w != physicalWidth() || h != physicalHeight()) return false;
+        if (pendingSerial_) {
+            if (layerSurface) api.send(layerSurface, 6, *pendingSerial_);
+            else api.send(xdg, 4, *pendingSerial_);
+            pendingSerial_.reset();
+        }
+        setDestination(logicalWidth(), logicalHeight());
+        return flush();
+    }
+    void setPrimarySelectionText(std::string_view text) override {
+        auto display = session;
+        if (!isClosed()) display->setPrimary(text);
+    }
+    std::string primarySelectionText() const override { return session->primaryText(); }
+    U takePointerPress() {
+        // During a compositor grab the client may never see the release.
+        session->grabSerial = 0;
+        session->pressedButtons_ = 0;
+        return std::exchange(session->pointerPress_, 0);
+    }
+    bool startInteractiveMove() override {
+        if (!canInteract()) return false;
+        api.send(top, 5, session->seat, takePointerPress());
+        return flush();
+    }
+    bool startInteractiveResize(U edge) override {
+        if (!canInteract() || !config_.resizable || detail::resizeDirection(edge) < 0) return false;
+        api.send(top, 6, session->seat, takePointerPress(), edge);
+        return flush();
+    }
+    bool requestPresentationFeedback(std::function<void(std::uint64_t)> callback) override {
+        if (!callback || isClosed() || !session->presentation) return false;
+        // Unlike most factory requests, feedback places the new id last.
+        auto* proxy = api.marshal(session->presentation, 1, &session->feedbackType, 1, 0, surface, nullptr);
+        if (!proxy) return false;
+        listen<nullptr, &WaylandWindow::presented, &WaylandWindow::discarded>(proxy);
+        feedback_.emplace(proxy, std::move(callback));
+        return true;
     }
     void minimize() override {
         if (isClosed() || !top) return;
@@ -1867,12 +2134,10 @@ public:
     bool requestSize(U width, U height) override {
         if (!canResizeToast(width, height)) return false;
         if (!pendingResize_ && width == logicalWidth() && height == logicalHeight()) return true;
-        toastWidth_ = width;
-        toastHeight_ = height;
+        layerWidth_ = width;
+        layerHeight_ = height;
         pendingResize_ = true;
-        api.send(layerSurface, 0, width, height);
-        api.send(surface, 6);
-        return flush();
+        return commitLayerState();
     }
     void requestActivationToken(std::string_view id, std::function<void(std::string)> cb) override {
         if (!cb) return;
@@ -1939,7 +2204,7 @@ public:
     }
     bool commitSoftwarePixels(std::span<const std::uint8_t> bytes, U w, U h,
                               std::span<const gfx::RectF> damage) override {
-        if (!validFrame(bytes, w, h)) return false;
+        if (config_.externalPresent || !validFrame(bytes, w, h)) return false;
         const auto [rects, full] = clampDamageList(damage, w, h);
         for (auto& buffer : buffers) recordBufferDamage(buffer, rects, full);
         const auto state = commitToFreeBuffer(bytes, w, h);
@@ -1962,7 +2227,7 @@ static bool envNonEmpty(const char* name) noexcept {
 static bool waylandRoleSupport(EventLoop& loop, WindowRole role) {
     auto session = sessionFor<WaylandDisplay>(loop);
     if (!session) return false;
-    return role == WindowRole::NotificationToast ? (session->layerShell != nullptr)
+    return role != WindowRole::TopLevel ? (session->layerShell != nullptr)
                                                  : (session->wm != nullptr);
 }
 
@@ -1971,7 +2236,7 @@ std::optional<bool> nativeBackendRoleSupport(EventLoop& loop, WindowRole role) {
     const bool hasX11 = envNonEmpty("DISPLAY");
     if (hasWayland) {
         if (waylandRoleSupport(loop, role)) return true;
-        if (role == WindowRole::NotificationToast || !hasX11) return false;
+        if (role != WindowRole::TopLevel || !hasX11) return false;
     }
     if (hasX11) return xcbNativeRoleSupport(loop, role);
     return std::nullopt;
@@ -1985,7 +2250,7 @@ static std::unique_ptr<Window> createWayland(const WindowConfig& config, EventLo
     if (!session) return {};
     auto window = std::make_unique<WaylandWindow>(config, loop, std::move(session));
     if (!window->init()) return {};
-    if (config.role != WindowRole::NotificationToast && config.decorated && hasX11 &&
+    if (!config.externalPresent && config.role == WindowRole::TopLevel && config.decorated && hasX11 &&
         !window->negotiateSystemDecoration()) {
         if (auto managed = createXcb(config, loop, true)) return managed;
     }
@@ -1997,7 +2262,7 @@ std::unique_ptr<Window> Window::createNative(const WindowConfig& config, EventLo
     const bool hasX11 = detail::envNonEmpty("DISPLAY");
     if (hasWayland) {
         if (auto window = createWayland(config, loop, hasX11)) return window;
-        if (config.role == WindowRole::NotificationToast) return {};
+        if (config.role != WindowRole::TopLevel) return {};
     }
     if (hasX11) return createXcb(config, loop, false);
     return {};

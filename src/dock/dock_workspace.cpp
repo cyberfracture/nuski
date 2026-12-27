@@ -667,6 +667,31 @@ bool DockWorkspace::hasPanel(std::string_view id) const noexcept {
     return panels_.contains(id);
 }
 
+const ThemeTokens& DockWorkspace::chromeColors(const ui::UiContext& c) const noexcept {
+    return chrome_.useCustomColors ? chrome_.colors : c.theme;
+}
+
+void DockWorkspace::setChromeStyle(DockChromeStyle style) {
+    if (!style.useCustomColors) style.colors = {};
+    if (!std::isfinite(style.tabRadius)) style.tabRadius = 4.f;
+    if (!std::isfinite(style.tabFontSize)) style.tabFontSize = 13.f;
+    style.tabRadius = std::clamp(style.tabRadius, 0.f, kTabStripHeight / 2);
+    style.tabFontSize = std::clamp(style.tabFontSize, 1.f, kTabStripHeight);
+    chrome_ = style;
+    for (auto& leaf : committedLeaves_) layoutTabStrip(leaf);
+    requestFrame();
+}
+
+bool DockWorkspace::setPanelTitle(std::string_view id, std::string_view title) {
+    auto it = panels_.find(id);
+    if (it == panels_.end()) return false;
+    if (it->second.title == title) return true;
+    it->second.title = title;
+    for (auto& leaf : committedLeaves_) layoutTabStrip(leaf);
+    requestFrame();
+    return true;
+}
+
 bool DockWorkspace::setPanelTransparent(std::string_view id, bool transparent) {
     const auto it = panels_.find(id);
     if (it == panels_.end()) return false;
@@ -952,7 +977,7 @@ void DockWorkspace::layoutTabStrip(CommittedLeaf& leaf) const {
         const auto it = panels_.find(tab.panelId);
         const bool closable = (it != panels_.end() && it->second.closable);
         const float closeExtra = closable ? 20.f : 0.f;
-        const float idealW = textWidth(panelTitle(tab.panelId), 13.f) + kTabPadX * 2.f + closeExtra;
+        const float idealW = textWidth(panelTitle(tab.panelId), chrome_.tabFontSize) + kTabPadX * 2.f + closeExtra;
         const float tabW = std::min(perTabMax, std::clamp(idealW, kTabMinWidth, kTabMaxWidth));
         tab.tabRect = {x, y, tabW, h};
         tab.closeRect = computeTabCloseRect(tab.tabRect, closable);
@@ -1052,22 +1077,22 @@ void DockWorkspace::paint(gfx::Painter& p, ui::UiContext& c) {
     const bool perLeaf = std::ranges::any_of(committedLeaves_, [this](const auto& leaf) {
         return transparentContent(leaf);
     });
-    if (!perLeaf) c.fill(p, bounds, c.theme.window);
+    if (!perLeaf) c.fill(p, bounds, chromeColors(c).window);
     for (const auto& leaf : committedLeaves_) {
         const auto background = perLeaf && transparentContent(leaf) ? leaf.tabStripBounds : leaf.bounds;
-        if (perLeaf) c.fill(p, background, c.theme.window);
-        c.fill(p, background, c.theme.surface);
+        if (perLeaf) c.fill(p, background, chromeColors(c).window);
+        c.fill(p, background, chromeColors(c).surface);
         paintLeafChrome(p, c, leaf);
     }
     for (const auto& s : committedSplitters_) {
-        if (perLeaf) c.fill(p, s.handleBounds, c.theme.window);
+        if (perLeaf) c.fill(p, s.handleBounds, chromeColors(c).window);
         paintSplitter(p, c, s);
     }
 }
 
 void DockWorkspace::paintLeafChrome(gfx::Painter& p, ui::UiContext& c,
                                     const CommittedLeaf& leaf) const {
-    const auto& t = c.theme;
+    const auto& t = chromeColors(c);
     c.fill(p, leaf.tabStripBounds, t.surfaceSunken);
     c.fill(p, {leaf.tabStripBounds.x, leaf.tabStripBounds.bottom() - 1.f,
                leaf.tabStripBounds.width, 1.f}, t.divider);
@@ -1082,7 +1107,7 @@ void DockWorkspace::paintLeafChrome(gfx::Painter& p, ui::UiContext& c,
 void DockWorkspace::paintTabCloseButton(gfx::Painter& p, ui::UiContext& c,
                                         const CommittedTab& tab) const {
     if (tab.closeRect.empty()) return;
-    const auto& t = c.theme;
+    const auto& t = chromeColors(c);
     const bool closeHover = (hovered && tab.panelId == hoveredCloseId_);
     if (closeHover) c.fill(p, tab.closeRect, t.surfacePressed, 3.f);
     c.text(p, tab.closeRect, "x", closeHover ? t.danger : t.textMuted, 12.f, true, false);
@@ -1090,9 +1115,9 @@ void DockWorkspace::paintTabCloseButton(gfx::Painter& p, ui::UiContext& c,
 
 void DockWorkspace::paintTab(gfx::Painter& p, ui::UiContext& c, const CommittedTab& tab,
                              bool active, bool isHovered) const {
-    const auto& t = c.theme;
+    const auto& t = chromeColors(c);
     const Color bg = tabFillColor(t, active, isHovered);
-    if (bg.a > 0) c.fill(p, tab.tabRect, bg, 4.f);
+    if (bg.a > 0) c.fill(p, tab.tabRect, bg, chrome_.tabRadius);
     if (active) {
         const float w = std::max(0.f, tab.tabRect.width - 8.f);
         c.fill(p, {tab.tabRect.x + 4.f, tab.tabRect.bottom() - 2.f, w, 2.f}, t.accent, 1.f);
@@ -1101,14 +1126,14 @@ void DockWorkspace::paintTab(gfx::Painter& p, ui::UiContext& c, const CommittedT
     gfx::RectF textRect{tab.tabRect.x + kTabPadX, tab.tabRect.y,
                         std::max(0.f, tab.tabRect.width - kTabPadX - rightInset),
                         tab.tabRect.height};
-    c.text(p, textRect, panelTitle(tab.panelId), active ? t.text : t.textSecondary, 13.f, false,
+    c.text(p, textRect, panelTitle(tab.panelId), active ? t.text : t.textSecondary, chrome_.tabFontSize, false,
            true);
     paintTabCloseButton(p, c, tab);
 }
 
 void DockWorkspace::paintSplitter(gfx::Painter& p, ui::UiContext& c,
                                   const CommittedSplitter& s) const {
-    const auto& t = c.theme;
+    const auto& t = chromeColors(c);
     const bool dragging = (dragMode_ == DragMode::Splitter && dragSplitterPath_ == s.path);
     const bool hover = (hovered && !dragging && hasHoveredSplitter_ &&
                         hoveredSplitterPath_ == s.path);
@@ -1127,7 +1152,7 @@ void DockWorkspace::paintSplitter(gfx::Painter& p, ui::UiContext& c,
 
 void DockWorkspace::paintForeground(gfx::Painter& p, ui::UiContext& c) {
     if (dragMode_ != DragMode::TabDragging) return;
-    const Color border = ensureContrast(c.theme.accent, c.theme.surface, 3.0);
+    const Color border = ensureContrast(chromeColors(c).accent, chromeColors(c).surface, 3.0);
     if (dropTarget_.valid()) {
         if (dropTarget_.zone == DockZone::TabBefore) {
             c.fill(p, dropTarget_.previewBounds, border, 1.5f);
@@ -1262,13 +1287,28 @@ void DockWorkspace::performTearOff(std::string panelId) {
     }
 }
 
+bool DockWorkspace::handleTabPress(const CommittedTab& tab, const window::PointerButtonEvent& e) {
+    if (e.button == window::MouseButton::Right) {
+        tabContextMenuRequested.emit(tab.panelId, e.x, e.y);
+        return true;
+    }
+    if (e.clickCount == 2 && !ui::contains(tab.closeRect, e.x, e.y)) {
+        tabDoubleClicked.emit(tab.panelId);
+        return true;
+    }
+    return beginTabPress(tab, e.x, e.y);
+}
+
 bool DockWorkspace::onPointer(const window::PointerButtonEvent& e, ui::UiContext&) {
-    if (e.button != window::MouseButton::Left) return false;
-    if (!e.pressed) return finishPointerDrag(e.x, e.y);
-    if (const auto* s = findSplitterAt(e.x, e.y)) return beginSplitterDrag(*s);
+    if (e.button == window::MouseButton::Left) {
+        if (!e.pressed) return finishPointerDrag(e.x, e.y);
+        if (const auto* s = findSplitterAt(e.x, e.y)) return beginSplitterDrag(*s);
+    } else if (!e.pressed || e.button != window::MouseButton::Right) {
+        return false;
+    }
     const auto* leaf = findLeafAt(e.x, e.y);
     const auto* tab = leaf ? findTabAt(*leaf, e.x, e.y) : nullptr;
-    return tab ? beginTabPress(*tab, e.x, e.y) : false;
+    return tab && handleTabPress(*tab, e);
 }
 
 bool DockWorkspace::onMove(const window::PointerMoveEvent& e, ui::UiContext&) {

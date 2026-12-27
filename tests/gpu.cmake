@@ -20,3 +20,7 @@ target_link_libraries(test_os_edge_cases_gfx PRIVATE Nuski::gpu Nuski::gfx Nuski
 target_compile_definitions(test_os_edge_cases_gfx PRIVATE
   NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
 add_test(NAME test_os_edge_cases_gfx COMMAND test_os_edge_cases_gfx)
+
+add_executable(test_external_vulkan_renderer tests/test_external_vulkan_renderer.cpp)
+target_link_libraries(test_external_vulkan_renderer PRIVATE Nuski::gpu nuski_warnings)
+add_test(NAME test_external_vulkan_renderer COMMAND test_external_vulkan_renderer)

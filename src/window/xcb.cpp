@@ -156,6 +156,7 @@ struct Api {
     Cookie (*configureWindow)(Connection*, Id, Word, const void*){};
     Cookie (*getAttributes)(Connection*, Id){};
     WindowAttributesReply* (*attributesReply)(Connection*, Cookie, void**){};
+    Cookie (*ungrabPointer)(Connection*, Id){};
     Cookie (*sendEvent)(Connection*, Byte, Id, Id, const char*){};
     Cookie (*setSelectionOwner)(Connection*, Id, Id, Id){};
     Cookie (*getSelectionOwner)(Connection*, Id){};
@@ -197,6 +198,7 @@ struct Api {
                 {"xcb_configure_window", &configureWindow},
                 {"xcb_get_window_attributes", &getAttributes},
                 {"xcb_get_window_attributes_reply", &attributesReply},
+                {"xcb_ungrab_pointer", &ungrabPointer},
                 {"xcb_send_event", &sendEvent},
                 {"xcb_set_selection_owner", &setSelectionOwner},
                 {"xcb_get_selection_owner", &getSelectionOwner},
@@ -226,7 +228,7 @@ struct Atoms {
     Id xkbRulesNames{}, resourceManager{};
     Id clipboard{}, targets{}, incr{}, timestampProp{}, png{};
     Id workArea{}, currentDesktop{}, supportingWm{}, motifHints{};
-    Id wmState{}, wmChangeState{}, netWmState{};
+    Id moveResize{}, wmState{}, wmChangeState{}, netWmState{};
     Id netWmWindowType{}, netWmWindowTypeNotification{};
     Id netWmStateAbove{}, netWmStateSkipTaskbar{}, netWmStateSkipPager{};
     Id netWmUserTime{}, wmHints{}, wmNormalHints{};
@@ -397,6 +399,10 @@ public:
         static auto registry = std::make_shared<LocalSelections>();
         return registry;
     }
+    static std::shared_ptr<LocalSelections> primary() {
+        static auto registry = std::make_shared<LocalSelections>();
+        return registry;
+    }
     void set(const std::string& server, Id id, const ClipboardMimeData& data) {
         std::lock_guard lock(mutex_);
         entries_[{server, id}] = &data;
@@ -428,6 +434,7 @@ class XcbWindow final : public detail::MimeWindow {
     mutable detail::OutgoingIncrManager outgoingIncr_{ClipboardMimeData::kMaxBytes};
     mutable detail::ClipPropertyPool clipPool_;
     std::shared_ptr<LocalSelections> clipboardRegistry_{LocalSelections::shared()};
+    std::shared_ptr<LocalSelections> primaryRegistry_{LocalSelections::primary()};
     Atoms atoms_{};
     Id id{}, gc{}, root_{}, cursorFont_{};
     std::string serverKey_;
@@ -439,7 +446,10 @@ class XcbWindow final : public detail::MimeWindow {
     detail::DeferredSends deferred_{*loop_};
     std::uint64_t dragGeneration_{};
     using Formats = std::map<Id, std::string>;
-    Formats clipFormats_, dragFormats_;
+    Formats clipFormats_, dragFormats_, primaryFormats_;
+    static constexpr Id xaPrimary = 1;
+    ClipboardMimeData primary_;
+    Id primaryTime_{};
     detail::XdndOffer incoming_;
     detail::DragChoice choice_;
     EventLoop::TimerId dropTimer_{}, dragTimer_{};
@@ -502,6 +512,7 @@ class XcbWindow final : public detail::MimeWindow {
             {"TARGETS", &Atoms::targets},
             {"INCR", &Atoms::incr},
             {"NUSKI_TIMESTAMP", &Atoms::timestampProp},
+            {"_NET_WM_MOVERESIZE", &Atoms::moveResize},
             {"WM_STATE", &Atoms::wmState},
             {"WM_CHANGE_STATE", &Atoms::wmChangeState},
             {"_NET_WM_STATE", &Atoms::netWmState},
@@ -628,7 +639,10 @@ class XcbWindow final : public detail::MimeWindow {
     void loadXkbKeymap() {
         Id type{};
         const auto raw = readProperty(root_, atoms_.xkbRulesNames, 31u, false, type);
-        if (!raw) return;
+        if (!raw) {
+            xkb_.keymapFromNames(nullptr, nullptr, nullptr, nullptr, nullptr);
+            return;
+        }
         const auto names = detail::parseXkbRulesNames(*raw);
         xkb_.keymapFromNames(names[0].c_str(), names[1].c_str(), names[2].c_str(),
                              names[3].c_str(), names[4].c_str());
@@ -997,6 +1011,10 @@ class XcbWindow final : public detail::MimeWindow {
     }
     void selectionClear(const SelectionClear& e) {
         if (e.selection == atoms_.xdndSelection && selectionOwner(e.selection) != id) return endDrag();
+        if (e.selection == xaPrimary) {
+            if (selectionOwner(xaPrimary) != id) forgetPrimary();
+            return;
+        }
         if (e.selection != atoms_.clipboard) return;
         if (detail::isTimestampBefore(e.time, clipboardOwnerTime_)) return;
         if (selectionOwner(atoms_.clipboard) == id) return;
@@ -1005,6 +1023,14 @@ class XcbWindow final : public detail::MimeWindow {
     void cancelTransfers(Id selection) const {
         for (Id req : outgoingIncr_.cancelSelection(selection)) setRequestorEventMask(req, 0u);
         if (outgoingIncr_.activeCount() == 0) cancelOutgoingIncrPrune();
+    }
+    void forgetPrimary() {
+        if (primary_.entries.empty()) return;
+        cancelTransfers(xaPrimary);
+        primaryRegistry_->erase(serverKey_, id);
+        detail::wipeData(primary_);
+        primaryFormats_.clear();
+        primaryTime_ = 0;
     }
     void forgetClipboard() {
         cancelTransfers(atoms_.clipboard);
@@ -1115,6 +1141,11 @@ class XcbWindow final : public detail::MimeWindow {
     bool propertyBusy(Id requestor, Id property) const {
         return deferred_.busy(propertyKey(requestor, property)) || outgoingIncr_.busy(requestor, property);
     }
+    bool canServePrimary(const SelectionRequest& e, Id prop) const {
+        return prop && e.selection == xaPrimary && !primary_.entries.empty() &&
+               detail::isClipboardRequestTimeValid(e.time, primaryTime_, primaryTime_ == 0) &&
+               selectionOwner(xaPrimary) == id;
+    }
     void clipboardRequest(const SelectionRequest& e) const {
         auto reply = selectionReply(e);
         const Id prop = e.property ? e.property : e.target;
@@ -1122,6 +1153,8 @@ class XcbWindow final : public detail::MimeWindow {
         if (prop && e.selection == atoms_.clipboard && ownsClipboard_ &&
             detail::isClipboardRequestTimeValid(e.time, clipboardOwnerTime_, clipboardOwnerTimeUnknown_)) {
             fulfillClipboardRequest(e, prop, reply, clipFormats_, selection_);
+        } else if (canServePrimary(e, prop)) {
+            fulfillClipboardRequest(e, prop, reply, primaryFormats_, primary_);
         }
         sendSelectionReply(reply);
     }
@@ -1805,9 +1838,12 @@ class XcbWindow final : public detail::MimeWindow {
         return true;
     }
     bool consumeStaleClipboardNotify(const SelectionNotify& ev) const {
-        if (ev.requestor != id || !atoms_.clipboard || ev.selection != atoms_.clipboard) {
+        if (ev.requestor != id) return false;
+        if (ev.selection != xaPrimary && (!atoms_.clipboard || ev.selection != atoms_.clipboard))
             return false;
-        }
+        return consumeStaleClipboardProperty(ev);
+    }
+    bool consumeStaleClipboardProperty(const SelectionNotify& ev) const {
         if (ev.property == 0u) {
             clipPool_.resolveStale(0u, ev.time, ev.target);
             return true;
@@ -1819,11 +1855,10 @@ class XcbWindow final : public detail::MimeWindow {
         if (clipPool_.contains(ev.property)) deleteWindowProperty(ev.property);
         return true;
     }
-    bool isClipboardSelectionNotify(const void* raw, Id reqProp) const {
+    bool isClipboardSelectionNotify(const void* raw, Id reqProp, Id selection) const {
         if ((*static_cast<const Byte*>(raw) & 127) != 31) return false;
         const auto& ev = *static_cast<const SelectionNotify*>(raw);
-        return ev.requestor == id && atoms_.clipboard != 0u &&
-               ev.selection == atoms_.clipboard &&
+        return ev.requestor == id && ev.selection == selection &&
                clipPool_.matchesActive(reqProp, ev.property, ev.time, ev.target);
     }
     bool handleSelfWaitPropertyNotify(const PropertyNotify& ev) const {
@@ -1927,7 +1962,7 @@ class XcbWindow final : public detail::MimeWindow {
         detail::ClipboardWipe wipeLatin{payload};
         return detail::latin1ToUtf8(payload);
     }
-    std::string requestClipboardTarget(Id target, std::chrono::steady_clock::time_point deadline,
+    std::string requestClipboardTarget(Id selection, Id target, std::chrono::steady_clock::time_point deadline,
                                        bool& converted) const {
         converted = false;
         const Id reqTime = fetchServerTimestamp(deadline);
@@ -1935,12 +1970,12 @@ class XcbWindow final : public detail::MimeWindow {
         const Id reqProp = acquireClipProperty(reqTime, target);
         if (!reqProp) return {};
         api.deleteProperty(conn, id, reqProp);
-        api.convertSelection(conn, id, atoms_.clipboard, target, reqProp, reqTime);
+        api.convertSelection(conn, id, selection, target, reqProp, reqTime);
         api.flush(conn);
         while (std::chrono::steady_clock::now() < deadline) {
             void* raw = waitForNextEvent(deadline);
             if (!raw) break;
-            if (!isClipboardSelectionNotify(raw, reqProp)) {
+            if (!isClipboardSelectionNotify(raw, reqProp, selection)) {
                 handleOtherClipboardWaitEvent(raw);
                 continue;
             }
@@ -1968,6 +2003,7 @@ public:
         cancelTimer(dropTimer_);
         pressedButton_ = 0;
         endDrag();
+        forgetPrimary();
         forgetClipboard();
         session->windows.erase(id);
         freeCursors();
@@ -2115,6 +2151,20 @@ public:
         return {workAreaPx_.x / scale(), workAreaPx_.y / scale(),
                 workAreaPx_.width / scale(), workAreaPx_.height / scale()};
     }
+    bool interactive(Id direction) {
+        if (!isVisible() || owner || isToast() || !pressedButton_ || isLocalDragActive()) return false;
+        if (!atoms_.moveResize || !session->hasWindowManager()) return false;
+        const Id button = std::exchange(pressedButton_, Byte{});
+        api.ungrabPointer(conn, 0);
+        sendClientMessage(root_, id, atoms_.moveResize, (1u << 20) | (1u << 19),
+                          {Id(pointerEvent_.rootX), Id(pointerEvent_.rootY), direction, button, 1});
+        return true;
+    }
+    bool startInteractiveMove() override { return interactive(8); }
+    bool startInteractiveResize(Id edge) override {
+        const int direction = detail::resizeDirection(edge);
+        return direction >= 0 && config_.resizable && interactive(Id(direction));
+    }
     void minimize() override {
         if (isClosed()) return;
         sendClientMessage(root_, id, atoms_.wmChangeState, (1u << 20) | (1u << 19), {3u, 0u, 0u, 0u, 0u});
@@ -2157,6 +2207,29 @@ public:
         const bool ready = drag && isVisible() && pressedButton_ && !isLocalDragActive();
         return {clipboard, clipboard && !isClosed(), drag, drag, ready, drag};
     }
+    void setPrimarySelectionText(std::string_view text) override {
+        if (!conn || isClosed()) return;
+        auto data = detail::singleMime(detail::plainMime, text);
+        if (!data.valid()) return;
+        DrainGuard guard{this};
+        auto offered = formats(data);
+        if (offered.empty()) return;
+        const Id ts = fetchServerTimestamp(std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+        api.setSelectionOwner(conn, id, xaPrimary, ts);
+        api.flush(conn);
+        forgetPrimary();
+        if (selectionOwner(xaPrimary) != id) return;
+        primaryTime_ = ts;
+        primary_ = std::move(data);
+        primaryFormats_ = std::move(offered);
+        primaryRegistry_->set(serverKey_, id, primary_);
+    }
+    std::string primarySelectionText() const override {
+        auto data = readSelection(xaPrimary, *primaryRegistry_, {&detail::plainMime, 1});
+        detail::PayloadWipe wipe{data};
+        if (data.entries.empty()) return {};
+        return std::string(detail::byteView(data.entries.front()));
+    }
     bool setClipboardData(ClipboardMimeData data) override {
         if (!conn || !atoms_.clipboard || isClosed() || !data.valid()) return false;
         DrainGuard guard{this};
@@ -2196,7 +2269,7 @@ public:
         detail::advanceClipboardToken(clipboardToken_);
         return selectionOwner(atoms_.clipboard) != id;
     }
-    ClipboardMimeData requestMime(std::string_view type,
+    ClipboardMimeData requestMime(Id selection, std::string_view type,
                                   std::chrono::steady_clock::time_point deadline) const {
         std::array<Id, 4> targets{mimeAtom(type)};
         if (detail::sameMime(type, detail::plainMime))
@@ -2204,22 +2277,26 @@ public:
         for (auto target : targets) {
             if (!target || std::chrono::steady_clock::now() >= deadline) continue;
             bool converted = false;
-            auto bytes = requestClipboardTarget(target, deadline, converted);
+            auto bytes = requestClipboardTarget(selection, target, deadline, converted);
             detail::ClipboardWipe wipe{bytes};
             if (converted) return detail::singleMime(type, bytes);
         }
         return {};
     }
     ClipboardMimeData clipboardData(std::span<const std::string_view> types) const override {
-        if (!conn || !atoms_.clipboard) return {};
+        return readSelection(atoms_.clipboard, *clipboardRegistry_, types);
+    }
+    ClipboardMimeData readSelection(Id selection, LocalSelections& localSelections,
+                                    std::span<const std::string_view> types) const {
+        if (!conn || !selection) return {};
         DrainGuard guard{this};
-        const Id current = selectionOwner(atoms_.clipboard);
+        const Id current = selectionOwner(selection);
         if (!current) return {};
-        if (auto local = clipboardRegistry_->find(serverKey_, current, types)) return std::move(*local);
+        if (auto local = localSelections.find(serverKey_, current, types)) return std::move(*local);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         for (auto type : types) {
             if (std::chrono::steady_clock::now() >= deadline) break;
-            auto result = requestMime(type, deadline);
+            auto result = requestMime(selection, type, deadline);
             if (!result.entries.empty()) return result;
         }
         return {};
@@ -2378,13 +2455,14 @@ bool xcbNativeRoleSupport(EventLoop& loop, WindowRole role) {
     auto display = sessionFor<XcbDisplay>(loop);
     if (!display) return false;
     if (role == WindowRole::TopLevel) return true;
-    return display->supportsNotificationType();
+    return role == WindowRole::NotificationToast && display->supportsNotificationType();
 }
 } // namespace detail
 
 std::unique_ptr<Window> createXcb(const WindowConfig& config, EventLoop& loop, bool requireWindowManager) {
     auto display = detail::sessionFor<XcbDisplay>(loop);
     if (!display) return {};
+    if (config.role == WindowRole::LayerSurface) return {};
     if (config.role == WindowRole::NotificationToast && !display->supportsNotificationType()) return {};
     auto window = std::make_unique<XcbWindow>(config, loop, std::move(display));
     if (window->init(nullptr, requireWindowManager)) return window;

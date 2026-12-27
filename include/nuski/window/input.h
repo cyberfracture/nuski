@@ -37,6 +37,12 @@ enum class Key : std::uint16_t {
     Digit0, Digit1, Digit2, Digit3, Digit4,
     Digit5, Digit6, Digit7, Digit8, Digit9,
     F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    Grave, Minus, Equal, LeftBracket, RightBracket, Backslash,
+    Semicolon, Apostrophe, Comma, Period, Slash,
+    Insert, CapsLock, NumLock, ScrollLock, Pause, PrintScreen, Menu,
+    Kp0, Kp1, Kp2, Kp3, Kp4, Kp5, Kp6, Kp7, Kp8, Kp9,
+    KpEnter, KpAdd, KpSubtract, KpMultiply, KpDivide, KpDecimal,
+    LeftShift, RightShift, LeftCtrl, RightCtrl, LeftAlt, RightAlt, LeftSuper, RightSuper,
 };
 
 enum Modifier : std::uint8_t {
@@ -101,6 +107,8 @@ struct KeyEvent {
     bool repeat = false;
     std::uint8_t mods = ModNone;
     std::string text; // UTF-8 committed text for printable key presses
+    std::uint32_t keysym = 0;
+    std::uint32_t baseKeysym = 0; // Level zero of the active layout
 };
 
 struct TextInputEvent {

@@ -24,6 +24,7 @@ struct NativeSurfaceHandle {
     std::uint32_t widthPx = 0;
     std::uint32_t heightPx = 0;
     float scale = 1.0f;
+    std::uint32_t scale120 = 120;
 };
 
 } // namespace nuski::window

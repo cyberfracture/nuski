@@ -85,3 +85,12 @@ if(Python3_FOUND AND (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(native_transfer PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
   endif()
 endif()
+
+add_executable(test_terminal_window tests/test_terminal_window.cpp)
+target_link_libraries(test_terminal_window PRIVATE Nuski::window nuski_warnings)
+if(TARGET nuski_dock)
+  target_link_libraries(test_terminal_window PRIVATE Nuski::dock)
+  target_compile_definitions(test_terminal_window PRIVATE
+    NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+endif()
+add_test(NAME test_terminal_window COMMAND test_terminal_window)

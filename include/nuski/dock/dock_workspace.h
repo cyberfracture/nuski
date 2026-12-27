@@ -93,6 +93,14 @@ struct DockPanelInfo {
     ui::Widget* widget{nullptr};
 };
 
+// Optional per-workspace palette. Panel widgets still receive the UI theme.
+struct DockChromeStyle {
+    bool useCustomColors = false;
+    ThemeTokens colors{};
+    float tabRadius = 4.f;
+    float tabFontSize = 13.f;
+};
+
 class DockWorkspace : public ui::Widget {
 public:
     using TearOffCallback = std::function<void(std::string panelId, std::unique_ptr<ui::Widget>)>;
@@ -111,6 +119,9 @@ public:
     bool splitPanel(std::string_view targetId, std::string_view newPanelId,
                     ui::Direction axis, float ratio = 0.5f);
     bool setActivePanel(std::string_view id);
+    void setChromeStyle(DockChromeStyle style);
+    const DockChromeStyle& chromeStyle() const noexcept { return chrome_; }
+    bool setPanelTitle(std::string_view id, std::string_view title);
     // Omit the dock background behind this panel's content while its tab is
     // active. The widget still paints. This belongs to the panel, not layout JSON.
     // Returns false for unknown ids. See UiContext::setTransparentRoot.
@@ -136,6 +147,8 @@ public:
     void setOnTearOff(TearOffCallback callback);
     Signal<std::string> activePanelChanged;
     Signal<std::string> panelClosed;
+    Signal<std::string> tabDoubleClicked;
+    Signal<std::string, float, float> tabContextMenuRequested; // Panel id and logical pointer position
     Signal<> layoutChanged;
 
     core::JsonValue saveLayoutJson() const;
@@ -233,6 +246,8 @@ private:
     DockDropTarget hitTestLeafBody(const CommittedLeaf& leaf, float x, float y,
                                    std::string_view draggedPanelId) const;
 
+    const ThemeTokens& chromeColors(const ui::UiContext& c) const noexcept;
+    bool handleTabPress(const CommittedTab& tab, const window::PointerButtonEvent& e);
     bool transparentContent(const CommittedLeaf& leaf) const noexcept;
     void paintLeafChrome(gfx::Painter& p, ui::UiContext& c, const CommittedLeaf& leaf) const;
     void paintTab(gfx::Painter& p, ui::UiContext& c, const CommittedTab& tab,
@@ -278,6 +293,7 @@ private:
     std::string hoveredTabId_;
     std::string hoveredCloseId_;
 
+    DockChromeStyle chrome_;
     TearOffCallback onTearOff_;
 };
 

@@ -173,6 +173,12 @@ struct Blend {
 struct DynamicState {
     U type = 27; Ptr next{}; U flags{}, count{}; const U* states{};
 };
+// VkPipelineRenderingCreateInfoKHR, promoted unchanged in Vulkan 1.3.
+struct PipelineRenderingInfo {
+    U type = 1000044002; Ptr next{}; U viewMask{}, colorCount = 1;
+    const U* colorFormats{}; U depthFormat{}, stencilFormat{};
+};
+static_assert(sizeof(D) != 8 || sizeof(PipelineRenderingInfo) == 40);
 struct PipelineInfo {
     U type = 28; Ptr next{}; U flags{}, count = 2; const Stage* stages{};
     const VertexInput* input{}; const Assembly* assembly{}; Ptr tessellation{};

@@ -1,4 +1,4 @@
-list(APPEND NUSKI_GPU_SOURCES src/gpu/hybrid_presenter.cpp)
+list(APPEND NUSKI_GPU_SOURCES src/gpu/hybrid_presenter.cpp src/gpu/external_vulkan_renderer.cpp)
 set(nuski_sdf_common "${CMAKE_CURRENT_SOURCE_DIR}/include/nuski/gfx/sdf_common.h")
 
 if(APPLE)

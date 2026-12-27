@@ -140,8 +140,11 @@ def main(binary):
         keep = ("PATH", "ASAN_OPTIONS", "UBSAN_OPTIONS", "LSAN_OPTIONS")
         env = {key: os.environ[key] for key in keep if key in os.environ}
         env.update(HOME=home, XDG_RUNTIME_DIR=home, XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home,
-                   XDG_DATA_HOME=home, NO_AT_BRIDGE="1", NUSKI_PRIVATE_ATSPI="1")
-        command = ["xvfb-run", "-a", "dbus-run-session", "--", sys.executable, "-I",
+                   XDG_DATA_HOME=home, NO_AT_BRIDGE="1", NUSKI_PRIVATE_ATSPI="1",
+                   MESA_SHADER_CACHE_DISABLE="true")
+        # A GLX reset on the last disconnect can race temporary home cleanup.
+        command = ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24 -noreset",
+                   "dbus-run-session", "--", sys.executable, "-I",
                    str(Path(__file__).resolve()), str(Path(binary).resolve()), "--private", registry]
         return int(subprocess.call(command, env=env, cwd=home) != 0)
 

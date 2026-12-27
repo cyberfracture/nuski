@@ -1589,6 +1589,32 @@ void waitPropertyNotifyDeferAndForeignIncr() {
     require(term->unsubscribeRequestor, "final delete unsubscribes requestor");
 }
 
+static_assert(detail::x11PropertyCapacity<char>(0) == (4096 - 6) * 4);
+static_assert(detail::x11PropertyCapacity<std::uint32_t>(6) == 0);
+static_assert(detail::x11PropertyCapacity<std::uint32_t>(65535) == 65535 - 6);
+static_assert(detail::x11PropertyCapacity<std::uint32_t>(65536) == 65536 - 7);
+static_assert(detail::x11PropertyCapacity<std::uint32_t>(65537) == 65537 - 7);
+static_assert(detail::x11PropertyCapacity<char>(UINT32_MAX) == UINT32_MAX);
+
+void x11IconPublication() {
+    const std::vector<std::uint32_t> icon(2 + 128 * 128);
+    auto chunks = [&](std::uint32_t requestWords) {
+        std::vector<std::size_t> sizes;
+        std::size_t seen{};
+        detail::writeX11Property<std::uint32_t>(requestWords, icon,
+            [&](std::uint8_t mode, std::span<const std::uint32_t> part) {
+                require(mode == (seen ? 2 : 0), "replace followed by appends");
+                require(part.data() == icon.data() + seen, "preserve every icon word in order");
+                sizes.push_back(part.size());
+                seen += part.size();
+            });
+        require(seen == icon.size(), "publish the entire icon");
+        return sizes;
+    };
+    require(chunks(65535) == std::vector<std::size_t>{16386}, "one complete icon update");
+    require(chunks(8198) == std::vector<std::size_t>{8192, 8192, 2}, "split only at the request limit");
+}
+
 void localClipboardRegistryScopedByServer() {
     const auto srvA = detail::makeX11ServerKey(":0", 100u);
     const auto srvAlias = detail::makeX11ServerKey(":0.0", 100u);
@@ -2417,7 +2443,7 @@ int x11Frames(bool managed) {
     auto bare = Window::createNative(config, loop);
     require(bare && bare->decorationMode() == WindowDecorationMode::None, "frameless X11 window");
     if (managed) {
-        // The size header pushes this icon past the 64 KiB property chunk limit.
+        // The two size words push this icon just past the clipboard's 64 KiB chunks.
         std::array icons{gfx::Image{128, 128, {0x10, 0x20, 0x30, 0x40}}};
         icons[0].pixels.resize(128u * 128u * 4u);
         icons[0].pixels.back() = 0x7f;
@@ -2532,6 +2558,7 @@ int main(int argc, [[maybe_unused]] char** argv) {
     outgoingIncrNeverSilentlyDropsExpiry();
     outgoingIncrCancelAndUnsubscribe();
     waitPropertyNotifyDeferAndForeignIncr();
+    x11IconPublication();
     localClipboardRegistryScopedByServer();
     timestampOrderingAndWraparound();
     timestampSequenceCorrelation();

@@ -662,6 +662,31 @@ inline TimestampNotifyAction classifyTimestampPropertyNotify(std::uint32_t evWin
     return TimestampNotifyAction::Accept;
 }
 
+// X11 measures requests in four-byte words. ChangeProperty needs six
+// header words, plus one for the extended length with BIG-REQUESTS.
+template<class T>
+constexpr std::size_t x11PropertyCapacity(std::uint32_t requestWords) noexcept {
+    static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4);
+    if (!requestWords) requestWords = 4096; // Minimum X11 request capacity.
+    const auto header = requestWords > 65535u ? 7u : 6u;
+    if (requestWords <= header) return 0;
+    const auto bytes = std::uint64_t(requestWords - header) * 4u;
+    return static_cast<std::size_t>(std::min<std::uint64_t>(bytes / sizeof(T), UINT32_MAX));
+}
+
+template<class T, class Write>
+void writeX11Property(std::uint32_t requestWords, std::span<const T> values, Write write) {
+    const auto capacity = x11PropertyCapacity<T>(requestWords);
+    if (!capacity) return;
+    std::uint8_t mode = 0; // Replace, then append if the property exceeds the request limit.
+    while (!values.empty()) {
+        const auto count = std::min(capacity, values.size());
+        write(mode, values.first(count));
+        values = values.subspan(count);
+        mode = 2;
+    }
+}
+
 inline bool isAsciiDigits(std::string_view text) noexcept {
     if (text.empty()) return false;
     for (char c : text) {

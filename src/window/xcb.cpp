@@ -554,7 +554,7 @@ class XcbWindow final : public detail::MimeWindow {
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
     }
-    std::size_t outgoingChunkSize() const noexcept {
+    std::size_t selectionChunkSize() const noexcept {
         std::size_t maxReqBytes = 65536u;
         if (conn && api.maxRequestLength) {
             const Id words = api.maxRequestLength(conn);
@@ -562,16 +562,15 @@ class XcbWindow final : public detail::MimeWindow {
         }
         return std::min<std::size_t>(std::max<std::size_t>(maxReqBytes / 4u, 4096u), 65536u);
     }
-    // XCB counts elements, while the server's request limit is in bytes.
+    // A property change is visible immediately. Keep icons and other window
+    // metadata in a single request whenever the server permits it.
     template<class T>
     void writePropertyChunks(Id property, Id type, std::span<const T> values) const {
         constexpr Byte format = sizeof(T) * 8u;
-        const auto chunk = outgoingChunkSize() / sizeof(T);
-        for (std::size_t i = 0; i < values.size(); i += chunk) {
-            // Replace the first chunk, then append the remainder.
-            api.property(conn, i == 0 ? 0 : 2, id, property, type, format,
-                         Id(std::min(chunk, values.size() - i)), values.data() + i);
-        }
+        const auto limit = api.maxRequestLength ? api.maxRequestLength(conn) : 0u;
+        detail::writeX11Property(limit, values, [&](Byte mode, std::span<const T> chunk) {
+            api.property(conn, mode, id, property, type, format, Id(chunk.size()), chunk.data());
+        });
     }
     void deleteProperty(Id win, Id prop) const {
         if (!conn || !win || !prop) return;
@@ -1064,7 +1063,7 @@ class XcbWindow final : public detail::MimeWindow {
     void sendClipboardPayload(const SelectionRequest& e, Id prop, SelectionNotify& reply,
                               std::string_view payload) const {
         if (payload.size() > ClipboardMimeData::kMaxBytes) return;
-        const std::size_t chunkBytes = outgoingChunkSize();
+        const std::size_t chunkBytes = selectionChunkSize();
         if (payload.size() <= chunkBytes) {
             const char empty = 0;
             const void* ptr = payload.empty() ? static_cast<const void*>(&empty)
@@ -1654,8 +1653,8 @@ class XcbWindow final : public detail::MimeWindow {
     void updateMapped(bool mapped) {
         mapped_ = mapped;
         if (!mapped_ || pendingMapIcon_.empty()) return;
-        // A window manager can install its default icon between our initial
-        // Replace and Append requests. Replay the whole icon once it maps us.
+        // A window manager can install its default icon while mapping us.
+        // Replay the application icon once mapping is complete.
         auto words = std::exchange(pendingMapIcon_, {});
         writePropertyChunks<Id>(atoms_.icon, 6u, words);
         api.flush(conn);

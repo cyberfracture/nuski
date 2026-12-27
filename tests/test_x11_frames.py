@@ -65,9 +65,9 @@ def check_identity(window, pid, app_id):
 
 
 def check_icon(window):
-    words = read_properties(window, "32c", "_NET_WM_ICON").get(b"_NET_WM_ICON(CARDINAL)")
+    words = read_properties(window, "32c", "_NET_WM_ICON").get(b"_NET_WM_ICON(CARDINAL)", [])
     if words != [128, 128, 0x40102030] + [0] * (128 * 128 - 2) + [0x7F000000]:
-        raise AssertionError("X11 icon was truncated or encoded incorrectly")
+        raise AssertionError(f"Incorrect X11 icon ({len(words)} words, first {words[:3]}, last {words[-1:]})")
 
 
 def check_managed_frames(binary):
@@ -135,11 +135,14 @@ def main(binary):
         print(exc)
         return 77
     with tempfile.TemporaryDirectory() as home:
+        # Xvfb can reset GLX on the last disconnect and reopen the Mesa cache
+        # after xvfb-run returns. Keep this display alive between clients.
         env = dict(os.environ, HOME=home, XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home,
-                   DBUS_SESSION_BUS_ADDRESS="", WAYLAND_DISPLAY="", NUSKI_PRIVATE_X11="1")
+                   DBUS_SESSION_BUS_ADDRESS="", WAYLAND_DISPLAY="", NUSKI_PRIVATE_X11="1",
+                   MESA_SHADER_CACHE_DISABLE="true")
         env.pop("WAYLAND_SOCKET", None)
         env.pop("DISPLAY", None)
-        subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24",
+        subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24 -noreset",
                         sys.executable, __file__, binary, "--private"], check=True, env=env)
 
 

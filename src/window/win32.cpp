@@ -930,8 +930,11 @@ class WinWindow final : public detail::MimeWindow {
         }
         return IsZoomed(hwnd) != FALSE;
     }
+    bool hasVisibleStyle() const noexcept {
+        return hwnd && (GetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+    }
     bool applyPendingRestore(bool iconic) {
-        if (iconic || fullscreen_ || !IsWindowVisible(hwnd) || !pendingMaximized_.has_value())
+        if (iconic || fullscreen_ || !hasVisibleStyle() || !pendingMaximized_.has_value())
             return false;
         const bool wantMax = *std::exchange(pendingMaximized_, {});
         if (wantMax || !IsZoomed(hwnd)) return false;
@@ -1371,7 +1374,7 @@ public:
         ImmReleaseContext(hwnd, context);
     }
     bool isVisible() const noexcept override {
-        return !isClosed() && hwnd && IsWindowVisible(hwnd);
+        return !isClosed() && hasVisibleStyle();
     }
     bool isExposed() const noexcept override {
         if (!isVisible() || IsIconic(hwnd)) return false;
@@ -1397,7 +1400,7 @@ public:
         } else {
             ShowWindow(hwnd, SW_SHOWNORMAL);
         }
-        if (self.alive() && hwnd && !isClosed() && (!IsWindowVisible(hwnd) || IsZoomed(hwnd)))
+        if (self.alive() && hwnd && !isClosed() && (!hasVisibleStyle() || IsZoomed(hwnd)))
             ShowWindow(hwnd, SW_SHOWNORMAL);
     }
     void presentWindow() {
@@ -1453,7 +1456,7 @@ public:
             return;
         }
         if (IsIconic(hwnd) && !maximized) return clearMaximizedRestore();
-        if (!IsWindowVisible(hwnd)) {
+        if (!hasVisibleStyle()) {
             pendingMaximized_ = maximized;
             return;
         }

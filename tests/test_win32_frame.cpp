@@ -259,6 +259,10 @@ void checkMinimum(bool horizontal) {
     }
 }
 
+bool isShown(HWND hwnd) noexcept {
+    return (GetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+}
+
 void checkMinimizedUnmaximize(Window& window, HWND hwnd) {
     window.setMaximized(false);
     const auto unmaximized = window.presentationState();
@@ -267,7 +271,7 @@ void checkMinimizedUnmaximize(Window& window, HWND hwnd) {
     require(window.normalLogicalSize().width == 400, "unmaximize retains normal size");
     window.show();
     const auto restored = window.presentationState();
-    require(IsWindowVisible(hwnd) && !IsIconic(hwnd) && !IsZoomed(hwnd),
+    require(isShown(hwnd) && !IsIconic(hwnd) && !IsZoomed(hwnd),
             "restore after minimized unmaximize lands floating");
     require(!restored.minimized && !restored.maximized,
             "floating presentation state after minimized unmaximize");
@@ -285,7 +289,7 @@ void checkPlacement() {
     require(window->requestSize(400, 260), "request client size");
     require(window->logicalWidth() == 400 && window->logicalHeight() == 260, "floating resize");
     window->setMaximized(true);
-    require(!IsWindowVisible(hwnd) && !window->presentationState().maximized, "defer hidden maximize");
+    require(!isShown(hwnd) && !window->presentationState().maximized, "defer hidden maximize");
     window->show();
     require(IsZoomed(hwnd) && window->presentationState().maximized, "show maximized");
     require(!window->requestSize(320, 200), "reject resize while maximized");
@@ -304,17 +308,17 @@ void checkHiddenFullscreenUnmaximize() {
     require(bool(window), "visible fullscreen window");
     const auto hwnd = static_cast<HWND>(window->surfaceHandle().surface);
     window->setMaximized(true);
-    require(IsWindowVisible(hwnd) && IsZoomed(hwnd), "maximize before fullscreen");
+    require(isShown(hwnd) && IsZoomed(hwnd), "maximize before fullscreen");
     window->setFullscreen(true);
     require(window->presentationState().fullscreen, "enter fullscreen before hiding");
     window->hide();
     window->setMaximized(false);
     window->setFullscreen(false);
     const auto hidden = window->presentationState();
-    require(!IsWindowVisible(hwnd) && !IsZoomed(hwnd), "restore hidden without maximized style");
+    require(!isShown(hwnd) && !IsZoomed(hwnd), "restore hidden without maximized style");
     require(!hidden.maximized && !hidden.fullscreen, "hidden fullscreen exit clears maximization");
     window->show();
-    require(IsWindowVisible(hwnd) && !IsZoomed(hwnd) && !window->presentationState().maximized,
+    require(isShown(hwnd) && !IsZoomed(hwnd) && !window->presentationState().maximized,
             "show floating after hidden fullscreen exit");
 }
 
@@ -347,13 +351,13 @@ void checkShowInFullscreen(bool maximize) {
     const auto hwnd = static_cast<HWND>(window->surfaceHandle().surface);
     if (maximize) window->setMaximized(true);
     window->setFullscreen(true);
-    require(!IsWindowVisible(hwnd), "enter fullscreen while hidden");
+    require(!isShown(hwnd), "enter fullscreen while hidden");
     window->show();
-    require(IsWindowVisible(hwnd) && !IsZoomed(hwnd) && window->presentationState().fullscreen,
+    require(isShown(hwnd) && !IsZoomed(hwnd) && window->presentationState().fullscreen,
             "show fullscreen without applying deferred maximize");
     require(window->presentationState().maximized == maximize, "fullscreen retains deferred maximize");
     checkFullscreenExit(*window, loop, maximize);
-    require(IsWindowVisible(hwnd) && !window->presentationState().fullscreen,
+    require(isShown(hwnd) && !window->presentationState().fullscreen,
             "stay visible after leaving fullscreen");
     require((IsZoomed(hwnd) != FALSE) == maximize && window->presentationState().maximized == maximize,
             "apply deferred placement on fullscreen exit");

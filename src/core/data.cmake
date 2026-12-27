@@ -1,6 +1,7 @@
 list(APPEND NUSKI_CORE_SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/json.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/crypto.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/utf8.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/unicode_norm.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/url.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/regex.cpp"

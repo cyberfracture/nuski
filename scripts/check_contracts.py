@@ -130,12 +130,25 @@ def measure_binary(path):
         return {"bytes": path.stat().st_size, "strippedBytes": stripped.stat().st_size}
 
 
+def check_consumer_symbols(symbols):
+    # The fixed non-LTO label/button consumer needs UTF-8 validation only.
+    # Static linking must not include the normalization tables with it.
+    if "nuski::" not in symbols:
+        raise ValueError("Expected unstripped symbols for the source consumer")
+    if any(name in symbols for name in ("nuski::core::normalizeNfc", "nuski::core::normalizeNfkc",
+                                        "::canonical_entries", "::compatible_entries")):
+        raise ValueError("The source consumer pulled in Unicode normalization tables")
+
+
 def check_binaries(files, report=None, compiler=None):
     sizes = {}
     for path in files:
         dynamic = subprocess.check_output(["readelf", "-d", path], text=True,
                                           env=dict(os.environ, LC_ALL="C"))
         print(f"{path.name} links {', '.join(check_needed(dynamic))}")
+        if path.name == "source_consumer":
+            check_consumer_symbols(subprocess.check_output(
+                ["readelf", "--wide", "--symbols", "--demangle", path], text=True))
         sizes[path.name] = measure_binary(path)
         print(f"{path.name} stripped size {sizes[path.name]['strippedBytes']} bytes")
     # Only the fixed probe is budgeted. The managed sample, galleries and

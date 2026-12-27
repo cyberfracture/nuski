@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/core/json.h"
 #include "float_chars.h"
+#include "utf8_scalar.h"
 
 #include <array>
 #include <charconv>
@@ -30,30 +31,6 @@ void appendUtf8(std::string& out, unsigned cp) {
     out += static_cast<char>(prefix[extra] | (cp >> (extra * 6)));
     for (unsigned i = extra; i > 0; --i)
         out += static_cast<char>(0x80 | ((cp >> ((i - 1) * 6)) & 0x3F));
-}
-
-bool surrogate(unsigned cp) { return cp >= 0xD800 && cp <= 0xDFFF; }
-
-std::size_t utf8SequenceSize(unsigned char lead) {
-    if (lead < 0x80) return 1;
-    if (lead < 0xC2 || lead > 0xF4) return 0;
-    if (lead < 0xE0) return 2;
-    return lead < 0xF0 ? 3 : 4;
-}
-
-std::size_t utf8Size(std::string_view bytes) {
-    const auto lead = static_cast<unsigned char>(bytes.front());
-    const auto size = utf8SequenceSize(lead);
-    if (size <= 1) return size;
-    if (bytes.size() < size) return 0;
-    unsigned cp = lead & (0x7Fu >> size);
-    for (std::size_t i = 1; i < size; ++i) {
-        const auto byte = static_cast<unsigned char>(bytes[i]);
-        if ((byte & 0xC0) != 0x80) return 0;
-        cp = (cp << 6) | (byte & 0x3F);
-    }
-    constexpr std::array minimum{0u, 0u, 0x80u, 0x800u, 0x10000u};
-    return cp >= minimum[size] && cp <= 0x10FFFF && !surrogate(cp) ? size : 0;
 }
 
 class Parser {
@@ -167,7 +144,7 @@ private:
 
     unsigned codePoint() {
         const auto high = hexQuad();
-        if (!surrogate(high)) return high;
+        if (!detail::isSurrogate(high)) return high;
         if (high >= 0xDC00) fail("Unexpected low surrogate");
         if (!take('\\') || !take('u')) fail("Expected a low surrogate escape");
         const auto low = hexQuad();
@@ -198,7 +175,7 @@ private:
                 continue;
             }
             if (static_cast<unsigned char>(peek()) < 0x20) fail("Unescaped control character");
-            const auto size = utf8Size(text_.substr(pos_));
+            const auto size = detail::utf8ScalarSize(text_.substr(pos_));
             if (size == 0) fail("Invalid UTF-8 in string");
             value += text_.substr(pos_, size);
             pos_ += size;
@@ -279,7 +256,7 @@ private:
                 out_ += hex[byte & 15];
                 ++i;
             } else {
-                const auto size = utf8Size(value.substr(i));
+                const auto size = detail::utf8ScalarSize(value.substr(i));
                 if (size == 0) throw std::invalid_argument("Invalid UTF-8 in JSON string");
                 out_ += value.substr(i, size);
                 i += size;

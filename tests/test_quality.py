@@ -149,6 +149,17 @@ class QualityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             contracts.check_size(1572865)
 
+    def test_non_lto_consumer_excludes_normalization(self):
+        valid = "nuski::core::isValidUtf8(std::basic_string_view<char>)"
+        contracts.check_consumer_symbols(valid)
+        with self.assertRaisesRegex(ValueError, "unstripped"):
+            contracts.check_consumer_symbols("")
+        for symbol in ("nuski::core::normalizeNfc[abi:cxx11]", "nuski::core::normalizeNfkc",
+                       "nuski::core::(anonymous namespace)::canonical_entries",
+                       "nuski::core::(anonymous namespace)::compatible_entries"):
+            with self.assertRaisesRegex(ValueError, "normalization tables"):
+                contracts.check_consumer_symbols(valid + "\n" + symbol)
+
     def test_budget_only_applies_to_minimal(self):
         dynamic = "0x001 (NEEDED)  Shared library: [libc.so.6]\n"
         paths = [Path("nuski_minimal"), Path("nuski_settings")]

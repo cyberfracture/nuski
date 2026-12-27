@@ -175,13 +175,24 @@ void testUtf8Validation() {
     CHECK(isValidUtf8("plain ASCII"));
     CHECK(isValidUtf8("\xC2\xA2\xE2\x82\xAC\xF0\x9F\x98\x83"));
     CHECK(isValidUtf8("\xF4\x8F\xBF\xBF"));
+    const std::string boundaries = "\xC2\x80\xDF\xBF\xE0\xA0\x80\xED\x9F\xBF"
+                                   "\xEE\x80\x80\xEF\xBF\xBF\xF0\x90\x80\x80\xF4\x8F\xBF\xBF";
+    CHECK(isValidUtf8(boundaries));
+    const auto encoded = JsonValue(boundaries).serialize();
+    CHECK(encoded == '"' + boundaries + '"');
+    CHECK(JsonValue::parse(encoded));
     const std::array invalid{
         std::string_view("\xC0\xAF", 2), std::string_view("\xE0\x80\xAF", 3),
         std::string_view("\xED\xA0\x80", 3), std::string_view("\xF4\x90\x80\x80", 4),
         std::string_view("\x80", 1), std::string_view("\xC2", 1),
         std::string_view("a\xE2\x82", 3), std::string_view("\xF5\x80\x80\x80", 4),
     };
-    for (const auto text : invalid) CHECK(!isValidUtf8(text));
+    for (const auto text : invalid) {
+        CHECK(!isValidUtf8(text));
+        CHECK(!JsonValue::parse('"' + std::string(text) + '"'));
+        CHECK(throwsInvalid([&] { JsonValue(text).serialize(); }));
+        CHECK(throwsInvalid([&] { normalizeNfc(text); }));
+    }
 }
 
 void testNormalization() {

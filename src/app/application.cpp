@@ -123,7 +123,10 @@ void WindowSession::paint() {
 void WindowSession::input(const InputEvent& event) {
     if (context_.window->isClosed()) return;
     if (std::holds_alternative<PaintEvent>(event)) return paint();
-    if (std::holds_alternative<ResizeEvent>(event)) return requestFrame();
+    if (const auto* resize = std::get_if<ResizeEvent>(&event)) {
+        context_.scale = resize->scale;
+        return requestFrame();
+    }
     context_.dispatch(*root_, event);
 }
 

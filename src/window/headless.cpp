@@ -74,7 +74,8 @@ WindowBase::WindowBase(const WindowConfig& config, EventLoop* loop)
     : config_(config), loop_(loop),
       decorationMode_(config.role == WindowRole::NotificationToast || !config.decorated
                           ? WindowDecorationMode::None
-                          : WindowDecorationMode::Client) {
+                          : WindowDecorationMode::Client),
+      normalWidth_(config.width), normalHeight_(config.height) {
     resize({config.width, config.height, 0, 0, config.scale});
 }
 
@@ -107,9 +108,9 @@ std::unique_ptr<Window> WindowBase::addPopup(const PopupConfig& config, EventLoo
 void WindowBase::show() {
     if (closed_) return;
     config_.visible = true;
-    if (state_.minimized) state_.minimized = false;
+    WeakRef<WindowBase> self(*this);
     notifyVisible();
-    requestFrame();
+    if (self.alive()) requestFrame();
 }
 
 void WindowBase::setCloseInterceptor(CloseInterceptor callback) {
@@ -304,7 +305,7 @@ static void deliverDrag(const Window::PlatformEventCallback& callback, const Pla
 
 void WindowBase::injectPlatformEvent(const PlatformEvent& event) {
     if (closed_) return;
-    if (auto* state = std::get_if<WindowStateEvent>(&event)) state_ = *state;
+    if (auto* state = std::get_if<WindowStateEvent>(&event)) recordState(*state);
     // Drag decisions are needed before the native protocol reply. Never
     // enqueue a copy carrying pointers into the caller's stack.
     if (std::holds_alternative<DragEnterEvent>(event) || std::holds_alternative<DragMoveEvent>(event) ||
@@ -379,10 +380,21 @@ class HeadlessWindow final : public MimeWindow {
 public:
     using MimeWindow::MimeWindow;
     ~HeadlessWindow() override { wipeData(selection_); }
+    void show() override {
+        if (isClosed()) return;
+        if (state_.minimized) {
+            WeakRef<HeadlessWindow> self(*this);
+            auto next = state_;
+            next.minimized = false;
+            emitWindowState(next);
+            if (!self.alive() || isClosed()) return;
+        }
+        WindowBase::show();
+    }
     bool requestSize(std::uint32_t width, std::uint32_t height) override {
-        if (isClosed() || width == 0 || height == 0) return false;
+        if (isClosed() || width == 0 || height == 0 || !isFloatingNormalState()) return false;
         injectEvent(ResizeEvent{width, height, 0, 0, scale()});
-        return logicalWidth() == width && logicalHeight() == height;
+        return true;
     }
     TransferCapabilities transferCapabilities() const noexcept override {
         return {true, !isClosed(), true, true, isVisible() && !drag_, false};
@@ -479,6 +491,7 @@ void WindowBase::notifyVisible() {
 }
 
 void WindowBase::resize(ResizeEvent size) {
+    rememberNormalSize(size.logicalWidth, size.logicalHeight);
     const float nextScale = validScale(size.scale);
     const unsigned nextPhysW =
         size.physicalWidth ? size.physicalWidth : pixels(size.logicalWidth, nextScale);

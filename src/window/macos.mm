@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -165,9 +166,11 @@ bool mapMarkedRange(NSString* marked, NSRange original, NSRange& range, NSString
     return true;
 }
 
-bool validCocoaSize(NSSize size) noexcept {
-    return std::isfinite(size.width) && std::isfinite(size.height) &&
-           size.width > 0.0 && size.height > 0.0;
+bool validCocoaSize(NSSize size, float scale = 1.f) noexcept {
+    return std::isfinite(scale) && scale > 0.f &&
+           std::isfinite(size.width) && std::isfinite(size.height) &&
+           size.width > 0.0 && size.height > 0.0 &&
+           size.width <= UINT32_MAX && size.height <= UINT32_MAX;
 }
 
 bool isWakeEvent(NSEvent* event) {
@@ -529,11 +532,36 @@ class CocoaWindow final : public MimeWindow {
     std::shared_ptr<CocoaSession> session_;
     bool minimized_{};
     bool fullscreen_{};
+    bool zoomTransition_{};
+    bool zoomTargetMax_{};
+    std::optional<std::pair<unsigned, unsigned>> zoomTargetSize_;
+    EventLoop::TimerId zoomTimer_{0};
+    std::uint64_t zoomGeneration_{};
+    std::optional<bool> pendingMaximized_;
     std::uint64_t ownedClipboardToken_{};
 
     void recordClipboardWrite(bool success) {
         ownsClipboard_ = success;
         ownedClipboardToken_ = success ? clipboardChangeToken() : 0;
+    }
+
+    void cancelZoomTransition() {
+        ++zoomGeneration_;
+        zoomTransition_ = zoomTargetMax_ = tiled_ = false;
+        zoomTargetSize_.reset();
+        if (zoomTimer_) loop_->cancelTimer(std::exchange(zoomTimer_, 0));
+    }
+    bool matchesZoomTarget(unsigned logW, unsigned logH) const noexcept {
+        return zoomTransition_ && !zoomTargetMax_ && zoomTargetSize_ &&
+               std::abs(std::int64_t(logW) - zoomTargetSize_->first) <= 1 &&
+               std::abs(std::int64_t(logH) - zoomTargetSize_->second) <= 1;
+    }
+    bool canZoom() const noexcept {
+        return !minimized_ && !fullscreen_ && !fullscreenTransition_ && window && window.isVisible;
+    }
+    void applyPendingMaximize() {
+        if (isClosed() || !canZoom()) return;
+        if (auto pending = std::exchange(pendingMaximized_, {})) setMaximized(*pending);
     }
 
 public:
@@ -542,6 +570,7 @@ public:
         dismissChildren();
         detachLifetime();
         view.owner = nullptr;
+        cancelZoomTransition();
         cancelDrag();
         window.delegate = nil;
         [window.parentWindow removeChildWindow:window];
@@ -609,13 +638,71 @@ public:
     void* accessibilityHost() const noexcept override { return (__bridge void*)view; }
     void notifyMiniaturized(bool minimized) {
         minimized_ = minimized;
-        const bool maximized = !minimized_ && !fullscreen_ && window && window.isZoomed != NO;
-        emitWindowState({minimized_, maximized, fullscreen_});
+        WeakRef<CocoaWindow> self(*this);
+        samplePresentation();
+        if (self.alive()) applyPendingMaximize();
+    }
+    void beginFullscreenTransition() {
+        fullscreenTransition_ = true;
+        cancelZoomTransition();
     }
     void notifyFullscreen(bool fullscreen) {
         fullscreen_ = fullscreen;
-        const bool maximized = !minimized_ && !fullscreen_ && window && window.isZoomed != NO;
+        fullscreenTransition_ = false;
+        WeakRef<CocoaWindow> self(*this);
+        samplePresentation();
+        if (self.alive()) applyPendingMaximize();
+    }
+    void beginZoomTransition(bool zoomingIn, NSSize targetContent, NSTimeInterval durationSec) {
+        WeakRef<CocoaWindow> self(*this);
+        cancelZoomTransition();
+        if (!self.alive() || isClosed() || zoomTransition_) return;
+        // Keep the last floating bounds throughout AppKit's intermediate frames.
+        zoomTransition_ = tiled_ = true;
+        zoomTargetMax_ = zoomingIn;
+        if (!zoomingIn && validCocoaSize(targetContent)) {
+            zoomTargetSize_.emplace(std::max(1u, unsigned(std::round(targetContent.width))),
+                                    std::max(1u, unsigned(std::round(targetContent.height))));
+        }
+        scheduleZoomTimeout(durationSec);
+    }
+    void scheduleZoomTimeout(NSTimeInterval durationSec) {
+        WeakRef<CocoaWindow> self(*this);
+        const auto generation = zoomGeneration_;
+        // A cancelled zoom may never deliver a final resize. Bound the duration before conversion.
+        const double seconds = std::min(2.0, std::max(0.0, double(durationSec)));
+        const int timeoutMs = std::clamp(int(std::ceil(seconds * 1000.0)) + 250, 400, 2000);
+        auto* loop = loop_;
+        const auto timer = loop->addTimer(timeoutMs, false, [self, generation] {
+            self.invoke([generation](CocoaWindow& w) {
+                if (w.zoomGeneration_ != generation) return;
+                w.zoomTimer_ = 0;
+                w.finishZoomTransition();
+            });
+        });
+        // A synchronous timer-change hook can close the window or start another zoom.
+        if (self.alive() && zoomGeneration_ == generation) zoomTimer_ = timer;
+        else loop->cancelTimer(timer);
+    }
+    void finishZoomTransition() {
+        WeakRef<CocoaWindow> self(*this);
+        cancelZoomTransition();
+        if (!self.alive() || isClosed()) return;
+        samplePresentation();
+        if (self.alive() && !isClosed()) rememberNormalSize(logicalWidth(), logicalHeight());
+    }
+    void noteResizeSize(unsigned logW, unsigned logH) {
+        if (matchesZoomTarget(logW, logH)) cancelZoomTransition();
+    }
+    void samplePresentation() {
+        if (fullscreenTransition_ || isClosed()) return;
+        // AppKit hides the underlying zoom state in these modes.
+        const bool preserveZoom = minimized_ || fullscreen_;
+        const bool maximized = preserveZoom ? pendingMaximized_.value_or(restoreMaximized_)
+                                            : window && window.isZoomed != NO;
+        WeakRef<CocoaWindow> self(*this);
         emitWindowState({minimized_, maximized, fullscreen_});
+        if (self.alive() && (preserveZoom || (zoomTargetMax_ && maximized))) cancelZoomTransition();
     }
     bool isVisible() const noexcept override {
         return WindowBase::isVisible() && (window.isVisible || window.isMiniaturized);
@@ -630,16 +717,24 @@ public:
         const NSRect area = screen.visibleFrame;
         // AppKit's desktop origin is at the bottom left of the primary screen.
         NSScreen* primary = NSScreen.screens.firstObject;
+        if (!primary) return Window::availableWorkArea();
         return {float(NSMinX(area)), float(NSMaxY(primary.frame) - NSMaxY(area)),
                 float(NSWidth(area)), float(NSHeight(area))};
     }
     void show() override {
         if (isClosed()) return;
+        WeakRef<CocoaWindow> self(*this);
         if (popupRect_) [window orderFront:nil];
         else [window makeKeyAndOrderFront:nil];
+        if (!self.alive() || isClosed()) return;
+        applyPendingMaximize();
+        if (!self.alive()) return;
         WindowBase::show();
     }
     void hide() override {
+        WeakRef<CocoaWindow> self(*this);
+        cancelZoomTransition();
+        if (!self.alive()) return;
         view.press = nil;
         WindowBase::hide();
         if (isClosed()) [window.parentWindow removeChildWindow:window];
@@ -651,13 +746,36 @@ public:
         [window miniaturize:nil];
     }
     void setMaximized(bool maximized) override {
-        if (isClosed() || !window) return;
+        if (isClosed() || !window || popupRect_) return;
+        if (!canZoom()) {
+            pendingMaximized_ = maximized;
+            if (minimized_ || fullscreen_) {
+                restoreMaximized_ = maximized;
+                samplePresentation();
+            }
+            return;
+        }
         const bool zoomed = window.isZoomed != NO;
-        if (maximized != zoomed) [window zoom:nil];
-        WindowBase::setMaximized(maximized);
+        if (maximized == zoomed) return;
+        WeakRef<CocoaWindow> self(*this);
+        [window zoom:nil];
+        self.invoke([](CocoaWindow& w) {
+            if (!w.zoomTransition_) w.samplePresentation();
+        });
+    }
+    bool requestSize(unsigned width, unsigned height) override {
+        if (isClosed() || !window || popupRect_ || !isFloatingNormalState()) return false;
+        if (!width || !height || width > unsigned(INT32_MAX) || height > unsigned(INT32_MAX)) return false;
+        config_.minWidth = std::min(config_.minWidth, width);
+        config_.minHeight = std::min(config_.minHeight, height);
+        WeakRef<CocoaWindow> self(*this);
+        window.contentMinSize = NSMakeSize(config_.minWidth, config_.minHeight);
+        if (!self.alive()) return false;
+        [window setContentSize:NSMakeSize(width, height)];
+        return true;
     }
     void setFullscreen(bool fullscreen) override {
-        if (isClosed() || !window) return;
+        if (isClosed() || !window || fullscreenTransition_) return;
         const bool active = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
         if (fullscreen != active) [window toggleFullScreen:nil];
     }
@@ -883,6 +1001,19 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
 @implementation NuskiView
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)isFlipped { return YES; }
+- (BOOL)windowShouldZoom:(NSWindow*)sender toFrame:(NSRect)newFrame {
+    const NSSize contentSize = [sender contentRectForFrameRect:newFrame].size;
+    if (_owner) _owner->beginZoomTransition(!sender.isZoomed, contentSize, [sender animationResizeTime:newFrame]);
+    return YES;
+}
+- (void)windowWillStartLiveResize:(NSNotification*)notification {
+    (void)notification;
+    if (_owner) _owner->finishZoomTransition();
+}
+- (void)windowDidEndLiveResize:(NSNotification*)notification {
+    (void)notification;
+    if (_owner) _owner->finishZoomTransition();
+}
 - (BOOL)windowShouldClose:(NSWindow*)sender {
     // The shared close path handles the veto and orders out an accepted
     // window. Keep native destruction tied to the C++ owner's lifetime.
@@ -906,6 +1037,18 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
 - (void)windowDidDeminiaturize:(NSNotification*)notification {
     if (_owner) _owner->notifyMiniaturized(false);
 }
+- (void)windowWillEnterFullScreen:(NSNotification*)notification {
+    if (_owner) _owner->beginFullscreenTransition();
+}
+- (void)windowWillExitFullScreen:(NSNotification*)notification {
+    if (_owner) _owner->beginFullscreenTransition();
+}
+- (void)windowDidFailToEnterFullScreen:(NSWindow*)sender {
+    if (_owner) _owner->notifyFullscreen(false);
+}
+- (void)windowDidFailToExitFullScreen:(NSWindow*)sender {
+    if (_owner) _owner->notifyFullscreen(true);
+}
 - (void)windowDidEnterFullScreen:(NSNotification*)notification {
     if (_owner) _owner->notifyFullscreen(true);
 }
@@ -916,7 +1059,7 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     if (!_owner || !self.window) return;
     const NSSize size = self.bounds.size;
     const float rawScale = float(self.window.backingScaleFactor);
-    if (!validCocoaSize(size) || !std::isfinite(rawScale) || rawScale <= 0.f) return;
+    if (!validCocoaSize(size, rawScale)) return;
     const float scale = detail::validScale(rawScale);
     const NSSize backing = [self convertSizeToBacking:size];
     if (!validCocoaSize(backing)) return;
@@ -931,8 +1074,10 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     const auto logH = std::max(1u, unsigned(std::round(size.height)));
     const auto physW = std::max(1u, unsigned(std::round(backing.width)));
     const auto physH = std::max(1u, unsigned(std::round(backing.height)));
-    _owner->injectEvent(ResizeEvent{logW, logH, physW, physH, scale});
-    _owner->requestFrame();
+    if (_owner) _owner->noteResizeSize(logW, logH);
+    if (_owner) _owner->samplePresentation();
+    if (_owner) _owner->injectEvent(ResizeEvent{logW, logH, physW, physH, scale});
+    if (_owner) _owner->requestFrame();
 }
 - (void)windowDidResize:(NSNotification*)notification { [self updateSize]; }
 - (void)windowDidChangeBackingProperties:(NSNotification*)notification { [self updateSize]; }

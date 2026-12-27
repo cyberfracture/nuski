@@ -18,6 +18,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <type_traits>
 #include <utility>
 #if defined(__linux__)
@@ -223,6 +224,125 @@ void windowStateControls() {
     require(!states[2].maximized && !states[2].fullscreen, "unmaximized state");
     require(states[3].fullscreen && !states[3].minimized, "fullscreen state");
     require(!states[4].fullscreen && !states[4].minimized, "unfullscreen state");
+}
+
+void headlessRestoreNotification() {
+    auto window = Window::createHeadless({});
+    window->setMaximized(true);
+    window->minimize();
+    unsigned restores{};
+    window->setPlatformEventCallback([&](const PlatformEvent& event) {
+        const auto* state = std::get_if<WindowStateEvent>(&event);
+        require(state && !state->minimized && state->maximized, "show reports maximized restore");
+        require(!window->presentationState().minimized, "restore committed before callback");
+        ++restores;
+    });
+    window->show();
+    window->show();
+    require(restores == 1, "show emits a single restore notification");
+    window->setPlatformEventCallback({});
+    window->minimize();
+    window->setPlatformEventCallback([&](const PlatformEvent&) { window.reset(); });
+    window->show();
+    require(!window, "restore callback may release the window");
+}
+
+#ifdef __APPLE__
+void waitForCocoaZoom(Window& window, EventLoop& loop, bool zoomed) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    do {
+        loop.runOnce(10);
+        const auto normal = window.normalLogicalSize();
+        require(normal.width == 400 && normal.height == 260, "zoom preserves floating content size");
+        if (window.presentationState().maximized != zoomed) continue;
+        if (zoomed || (window.logicalWidth() == 400 && window.logicalHeight() == 260)) return;
+    } while (std::chrono::steady_clock::now() < deadline);
+    require(false, "Cocoa zoom did not settle");
+}
+
+void cocoaNormalBounds() {
+    EventLoop loop;
+    WindowConfig config;
+    config.visible = false;
+    auto window = Window::createNative(config, loop);
+    require(window && window->requestSize(400, 260), "resize hidden Cocoa window");
+    window->setMaximized(true);
+    require(!window->isVisible() && !window->presentationState().maximized, "defer hidden Cocoa zoom");
+    const auto area = window->availableWorkArea();
+    if (area.width < 600 || area.height < 400) return;
+    window->show();
+    waitForCocoaZoom(*window, loop, true);
+    window->setMaximized(false);
+    waitForCocoaZoom(*window, loop, false);
+    require(window->requestSize(420, 280), "floating resize after unzoom");
+}
+#endif
+
+void logicalWindowLimits() {
+    using window::detail::clampWindowSize;
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    const auto inf = std::numeric_limits<float>::infinity();
+    auto size = clampWindowSize(400, 100, 300, 200, {-40, 10, 250.9f, nan}, 2);
+    require(size.width == 250 && size.height == 200, "logical work area caps even the minimum");
+    size = clampWindowSize(400, 500, 0, 0, {0, 0, inf, -1}, nan);
+    require(size.width == 400 && size.height == 500, "invalid axes ignored independently");
+    size = clampWindowSize(0, 0, 0, 0, {}, 0, {0, 0});
+    require(size.width == 1 && size.height == 1, "positive fallback for impossible limits");
+    size = clampWindowSize(UINT32_MAX, 1, 1, 1, {0, 0, 1e30f, 0}, inf);
+    require(size.width == 16384 && size.height == 1, "invalid scale defaults to one");
+}
+
+void physicalWindowLimits() {
+    using window::detail::clampWindowSize;
+    auto size = clampWindowSize(UINT32_MAX, UINT32_MAX, 0, 0, {}, 2);
+    require(size.width == 4096 && size.height == 4096, "64 Mi pixel budget");
+    size = clampWindowSize(UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, {}, 1,
+                           {UINT32_MAX, 10000});
+    require(size.width == 100 && size.height == 100, "overflow-safe minimum reduction");
+    size = clampWindowSize(1000, 500, 60, 12, {}, 1.5f, {100, 2000});
+    const auto w = window::detail::pixels(size.width, 1.5f);
+    const auto h = window::detail::pixels(size.height, 1.5f);
+    require(w >= 90 && w <= 100 && h >= 18 && w * h <= 2000, "rounded pixels and feasible minima");
+    size = clampWindowSize(UINT32_MAX, UINT32_MAX, 0, 0, {}, 0.25f, {UINT32_MAX, UINT64_MAX});
+    require(size.width == UINT32_MAX && size.height == UINT32_MAX, "large logical axis");
+}
+
+void normalBounds() {
+    auto window = Window::createHeadless({});
+    auto& base = static_cast<nuski::window::detail::WindowBase&>(*window);
+    base.testWorkArea_ = gfx::RectF{0, 0, 500, 240};
+    require(window->availableWorkArea().width == 500, "headless work area override");
+    require(window->normalLogicalSize().width == 640, "initial normal width");
+    require(window->requestSize(500, 240), "floating resize");
+    window->injectEvent(ResizeEvent{100, 0});
+    window->setMaximized(true);
+    window->injectEvent(ResizeEvent{1000, 800});
+    window->minimize();
+    window->injectEvent(ResizeEvent{1, 1});
+    const auto minimized = window->presentationState();
+    require(minimized.minimized && minimized.maximized, "minimize preserves maximization");
+    const auto previous = window->normalLogicalSize();
+    require(previous.width == 500 && previous.height == 240, "minimize preserves normal size");
+
+    window->setMaximized(false);
+    const auto unmaximized = window->presentationState();
+    require(unmaximized.minimized && !unmaximized.maximized, "unmaximize while minimized");
+    window->show();
+    const auto shown = window->presentationState();
+    require(!shown.minimized && !shown.maximized, "show restores floating window");
+    require(window->requestSize(480, 220), "resume normal tracking");
+
+    window->setMaximized(true);
+    window->setFullscreen(true);
+    const auto fullscreen = window->presentationState();
+    require(fullscreen.fullscreen && fullscreen.maximized, "fullscreen preserves maximization");
+    window->injectEvent(ResizeEvent{1500, 900});
+    const auto normal = window->normalLogicalSize();
+    require(normal.width == 480 && normal.height == 220, "preserve last valid floating bounds");
+    window->injectPlatformEvent(WindowStateEvent{false, false, true});
+    require(!window->presentationState().maximized, "explicit fullscreen state clears maximization");
+    window->injectPlatformEvent(WindowStateEvent{});
+    require(!window->presentationState().maximized, "floating clears restore flag");
 }
 
 void notificationToast() {
@@ -2375,6 +2495,43 @@ int waylandFrame(bool decorated) {
     return 0;
 }
 
+std::string stateReport(Window& window, std::string events) {
+    const auto normal = window.normalLogicalSize();
+    // The compositor probe gives every tiled configuration a non-normal width.
+    if (window.presentationState().maximized || float(window.logicalWidth()) != normal.width)
+        require(!window.requestSize(420, 280), "reject resize while maximized or tiled on Wayland");
+    return std::to_string(window.logicalWidth()) + "x" + std::to_string(window.logicalHeight()) +
+           "/" + std::to_string(unsigned(normal.width)) + "x" + std::to_string(unsigned(normal.height)) +
+           (window.presentationState().maximized ? "/max" : "/plain") +
+           (window.isExposed() ? "/visible/" : "/suspended/") + events;
+}
+
+int waylandState() {
+    if (!privateDisplay()) return 2;
+    EventLoop loop;
+    WindowConfig config;
+    config.minWidth = 520;
+    config.minHeight = 320;
+    auto window = Window::createNative(config, loop);
+    require(window && window->surfaceHandle().kind == SurfaceKind::Wayland, "Wayland state test");
+    waitForWaylandConfigure(*window, loop);
+    require(!window->requestSize(UINT32_MAX, 300), "reject oversized Wayland size");
+    require(window->requestSize(500, 300), "resize floating Wayland window below minimum");
+    std::string events;
+    window->setPlatformEventCallback([&](const PlatformEvent& event) {
+        if (std::holds_alternative<WindowStateEvent>(event)) events += 'S';
+    });
+    window->setEventCallback([&](const InputEvent& event) {
+        if (std::holds_alternative<ResizeEvent>(event)) events += 'R';
+        if (std::holds_alternative<FocusEvent>(event))
+            window->setTitle(stateReport(*window, std::exchange(events, {})));
+    });
+    window->setMaximized(true);
+    window->setTitle("ready");
+    pumpUntilClose(*window, loop);
+    return 0;
+}
+
 int waylandInput() {
     if (!privateDisplay()) return 2;
     EventLoop loop;
@@ -2460,13 +2617,87 @@ int x11Frames(bool managed) {
     return 0;
 }
 
+void x11MinimizeMaximized(Window& window, EventLoop& loop) {
+    window.minimize();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!window.presentationState().minimized && std::chrono::steady_clock::now() < deadline)
+        loop.runOnce(20);
+    const auto state = window.presentationState();
+    require(state.minimized && state.maximized, "minimized X11 window restores maximized");
+    const auto normal = window.normalLogicalSize();
+    require(normal.width == 500 && normal.height == 300, "X11 minimize preserved normal bounds");
+    require(!window.requestSize(400, 260), "reject resize while minimized on X11");
+
+    window.setMaximized(false);
+    while (window.presentationState().maximized && std::chrono::steady_clock::now() < deadline)
+        loop.runOnce(20);
+    const auto unmaximized = window.presentationState();
+    require(unmaximized.minimized && !unmaximized.maximized, "unmaximize iconic X11 window");
+
+    window.hide();
+    const auto withdrawn = window.presentationState();
+    require(!withdrawn.minimized && !withdrawn.maximized, "withdrawal clears X11 state");
+    window.setMaximized(false);
+    require(window.requestSize(400, 260), "resize withdrawn X11 window after minimize");
+}
+
+std::unique_ptr<Window> showMaximizedX11Window(EventLoop& loop) {
+    WindowConfig config;
+    config.visible = false;
+    auto window = Window::createNative(config, loop);
+    require(window && window->surfaceHandle().kind == SurfaceKind::Xcb, "X11 state test");
+    require(!window->requestSize(UINT32_MAX, 300), "reject oversized X11 size");
+    window->setMaximized(true);
+    loop.runOnce(20);
+    require(!window->presentationState().maximized, "withdrawn X11 hint is not WM state");
+    require(window->requestSize(500, 300), "resize withdrawn X11 window after maximize hint");
+    window->setFullscreen(true);
+    window->setFullscreen(false); // preserve the maximize atoms
+    window->show();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        loop.runOnce(20);
+        if (window->isExposed() && window->presentationState().maximized && window->logicalWidth() > 500)
+            break;
+    }
+    require(window->isExposed() && window->presentationState().maximized, "mapped maximized");
+    require(!window->requestSize(400, 260), "reject resize while maximized on X11");
+    require(window->logicalWidth() > 500, "WM enlarged pre-map maximized window");
+    const auto normal = window->normalLogicalSize();
+    require(normal.width == 500 && normal.height == 300, "X11 preserved normal bounds");
+    return window;
+}
+
+int x11Maximized() {
+    if (!std::getenv("NUSKI_PRIVATE_X11")) return 2;
+    EventLoop loop;
+    auto minimized = showMaximizedX11Window(loop);
+    x11MinimizeMaximized(*minimized, loop);
+
+    bool closed = false;
+    auto window = showMaximizedX11Window(loop);
+    window->setEventCallback([&](const InputEvent& event) {
+        if (!std::holds_alternative<CloseEvent>(event)) return;
+        require(window->presentationState().maximized, "X11 still maximized during close");
+        const auto normal = window->normalLogicalSize();
+        require(normal.width == 500 && normal.height == 300, "X11 normal bounds during close");
+        closed = true;
+    });
+    window->close();
+    loop.pumpNonBlocking();
+    require(closed, "X11 close callback delivered");
+    return 0;
+}
+
 int displayScenario(std::string_view option) {
     if (option == "--wayland") return virtualWayland();
     if (option == "--wayland-input") return waylandInput();
+    if (option == "--wayland-state") return waylandState();
     if (option == "--wayland-frame") return waylandFrame(true);
     if (option == "--wayland-bare") return waylandFrame(false);
     if (option == "--x11-system") return x11Frames(true);
     if (option == "--x11-client") return x11Frames(false);
+    if (option == "--x11-maximized") return x11Maximized();
     return 2;
 }
 #endif
@@ -2521,6 +2752,13 @@ int main(int argc, [[maybe_unused]] char** argv) {
     callbackState(true);
     synchronousFrameWake();
     windowStateControls();
+    headlessRestoreNotification();
+#ifdef __APPLE__
+    cocoaNormalBounds();
+#endif
+    logicalWindowLimits();
+    physicalWindowLimits();
+    normalBounds();
     notificationToast();
     multiClick();
     incrementalDamage();

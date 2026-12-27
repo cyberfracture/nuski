@@ -115,6 +115,7 @@ def exercise(binary):
         try:
             wait_for_manager(wm)
             check_managed_frames(binary)
+            subprocess.run([binary, "--x11-maximized"], check=True, timeout=10)
             mixed(binary, "--x11-system", lambda d: d.until("wl_surface", 6))
             mixed(binary, "--x11-system", decline_frame, (XDG,))
             mixed(binary, "--wayland-frame", lambda d: check_frame(d, 2, 2, "system"), (XDG,))

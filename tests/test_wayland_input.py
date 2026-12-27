@@ -50,6 +50,7 @@ class Display:
         self.globals = {}
         self.counts = collections.Counter()
         self.text_state = {}
+        self.shell_version = 1
 
     def send(self, interface, opcode, payload=b""):
         header = words(self.ids[interface], (len(payload) + 8) << 16 | opcode)
@@ -67,7 +68,7 @@ class Display:
         if interface == "wl_registry":
             self.announce("wl_compositor", 4)
             self.announce("wl_shm", 1)
-            self.announce("xdg_wm_base", 1)
+            self.announce("xdg_wm_base", self.shell_version)
             for service in self.services:
                 self.announce(service, 1)
         elif interface == "wl_seat":
@@ -304,6 +305,52 @@ def composition(display):
     display.send("xdg_toplevel", 1)
 
 
+def window_state(display):
+    display.shell_version = 6
+    display.until("wl_surface", 6)
+    display.send("xdg_toplevel", 0, words(0, 0, 0))
+    display.send("xdg_surface", 0, words(1))
+    if display.until("xdg_toplevel", 8) != words(500, 300):
+        raise AssertionError("Missing updated minimum")
+    display.until("xdg_toplevel", 9)
+    if display.until("xdg_toplevel", 2) != string("ready"):
+        raise AssertionError("No state probe")
+    display.announce("wl_seat", 5)
+    display.sync()
+    display.sync()
+    serial = 1
+
+    def configure(width, height, states, before, after):
+        nonlocal serial
+        serial += 1
+        display.send("xdg_toplevel", 0, words(width, height, 4 * len(states), *states))
+        expect_mode(display, True, before)
+        display.send("xdg_surface", 0, words(serial))
+        if display.until("xdg_surface", 4) != words(serial):
+            raise AssertionError("Wrong configure serial")
+        expect_mode(display, False, after)
+
+    normal = "500x300/500x300/plain/visible/"
+    maximized = "1100x800/500x300/max/visible/"
+    configure(1100, 800, [1], normal, maximized + "SR")
+    configure(0, 0, [], maximized, normal + "SR")
+    configure(1100, 800, [1], normal, maximized + "SR")
+    fullscreen = "1200x900/500x300/max/visible/"
+    configure(1200, 900, [2], maximized, fullscreen + "SR")
+    configure(0, 0, [], fullscreen, normal + "SR")
+    previous = normal
+    for edge in range(5, 9):
+        tiled = f"{600 + edge}x700/500x300/plain/visible/"
+        configure(600 + edge, 700, [edge], previous, tiled + "R")
+        previous = tiled
+    configure(800, 0, [], previous, "800x300/800x300/plain/visible/R")
+    visible = "800x300/800x300/plain/visible/"
+    suspended = "800x300/800x300/plain/suspended/"
+    configure(0, 0, [9], visible, suspended)
+    configure(0, 360, [], suspended, "800x360/800x360/plain/visible/R")
+    display.send("xdg_toplevel", 1)
+
+
 def main(binary, mode="--input"):
     try:
         ctypes.CDLL("libwayland-client.so.0")
@@ -315,7 +362,8 @@ def main(binary, mode="--input"):
         return run_client(binary, "--wayland-ime", composition)
     if mode == "--privacy":
         return run_client(binary, "--wayland-private", privacy)
-    return run_client(binary, "--wayland-input", exercise)
+    return run_client(binary, "--wayland-input", exercise) or run_client(
+        binary, "--wayland-state", window_state)
 
 
 if __name__ == "__main__":

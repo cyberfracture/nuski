@@ -86,6 +86,12 @@ struct DestroyNotify {
     Word sequence;
     Id event, window;
 };
+struct UnmapNotify {
+    Byte type, pad;
+    Word sequence;
+    Id event, window;
+    Byte fromConfigure, padding[19];
+};
 struct Configure {
     Byte type, pad;
     Word sequence;
@@ -125,6 +131,7 @@ static_assert(sizeof(Screen) == 40 && offsetof(Event, state) == 28);
 static_assert(offsetof(Event, mode) == 30 && sizeof(Event) == 32);
 static_assert(offsetof(FocusEventX11, event) == 4 && offsetof(FocusEventX11, mode) == 8);
 static_assert(offsetof(DestroyNotify, window) == 8);
+static_assert(sizeof(UnmapNotify) == 32 && offsetof(UnmapNotify, fromConfigure) == 12);
 static_assert(sizeof(ClientMessage) == 32 && sizeof(SelectionNotify) == 32);
 static_assert(sizeof(GetPropertyReply) == 32 && offsetof(PropertyNotify, state) == 16);
 static_assert(offsetof(SelectionClear, selection) == 12 && offsetof(SelectionRequest, property) == 24);
@@ -451,7 +458,8 @@ class XcbWindow final : public detail::MimeWindow {
         DragAction allowed{}, accepted{};
         bool pending{}, dirty{}, released{}, dropped{}, finished{}, ending{};
     } drag_;
-    bool mapped_{}, obscured_{};
+    bool mapped_{}, managed_{}, obscured_{};
+    std::optional<Configure> pendingMapConfigure_;
     std::vector<Id> pendingMapIcon_;
     gfx::RectF workAreaPx_{};
     bool icccmIconic_{false}, ewmhHidden_{false};
@@ -838,13 +846,30 @@ class XcbWindow final : public detail::MimeWindow {
         injectEvent(std::move(ev));
         if (escape && !outbound_.localPointerEvents) endDrag();
     }
+    bool unchangedSize(const Configure& e) const noexcept {
+        return e.width == physicalWidth() && e.height == physicalHeight();
+    }
     void configure(const Configure& e) {
         if (e.width == 0 || e.height == 0) return;
-        if (e.width == physicalWidth() && e.height == physicalHeight()) return;
+        if (owner || isToast()) return applyConfigure(e);
+        // The WM can resize us before MapNotify, when state hints are still ours.
+        if (!mapped_) {
+            if (isVisible()) pendingMapConfigure_ = e;
+            return;
+        }
+        if (unchangedSize(e)) return; // Avoid a property round trip on every move.
+        WeakRef<XcbWindow> self(*this);
+        // ConfigureNotify can precede PropertyNotify for the same WM action.
+        updateWindowStateFromEwmh();
+        if (self.alive() && !isClosed()) applyConfigure(e);
+    }
+    void applyConfigure(const Configure& e) {
+        if (unchangedSize(e)) return;
+        WeakRef<XcbWindow> self(*this);
         injectEvent(ResizeEvent{std::max(1u, detail::logicalFromPhysical(e.width, scale())),
                                 std::max(1u, detail::logicalFromPhysical(e.height, scale())),
                                 e.width, e.height, scale()});
-        requestFrame();
+        if (self.alive()) requestFrame();
     }
     void updateWindowStateFromEwmh() {
         const auto list = readPropertyAtoms(id, atoms_.netWmState, 4u);
@@ -856,6 +881,7 @@ class XcbWindow final : public detail::MimeWindow {
             else if (a == atoms_.netWmHidden) hidden = true;
         }
         ewmhHidden_ = hidden;
+        tiled_ = maxV != maxH;
         emitWindowState({ewmhHidden_ || icccmIconic_, maxV && maxH, full});
     }
     void readWmState() {
@@ -985,10 +1011,11 @@ class XcbWindow final : public detail::MimeWindow {
     }
     void windowPropertyNotify(const PropertyNotify& e) {
         if (!e.atom || e.atom == atoms_.timestampProp) return;
-        if (e.atom == atoms_.netWmState) updateWindowStateFromEwmh();
-        else if (e.atom == atoms_.wmState) readWmState();
-        else if (e.state == 0 && xdnd_.isDropProperty(e.atom)) handleXdndPropertyNotify(e.atom);
-        else if (e.state == 0 && clipPool_.contains(e.atom)) handleClipPropertyNotify(e.atom);
+        if (managed_ && e.atom == atoms_.netWmState) return updateWindowStateFromEwmh();
+        if (managed_ && e.atom == atoms_.wmState) return readWmState();
+        if (e.state != 0) return;
+        if (xdnd_.isDropProperty(e.atom)) handleXdndPropertyNotify(e.atom);
+        else if (clipPool_.contains(e.atom)) handleClipPropertyNotify(e.atom);
     }
     void propertyNotify(const PropertyNotify& e) {
         if (e.state == 1 && handleOutgoingIncrDelete(e.window, e.atom)) return;
@@ -1651,8 +1678,15 @@ class XcbWindow final : public detail::MimeWindow {
         else if (type == 34) loadXkbKeymap();
     }
     void updateMapped(bool mapped) {
-        mapped_ = mapped;
-        if (!mapped_ || pendingMapIcon_.empty()) return;
+        mapped_ = mapped && isVisible();
+        if (!mapped_) return;
+        // Iconification can unmap the window before the WM publishes its state.
+        managed_ = true;
+        WeakRef<XcbWindow> self(*this);
+        if (!owner && !isToast()) readWmState();
+        if (!self.alive() || isClosed()) return;
+        if (auto pending = std::exchange(pendingMapConfigure_, {})) applyConfigure(*pending);
+        if (!self.alive() || pendingMapIcon_.empty()) return;
         // A window manager can install its default icon while mapping us.
         // Replay the application icon once mapping is complete.
         auto words = std::exchange(pendingMapIcon_, {});
@@ -2119,15 +2153,31 @@ public:
         if (isClosed()) return;
         sendClientMessage(root_, id, atoms_.wmChangeState, (1u << 20) | (1u << 19), {3u, 0u, 0u, 0u, 0u});
     }
+    void requestWmState(bool enabled, Id first, Id second = 0) {
+        if (isClosed() || !atoms_.netWmState || !first || owner || isToast()) return;
+        if (mapped_ || isVisible()) {
+            return sendClientMessage(root_, id, atoms_.netWmState, (1u << 20) | (1u << 19),
+                                     {enabled ? 1u : 0u, first, second, 1u, 0u});
+        }
+        writeInitialState(enabled, first, second);
+    }
+    void writeInitialState(bool enabled, Id first, Id second) {
+        // A withdrawn window has no WM to receive client messages yet.
+        auto states = readPropertyAtoms(id, atoms_.netWmState, 4u);
+        for (Id atom : {first, second}) {
+            if (!atom) continue;
+            std::erase(states, atom);
+            if (enabled) states.push_back(atom);
+        }
+        if (states.empty()) return deleteProperty(id, atoms_.netWmState);
+        writePropertyChunks<Id>(atoms_.netWmState, 4u, states);
+        api.flush(conn);
+    }
     void setMaximized(bool maximized) override {
-        if (isClosed()) return;
-        sendClientMessage(root_, id, atoms_.netWmState, (1u << 20) | (1u << 19),
-                          {maximized ? 1u : 0u, atoms_.netWmMaxVert, atoms_.netWmMaxHorz, 1u, 0u});
+        if (atoms_.netWmMaxHorz) requestWmState(maximized, atoms_.netWmMaxVert, atoms_.netWmMaxHorz);
     }
     void setFullscreen(bool fullscreen) override {
-        if (isClosed()) return;
-        sendClientMessage(root_, id, atoms_.netWmState, (1u << 20) | (1u << 19),
-                          {fullscreen ? 1u : 0u, atoms_.netWmFullscreen, 0u, 1u, 0u});
+        requestWmState(fullscreen, atoms_.netWmFullscreen);
     }
     void activate(std::string_view) override {
         if (isToast() || isClosed()) return;
@@ -2136,19 +2186,33 @@ public:
                           {1u, lastInputTime_, 0u, 0u, 0u});
     }
     bool requestSize(std::uint32_t width, std::uint32_t height) override {
-        if (!isToast() || isClosed() || !id || !width || !height) return false;
+        if (owner || isClosed() || !id || !width || !height) return false;
         const float factor = scale();
         const unsigned physW = detail::pixels(width, factor);
         const unsigned physH = detail::pixels(height, factor);
         if (!validDimension(physW, physH)) return false;
+        if (!isToast()) return resizeTop(width, height, physW, physH);
         positionToast(physW, physH, factor);
         publishSizeHints(physW, physH, factor);
         const Id values[]{static_cast<Id>(std::int32_t{originX}),
                           static_cast<Id>(std::int32_t{originY}), physW, physH};
         api.configureWindow(conn, id, 0xfu, values);
         if (api.flush(conn) <= 0) return false;
+        WeakRef<XcbWindow> self(*this);
         injectEvent(ResizeEvent{width, height, physW, physH, factor});
-        requestFrame();
+        if (self.alive()) requestFrame();
+        return true;
+    }
+    bool resizeTop(unsigned width, unsigned height, unsigned physW, unsigned physH) {
+        if (!isFloatingNormalState()) return false;
+        config_.minWidth = std::min(config_.minWidth, width);
+        config_.minHeight = std::min(config_.minHeight, height);
+        publishSizeHints(physW, physH, scale());
+        const Id values[]{physW, physH};
+        api.configureWindow(conn, id, 0xcu, values); // width and height only
+        if (api.flush(conn) <= 0) return false;
+        // Managed windows must wait for the WM's actual ConfigureNotify.
+        if (!isVisible() && !mapped_) injectEvent(ResizeEvent{width, height, physW, physH, scale()});
         return true;
     }
     TransferCapabilities transferCapabilities() const noexcept override {
@@ -2238,6 +2302,25 @@ public:
         endDrag();
         if (!self.alive()) return;
         api.unmap(conn, id);
+        const bool wasManaged = managed_;
+        const bool wasMapped = mapped_;
+        managed_ = mapped_ = false;
+        pendingMapConfigure_.reset();
+        if (wasManaged && (!wasMapped || icccmIconic_ || ewmhHidden_)) {
+            // Iconification can unmap the window before either state property arrives.
+            UnmapNotify event{};
+            event.type = 18;
+            event.event = root_;
+            event.window = id;
+            api.sendEvent(conn, 0, root_, (1u << 20) | (1u << 19),
+                          reinterpret_cast<const char*>(&event));
+        }
+        // finishClose hides before delivering CloseEvent. Keep the closing snapshot.
+        if (!isClosed()) {
+            tiled_ = icccmIconic_ = ewmhHidden_ = false;
+            state_ = {};
+            restoreMaximized_ = false;
+        }
         api.flush(conn);
         cancelIncoming();
     }

@@ -35,6 +35,55 @@
 
 namespace nuski::window::detail {
 
+struct WindowSizeLimits {
+    std::uint32_t maxPhysicalAxis{16384u};
+    std::uint64_t maxPhysicalPixels{64ull * 1024 * 1024};
+};
+
+struct ClampedWindowSize {
+    std::uint32_t width, height;
+};
+
+inline unsigned logicalAxisLimit(float work, float scale, unsigned physical) noexcept {
+    double limit = std::min(double(UINT32_MAX), double(physical) / scale);
+    if (work > 0 && std::isfinite(work)) limit = std::min(limit, double(work));
+    return std::max(1u, unsigned(limit));
+}
+
+inline ClampedWindowSize clampWindowSize(unsigned requestedW, unsigned requestedH,
+                                        unsigned minW, unsigned minH, gfx::RectF workArea,
+                                        float scale, WindowSizeLimits limits = {}) noexcept {
+    scale = validScale(scale);
+    const unsigned maxW = logicalAxisLimit(workArea.width, scale, limits.maxPhysicalAxis);
+    const unsigned maxH = logicalAxisLimit(workArea.height, scale, limits.maxPhysicalAxis);
+    minW = std::clamp(minW, 1u, maxW);
+    minH = std::clamp(minH, 1u, maxH);
+    const unsigned w = std::clamp(requestedW, minW, maxW);
+    const unsigned h = std::clamp(requestedH, minH, maxH);
+    const auto fits = [&](unsigned x, unsigned y) {
+        const auto px = pixels(x, scale);
+        const auto py = pixels(y, scale);
+        return py == 0 || px <= limits.maxPhysicalPixels / py;
+    };
+    if (fits(w, h)) return {w, h};
+    if (!fits(minW, minH)) minW = minH = 1;
+    // Search the longer axis, preserving aspect ratio until a minimum binds.
+    // Test rounded physical extents, including at fractional scales.
+    const std::uint64_t extent = std::max(w, h);
+    const auto at = [&](std::uint64_t n) {
+        return ClampedWindowSize{std::max(minW, unsigned(n * w / extent)),
+                                 std::max(minH, unsigned(n * h / extent))};
+    };
+    std::uint64_t low = 1, high = extent;
+    while (low < high) {
+        const auto mid = (low + high + 1) / 2;
+        const auto size = at(mid);
+        if (fits(size.width, size.height)) low = mid;
+        else high = mid - 1;
+    }
+    return at(low);
+}
+
 inline constexpr std::size_t kMaxUriListBytes = 4u * 1024u * 1024u;
 inline constexpr std::size_t kMaxUriListPaths = 4096u;
 inline constexpr std::size_t kMaxTransferBytes = 4u * 1024u * 1024u;

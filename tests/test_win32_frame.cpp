@@ -240,6 +240,120 @@ void editorInput(Window& window, HWND hwnd, EventLoop& loop) {
     window.setEventCallback({});
 }
 
+void checkMinimum(bool horizontal) {
+    EventLoop loop;
+    WindowConfig config;
+    config.visible = false;
+    config.minWidth = horizontal ? 340u : 0u;
+    config.minHeight = horizontal ? 0u : 220u;
+    auto window = Window::createNative(config, loop);
+    require(bool(window), "minimum size window");
+    const auto hwnd = static_cast<HWND>(window->surfaceHandle().surface);
+    MINMAXINFO info{};
+    info.ptMinTrackSize = {11, 13};
+    SendMessageW(hwnd, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&info));
+    if (horizontal) {
+        require(info.ptMinTrackSize.x >= 340 && info.ptMinTrackSize.y == 13, "width-only minimum");
+    } else {
+        require(info.ptMinTrackSize.x == 11 && info.ptMinTrackSize.y >= 220, "height-only minimum");
+    }
+}
+
+void checkPlacement() {
+    EventLoop loop;
+    WindowConfig config;
+    config.visible = false;
+    auto window = Window::createNative(config, loop);
+    require(bool(window), "placement window");
+    const auto hwnd = static_cast<HWND>(window->surfaceHandle().surface);
+    require(window->requestSize(400, 260), "request client size");
+    require(window->logicalWidth() == 400 && window->logicalHeight() == 260, "floating resize");
+    window->setMaximized(true);
+    require(!IsWindowVisible(hwnd) && !window->presentationState().maximized, "defer hidden maximize");
+    window->show();
+    require(IsZoomed(hwnd) && window->presentationState().maximized, "show maximized");
+    require(!window->requestSize(320, 200), "reject resize while maximized");
+    const auto size = window->normalLogicalSize();
+    require(size.width == 400 && size.height == 260, "normal client size excludes frame");
+    window->minimize();
+    const auto minimized = window->presentationState();
+    require(minimized.minimized && minimized.maximized, "minimized restores maximized");
+    require(window->normalLogicalSize().width == 400, "minimizing retains normal size");
+    window->setMaximized(false);
+    const auto unmaximized = window->presentationState();
+    require(IsIconic(hwnd) != FALSE && !IsZoomed(hwnd), "unmaximize keeps window iconic");
+    require(unmaximized.minimized && !unmaximized.maximized, "clear maximized restore state");
+    require(window->normalLogicalSize().width == 400, "unmaximize retains normal size");
+}
+
+void checkHiddenFullscreenUnmaximize() {
+    EventLoop loop;
+    auto window = Window::createNative(WindowConfig{}, loop);
+    require(bool(window), "visible fullscreen window");
+    const auto hwnd = static_cast<HWND>(window->surfaceHandle().surface);
+    window->setMaximized(true);
+    require(IsWindowVisible(hwnd) && IsZoomed(hwnd), "maximize before fullscreen");
+    window->setFullscreen(true);
+    require(window->presentationState().fullscreen, "enter fullscreen before hiding");
+    window->hide();
+    window->setMaximized(false);
+    window->setFullscreen(false);
+    const auto hidden = window->presentationState();
+    require(!IsWindowVisible(hwnd) && !IsZoomed(hwnd), "restore hidden without maximized style");
+    require(!hidden.maximized && !hidden.fullscreen, "hidden fullscreen exit clears maximization");
+    window->show();
+    require(IsWindowVisible(hwnd) && !IsZoomed(hwnd) && !window->presentationState().maximized,
+            "show floating after hidden fullscreen exit");
+}
+
+void checkFullscreenExit(Window& window, EventLoop& loop, bool maximize) {
+    loop.pumpNonBlocking();
+    std::string events;
+    window.setPlatformEventCallback([&](const PlatformEvent& event) {
+        if (const auto* state = std::get_if<WindowStateEvent>(&event)) {
+            require(!state->minimized && state->maximized == maximize && !state->fullscreen,
+                    "only the final placement is reported on fullscreen exit");
+            events += 'S';
+        }
+    });
+    window.setEventCallback([&](const InputEvent& event) {
+        if (std::holds_alternative<ResizeEvent>(event)) events += 'R';
+    });
+    window.setFullscreen(false);
+    loop.pumpNonBlocking();
+    window.setEventCallback({});
+    window.setPlatformEventCallback({});
+    require(events == "SR", "fullscreen exit reports state before one settled resize");
+}
+
+void checkShowInFullscreen(bool maximize) {
+    EventLoop loop;
+    WindowConfig config;
+    config.visible = false;
+    auto window = Window::createNative(config, loop);
+    require(bool(window), "hidden fullscreen window");
+    const auto hwnd = static_cast<HWND>(window->surfaceHandle().surface);
+    if (maximize) window->setMaximized(true);
+    window->setFullscreen(true);
+    require(!IsWindowVisible(hwnd), "enter fullscreen while hidden");
+    window->show();
+    require(IsWindowVisible(hwnd) && !IsZoomed(hwnd) && window->presentationState().fullscreen,
+            "show fullscreen without applying deferred maximize");
+    require(window->presentationState().maximized == maximize, "fullscreen retains deferred maximize");
+    checkFullscreenExit(*window, loop, maximize);
+    require(IsWindowVisible(hwnd) && !window->presentationState().fullscreen,
+            "stay visible after leaving fullscreen");
+    require((IsZoomed(hwnd) != FALSE) == maximize && window->presentationState().maximized == maximize,
+            "apply deferred placement on fullscreen exit");
+    if (!maximize) return;
+    window->setFullscreen(true);
+    window->setMaximized(false);
+    const auto state = window->presentationState();
+    require(state.fullscreen && !state.maximized, "unmaximize overrides saved maximized style");
+    checkFullscreenExit(*window, loop, false);
+    require(!IsZoomed(hwnd) && !window->presentationState().maximized, "exit to floating placement");
+}
+
 void checkFullscreenRoundTrip(bool decorated) {
     EventLoop loop;
     WindowConfig config;
@@ -280,6 +394,12 @@ void checkFullscreenRoundTrip(bool decorated) {
 
 int main() {
     resultEchoes();
+    checkMinimum(true);
+    checkMinimum(false);
+    checkPlacement();
+    checkHiddenFullscreenUnmaximize();
+    checkShowInFullscreen(false);
+    checkShowInFullscreen(true);
     checkFullscreenRoundTrip(true);
     checkFullscreenRoundTrip(false);
 }

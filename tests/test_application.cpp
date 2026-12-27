@@ -64,6 +64,30 @@ void lifecycle() {
     check(app.session(b) && app.session(c), "other sessions live");
 }
 
+void hiddenResizeAndClose() {
+    Fixture f;
+    const auto handle = f.open();
+    auto* session = f.application.session(handle);
+    session->hide();
+    auto* window = session->context().window;
+    window->injectEvent(ResizeEvent{360, 230, 720, 460, 2});
+    f.loop.run();
+    check(session->context().scale == 2, "resize updates scale without a paint");
+    window->setMaximized(true);
+    window->injectEvent(ResizeEvent{900, 650, 1800, 1300, 2});
+    bool readWindow = false;
+    session->onClosing = [session, window, &readWindow] {
+        check(session->context().window == window, "window accessible during onClosing");
+        check(window->presentationState().maximized, "maximized during close");
+        const auto normal = window->normalLogicalSize();
+        check(normal.width == 360 && normal.height == 230, "normal bounds during close");
+        readWindow = true;
+    };
+    check(f.application.close(handle), "close hidden session");
+    f.loop.run();
+    check(readWindow, "closing callback ran");
+}
+
 void frames() {
     Fixture f;
     auto& s = *f.application.session(f.open());
@@ -131,6 +155,7 @@ void teardown() {
 int main() {
     check(app::defaultWindowConfig().renderer == RendererPolicy::GpuFirst, "GPU first");
     lifecycle();
+    hiddenResizeAndClose();
     frames();
     input();
     teardown();

@@ -64,6 +64,10 @@ public:
     bool isVisible() const noexcept override { return !closed_ && config_.visible; }
     bool isExposed() const noexcept override;
     std::function<void()> onConfigured, onClosed;
+    std::optional<gfx::RectF> testWorkArea_;
+    gfx::RectF availableWorkArea() const noexcept override {
+        return testWorkArea_.value_or(Window::availableWorkArea());
+    }
 
     std::unique_ptr<Window> addPopup(const PopupConfig& config, EventLoop& loop) const;
     void finishClose();
@@ -74,6 +78,10 @@ public:
     unsigned physicalWidth() const noexcept override { return handle_.widthPx; }
     unsigned physicalHeight() const noexcept override { return handle_.heightPx; }
     float scale() const noexcept override { return handle_.scale; }
+    gfx::SizeF normalLogicalSize() const noexcept override {
+        return {float(normalWidth_), float(normalHeight_)};
+    }
+    WindowStateEvent presentationState() const noexcept override { return state_; }
     WindowDecorationMode decorationMode() const noexcept override { return decorationMode_; }
 
     void setTitle(std::string_view title) override { config_.title = title; }
@@ -131,6 +139,15 @@ protected:
     void resize(ResizeEvent size);
     ResizeEvent currentSize() const;
     void emitWindowState(WindowStateEvent next);
+    bool isFloatingNormalState() const noexcept {
+        return !state_.maximized && !state_.fullscreen && !state_.minimized && !tiled_ &&
+               !fullscreenTransition_;
+    }
+    void rememberNormalSize(unsigned width, unsigned height) noexcept {
+        if (!isFloatingNormalState() || !width || !height) return;
+        normalWidth_ = width;
+        normalHeight_ = height;
+    }
 
     std::optional<gfx::RectF> popupRect_;
     bool ready_{true};
@@ -144,8 +161,14 @@ protected:
     std::uint64_t clipboardToken_{};
     bool ownsClipboard_{};
     WindowStateEvent state_{};
+    unsigned normalWidth_{}, normalHeight_{};
+    bool tiled_{}, restoreMaximized_{}, fullscreenTransition_{};
 
 private:
+    void recordState(WindowStateEvent state) noexcept {
+        state_ = state;
+        restoreMaximized_ = state.maximized;
+    }
     struct TextQueue {
         std::uint64_t binding{};
         std::optional<TextInputToken> expected;

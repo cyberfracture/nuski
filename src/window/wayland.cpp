@@ -1382,6 +1382,8 @@ class WaylandWindow final : public WaylandTarget {
     U toastWidth_{}, toastHeight_{};
     bool mapped{}, grabbed{}, pendingResize_{};
     bool suspended_{};
+    bool hasPendingTopConfigure_{}, nextTiled_{}, nextSuspended_{};
+    WindowStateEvent nextState_{};
     bool usingKdeDecoration_{};
     WindowDecorationMode nextDecorationMode_;
     gfx::RectF bounds_{};
@@ -1450,19 +1452,39 @@ class WaylandWindow final : public WaylandTarget {
         if (std::exchange(decorationMode_, nextDecorationMode_) != nextDecorationMode_) requestFrame();
     }
     void sizeHint(Proxy*, Arg* args) {
-        nextWidth = args[0].i > 0 ? U(args[0].i) : logicalWidth();
-        nextHeight = args[1].i > 0 ? U(args[1].i) : logicalHeight();
-        suspended_ = false;
-        if (!args[2].a || !args[2].a->data) return emitWindowState({});
-        bool maxState{}, fullState{};
+        hasPendingTopConfigure_ = true;
+        nextWidth = U(std::max(0, args[0].i));
+        nextHeight = U(std::max(0, args[1].i));
+        nextState_ = {};
+        nextTiled_ = nextSuspended_ = false;
+        if (!args[2].a || !args[2].a->data) return;
         const auto* begin = static_cast<const U*>(args[2].a->data);
         const auto* end = begin + args[2].a->size / sizeof(U);
         for (const U* it = begin; it != end; ++it) {
-            if (*it == 1) maxState = true;
-            else if (*it == 2) fullState = true;
-            else if (*it == 9) suspended_ = true; // xdg_toplevel.state.suspended (v6)
+            if (*it == 1) nextState_.maximized = true;
+            else if (*it == 2) nextState_.fullscreen = true;
+            else if (*it >= 5 && *it <= 8) nextTiled_ = true;
+            else if (*it == 9) nextSuspended_ = true;
         }
-        emitWindowState({false, maxState, fullState});
+    }
+    void applyTopConfigure(U w, U h) {
+        tiled_ = nextTiled_;
+        const bool resume = std::exchange(suspended_, nextSuspended_) && !nextSuspended_;
+        // Some compositors report fullscreen alone while covering a maximized window.
+        if (nextState_.fullscreen && state_.maximized) nextState_.maximized = true;
+        WeakRef<WaylandWindow> self(*this);
+        emitWindowState(nextState_);
+        if (!self.alive() || isClosed()) return;
+        applyTopSize(w, h);
+        if (resume && self.alive()) requestFrame();
+    }
+    void applyTopSize(U w, U h) {
+        const bool floating = isFloatingNormalState();
+        if (!w) w = floating ? normalWidth_ : logicalWidth();
+        if (!h) h = floating ? normalHeight_ : logicalHeight();
+        // A transition to floating need not change the surface dimensions.
+        rememberNormalSize(w, h);
+        updateSize(w, h, scale());
     }
     static U scaledPixels120(U logical, U scale120) noexcept {
         if (logical == 0u) return 0u;
@@ -1487,20 +1509,30 @@ class WaylandWindow final : public WaylandTarget {
             b.fullDamage = true;
             b.pendingDamage.clear();
         }
+        WeakRef<WaylandWindow> self(*this);
         injectEvent(ResizeEvent{w, h, physW, physH, nextScale});
-        requestFrame();
+        if (self.alive()) requestFrame();
     }
     void acknowledge(Proxy*, Arg* args) {
         if (isClosed()) return;
         api.send(xdg, 4, args[0].u);
-        applyDecoration(); // xdg-decoration.configure is latched by xdg_surface.configure.
+        WeakRef<WaylandWindow> self(*this);
         const bool first = !ready_;
         ready_ = true;
-        if (first && onConfigured) onConfigured();
-        if (first) requestFrame();
         const U w = std::exchange(nextWidth, 0u);
         const U h = std::exchange(nextHeight, 0u);
-        if (w && h) updateSize(w, h, scale());
+        if (std::exchange(hasPendingTopConfigure_, false)) applyTopConfigure(w, h);
+        else if (w && h) updateSize(w, h, scale()); // popup
+        if (!self.alive() || isClosed()) return;
+        finishConfigure(first);
+    }
+    void finishConfigure(bool first) {
+        WeakRef<WaylandWindow> self(*this);
+        applyDecoration(); // xdg-decoration.configure is latched by xdg_surface.configure.
+        if (!self.alive()) return;
+        if (first && onConfigured) onConfigured();
+        if (first && self.alive()) requestFrame();
+        if (!self.alive()) return;
         if (config_.visible) submitPending();
     }
     void preferredScale(Proxy*, Arg* args) {
@@ -1818,20 +1850,17 @@ public:
         if (isClosed() || !top) return;
         api.send(top, 13);
         flush();
-        WindowBase::minimize();
     }
     void setMaximized(bool maximized) override {
         if (isClosed() || !top) return;
         api.send(top, maximized ? 9u : 10u);
         flush();
-        WindowBase::setMaximized(maximized);
     }
     void setFullscreen(bool fullscreen) override {
         if (isClosed() || !top) return;
         if (fullscreen) api.send(top, 11, static_cast<Proxy*>(nullptr));
         else api.send(top, 12);
         flush();
-        WindowBase::setFullscreen(fullscreen);
     }
     void setTitle(std::string_view title) override {
         WindowBase::setTitle(title);
@@ -1860,12 +1889,26 @@ public:
         api.send(session->activationMgr, 2, std::string(token).c_str(), surface);
         flush();
     }
-    bool canResizeToast(U width, U height) const noexcept {
-        const bool validDims = width > 0 && height > 0 && width <= U(INT32_MAX) && height <= U(INT32_MAX);
-        return isToast() && !isClosed() && layerSurface != nullptr && validDims;
+    bool resizeTop(U width, U height) {
+        if (!top || !isFloatingNormalState()) return false;
+        if (!config_.resizable || width < config_.minWidth || height < config_.minHeight) {
+            config_.minWidth = std::min(config_.minWidth, width);
+            config_.minHeight = std::min(config_.minHeight, height);
+            if (!config_.resizable) api.send(top, 7, int(width), int(height));
+            api.send(top, 8, int(config_.resizable ? config_.minWidth : width),
+                     int(config_.resizable ? config_.minHeight : height));
+        }
+        auto display = session;
+        updateSize(width, height, scale());
+        return display->flush();
     }
     bool requestSize(U width, U height) override {
-        if (!canResizeToast(width, height)) return false;
+        if (isClosed() || !width || !height || width > U(INT32_MAX) || height > U(INT32_MAX)) return false;
+        if (!isToast()) return resizeTop(width, height);
+        return resizeToast(width, height);
+    }
+    bool resizeToast(U width, U height) {
+        if (!layerSurface) return false;
         if (!pendingResize_ && width == logicalWidth() && height == logicalHeight()) return true;
         toastWidth_ = width;
         toastHeight_ = height;

@@ -864,6 +864,8 @@ class WinWindow final : public detail::MimeWindow {
     std::uint8_t heldButtons_{};
     bool trackingMouse_{};
     bool fullscreen_{};
+    bool deferredFullscreenResize_{};
+    std::optional<bool> pendingMaximized_;
     bool inSizeMove_{};
     bool inMenuLoop_{};
     bool modalTimerActive_{};
@@ -905,7 +907,43 @@ class WinWindow final : public detail::MimeWindow {
         return DefWindowProcW(h, msg, w, l);
     }
 
+    bool frameOverhead(RECT& frame, UINT dpi) const noexcept {
+        const DWORD style = DWORD(GetWindowLongW(hwnd, GWL_STYLE));
+        const DWORD extra = DWORD(GetWindowLongW(hwnd, GWL_EXSTYLE));
+        return AdjustWindowRectExForDpi(&frame, style, FALSE, extra, dpi) != FALSE;
+    }
+    void sampleNormalBounds(const RECT& normal, UINT dpi) {
+        RECT frame{};
+        if (!frameOverhead(frame, dpi)) return;
+        const auto width = std::int64_t(normal.right) - normal.left - (frame.right - frame.left);
+        const auto height = std::int64_t(normal.bottom) - normal.top - (frame.bottom - frame.top);
+        if (width <= 0 || height <= 0) return;
+        const float factor = float(dpi) / 96.f;
+        normalWidth_ = detail::logicalFromPhysical(unsigned(width), factor);
+        normalHeight_ = detail::logicalFromPhysical(unsigned(height), factor);
+    }
+    void syncPlacement() {
+        if (fullscreenTransition_) return;
+        WINDOWPLACEMENT placement{};
+        placement.length = sizeof placement;
+        const bool placed = GetWindowPlacement(hwnd, &placement) != FALSE;
+        const bool iconic = IsIconic(hwnd) != FALSE;
+        const bool maximized = fullscreen_
+            ? pendingMaximized_.value_or((savedStyle_ & WS_MAXIMIZE) != 0)
+            : IsZoomed(hwnd) || (iconic && placed && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
+        // The borderless fullscreen frame has its own native restore rectangle.
+        if (placed && !fullscreen_ && !owner)
+            sampleNormalBounds(placement.rcNormalPosition, safeWindowDpi(hwnd));
+        emitWindowState({iconic, maximized, fullscreen_});
+    }
     void dimensions() {
+        if (fullscreenTransition_) {
+            deferredFullscreenResize_ = true;
+            return;
+        }
+        WeakRef<WinWindow> self(*this);
+        syncPlacement();
+        if (!self.alive() || isClosed() || state_.minimized) return;
         RECT area{};
         GetClientRect(hwnd, &area);
         const unsigned w = area.right > 0 ? unsigned(area.right) : 0u;
@@ -974,17 +1012,18 @@ class WinWindow final : public detail::MimeWindow {
         if (GetCapture() == hwnd) ReleaseCapture();
         injectEvent(PointerMoveEvent{-1e9f, -1e9f, modifiers()});
     }
+    static LONG outerExtent(unsigned logical, UINT dpi, LONG overhead) noexcept {
+        const auto px = detail::pixels(logical, float(dpi) / 96.f);
+        return LONG(std::min<std::int64_t>(std::int64_t(px) + overhead, LONG_MAX));
+    }
     void handleGetMinMaxInfo(LPARAM l) const {
-        if (!l || !hwnd || owner || !config_.minWidth || !config_.minHeight) return;
+        if (!l || !hwnd || owner || fullscreen_) return;
         const UINT dpi = safeWindowDpi(hwnd);
-        RECT r{0, 0, MulDiv(int(config_.minWidth), int(dpi), 96),
-               MulDiv(int(config_.minHeight), int(dpi), 96)};
-        const DWORD style = DWORD(GetWindowLongW(hwnd, GWL_STYLE));
-        const DWORD exStyle = DWORD(GetWindowLongW(hwnd, GWL_EXSTYLE));
-        AdjustWindowRectExForDpi(&r, style, FALSE, exStyle, dpi);
+        RECT r{};
+        if (!frameOverhead(r, dpi)) return;
         auto* info = reinterpret_cast<MINMAXINFO*>(l);
-        info->ptMinTrackSize.x = r.right - r.left;
-        info->ptMinTrackSize.y = r.bottom - r.top;
+        if (config_.minWidth) info->ptMinTrackSize.x = outerExtent(config_.minWidth, dpi, r.right - r.left);
+        if (config_.minHeight) info->ptMinTrackSize.y = outerExtent(config_.minHeight, dpi, r.bottom - r.top);
     }
     void handleSettingChange(LPARAM l) {
         if (!l) return;
@@ -996,12 +1035,6 @@ class WinWindow final : public detail::MimeWindow {
             info.dark,
             SystemPalette{info.dark, info.windowBg, info.surfaceBg, info.text, info.muted, info.accent},
         });
-    }
-    void handleSize(WPARAM w) {
-        if (w == SIZE_MINIMIZED) return emitWindowState({true, false, fullscreen_});
-        if (w == SIZE_MAXIMIZED || w == SIZE_RESTORED)
-            emitWindowState({false, w == SIZE_MAXIMIZED, fullscreen_});
-        dimensions();
     }
     void syncModalTimer() {
         if (!hwnd) return;
@@ -1043,11 +1076,13 @@ class WinWindow final : public detail::MimeWindow {
         if (!paths.empty()) injectPlatformEvent(FileDropEvent{x, y, std::move(paths)});
     }
     void handleDpiChanged(LPARAM l) {
+        if (!l) return;
         auto& r = *reinterpret_cast<RECT*>(l);
+        WeakRef<WinWindow> self(*this);
         resizedDuringDpi_ = false;
         SetWindowPos(hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        if (!resizedDuringDpi_) dimensions();
+        if (self.alive() && !resizedDuringDpi_) dimensions();
     }
     void handlePaint() {
         PAINTSTRUCT paint{};
@@ -1173,7 +1208,7 @@ class WinWindow final : public detail::MimeWindow {
         if (msg == WM_GETOBJECT) return accessibilityObject(w, l);
         switch (msg) {
         case WM_CLOSE: close(); return 0; // Never let DefWindowProc destroy a vetoed window.
-        case WM_SIZE: handleSize(w); break;
+        case WM_SIZE: dimensions(); break;
         case WM_GETMINMAXINFO: handleGetMinMaxInfo(l); break;
         case WM_DPICHANGED: handleDpiChanged(l); break;
         case WM_PAINT: handlePaint(); break;
@@ -1337,11 +1372,18 @@ public:
                 float(area.right - area.left) / scale(), float(area.bottom - area.top) / scale()};
     }
     void show() override {
-        if (isClosed()) return;
+        if (isClosed() || !hwnd) return;
         config_.visible = true;
-        ShowWindow(hwnd, owner ? SW_SHOWNOACTIVATE : SW_SHOW);
+        int command = owner ? SW_SHOWNOACTIVATE : SW_SHOW;
+        if (!fullscreen_) {
+            if (auto pending = std::exchange(pendingMaximized_, {}))
+                command = *pending ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        }
+        WeakRef<WinWindow> self(*this);
+        ShowWindow(hwnd, command);
+        if (!self.alive() || isClosed()) return;
         notifyVisible();
-        requestFrame();
+        if (self.alive()) requestFrame();
     }
     void hide() override {
         WindowBase::hide();
@@ -1356,33 +1398,103 @@ public:
     void minimize() override {
         if (isClosed() || !hwnd) return;
         ShowWindow(hwnd, SW_MINIMIZE);
-        WindowBase::minimize();
+    }
+    void clearMaximizedRestore() {
+        WINDOWPLACEMENT placement{};
+        placement.length = sizeof placement;
+        if (GetWindowPlacement(hwnd, &placement)) {
+            placement.flags &= ~UINT(WPF_RESTORETOMAXIMIZED);
+            WeakRef<WinWindow> self(*this);
+            SetWindowPlacement(hwnd, &placement);
+            if (!self.alive() || !hwnd || isClosed()) return;
+        }
+        syncPlacement();
     }
     void setMaximized(bool maximized) override {
-        if (isClosed() || !hwnd) return;
-        ShowWindow(hwnd, maximized ? SW_MAXIMIZE : SW_RESTORE);
-        WindowBase::setMaximized(maximized);
+        if (isClosed() || !hwnd || owner) return;
+        if (fullscreen_) {
+            pendingMaximized_ = maximized;
+            syncPlacement();
+            return;
+        }
+        if (!IsWindowVisible(hwnd)) {
+            pendingMaximized_ = maximized;
+            return;
+        }
+        if (IsIconic(hwnd) && !maximized) return clearMaximizedRestore();
+        ShowWindow(hwnd, maximized ? SW_MAXIMIZE : SW_SHOWNORMAL);
+    }
+    bool requestSize(unsigned width, unsigned height) override {
+        if (isClosed() || !hwnd || owner || !width || !height || !isFloatingNormalState()) return false;
+        const UINT dpi = safeWindowDpi(hwnd);
+        RECT frame{};
+        if (!frameOverhead(frame, dpi)) return false;
+        const LONG w = outerExtent(width, dpi, frame.right - frame.left);
+        const LONG h = outerExtent(height, dpi, frame.bottom - frame.top);
+        if (w == LONG_MAX || h == LONG_MAX) return false;
+        config_.minWidth = std::min(config_.minWidth, width);
+        config_.minHeight = std::min(config_.minHeight, height);
+        return SetWindowPos(hwnd, nullptr, 0, 0, int(w), int(h),
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
+    }
+    void finishFullscreenTransition(bool fullscreen) {
+        if (!hwnd || isClosed()) return;
+        fullscreen_ = fullscreen;
+        fullscreenTransition_ = false;
+        if (std::exchange(deferredFullscreenResize_, false)) dimensions();
+        else syncPlacement();
+    }
+    DWORD restoreStyle() {
+        const DWORD visible = DWORD(GetWindowLongW(hwnd, GWL_STYLE)) & WS_VISIBLE;
+        DWORD nextStyle = (savedStyle_ & ~WS_VISIBLE) | visible;
+        if (!visible) {
+            savedPlacement_.showCmd = SW_HIDE;
+            if (!pendingMaximized_.has_value() && (savedStyle_ & WS_MAXIMIZE) != 0)
+                pendingMaximized_ = true;
+            nextStyle &= ~DWORD(WS_MAXIMIZE);
+        } else if (savedPlacement_.showCmd == SW_HIDE || pendingMaximized_.has_value()) {
+            const bool wantMax = std::exchange(pendingMaximized_, {}).value_or((savedStyle_ & WS_MAXIMIZE) != 0);
+            savedPlacement_.showCmd = wantMax ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+            if (!wantMax) nextStyle &= ~DWORD(WS_MAXIMIZE);
+        }
+        return nextStyle;
+    }
+    void restorePlacement() {
+        WeakRef<WinWindow> self(*this);
+        // Keep the fullscreen guard through synchronous WM_SIZE messages.
+        fullscreenTransition_ = true;
+        deferredFullscreenResize_ = false;
+        const DWORD nextStyle = restoreStyle();
+        SetWindowLongW(hwnd, GWL_STYLE, LONG(nextStyle));
+        if (!self.alive() || !hwnd || isClosed()) return;
+        SetWindowPlacement(hwnd, &savedPlacement_);
+        if (!self.alive() || !hwnd || isClosed()) return;
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        if (!self.alive() || !hwnd || isClosed()) return;
+        finishFullscreenTransition(false);
     }
     void setFullscreen(bool fullscreen) override {
-        if (isClosed() || !hwnd || fullscreen == fullscreen_) return;
-        if (fullscreen) {
-            const auto monitor = windowMonitor(hwnd, MONITOR_DEFAULTTOPRIMARY);
-            savedPlacement_.length = sizeof savedPlacement_;
-            if (!monitor || !GetWindowPlacement(hwnd, &savedPlacement_)) return;
-            savedStyle_ = DWORD(GetWindowLongW(hwnd, GWL_STYLE));
-            const auto& rect = monitor->rcMonitor;
-            fullscreen_ = true;
-            SetWindowLongW(hwnd, GWL_STYLE, LONG(savedStyle_ & ~WS_OVERLAPPEDWINDOW));
-            SetWindowPos(hwnd, HWND_TOP, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        } else {
-            fullscreen_ = false;
-            SetWindowLongW(hwnd, GWL_STYLE, LONG(savedStyle_));
-            SetWindowPlacement(hwnd, &savedPlacement_);
-            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        }
-        WindowBase::setFullscreen(fullscreen);
+        if (isClosed() || !hwnd || fullscreenTransition_ || fullscreen == fullscreen_) return;
+        if (!fullscreen) return restorePlacement();
+        enterFullscreen();
+    }
+    void enterFullscreen() {
+        const auto monitor = windowMonitor(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        savedPlacement_.length = sizeof savedPlacement_;
+        if (!monitor || !GetWindowPlacement(hwnd, &savedPlacement_)) return;
+        savedStyle_ = DWORD(GetWindowLongW(hwnd, GWL_STYLE));
+        sampleNormalBounds(savedPlacement_.rcNormalPosition, safeWindowDpi(hwnd));
+        const auto& rect = monitor->rcMonitor;
+        WeakRef<WinWindow> self(*this);
+        fullscreenTransition_ = fullscreen_ = true;
+        deferredFullscreenResize_ = false;
+        SetWindowLongW(hwnd, GWL_STYLE, LONG(savedStyle_ & ~WS_OVERLAPPEDWINDOW));
+        if (!self.alive() || !hwnd || isClosed()) return;
+        SetWindowPos(hwnd, HWND_TOP, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        if (!self.alive() || !hwnd || isClosed()) return;
+        finishFullscreenTransition(true);
     }
 
     TransferCapabilities transferCapabilities() const noexcept override {

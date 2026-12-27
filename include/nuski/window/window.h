@@ -123,6 +123,10 @@ public:
     virtual std::uint32_t physicalWidth() const noexcept = 0;
     virtual std::uint32_t physicalHeight() const noexcept = 0;
     virtual float scale() const noexcept = 0;
+    virtual gfx::SizeF normalLogicalSize() const noexcept {
+        return {float(logicalWidth()), float(logicalHeight())};
+    }
+    virtual WindowStateEvent presentationState() const noexcept { return {}; }
 
     // Native host for accessibility, independent of the GPU surface. Borrowed.
     virtual void* accessibilityHost() const noexcept { return nullptr; }

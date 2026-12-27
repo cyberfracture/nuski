@@ -1386,17 +1386,36 @@ public:
         return {float(area.left) / scale(), float(area.top) / scale(),
                 float(area.right - area.left) / scale(), float(area.bottom - area.top) / scale()};
     }
+    void showUnmaximized() {
+        WeakRef<WinWindow> self(*this);
+        WINDOWPLACEMENT placement{};
+        placement.length = sizeof placement;
+        if (IsIconic(hwnd) && GetWindowPlacement(hwnd, &placement)) {
+            placement.flags &= ~UINT(WPF_RESTORETOMAXIMIZED);
+            placement.showCmd = SW_SHOWNORMAL;
+            SetWindowPlacement(hwnd, &placement);
+        } else {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+        if (self.alive() && hwnd && !isClosed() && IsZoomed(hwnd))
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+    }
+    void presentWindow() {
+        if (!fullscreen_) {
+            if (auto pending = std::exchange(pendingMaximized_, {})) {
+                if (!*pending) return showUnmaximized();
+                ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                return;
+            }
+        }
+        ShowWindow(hwnd, owner ? SW_SHOWNOACTIVATE : SW_SHOW);
+    }
     void show() override {
         if (isClosed() || !hwnd) return;
         config_.visible = true;
-        int command = owner ? SW_SHOWNOACTIVATE : SW_SHOW;
-        if (!fullscreen_) {
-            if (auto pending = std::exchange(pendingMaximized_, {}))
-                command = *pending ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
-        }
         WeakRef<WinWindow> self(*this);
-        ShowWindow(hwnd, command);
-        if (!self.alive() || isClosed()) return;
+        presentWindow();
+        if (!self.alive() || !hwnd || isClosed()) return;
         notifyVisible();
         if (self.alive()) requestFrame();
     }

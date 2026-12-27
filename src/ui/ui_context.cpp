@@ -8,7 +8,9 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <typeinfo>
 
@@ -170,6 +172,122 @@ std::uint64_t packGlyphKey(std::uint32_t faceId, std::uint16_t glyphId, std::uin
            (static_cast<std::uint64_t>(glyphId) << 22) |
            ((pxQ & 0xfffffu) << 2) |
            static_cast<std::uint64_t>(phase & 0x3u);
+}
+
+struct ColorGlyphImage {
+    gfx::Image image;
+    int left{}, top{};
+};
+
+struct TintedLayer {
+    gfx::GlyphBitmap bitmap;
+    gfx::Rgba8 color;
+};
+
+struct IntBounds {
+    int x0{std::numeric_limits<int>::max()}, y0{std::numeric_limits<int>::max()};
+    int x1{std::numeric_limits<int>::min()}, y1{std::numeric_limits<int>::min()};
+};
+
+void extendBounds(IntBounds& bounds, const gfx::GlyphBitmap& bitmap) {
+    const int top = -bitmap.bearing_y;
+    bounds.x0 = std::min(bounds.x0, bitmap.bearing_x);
+    bounds.y0 = std::min(bounds.y0, top);
+    bounds.x1 = std::max(bounds.x1, bitmap.bearing_x + bitmap.width);
+    bounds.y1 = std::max(bounds.y1, top + bitmap.height);
+}
+
+IntBounds colorLayerBounds(std::span<const TintedLayer> layers) {
+    IntBounds bounds;
+    for (const auto& layer : layers) extendBounds(bounds, layer.bitmap);
+    return bounds;
+}
+
+bool validColorBounds(const IntBounds& bounds, unsigned& width, unsigned& height) {
+    if (bounds.x0 >= bounds.x1 || bounds.y0 >= bounds.y1) return false;
+    width = unsigned(bounds.x1 - bounds.x0);
+    height = unsigned(bounds.y1 - bounds.y0);
+    return width <= gfx::SkylineAtlas::maxSize && height <= gfx::SkylineAtlas::maxSize;
+}
+
+gfx::Rgba8 colorLayerInk(const gfx::ColorLayer& layer, gfx::Rgba8 foreground) {
+    if (layer.palette_entry == 0xffff) return foreground;
+    return {layer.rgba[0], layer.rgba[1], layer.rgba[2], layer.rgba[3]};
+}
+
+std::vector<TintedLayer> rasterizeColorLayers(const gfx::FontFace& face, std::uint16_t glyph,
+                                              float px, gfx::Rgba8 foreground) {
+    std::vector<TintedLayer> result;
+    for (const auto& layer : face.colorLayers(glyph)) {
+        auto bitmap = face.rasterize(layer.glyph_id, px, 0);
+        if (bitmap.width <= 0 || bitmap.height <= 0) continue;
+        result.push_back({std::move(bitmap), colorLayerInk(layer, foreground)});
+    }
+    return result;
+}
+
+void compositeColorLayer(std::vector<double>& output, unsigned width, const TintedLayer& layer,
+                         int dx, int dy) {
+    const auto& bitmap = layer.bitmap;
+    for (int y = 0; y < bitmap.height; ++y) {
+        for (int x = 0; x < bitmap.width; ++x) {
+            const double coverage = bitmap.alpha[size_t(y) * bitmap.width + x] / 255.0;
+            const double alpha = coverage * layer.color.a / 255.0;
+            const size_t at = (size_t(y + dy) * width + size_t(x + dx)) * 4;
+            const double inverse = 1.0 - alpha;
+            output[at] = layer.color.r / 255.0 * alpha + output[at] * inverse;
+            output[at + 1] = layer.color.g / 255.0 * alpha + output[at + 1] * inverse;
+            output[at + 2] = layer.color.b / 255.0 * alpha + output[at + 2] * inverse;
+            output[at + 3] = alpha + output[at + 3] * inverse;
+        }
+    }
+}
+
+uint8_t compositeByte(double value) {
+    return static_cast<uint8_t>(std::clamp(std::lround(value * 255.0), 0l, 255l));
+}
+
+gfx::Image finishComposite(const std::vector<double>& premul, unsigned width, unsigned height) {
+    gfx::Image result{width, height, std::vector<uint8_t>(premul.size())};
+    for (size_t at = 0; at < premul.size(); at += 4) {
+        const double alpha = std::clamp(premul[at + 3], 0.0, 1.0);
+        const double divisor = std::max(alpha, 1e-9);
+        result.pixels[at] = compositeByte(premul[at] / divisor);
+        result.pixels[at + 1] = compositeByte(premul[at + 1] / divisor);
+        result.pixels[at + 2] = compositeByte(premul[at + 2] / divisor);
+        result.pixels[at + 3] = compositeByte(alpha);
+    }
+    return result;
+}
+
+std::optional<ColorGlyphImage> compositeColorLayers(std::span<const TintedLayer> layers) {
+    const auto bounds = colorLayerBounds(layers);
+    unsigned width = 0, height = 0;
+    if (!validColorBounds(bounds, width, height)) return std::nullopt;
+    std::vector<double> premul(size_t(width) * height * 4);
+    for (const auto& layer : layers) {
+        compositeColorLayer(premul, width, layer, layer.bitmap.bearing_x - bounds.x0,
+                            -layer.bitmap.bearing_y - bounds.y0);
+    }
+    return ColorGlyphImage{finishComposite(premul, width, height), bounds.x0, -bounds.y0};
+}
+
+std::optional<ColorGlyphImage> rasterizeColorGlyph(const gfx::FontFace& face, std::uint16_t glyph,
+                                                   float px, gfx::Rgba8 foreground) {
+    if (auto strike = face.bitmapStrike(glyph, px); strike && validPixels(strike->image, 4)) {
+        return ColorGlyphImage{std::move(strike->image), strike->bearing_x, strike->bearing_y};
+    }
+    const auto layers = rasterizeColorLayers(face, glyph, px, foreground);
+    return compositeColorLayers(layers);
+}
+
+std::string colorGlyphKey(const gfx::FontFace& face, std::uint32_t faceId, std::uint16_t glyph,
+                          std::uint64_t pxQ, gfx::Rgba8 ink, bool monospace) {
+    std::string key = "cg/";
+    key += std::to_string(face.revision()) + ":" + std::to_string(faceId);
+    key += ":" + std::to_string(glyph) + ":" + std::to_string(pxQ);
+    key += ":" + std::to_string(ink.pack()) + ":" + std::to_string(monospace);
+    return key;
 }
 
 std::uint64_t mixGlyphKey(std::uint64_t k) noexcept {
@@ -784,9 +902,41 @@ std::optional<gfx::AtlasRegion> GlyphAtlasCache::allocateAtlasRegion(unsigned w,
     return region;
 }
 
+void GlyphAtlasCache::setMaxPages(unsigned maxPages) {
+    atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, std::clamp(maxPages, 4u, 16u));
+    masks_.clear();
+    prevPageEpochs_.clear();
+    invalidateGlyphMap();
+}
+
 void GlyphAtlasCache::setMonospaceFont(gfx::FontFace face) {
     monospaceFonts_.emplace(std::move(face));
+    monospaceFonts_->enableSystemFallbacks();
     invalidateGlyphMap();
+}
+
+bool GlyphAtlasCache::drawColor(Painter& p, const gfx::FontFace& face, std::uint32_t faceId,
+                                std::uint16_t glyphId, float px, std::uint64_t pxQ, double x,
+                                float baseline, int32_t offsetY, gfx::Rgba8 ink, bool monospace) {
+    if (!sprites_) return false;
+    const auto key = colorGlyphKey(face, faceId, glyphId, pxQ, ink, monospace);
+    auto region = sprites_->find(key);
+    auto metric = colorGlyphs_.find(key);
+    if (!region || metric == colorGlyphs_.end()) {
+        const auto rendered = rasterizeColorGlyph(face, glyphId, px, ink);
+        if (!rendered) return false;
+        metric = colorGlyphs_.insert_or_assign(key, ColorGlyphMetrics{
+            rendered->left, rendered->top, float(rendered->image.width), float(rendered->image.height)
+        }).first;
+        region = sprites_->get(key, rendered->image);
+    }
+    if (!region) return false;
+    const auto& color = metric->second;
+    const RectF box{float(std::floor(x)) + color.left,
+                    std::round(baseline - offsetY / 64.f) - color.top,
+                    color.width, color.height};
+    p.drawSprite(box, *region, {255, 255, 255, 255}, gfx::Bilinear);
+    return true;
 }
 
 const GlyphAtlasCache::Glyph* GlyphAtlasCache::lookup(std::uint32_t faceId, std::uint16_t id,
@@ -811,6 +961,21 @@ const GlyphAtlasCache::Glyph* GlyphAtlasCache::lookup(std::uint32_t faceId, std:
                                   float(region->rect.width), float(region->rect.height), false});
 }
 
+namespace {
+gfx::Rgba8 selectGlyphInk(const GlyphSelection& selection, std::size_t clusterByte,
+                          gfx::Rgba8 tint, gfx::Rgba8 selected) noexcept {
+    return selection.contains(clusterByte) ? selected : tint;
+}
+
+bool validGlyphPos(std::uint16_t glyphId, double pos, std::uint64_t& missingGlyphs) noexcept {
+    if (glyphId == 0) {
+        ++missingGlyphs;
+        return false;
+    }
+    return std::isfinite(pos);
+}
+} // namespace
+
 void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float baseline, float px,
                            Color color, bool monospace, GlyphSelection selection) {
     syncFontRevision();
@@ -827,18 +992,18 @@ void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float
     for (const auto& g : run.glyphs) {
         const double pos = std::round((pen + g.offset_x / 64.0) * 4) / 4;
         pen += g.advance_26_6 / 64.0;
-        if (g.glyph_id == 0) {
-            ++missingGlyphs;
+        if (!validGlyphPos(g.glyph_id, pos, missingGlyphs)) continue;
+        const auto ink = selectGlyphInk(selection, g.cluster_byte, tint, selected);
+        if (drawColor(p, collection.face(g.face_id), g.face_id, g.glyph_id, px, pxQ, pos,
+                      baseline, g.offset_y, ink, useMonospace)) {
             continue;
         }
-        if (!std::isfinite(pos)) continue;
         const auto phase = static_cast<unsigned>((pos - std::floor(pos)) * 4);
         const auto* glyph = lookup(g.face_id, g.glyph_id, px, pxQ, phase, collection, useMonospace);
         if (!glyph || glyph->empty) continue;
         const RectF b{float(std::floor(pos)) + glyph->left,
                       std::round(baseline - g.offset_y / 64.f) - glyph->top,
                       glyph->width, glyph->height};
-        const auto ink = selection.contains(g.cluster_byte) ? selected : tint;
         p.drawGlyph(b, glyph->region, ink, gfx::StemDarkening);
     }
 }
@@ -879,7 +1044,8 @@ UiContext::UiContext(gfx::FontFace face, ThemeTokens tokens, EventLoop* loop)
 
 UiContext::UiContext(std::shared_ptr<TextResources> resources, ThemeTokens tokens, EventLoop* loop)
     : resources_(resources ? std::move(resources) : throw std::invalid_argument("null text resources")),
-      theme(tokens), glyphs(resources_->glyphs), loop(loop), previousTheme_(tokens) {
+      theme(tokens), glyphs(resources_->glyphs), sprites(resources_->sprites), loop(loop),
+      previousTheme_(tokens) {
 }
 
 void UiContext::syncThemeRevisions() {

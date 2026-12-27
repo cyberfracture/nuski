@@ -1140,6 +1140,15 @@ constexpr CompactRange eaw_ranges[]{
 
 static_assert(isValidRanges(eaw_ranges));
 
+constexpr CompactRange zero_width_ranges[]{
+    {0x00AD, 0x00AD, true}, {0x061C, 0x061C, true}, {0x180B, 0x180F, true},
+    {0x200B, 0x200F, true}, {0x202A, 0x202E, true}, {0x2060, 0x2064, true},
+    {0x2066, 0x206F, true}, {0xFE00, 0xFE0F, true}, {0xFEFF, 0xFEFF, true},
+    {0xE0001, 0xE0001, true}, {0xE0020, 0xE007F, true}, {0xE0100, 0xE01EF, true},
+};
+
+static_assert(isValidRanges(zero_width_ranges));
+
 using GB = GraphemeBreakClass;
 
 // UAX #29 Grapheme_Cluster_Break ranges (Unicode 17.0; Hangul syllables handled algorithmically).
@@ -1574,8 +1583,9 @@ static_assert(isValidRanges(joining_ranges));
 
 constexpr size_t kTotalTableBytes =
     sizeof(bidi_ascii) + sizeof(bidi_ranges) + sizeof(bracket_entries) + sizeof(mirror_entries) +
-    sizeof(lb_ascii) + sizeof(lb_ranges) + sizeof(break_categories) + sizeof(eaw_ranges) + sizeof(gb_ranges) +
-    sizeof(ext_pict_ranges) + sizeof(incb_ranges) + sizeof(script_ranges) + sizeof(joining_ranges);
+    sizeof(lb_ascii) + sizeof(lb_ranges) + sizeof(break_categories) + sizeof(eaw_ranges) +
+    sizeof(zero_width_ranges) + sizeof(gb_ranges) + sizeof(ext_pict_ranges) + sizeof(incb_ranges) +
+    sizeof(script_ranges) + sizeof(joining_ranges);
 
 static_assert(kTotalTableBytes <= 49152, "Unicode property tables must stay <= 48 KB");
 
@@ -1631,6 +1641,12 @@ bool isEastAsianWide(char32_t cp) noexcept {
     if (cp < 0x1100 || cp > 0x3FFFD) return false;
     if (isHangulSyllable(cp)) return true;
     return lookupRange<bool>(cp, eaw_ranges, false);
+}
+
+int eastAsianCellWidth(char32_t cp) noexcept {
+    if (graphemeBreakClass(cp) == GraphemeBreakClass::Extend) return 0;
+    if (lookupRange<bool>(cp, zero_width_ranges, false)) return 0;
+    return isEastAsianWide(cp) ? 2 : 1;
 }
 
 GraphemeBreakClass graphemeBreakClass(char32_t cp) noexcept {

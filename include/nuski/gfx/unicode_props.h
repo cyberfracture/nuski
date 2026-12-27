@@ -140,6 +140,7 @@ bool isBidiMirrored(char32_t cp) noexcept;
 
 LineBreakClass lineBreakClass(char32_t cp) noexcept;
 bool isEastAsianWide(char32_t cp) noexcept;
+int eastAsianCellWidth(char32_t cp) noexcept;
 
 GraphemeBreakClass graphemeBreakClass(char32_t cp) noexcept;
 bool isExtendedPictographic(char32_t cp) noexcept;

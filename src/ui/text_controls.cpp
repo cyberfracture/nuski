@@ -279,7 +279,7 @@ std::string GapBuffer::str() const {
     return result;
 }
 
-bool GapBuffer::matches(std::string_view text) const {
+bool GapBuffer::matches(std::string_view text) const noexcept {
     return text.size() == size() &&
            std::equal(bytes_.begin(), bytes_.begin() + start_, text.begin()) &&
            std::equal(bytes_.begin() + end_, bytes_.end(), text.begin() + start_);
@@ -466,6 +466,14 @@ void LineEdit::insertText(std::string_view text, UiContext* c) {
     pushUndo({start, anchor_, cursor_, std::move(removed), input, now, hasTime, coal});
     const size_t end = start + input.size();
     apply(start, removedLen, input, end, end, c);
+}
+
+bool LineEdit::canUndo() const noexcept {
+    return !readOnly && !passwordMode && !undo_.empty() && buffer_.matches(value);
+}
+
+bool LineEdit::canRedo() const noexcept {
+    return !readOnly && !passwordMode && !redo_.empty() && buffer_.matches(value);
 }
 
 void LineEdit::undo() {

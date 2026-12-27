@@ -19,7 +19,7 @@ public:
 
 private:
     friend class LineEdit;
-    bool matches(std::string_view text) const;
+    bool matches(std::string_view text) const noexcept;
     void moveGap(size_t at);
     std::vector<char> bytes_;
     size_t start_{}, end_{};
@@ -54,6 +54,8 @@ public:
     window::CursorShape cursorShape() const override;
     Signal<> enterPressed, escapePressed;
     Signal<std::string> changed;
+    bool canUndo() const noexcept;
+    bool canRedo() const noexcept;
     void undo();
     void redo();
     void paint(Painter&, UiContext&) override;

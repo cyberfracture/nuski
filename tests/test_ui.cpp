@@ -5756,6 +5756,113 @@ void lineEditReadOnlyAndPasswordHistory(gfx::FontFace face) {
     check(docUndo == 2);
     check(docRedo == 4);
 }
+
+template <class Edit>
+void verifyEditUndoRedoQueries(gfx::FontFace face) {
+    static_assert(noexcept(std::declval<const Edit&>().canUndo()));
+    static_assert(noexcept(std::declval<const Edit&>().canRedo()));
+    Scene s(face);
+    auto& empty = s.root.emplace<Edit>();
+    check(!empty.canUndo());
+    check(!empty.canRedo());
+
+    auto& ed = s.root.emplace<Edit>("init");
+    s.frame(260, 80);
+    check(!ed.canUndo());
+    check(!ed.canRedo());
+
+    s.c.focus(&ed);
+    check(s.send(window::TextInputEvent{"a"}));
+    check(ed.text() == "inita");
+    check(ed.canUndo());
+    check(!ed.canRedo());
+
+    ed.insert("b");
+    check(ed.text() == "initab");
+    check(ed.canUndo());
+    check(!ed.canRedo());
+
+    ed.undo();
+    check(ed.text() == "inita");
+    check(ed.canUndo());
+    check(ed.canRedo());
+
+    ed.undo();
+    check(ed.text() == "init");
+    check(!ed.canUndo());
+    check(ed.canRedo());
+
+    ed.redo();
+    check(ed.text() == "inita");
+    check(ed.canUndo());
+    check(ed.canRedo());
+
+    ed.readOnly = true;
+    check(!ed.canUndo());
+    check(!ed.canRedo());
+    ed.readOnly = false;
+    check(ed.canUndo());
+    check(ed.canRedo());
+
+    ed.redo();
+    check(ed.text() == "initab");
+    check(ed.canUndo());
+    check(!ed.canRedo());
+
+    ed.undo();
+    check(ed.text() == "inita");
+    check(ed.canUndo());
+    check(ed.canRedo());
+
+    ed.passwordMode = true;
+    check(!ed.canUndo());
+    check(!ed.canRedo());
+    ed.insert("x");
+    check(!ed.canUndo());
+    check(!ed.canRedo());
+    ed.passwordMode = false;
+    check(!ed.canUndo());
+    check(!ed.canRedo());
+
+    ed.insert("1");
+    ed.insert("2");
+    ed.undo();
+    check(ed.canUndo());
+    check(ed.canRedo());
+    ed.setText("reset");
+    check(!ed.canUndo());
+    check(!ed.canRedo());
+
+    ed.insert("1");
+    ed.insert("2");
+    ed.undo();
+    check(ed.text() == "reset1");
+    check(ed.canUndo());
+    check(ed.canRedo());
+    ed.value = "external";
+    check(!ed.canUndo());
+    check(!ed.canRedo());
+
+    ed.setText("abcd");
+    ed.insert("e");
+    ed.insert("f");
+    ed.undo();
+    check(ed.text() == "abcde");
+    check(ed.canUndo());
+    check(ed.canRedo());
+    ed.value = "ABCDE";
+    check(!ed.canUndo());
+    check(!ed.canRedo());
+    ed.undo();
+    check(ed.text() == "ABCDE");
+    check(!ed.canUndo());
+    check(!ed.canRedo());
+}
+
+void lineEditAndTextEditCanUndoRedo(gfx::FontFace face) {
+    verifyEditUndoRedoQueries<LineEdit>(face);
+    verifyEditUndoRedoQueries<TextEdit>(face);
+}
 } // namespace
 
 int main() {
@@ -5825,7 +5932,8 @@ int main() {
                           popupMenuManagedRepopulateDoesNotCancelManualItemPress,
                           undoStackBindAndSyncPairAreAtomic,
                           undoStackSupersededRedoSkipsStaleNotification,
-                          lineEditReadOnlyAndPasswordHistory})
+                          lineEditReadOnlyAndPasswordHistory,
+                          lineEditAndTextEditCanUndoRedo})
             test(*face);
     } catch (const std::exception& e) {
         std::cerr << "test_ui failed at " << e.what() << '\n';

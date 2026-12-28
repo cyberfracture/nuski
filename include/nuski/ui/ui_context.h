@@ -93,6 +93,8 @@ public:
         : font(std::move(face)),
           fonts(font),
           cacheRevision_(fonts.revision()) {}
+    GlyphAtlasCache(const GlyphAtlasCache&) = delete;
+    GlyphAtlasCache& operator=(const GlyphAtlasCache&) = delete;
     const gfx::FontFace font;
     gfx::FontCollection fonts;
     gfx::SkylineAtlas atlas{gfx::AtlasFormat::R8};

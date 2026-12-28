@@ -78,8 +78,8 @@ struct WindowConfig {
     std::uint32_t toastMarginX = 16;
     std::uint32_t toastMarginY = 16;
     LayerShellConfig layerShell{};
-    // The external presenter owns all Wayland buffer attachments and commits
-    // after the initial empty commit, including any null-buffer unmap.
+    // After Nuski's bufferless initial and remap commits, the external presenter
+    // owns all Wayland buffer attachments and commits, including null-buffer unmap.
     bool externalPresent = false;
 };
 
@@ -163,8 +163,8 @@ public:
     virtual bool setLayerSize(std::uint32_t, std::uint32_t) { return false; }
     // Logical pixels in top, right, bottom, left order.
     virtual bool setLayerMargins(std::int32_t, std::int32_t, std::int32_t, std::int32_t) { return false; }
-    // In external mode the host must commit a null attachment after unmap,
-    // then commit without a buffer after remap and wait for a new configure.
+    // In external mode the host must commit a null attachment after unmap;
+    // remap sends the bufferless commit to solicit a fresh configure.
     virtual bool unmapLayerSurface() { return false; }
     virtual bool remapLayerSurface() { return false; }
     // Call immediately before presenting a buffer of the current physical size.

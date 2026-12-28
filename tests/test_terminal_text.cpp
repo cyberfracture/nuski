@@ -14,6 +14,7 @@
 #include <source_location>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -212,10 +213,11 @@ size_t spritePrimCount(const FontFace& face, double px) {
     }));
 }
 
-const DrawPrim* firstSpritePrim(double px, ui::UiContext& ctx, DrawList& list) {
+const DrawPrim* firstSpritePrim(double px, ui::UiContext& ctx, DrawList& list,
+                                Color color = {255, 255, 255, 255}) {
     const auto run = TextLayout::shape("\xf0\x9f\x98\x80", ctx.glyphs.fonts, px);
     Painter painter(list);
-    ctx.glyphs.draw(painter, run, 0.f, 32.f, float(px), {255, 255, 255, 255});
+    ctx.glyphs.draw(painter, run, 0.f, 32.f, float(px), color);
     for (const auto& prim : list.prims()) {
         if (prim.kind == uint8_t(PrimKind::SpriteRgba)) return &prim;
     }
@@ -278,6 +280,8 @@ void checkColorPremultiplied() {
 }
 
 void checkBitmapRouting() {
+    static_assert(!std::is_copy_constructible_v<ui::GlyphAtlasCache>);
+    static_assert(!std::is_copy_constructible_v<ui::TextResources>);
     const auto face = FontFace::load(sbixFont());
     check(face.has_value());
     const auto strike = face->bitmapStrike(1, 8);
@@ -288,6 +292,16 @@ void checkBitmapRouting() {
     DrawList list;
     const auto* prim = firstSpritePrim(8, ctx, list);
     check(prim != nullptr && (prim->x1 - prim->x0) == 4.f && (prim->y1 - prim->y0) == 4.f);
+    ui::UiContext ctxLow(*face), ctxHigh(*face);
+    DrawList lowList, highList;
+    const auto* low = firstSpritePrim(8.999, ctxLow, lowList);
+    const auto* high = firstSpritePrim(9.001, ctxHigh, highList);
+    check(low != nullptr && high != nullptr);
+    check((low->x1 - low->x0) == (high->x1 - high->x0));
+    DrawList fadedList, hiddenList;
+    const auto* faded = firstSpritePrim(8, ctx, fadedList, {255, 255, 255, 128});
+    check(faded != nullptr && Rgba8::unpack(faded->fill_rgba).a == 128);
+    check(firstSpritePrim(8, ctx, hiddenList, {255, 255, 255, 0}) == nullptr);
     check(spritePrimCount(*face, 8) == 1);
 }
 

@@ -1712,7 +1712,10 @@ class XcbWindow final : public detail::MimeWindow {
     }
     void updateMapped(bool mapped) {
         mapped_ = mapped && isVisible();
-        if (!mapped_) return;
+        if (!mapped_) {
+            pressedButton_ = 0;
+            return;
+        }
         // Iconification can unmap the window before the WM publishes its state.
         managed_ = true;
         WeakRef<XcbWindow> self(*this);
@@ -2186,7 +2189,8 @@ public:
                 workAreaPx_.width / scale(), workAreaPx_.height / scale()};
     }
     bool interactive(Id direction) {
-        if (!isVisible() || owner || isToast() || !pressedButton_ || isLocalDragActive()) return false;
+        if (!isVisible() || !mapped_ || owner || isToast() || !pressedButton_ || isLocalDragActive())
+            return false;
         if (!atoms_.moveResize || !session->hasWindowManager()) return false;
         const Id button = std::exchange(pressedButton_, Byte{});
         api.ungrabPointer(conn, 0);

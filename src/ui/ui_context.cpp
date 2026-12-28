@@ -1014,14 +1014,16 @@ void GlyphAtlasCache::setMonospaceFont(gfx::FontFace face) {
 }
 
 bool GlyphAtlasCache::drawColor(Painter& p, const gfx::FontFace& face, std::uint32_t faceId,
-                                std::uint16_t glyphId, float px, std::uint64_t pxQ, double x,
+                                std::uint16_t glyphId, float, std::uint64_t pxQ, double x,
                                 float baseline, int32_t offsetY, gfx::Rgba8 ink, bool monospace) {
     if (!sprites_) return false;
-    const auto key = colorGlyphKey(face, faceId, glyphId, pxQ, ink, monospace);
+    const float snappedPx = float(pxQ) / 64.f;
+    const gfx::Rgba8 opaqueInk{ink.r, ink.g, ink.b, 255};
+    const auto key = colorGlyphKey(face, faceId, glyphId, pxQ, opaqueInk, monospace);
     auto region = sprites_->find(key);
     auto metric = colorGlyphs_.find(key);
     if (!region || metric == colorGlyphs_.end()) {
-        const auto rendered = rasterizeColorGlyph(face, glyphId, px, ink);
+        const auto rendered = rasterizeColorGlyph(face, glyphId, snappedPx, opaqueInk);
         if (!rendered) return false;
         metric = colorGlyphs_.insert_or_assign(key, ColorGlyphMetrics{
             rendered->left, rendered->top, float(rendered->image.width), float(rendered->image.height)
@@ -1033,7 +1035,7 @@ bool GlyphAtlasCache::drawColor(Painter& p, const gfx::FontFace& face, std::uint
     const RectF box{float(std::floor(x)) + color.left,
                     std::round(baseline - offsetY / 64.f) - color.top,
                     color.width, color.height};
-    p.drawSprite(box, *region, {255, 255, 255, 255}, gfx::Bilinear);
+    p.drawSprite(box, *region, {255, 255, 255, ink.a}, gfx::Bilinear);
     return true;
 }
 

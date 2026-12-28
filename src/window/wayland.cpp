@@ -102,6 +102,8 @@ union Arg { int i; U u; const char* s; Proxy* object; Array* a; int fd; };
 using Dispatcher = int (*)(const void*, void*, U, const Message*, Arg*);
 constexpr const Interface* emptyTypes[7]{};
 constexpr Message destroy{"destroy", "", emptyTypes};
+constexpr Message callbackDone{"done", "u", emptyTypes};
+constexpr Interface callbackType{"wl_callback", 1, 0, nullptr, 1, &callbackDone};
 constexpr Message configure{"configure", "u", emptyTypes};
 constexpr Message shellOps[] = {destroy, {"create_positioner","n",emptyTypes},
     {"get_xdg_surface","no",emptyTypes}, {"pong","u",emptyTypes}};
@@ -1500,9 +1502,20 @@ class WaylandWindow final : public WaylandTarget {
     U layerWidth_{}, layerHeight_{};
     std::optional<U> pendingSerial_;
     std::map<Proxy*, std::function<void(std::uint64_t)>> feedback_;
+    Proxy* remapSync_{};
     bool unmapped_{};
     bool customLayer() const { return config_.role == WindowRole::LayerSurface; }
     bool layerActive() const { return customLayer() && layerSurface && !isClosed(); }
+    bool ignoringConfigure() const noexcept { return unmapped_ || remapSync_ != nullptr; }
+    void remapSynced(Proxy* object, Arg*) {
+        if (object != remapSync_) return;
+        api.forget(remapSync_);
+    }
+    void startRemapSync() {
+        api.forget(remapSync_);
+        remapSync_ = api.marshal(session->display, 0, &callbackType, 1, 0, nullptr);
+        listen<&WaylandWindow::remapSynced>(remapSync_);
+    }
 
     void finishFeedback(Proxy* proxy, std::uint64_t timestamp) {
         auto entry = feedback_.extract(proxy);
@@ -1573,7 +1586,7 @@ class WaylandWindow final : public WaylandTarget {
         if (repaint && self.alive()) requestFrame();
     }
     void layerConfigure(Proxy*, Arg* args) {
-        if (isClosed() || !layerSurface || unmapped_) return;
+        if (isClosed() || !layerSurface || ignoringConfigure()) return;
         configureSerial(layerSurface, 6, args[0].u);
         const bool first = !ready_;
         const U w = args[1].u ? args[1].u : layerWidth_;
@@ -1620,7 +1633,7 @@ class WaylandWindow final : public WaylandTarget {
         }
     }
     void sizeHint(Proxy*, Arg* args) {
-        if (unmapped_) return;
+        if (ignoringConfigure()) return;
         hasPendingTopConfigure_ = true;
         nextWidth = U(std::max(0, args[0].i));
         nextHeight = U(std::max(0, args[1].i));
@@ -1680,7 +1693,7 @@ class WaylandWindow final : public WaylandTarget {
         if (self.alive()) requestFrame();
     }
     void acknowledge(Proxy*, Arg* args) {
-        if (isClosed() || unmapped_) return;
+        if (isClosed() || ignoringConfigure()) return;
         configureSerial(xdg, 4, args[0].u);
         const WeakRef<WaylandWindow> self(*this);
         const bool first = !ready_;
@@ -1941,6 +1954,7 @@ public:
         detachLifetime();
         session->remove(surface);
         for (auto& entry : feedback_) api.drop(entry.first);
+        api.forget(remapSync_);
         for (auto& entry : tokens) {
             auto proxy = entry.first;
             api.release(proxy, 4);
@@ -1995,9 +2009,10 @@ public:
     }
     void show() override {
         if (!ready_ && !isClosed()) {
+            const bool remapping = std::exchange(unmapped_, false);
+            if (remapping) startRemapSync();
             if (top) setupRemap();
-            if (layerSurface && unmapped_) applyLayerState();
-            unmapped_ = false;
+            if (layerSurface && remapping) applyLayerState();
             // Solicit initial/remap configure via bufferless commit (safe even in
             // externalPresent mode because no swapchain buffer is attached yet).
             api.send(surface, 6);
@@ -2019,38 +2034,35 @@ public:
     }
     void resetPendingSurfaceState() {
         pending.clear();
-        unmapped_ = layerSurface || config_.externalPresent;
+        unmapped_ = true;
+        api.forget(remapSync_);
         pendingSerial_.reset();
-        if (config_.externalPresent) {
-            mapped = ready_ = false;
-            nextWidth = nextHeight = 0;
-            hasPendingTopConfigure_ = false;
-        }
+        mapped = ready_ = false;
+        nextWidth = nextHeight = 0;
+        hasPendingTopConfigure_ = false;
         for (auto& b : buffers) {
             b.fullDamage = true;
             b.pendingDamage.clear();
         }
     }
     void unmap() {
+        const bool wasMapped = mapped || ready_;
         resetPendingSurfaceState();
         if (isClosed() && popup) {
             api.release(popup);
-            mapped = ready_ = false;
             flush();
             return;
         }
         if (isClosed() && layerSurface) {
             api.release(layerSurface, 7);
-            mapped = ready_ = pendingResize_ = false;
+            pendingResize_ = false;
             flush();
             return;
         }
-        if (config_.externalPresent) return;
+        if (config_.externalPresent || !wasMapped) return;
         // A GPU presenter may have mapped the surface without using SHM.
-        if (!mapped && !ready_) return;
         api.send(surface, 1, nullptr, 0, 0);
         api.send(surface, 6);
-        mapped = ready_ = false;
         flush();
     }
     bool setLayerKeyboardInteractivity(LayerKeyboardMode mode) override {

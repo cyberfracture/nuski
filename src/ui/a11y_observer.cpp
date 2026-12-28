@@ -44,6 +44,7 @@ struct RecycleBudget {
         node.parentId = kInvalidNodeId;
         node.level = node.posInSet = node.setSize = 0;
         node.text.reset();
+        node.range.reset();
         node.tableCell.reset();
     }
 };

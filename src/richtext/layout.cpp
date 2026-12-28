@@ -1197,19 +1197,23 @@ class LayoutBuilder {
             if (top != out.blockBounds_[k].y) moveBlock(k, doc.blocks[k], top);
         }
         out.width_ = out.viewportWidth_;
-        out.height_ = out.blockBounds_.back().bottom() + margins(doc.blocks.back().style).bottom;
+        out.height_ = std::max(0.f, out.blockBounds_.back().bottom() + margins(doc.blocks.back().style).bottom);
         for (const auto& s : out.blockSlices_) {
             out.width_ = std::max(out.width_, s.right);
             out.height_ = std::max(out.height_, s.bottom);
         }
     }
 
+    bool canPatch(const RichDocument& doc, float width, const RichLayout& previous, std::size_t k) const {
+        return previous.simpleFlow_ && previous.viewportWidth_ == width && previous.scale_ == shaper.scale &&
+               previous.blockSlices_.size() == doc.blocks.size() && k < doc.blocks.size() &&
+               previous.generation_ == doc.generation && simpleBlock(doc.blocks[k]);
+    }
+
 public:
     explicit LayoutBuilder(Shaper s) : shaper(s) {}
     RichLayout patch(const RichDocument& doc, float width, RichLayout&& previous, std::size_t k) {
-        if (!previous.simpleFlow_ || previous.viewportWidth_ != width ||
-            previous.blockSlices_.size() != doc.blocks.size() || k >= doc.blocks.size() ||
-            previous.generation_ != doc.generation || !simpleBlock(doc.blocks[k])) return build(doc, width);
+        if (!canPatch(doc, width, previous, k)) return build(doc, width);
         index = previous.blockSlices_[k].firstTextBlock;
         auto before = startSlice();
         auto top = blockTop(previous, doc, k);
@@ -1254,11 +1258,13 @@ RichLayout detail::layoutCachedPatch(const RichDocument& doc, const FontCollecti
                                      float base, float scale, DocumentImageCache* images,
                                      const FontCollection* mono, RichLayoutCache& cache,
                                      RichLayout&& previous, std::size_t block) {
-    const bool reuse = cache.matchesFonts(fonts, mono, base, scale) && cache.matchesDoc(doc, images);
+    const float clampedBase = std::clamp(dimension(base), 1.f, 512.f);
+    const float clampedScale = std::clamp(dimension(scale), .125f, 16.f);
+    const bool reuse = cache.matchesFonts(fonts, mono, clampedBase, clampedScale) && cache.matchesDoc(doc, images);
     cache.clear(false);
-    if (!reuse) return layoutCached(doc, fonts, width, base, scale, images, mono, cache);
-    cache.sync(doc, fonts, mono, images, base, scale);
-    Shaper shaper{fonts, mono, images, doc.generation, base, scale, &cache};
+    if (!reuse) return layoutCached(doc, fonts, width, clampedBase, clampedScale, images, mono, cache);
+    cache.sync(doc, fonts, mono, images, clampedBase, clampedScale);
+    Shaper shaper{fonts, mono, images, doc.generation, clampedBase, clampedScale, &cache};
     return LayoutBuilder(shaper).patch(doc, std::max(1.f, dimension(width)), std::move(previous), block);
 }
 

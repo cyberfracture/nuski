@@ -320,17 +320,29 @@ void DocumentView::invalidateEdit(std::optional<std::size_t> block) {
     detail::clearRichLayoutCache(*layoutCache_, false);
 }
 
+namespace {
+const LineBox* bestAnchorLine(const std::vector<LineBox>& lines, const std::vector<float>& maxBottom,
+                              const std::vector<float>& minTop, float y) {
+    auto it = std::upper_bound(maxBottom.begin(), maxBottom.end(), y);
+    const LineBox* best = nullptr;
+    for (auto i = std::size_t(it - maxBottom.begin()); i < lines.size(); ++i) {
+        if (minTop[i] > y && best) break;
+        if (lines[i].rect.bottom() <= y) continue;
+        if (!best || std::abs(lines[i].rect.y - y) < std::abs(best->rect.y - y)) best = &lines[i];
+    }
+    return best;
+}
+} // namespace
+
 std::optional<DocumentView::ScrollAnchor> DocumentView::captureAnchor() const {
     if (pendingOffset_ || targetBlock_ || layout_.lines().empty()) return {};
-    const auto& lines = layout_.lines();
-    const auto& bottoms = layout_.lineMaxBottom_.maxBottom;
-    auto it = std::upper_bound(bottoms.begin(), bottoms.end(), offset_.y);
-    if (it == bottoms.end()) return {};
-    const auto& line = lines[std::size_t(it - bottoms.begin())];
+    const auto* line = bestAnchorLine(layout_.lines(), layout_.lineMaxBottom_.maxBottom,
+                                      layout_.lineMaxBottom_.minTop, offset_.y);
+    if (!line) return {};
     DocPos pos = layout_.end();
-    for (const auto& run : std::span(layout_.runs()).subspan(line.firstRun, line.runCount))
+    for (const auto& run : std::span(layout_.runs()).subspan(line->firstRun, line->runCount))
         if (!run.marker) pos = std::min(pos, run.start);
-    return ScrollAnchor{pos, double(offset_.y) - line.rect.y};
+    return ScrollAnchor{pos, double(offset_.y) - line->rect.y};
 }
 
 void DocumentView::restoreAnchor(const std::optional<ScrollAnchor>& anchor) {

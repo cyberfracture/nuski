@@ -475,8 +475,8 @@ struct AtlasSnapshot {
         if (atlas.identity() != identity) return false;
         std::size_t index = 0;
         return visitUsedPages(used, [&](unsigned page) {
-            return pages[index++] == read(atlas, page);
-        });
+            return index < pages.size() && pages[index++] == read(atlas, page);
+        }) && index == pages.size();
     }
 };
 

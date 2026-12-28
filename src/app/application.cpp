@@ -182,7 +182,6 @@ WindowHandle Application::create(std::unique_ptr<ui::Widget> root, WindowConfig 
         error_ = "No usable UI font";
         return {};
     }
-    ensureSoftwarePool();
     const bool visible = std::exchange(config.visible, false);
     const auto h = headless ? windows_.createHeadless(config) : windows_.createNative(config);
     auto* win = windows_.get(h);
@@ -197,6 +196,7 @@ WindowHandle Application::create(std::unique_ptr<ui::Widget> root, WindowConfig 
         windows_.close(h);
         return {};
     }
+    ensureSoftwarePool();
     s->presenter_->setSoftwareThreadPool(softwarePool_.get());
     connect(h, s);
     if (!headless) s->attachAccessibility(loop_, s);

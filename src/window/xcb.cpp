@@ -2381,7 +2381,7 @@ public:
         xkb_.resetCompose();
         WeakRef<XcbWindow> self(*this);
         endDrag();
-        if (!self.alive()) return;
+        if (!self.alive() || isVisible()) return;
         api.unmap(conn, id);
         const bool wasManaged = managed_;
         const bool wasMapped = mapped_;

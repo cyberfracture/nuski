@@ -2028,7 +2028,7 @@ public:
         auto display = session;
         const bool leave = display->forgetDrag(this, surface);
         if (!self.alive()) return;
-        unmap();
+        if (!isVisible()) unmap();
         // Finish teardown first. The leave callback may destroy or re-show us.
         if (leave) injectPlatformEvent(DragLeaveEvent{});
     }
@@ -2047,19 +2047,26 @@ public:
     }
     void unmap() {
         const bool wasMapped = mapped || ready_;
-        resetPendingSurfaceState();
         if (isClosed() && popup) {
+            resetPendingSurfaceState();
             api.release(popup);
             flush();
             return;
         }
         if (isClosed() && layerSurface) {
+            resetPendingSurfaceState();
             api.release(layerSurface, 7);
             pendingResize_ = false;
             flush();
             return;
         }
-        if (config_.externalPresent || !wasMapped) return;
+        // Preserve an in-flight initial configure when no protocol unmap occurs.
+        if (!wasMapped) {
+            pending.clear();
+            return;
+        }
+        resetPendingSurfaceState();
+        if (config_.externalPresent) return;
         // A GPU presenter may have mapped the surface without using SHM.
         api.send(surface, 1, nullptr, 0, 0);
         api.send(surface, 6);

@@ -1955,12 +1955,12 @@ void RichTextEditor::Impl::paintRanges(gfx::Painter& p, ui::UiContext& ctx, std:
     if (ranges.empty()) return;
     const auto& layout = view.layout();
     const float top = view.scrollOffset().y;
-    const auto visible = layout.visibleRuns(top, top + view.bounds.height);
-    if (visible.empty()) return;
+    const auto shown = layout.visibleRuns(top, top + view.bounds.height);
+    if (shown.empty()) return;
     const auto start = layout.textBlockFirstRun_[i];
-    const auto first = std::max(start, std::size_t(visible.data() - layout.runs().data()));
+    const auto first = std::max(start, std::size_t(shown.data() - layout.runs().data()));
     const auto last = std::min(start + layout.textBlockRunCount_[i],
-                               std::size_t(visible.data() - layout.runs().data()) + visible.size());
+                               std::size_t(shown.data() - layout.runs().data()) + shown.size());
     if (first >= last) return;
     auto runs = std::span(layout.runs()).subspan(first, last - first);
     // A forward cursor serves the usual sorted, non-overlapping errors.

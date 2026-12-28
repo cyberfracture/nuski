@@ -403,12 +403,12 @@ void DocumentView::paint(Painter& painter, ui::UiContext& ctx) {
     painter.pushClip(clip);
     const float top = offset_.y + (clippedBounds.y - bounds.y) / zoom_;
     const float bottom = top + clippedBounds.height / zoom_;
-    auto visible = [=](const auto& items, const detail::VerticalIndex& index) {
+    auto inView = [=](const auto& items, const detail::VerticalIndex& index) {
         auto [first, count] = index.range(top, bottom);
         return std::span(items).subspan(first, count);
     };
-    for (const auto& fill : visible(layout_.fills(), layout_.fillIndex_)) canvas.fill(fill.rect, fill.color);
-    for (const auto& edge : visible(layout_.borders(), layout_.borderIndex_)) canvas.border(edge);
+    for (const auto& fill : inView(layout_.fills(), layout_.fillIndex_)) canvas.fill(fill.rect, fill.color);
+    for (const auto& edge : inView(layout_.borders(), layout_.borderIndex_)) canvas.border(edge);
     auto [first, count] = matchIndex_.range(top, bottom);
     for (auto i = first; i < first + count; ++i) {
         Color ink = i == current_ ? Color{255, 154, 0, 180} : Color{255, 224, 60, 130};

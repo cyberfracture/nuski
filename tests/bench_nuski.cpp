@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include "bench_allocations.h"
+
 #include <nuski/a11y/dbus_wire.h>
 #include <nuski/agent/audits.h>
 #include <nuski/canvas/canvas2d.h>
@@ -14,9 +16,12 @@
 #include <nuski/gfx/painter.h>
 #include <nuski/gfx/software_backend.h>
 #include <nuski/gfx/text_layout.h>
+#include <nuski/gpu/gpu_presenter.h>
+#include <nuski/richtext/editor.h>
 #include <nuski/store/store.h>
 #include <nuski/ui/controls.h>
 #include <nuski/ui/data_views.h>
+#include <nuski/ui/item_model.h>
 #include <nuski/ui/layout.h>
 #include <nuski/ui/semantics.h>
 #include <nuski/ui/text_controls.h>
@@ -57,8 +62,6 @@
 #ifndef NUSKI_TEST_FONT
 #define NUSKI_TEST_FONT "tests/fixtures/test_sans.ttf"
 #endif
-
-std::uint64_t benchAllocationCount() noexcept;
 
 namespace {
 
@@ -557,6 +560,851 @@ Json::Object benchEventLoop10k(const BenchConfig& cfg) {
 }
 
 void ensure(bool ok, std::string_view message);
+
+std::uint64_t deltaPeakBytes(const BenchAllocStats& start, const BenchAllocStats& end) noexcept {
+    const auto basePeak = start.liveBytes > 0
+        ? static_cast<std::uint64_t>(start.liveBytes) : 0ULL;
+    return end.peakLiveBytes > basePeak ? end.peakLiveBytes - basePeak : 0ULL;
+}
+
+TimingStats summarizeSamples(std::vector<double>& samples, std::int64_t iterations) {
+    std::sort(samples.begin(), samples.end());
+    return {percentileUs(samples, 0.50), percentileUs(samples, 0.95),
+            percentileUs(samples, 0.99), iterations};
+}
+
+struct WorkloadMetrics {
+    const ui::UiContext* ctx{};
+    std::uint64_t layoutStart{};
+    std::uint64_t semanticStart{};
+    BenchAllocStats allocStart{};
+    std::uint64_t layoutPasses{};
+    std::uint64_t semanticPasses{};
+    std::uint64_t allocations{};
+    std::uint64_t bytesAllocated{};
+    std::int64_t liveBytesDelta{};
+    std::uint64_t peakLiveBytesDelta{};
+    bool stopped{false};
+
+    explicit WorkloadMetrics(const ui::UiContext* context = nullptr) noexcept : ctx(context) {
+        reset();
+    }
+    ~WorkloadMetrics() noexcept {
+        if (!stopped) stop();
+    }
+    WorkloadMetrics(const WorkloadMetrics&) = delete;
+    WorkloadMetrics& operator=(const WorkloadMetrics&) = delete;
+
+    void reset() noexcept {
+        layoutStart = ctx ? ctx->layoutPasses : 0ULL;
+        semanticStart = ctx ? ctx->semanticPasses : 0ULL;
+        benchResetPeakLiveBytes();
+        allocStart = benchAllocationStats();
+        stopped = false;
+    }
+
+    void stop() noexcept {
+        if (stopped) return;
+        stopped = true;
+        const auto allocEnd = benchAllocationStats();
+        layoutPasses = ctx ? (ctx->layoutPasses - layoutStart) : 0ULL;
+        semanticPasses = ctx ? (ctx->semanticPasses - semanticStart) : 0ULL;
+        allocations = allocEnd.processCount - allocStart.processCount;
+        bytesAllocated = allocEnd.processBytes - allocStart.processBytes;
+        liveBytesDelta = allocEnd.liveBytes - allocStart.liveBytes;
+        peakLiveBytesDelta = deltaPeakBytes(allocStart, allocEnd);
+    }
+
+    void writeTo(Json::Object& obj) const {
+        obj["layoutPasses"] = jsonInt(layoutPasses);
+        obj["semanticPasses"] = jsonInt(semanticPasses);
+        obj["allocations"] = jsonInt(allocations);
+        obj["bytesAllocated"] = jsonInt(bytesAllocated);
+        obj["liveBytesDelta"] = Json(liveBytesDelta);
+        obj["peakLiveBytesDelta"] = jsonInt(peakLiveBytesDelta);
+    }
+};
+
+template <class Fn>
+Json::Object measureWorkload(int warmup, int iterations, const ui::UiContext* ctx, Fn&& fn) {
+    for (int i = 0; i < warmup; ++i) fn();
+    std::vector<double> samples;
+    samples.reserve(static_cast<std::size_t>(iterations));
+    WorkloadMetrics metrics(ctx);
+    for (int i = 0; i < iterations; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        fn();
+        const auto finish = std::chrono::steady_clock::now();
+        samples.push_back(std::chrono::duration<double, std::micro>(finish - start).count());
+    }
+    metrics.stop();
+    auto obj = makeTimingObject(summarizeSamples(samples, static_cast<std::int64_t>(iterations)));
+    metrics.writeTo(obj);
+    return obj;
+}
+
+std::vector<ui::TableView::Column> makeTableModelColumns() {
+    return {
+        {"id", "ID", 90.f, 60.f, true, true},
+        {"alpha", "Alpha", 120.f, 70.f, true, true},
+        {"beta", "Beta", 120.f, 70.f, true, true},
+        {"gamma", "Gamma", 120.f, 70.f, true, true},
+        {"delta", "Delta", 120.f, 70.f, true, true},
+    };
+}
+
+void populateItemModel(ui::ItemModel& model, std::size_t rowCount) {
+    for (std::size_t i = 0; i < rowCount; ++i) {
+        const std::string key = std::to_string(i);
+        const auto mixed = (static_cast<std::uint64_t>(i) * 7919ULL) % rowCount;
+        ui::ItemRow row;
+        row.key = key;
+        row.cells = {
+            key,
+            "B" + std::to_string(mixed),
+            "G" + std::to_string(i % 97u),
+            "D" + std::to_string(i % 31u),
+            "E" + std::to_string(i % 13u),
+        };
+        model.insert(std::move(row));
+    }
+}
+
+struct TableModelScene {
+    ui::UiContext context;
+    std::shared_ptr<ui::ItemModel> model;
+    ui::TableView table;
+    ui::VirtualList list;
+    std::unique_ptr<ui::ItemBinding> tableBinding;
+    std::unique_ptr<ui::ItemBinding> listBinding;
+    gfx::DrawList tableDraw;
+    gfx::DrawList listDraw;
+
+    explicit TableModelScene(const gfx::FontFace& font)
+        : context(font), model(std::make_shared<ui::ItemModel>()) {
+        table.semanticId = "lw/table";
+        list.semanticId = "lw/vlist";
+    }
+
+    void renderTable() { context.RenderFrame(table, tableDraw, 800.f, 600.f, 1.f); }
+    void renderList() { context.RenderFrame(list, listDraw, 800.f, 600.f, 1.f); }
+};
+
+Json::Object benchTableBuild(TableModelScene& scene, std::size_t rowCount) {
+    return measureWorkload(0, 1, &scene.context, [&] {
+        populateItemModel(*scene.model, rowCount);
+        scene.table.setColumns(makeTableModelColumns());
+        scene.tableBinding = std::make_unique<ui::ItemBinding>(scene.model, scene.table);
+        scene.listBinding = std::make_unique<ui::ItemBinding>(scene.model, scene.list);
+        scene.renderTable();
+        scene.renderList();
+    });
+}
+
+Json::Object benchTableScroll(TableModelScene& scene, const BenchConfig& cfg) {
+    constexpr std::array<float, 6> fractions{0.0f, 0.19f, 0.37f, 0.58f, 0.83f, 1.0f};
+    const float maxOffset = scene.table.maxScrollY();
+    std::size_t step = 0;
+    std::size_t visibleRows = 0;
+    auto obj = measureWorkload(cfg.smoke ? 1 : 2, cfg.smoke ? 2 : 12, &scene.context, [&] {
+        scene.table.scrollTo(0.f, maxOffset * fractions[step++ % fractions.size()]);
+        scene.renderTable();
+        const auto range = scene.table.visibleRowRange();
+        visibleRows = range.second - range.first;
+    });
+    obj["visibleRows"] = jsonInt(visibleRows);
+    return obj;
+}
+
+Json::Object benchTableSort(TableModelScene& scene, const BenchConfig& cfg) {
+    bool asc = false;
+    auto obj = measureWorkload(0, cfg.smoke ? 1 : 3, &scene.context, [&] {
+        asc = !asc;
+        scene.table.setSort(1, asc ? ui::SortOrder::Ascending : ui::SortOrder::Descending);
+        scene.renderTable();
+    });
+    scene.table.setSort(1, ui::SortOrder::None);
+    scene.renderTable();
+    return obj;
+}
+
+Json::Object benchTableFilter(TableModelScene& scene, const BenchConfig& cfg) {
+    const auto filterTenPct = [](const ui::ItemRow& row) {
+        return !row.key.empty() && row.key.back() == '0';
+    };
+    std::size_t filteredRows = 0;
+    auto obj = measureWorkload(0, cfg.smoke ? 1 : 5, &scene.context, [&] {
+        scene.tableBinding->setFilter(filterTenPct);
+        scene.renderTable();
+        filteredRows = scene.tableBinding->keys().size();
+        scene.tableBinding->setFilter({});
+        scene.renderTable();
+    });
+    obj["filteredRows"] = jsonInt(filteredRows);
+    return obj;
+}
+
+Json::Object benchTableMutate(TableModelScene& scene, const BenchConfig& cfg) {
+    std::size_t seq = 0;
+    return measureWorkload(0, cfg.smoke ? 2 : 10, &scene.context, [&] {
+        const std::string key = "ins/" + std::to_string(++seq);
+        const std::size_t mid = scene.model->keys().size() / 2;
+        scene.model->insert({key, {key, "Mid", "G0", "D0", "E0"}, {}}, mid);
+        scene.model->update(key, {key, "Upd", "G1", "D1", "E1"});
+        scene.model->erase(key);
+        scene.renderTable();
+    });
+}
+
+ui::ItemModel::Page makeLoadedPage(const ui::ItemModel::Keys& keys, std::size_t seq) {
+    ui::ItemModel::Page page;
+    page.reserve(keys.size());
+    const std::string tag = "P" + std::to_string(seq);
+    for (const auto& key : keys) page.push_back({key, tag, "G2", "D2", "E2"});
+    return page;
+}
+
+Json::Object benchTableDelayedPage(TableModelScene& scene, const BenchConfig& cfg) {
+    ThreadPool pool(1);
+    HeadlessEventLoop loop;
+    std::size_t step = 0;
+    bool loadFailed = false;
+    const auto failed = [&loadFailed](std::exception_ptr) { loadFailed = true; };
+    return measureWorkload(0, cfg.smoke ? 2 : 10, &scene.context, [&] {
+        const std::size_t total = scene.model->keys().size();
+        const std::size_t count = std::min<std::size_t>(128, total);
+        const std::size_t span = total > count ? total - count : 1;
+        const std::size_t seq = ++step;
+        const std::size_t first = (seq * 128u) % span;
+        auto loader = [seq](TaskStopToken, const ui::ItemModel::Keys& keys) {
+            return makeLoadedPage(keys, seq);
+        };
+        auto handle = scene.model->load(first, count, pool, loop, std::move(loader), failed);
+        ensure(handle.posted.get(), "delayedPage128 completion was not queued");
+        loop.run();
+        ensure(!loadFailed, "delayedPage128 loader failed");
+        scene.renderTable();
+    });
+}
+
+void clickTableRow(TableModelScene& scene, std::size_t row, std::uint8_t mods) {
+    scene.table.revealRow(row);
+    scene.renderTable();
+    const auto rb = scene.table.rowBounds(row);
+    window::PointerButtonEvent click;
+    click.x = rb.x + 20.f;
+    click.y = rb.y + rb.height * 0.5f;
+    click.button = window::MouseButton::Left;
+    click.pressed = true;
+    click.mods = mods;
+    scene.table.onPointer(click, scene.context);
+    click.pressed = false;
+    scene.table.onPointer(click, scene.context);
+}
+
+Json::Object benchTableShiftSpan(TableModelScene& scene, const BenchConfig& cfg) {
+    const std::size_t span = cfg.smoke ? 200u : 5000u;
+    const std::size_t baseRow = 10u;
+    const std::size_t targetRow = baseRow + span - 1u;
+    const std::size_t midRow = baseRow + span / 2u;
+    scene.table.setSelectionMode(ui::SelectionMode::Extended);
+    std::size_t selectedCount = 0;
+    auto obj = measureWorkload(0, cfg.smoke ? 2 : 5, &scene.context, [&] {
+        scene.table.clearSelection();
+        scene.table.selectRow(baseRow);
+        clickTableRow(scene, targetRow, window::ModShift);
+        clickTableRow(scene, midRow, window::ModCtrl);
+        selectedCount = scene.table.selectionModel().effectiveSelectedCount();
+    });
+    scene.table.clearSelection();
+    scene.table.setSelectionMode(ui::SelectionMode::Single);
+    obj["selectedCount"] = jsonInt(selectedCount);
+    return obj;
+}
+
+Json::Object benchTableAnchorStability(TableModelScene& scene) {
+    scene.table.scrollTo(0.f, scene.table.maxScrollY() * 0.5f);
+    scene.renderTable();
+    const auto firstBefore = scene.table.visibleRowRange().first;
+    const auto keysBefore = scene.tableBinding->keys();
+    const std::string anchorKey = keysBefore.at(firstBefore);
+    const std::string oldTopKey = keysBefore.at(0);
+    const double rowH = static_cast<double>(scene.table.rowHeight());
+    const double insetBefore = static_cast<double>(scene.table.scrollY()) - static_cast<double>(firstBefore) * rowH;
+
+    auto obj = measureWorkload(0, 1, &scene.context, [&] {
+        scene.model->insert({"anchor/above", {"anchor/above", "New", "G0", "D0", "E0"}, {}}, 0);
+        scene.model->erase(oldTopKey);
+        scene.table.setSort(1, ui::SortOrder::Ascending);
+        scene.renderTable();
+        scene.table.setSort(1, ui::SortOrder::None);
+        scene.renderTable();
+        scene.tableBinding->setFilter([&anchorKey](const ui::ItemRow& row) {
+            return row.key == anchorKey || (!row.key.empty() && (row.key.back() & 1) == 0);
+        });
+        scene.renderTable();
+        scene.tableBinding->setFilter({});
+        scene.renderTable();
+    });
+
+    const auto afterFirst = scene.table.visibleRowRange().first;
+    const auto& keysAfter = scene.tableBinding->keys();
+    const bool matched = afterFirst < keysAfter.size() && keysAfter[afterFirst] == anchorKey;
+    const auto anchorIdx = scene.model->indexOf(anchorKey);
+    const double expectedY = static_cast<double>(anchorIdx) * rowH + insetBefore;
+    const double drift = anchorIdx != std::string::npos
+        ? std::abs(static_cast<double>(scene.table.scrollY()) - expectedY) : 0.0;
+    ensure(std::isfinite(drift) && drift >= 0.0, "invalid anchorDriftPx");
+    obj["anchorTopKeyMatched"] = jsonInt(matched ? 1 : 0);
+    obj["anchorDriftPx"] = drift;
+    return obj;
+}
+
+Json::Object benchTableModel100k(const gfx::FontFace& font, const BenchConfig& cfg) {
+    const std::size_t rowCount = cfg.smoke ? 2000u : 100000u;
+    TableModelScene scene(font);
+    return {
+        {"rowCount", jsonInt(rowCount)},
+        {"build", benchTableBuild(scene, rowCount)},
+        {"scroll", benchTableScroll(scene, cfg)},
+        {"sort", benchTableSort(scene, cfg)},
+        {"filter", benchTableFilter(scene, cfg)},
+        {"mutate", benchTableMutate(scene, cfg)},
+        {"delayedPage128", benchTableDelayedPage(scene, cfg)},
+        {"shiftSpan5k", benchTableShiftSpan(scene, cfg)},
+        {"anchorStability", benchTableAnchorStability(scene)},
+    };
+}
+
+struct BenchSpellChecker final : richtext::SpellChecker {
+    std::vector<richtext::SpellRange> checkBlock(std::string_view text) override {
+        const auto pos = text.find("mispeld");
+        if (pos == std::string_view::npos) return {};
+        return {{pos, 7}};
+    }
+    std::vector<std::string> suggestions(std::string_view) override { return {"misspelled"}; }
+    void addWord(std::string_view) override {}
+};
+
+gfx::Image makeSolidDocImage(unsigned w, unsigned h, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+    gfx::Image img{w, h, std::vector<std::uint8_t>(static_cast<std::size_t>(w) * h * 4u, 255)};
+    for (std::size_t i = 0; i < img.pixels.size(); i += 4u) {
+        img.pixels[i] = r;
+        img.pixels[i + 1] = g;
+        img.pixels[i + 2] = b;
+    }
+    return img;
+}
+
+richtext::Block makeBenchRichTable(std::size_t id) {
+    richtext::Block table;
+    table.kind = richtext::BlockKind::Table;
+    table.table.rows.resize(4);
+    for (std::size_t r = 0; r < 4; ++r) {
+        table.table.rows[r].cells.resize(3);
+        for (std::size_t c = 0; c < 3; ++c) {
+            richtext::Block cell;
+            cell.text = "T" + std::to_string(id) + "R" + std::to_string(r) + "C" + std::to_string(c);
+            table.table.rows[r].cells[c].blocks.push_back(std::move(cell));
+        }
+    }
+    return table;
+}
+
+std::string buildRichParagraphBody(std::size_t idx, bool withLink, bool withMisspell, bool withImage) {
+    static constexpr std::string_view kSentence =
+        "Nuski renders structured documents with predictable layout, crisp typography, "
+        "and smooth scrolling across desktop views. ";
+    std::string text;
+    text.reserve(920);
+    if (withImage) text.append("\xef\xbf\xbc ");
+    else if (withLink) text.append("ReadMore ");
+    for (int r = 0; r < 7; ++r) text.append(kSentence);
+    text.append("Block ");
+    text.append(std::to_string(idx));
+    if (withMisspell) text.append(" mispeld");
+    return text;
+}
+
+void applyRichSpan(richtext::Block& b, std::size_t i, std::size_t imgSlot0,
+                   bool isImage, bool withLink) {
+    if (isImage) {
+        richtext::InlineSpan span;
+        span.start = 0;
+        span.length = 3;
+        span.isImage = true;
+        span.imageKey = (i == imgSlot0) ? "img/0" : "img/1";
+        span.altText = "Figure";
+        span.imgWidth = (i == imgSlot0) ? 64.f : 48.f;
+        span.imgHeight = 48.f;
+        b.spans.push_back(std::move(span));
+        return;
+    }
+    if (!withLink) return;
+    richtext::InlineSpan span;
+    span.start = 0;
+    span.length = 8;
+    span.style.href = "https://example.invalid/doc/" + std::to_string(i);
+    b.spans.push_back(std::move(span));
+}
+
+richtext::Block makeRichTextBlock(std::size_t i, std::size_t imgSlot0, std::size_t imgSlot1) {
+    const bool isImage = (i == imgSlot0 || i == imgSlot1);
+    const bool withLink = !isImage && (i % 4u == 0u);
+    richtext::Block b;
+    if (!isImage && (i % 10u == 0u)) {
+        b.kind = richtext::BlockKind::Heading;
+        b.style.headingLevel = static_cast<int>((i % 3u) + 1u);
+    } else if (!isImage && (i % 5u == 0u)) {
+        b.kind = richtext::BlockKind::ListItem;
+        b.style.listMarker = richtext::ListMarker::Disc;
+    }
+    b.text = buildRichParagraphBody(i, withLink, (i % 4u == 0u), isImage);
+    applyRichSpan(b, i, imgSlot0, isImage, withLink);
+    return b;
+}
+
+richtext::RichDocument buildRichDoc(std::size_t blockCount) {
+    richtext::RichDocument doc;
+    doc.generation = 1;
+    doc.blocks.reserve(blockCount);
+    const std::size_t t0 = blockCount / 4u;
+    const std::size_t t1 = blockCount / 2u;
+    const std::size_t t2 = (blockCount * 3u) / 4u;
+    const std::size_t img0 = blockCount / 5u;
+    const std::size_t img1 = (blockCount * 4u) / 5u;
+    for (std::size_t i = 0; i < blockCount; ++i) {
+        if (i == t0 || i == t1 || i == t2) doc.blocks.push_back(makeBenchRichTable(i));
+        else doc.blocks.push_back(makeRichTextBlock(i, img0, img1));
+    }
+    return doc;
+}
+
+std::vector<std::size_t> collectPlainParagraphIndices(const richtext::RichDocument& doc) {
+    std::vector<std::size_t> indices;
+    const auto textBlocks = doc.textBlocks();
+    for (std::size_t i = 0; i < textBlocks.size(); ++i) {
+        const auto* block = textBlocks[i].block;
+        if (block && block->kind == richtext::BlockKind::Paragraph && block->spans.empty())
+            indices.push_back(i);
+    }
+    return indices;
+}
+
+Json::Object benchRichUndoBurst(richtext::RichTextEditor& editor, ui::UiContext& ctx,
+                                gfx::DrawList& list, std::size_t editBlock, const BenchConfig& cfg) {
+    const int burst = cfg.smoke ? 16 : 64;
+    editor.setCaret({editBlock, 0});
+    ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    WorkloadMetrics metrics(&ctx);
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < burst; ++i) {
+        ensure(editor.pastePlain("x"), "undoBurst pastePlain failed");
+    }
+    const auto finish = std::chrono::steady_clock::now();
+    metrics.stop();
+    const double elapsedUs = std::chrono::duration<double, std::micro>(finish - start).count();
+    int undoSteps = 0;
+    while (undoSteps < burst && editor.undo()) ++undoSteps;
+    auto obj = makeTimingObject({elapsedUs, elapsedUs, elapsedUs, 1});
+    metrics.writeTo(obj);
+    obj["undoLiveBytesDelta"] = Json(metrics.liveBytesDelta);
+    obj["undoPeakBytesDelta"] = jsonInt(metrics.peakLiveBytesDelta);
+    obj["undoSteps"] = jsonInt(static_cast<std::uint64_t>(undoSteps));
+    return obj;
+}
+
+Json::Object benchRichResizeZoom(richtext::RichTextEditor& editor, ui::UiContext& ctx,
+                                 gfx::DrawList& list, std::size_t editBlock, const BenchConfig& cfg) {
+    editor.setCaret({editBlock, 0});
+    ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    const double beforeY = static_cast<double>(editor.scrollOffset().y);
+    int step = 0;
+    auto obj = measureWorkload(0, cfg.smoke ? 2 : 6, &ctx, [&] {
+        const bool zoomed = (++step & 1) != 0;
+        ctx.RenderFrame(editor, list, zoomed ? 620.f : 800.f, 600.f, zoomed ? 1.25f : 1.f);
+    });
+    const double afterY = static_cast<double>(editor.scrollOffset().y);
+    ensure(std::isfinite(beforeY) && beforeY >= 0.0, "invalid scrollOffsetYBefore");
+    ensure(std::isfinite(afterY) && afterY >= 0.0, "invalid scrollOffsetYAfter");
+    obj["scrollOffsetYBefore"] = beforeY;
+    obj["scrollOffsetYAfter"] = afterY;
+    return obj;
+}
+
+std::pair<Json::Object, Json::Object> benchRichTypingAndBackspace(
+    richtext::RichTextEditor& editor, ui::UiContext& ctx, gfx::DrawList& list,
+    std::size_t editBlock, const BenchConfig& cfg) {
+    const int warm = cfg.smoke ? 0 : 1;
+    const int iters = cfg.smoke ? 2 : 10;
+    editor.setCaret({editBlock, 0});
+    auto typing = measureWorkload(warm, iters, &ctx, [&] {
+        editor.onText(window::TextInputEvent{"a"}, ctx);
+        ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    });
+    editor.setCaret({editBlock, 0});
+    editor.onText(window::TextInputEvent{std::string(static_cast<std::size_t>(warm + iters + 4), 'a')}, ctx);
+    auto backspace = measureWorkload(warm, iters, &ctx, [&] {
+        window::KeyEvent ev;
+        ev.key = window::Key::Backspace;
+        ev.pressed = true;
+        editor.onKey(ev, ctx);
+        ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    });
+    return {std::move(typing), std::move(backspace)};
+}
+
+std::pair<Json::Object, Json::Object> benchRichCaretAndIme(
+    richtext::RichTextEditor& editor, ui::UiContext& ctx, gfx::DrawList& list,
+    const std::vector<std::size_t>& plainBlocks, std::size_t editBlock, const BenchConfig& cfg) {
+    const int warm = cfg.smoke ? 0 : 1;
+    const int caretIters = cfg.smoke ? 2 : 15;
+    const int imeIters = cfg.smoke ? 2 : 10;
+    editor.setCaret({plainBlocks.front(), 0});
+    ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    const std::size_t caretTargets = std::min<std::size_t>(8, plainBlocks.size());
+    std::size_t caretStep = 0;
+    auto caretMove = measureWorkload(warm, caretIters, &ctx, [&] {
+        editor.setCaret({plainBlocks[caretStep++ % caretTargets], 0});
+        ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    });
+    editor.setCaret({editBlock, 0});
+    ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    auto imePreedit = measureWorkload(warm, imeIters, &ctx, [&] {
+        window::ImePreeditEvent pe;
+        pe.text = "pre";
+        pe.cursorStart = 0;
+        pe.cursorEnd = 3;
+        editor.onPreedit(pe, ctx);
+        ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+        editor.onPreedit(window::ImePreeditEvent{}, ctx);
+        ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    });
+    return {std::move(caretMove), std::move(imePreedit)};
+}
+
+Json::Object benchRichEditor400Blocks(const gfx::FontFace& font, const BenchConfig& cfg) {
+    const std::size_t blockCount = cfg.smoke ? 40u : 400u;
+    const auto doc = buildRichDoc(blockCount);
+    const std::size_t docBytes = doc.plainText().size();
+    const auto plainBlocks = collectPlainParagraphIndices(doc);
+    ensure(!plainBlocks.empty(), "rich_editor_400_blocks has no plain paragraphs");
+    const std::size_t editBlock = plainBlocks[plainBlocks.size() / 2u];
+
+    gfx::DocumentImageCache images;
+    ensure(images.insert(1, "img/0", makeSolidDocImage(64, 48, 60, 120, 200)), "img/0 insert failed");
+    ensure(images.insert(1, "img/1", makeSolidDocImage(48, 48, 200, 90, 70)), "img/1 insert failed");
+    BenchSpellChecker checker;
+    ui::UiContext ctx(font);
+    gfx::DrawList list;
+
+    auto initialLayout = measureWorkload(0, cfg.smoke ? 1 : 3, &ctx, [&] {
+        richtext::RichTextEditor cold(doc, &images);
+        cold.setSpellChecker(&checker);
+        ctx.RenderFrame(cold, list, 800.f, 600.f, 1.f);
+    });
+
+    richtext::RichTextEditor editor(doc, &images);
+    editor.setSpellChecker(&checker);
+    ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    ctx.focus(&editor);
+
+    auto repaint = measureWorkload(cfg.smoke ? 1 : 2, cfg.smoke ? 2 : 10, &ctx, [&] {
+        ctx.RenderFrame(editor, list, 800.f, 600.f, 1.f);
+    });
+    auto [typing, backspace] = benchRichTypingAndBackspace(editor, ctx, list, editBlock, cfg);
+    auto [caretMove, imePreedit] = benchRichCaretAndIme(editor, ctx, list, plainBlocks, editBlock, cfg);
+    auto undoBurst = benchRichUndoBurst(editor, ctx, list, editBlock, cfg);
+    auto resizeZoom = benchRichResizeZoom(editor, ctx, list, editBlock, cfg);
+
+    return {
+        {"blockCount", jsonInt(blockCount)},
+        {"bytes", jsonInt(docBytes)},
+        {"initialLayout", std::move(initialLayout)},
+        {"repaint", std::move(repaint)},
+        {"typing", std::move(typing)},
+        {"backspace", std::move(backspace)},
+        {"caretMove", std::move(caretMove)},
+        {"imePreedit", std::move(imePreedit)},
+        {"undoBurst", std::move(undoBurst)},
+        {"resizeZoom", std::move(resizeZoom)},
+    };
+}
+
+std::string buildPlainEditorText(std::size_t lineCount) {
+    static constexpr std::string_view kPrefix =
+        "The quick brown fox jumps over the lazy dog. A second sentence fits cleanly on line ";
+    std::string text;
+    text.reserve(lineCount * 90u);
+    for (std::size_t i = 0; i < lineCount; ++i) {
+        text.append(kPrefix);
+        std::string num = std::to_string(i % 10000u);
+        while (num.size() < 4u) num.insert(num.begin(), '0');
+        text.append(num);
+        text.append(".\n");
+    }
+    return text;
+}
+
+Json::Object benchPlainEditor4kLines(const gfx::FontFace& font, const BenchConfig& cfg) {
+    const std::size_t lineCount = cfg.smoke ? 400u : 4000u;
+    const std::string text = buildPlainEditorText(lineCount);
+    ui::UiContext ctx(font);
+    ui::OverlayStack root;
+    gfx::DrawList list;
+    auto& edit = root.emplace<ui::TextEdit>(text);
+    edit.wordWrap = true;
+    auto frame = [&] { ctx.RenderFrame(root, list, 360.f, 210.f, 1.f); };
+    frame();
+    ctx.focus(&edit);
+    edit.select(0, 0);
+
+    const int opsIters = cfg.smoke ? 2 : 10;
+    const int warmup = cfg.smoke ? 0 : 1;
+    auto repaint = measureWorkload(warmup, opsIters, &ctx, frame);
+    std::size_t step = 0;
+    auto moveCaret = measureWorkload(warmup, opsIters, &ctx, [&] {
+        const auto sz = std::max<std::size_t>(1, edit.text().size());
+        const auto at = (++step * 181u) % sz;
+        edit.select(at, at);
+        frame();
+    });
+    auto append = measureWorkload(warmup, opsIters, &ctx, [&] {
+        const auto end = edit.text().size();
+        edit.select(end, end);
+        edit.insert("x");
+        frame();
+    });
+    auto midInsert = measureWorkload(warmup, opsIters, &ctx, [&] {
+        const auto mid = edit.text().size() / 2u;
+        edit.select(mid, mid);
+        edit.insert("y");
+        frame();
+    });
+    auto multiEdit = measureWorkload(warmup, opsIters, &ctx, [&] {
+        const auto base = edit.text().size() / 3u;
+        edit.select(base, base);
+        edit.insert("a");
+        edit.select(std::min(base + 120u, edit.text().size()), std::min(base + 120u, edit.text().size()));
+        edit.insert("b");
+        edit.select(std::min(base + 240u, edit.text().size()), std::min(base + 240u, edit.text().size()));
+        edit.insert("c");
+        frame();
+    });
+    auto resize = measureWorkload(warmup, cfg.smoke ? 2 : 5, &ctx, [&] {
+        ctx.RenderFrame(root, list, 360.f + static_cast<float>((++step % 3u) * 20u), 210.f, 1.f);
+    });
+
+    return {
+        {"lineCount", jsonInt(lineCount)},
+        {"bytes", jsonInt(text.size())},
+        {"repaint", std::move(repaint)},
+        {"moveCaret", std::move(moveCaret)},
+        {"append", std::move(append)},
+        {"midInsert", std::move(midInsert)},
+        {"multiEdit", std::move(multiEdit)},
+        {"resize", std::move(resize)},
+    };
+}
+
+ui::Label* buildMultiWindowTree(ui::FlexBox& root, std::size_t windowIdx) {
+    ui::Label* first = nullptr;
+    const std::string prefix = "mw/" + std::to_string(windowIdx) + "/";
+    for (int i = 0; i < 20; ++i) {
+        auto& row = root.emplace<ui::FlexBox>(ui::Direction::Row, 6.f, 0.f);
+        row.flexShrink = 0.f;
+        auto& lbl = row.emplace<ui::Label>("W" + std::to_string(windowIdx) + " Row " + std::to_string(i));
+        lbl.semanticId = prefix + "lbl/" + std::to_string(i);
+        if (!first) first = &lbl;
+        auto& btn = row.emplace<ui::Button>("Open " + std::to_string(i));
+        btn.semanticId = prefix + "btn/" + std::to_string(i);
+    }
+    return first;
+}
+
+struct MultiWindowAccum {
+    std::vector<double> samples;
+    std::uint64_t retainedHits{};
+    std::uint64_t layoutPasses{};
+    std::uint64_t semanticPasses{};
+    std::uint64_t allocations{};
+    std::uint64_t bytesAllocated{};
+    std::int64_t cumulativeLive{0};
+    std::int64_t liveBytesDelta{0};
+    std::uint64_t peakLiveBytesDelta{0};
+
+    void recordAlloc(const BenchAllocStats& start, const BenchAllocStats& end) noexcept {
+        allocations += end.processCount - start.processCount;
+        bytesAllocated += end.processBytes - start.processBytes;
+        const auto stepPeak = cumulativeLive + static_cast<std::int64_t>(deltaPeakBytes(start, end));
+        const auto clampedPeak = static_cast<std::uint64_t>(std::max<std::int64_t>(0, stepPeak));
+        peakLiveBytesDelta = std::max(peakLiveBytesDelta, clampedPeak);
+        cumulativeLive += end.liveBytes - start.liveBytes;
+        liveBytesDelta = cumulativeLive;
+    }
+
+    Json::Object toJson(std::int64_t iterations) {
+        auto obj = makeTimingObject(summarizeSamples(samples, iterations));
+        obj["layoutPasses"] = jsonInt(layoutPasses);
+        obj["semanticPasses"] = jsonInt(semanticPasses);
+        obj["allocations"] = jsonInt(allocations);
+        obj["bytesAllocated"] = jsonInt(bytesAllocated);
+        obj["liveBytesDelta"] = Json(liveBytesDelta);
+        obj["peakLiveBytesDelta"] = jsonInt(peakLiveBytesDelta);
+        return obj;
+    }
+};
+
+struct MultiWindowRig {
+    static constexpr std::array<float, 4> kScales{1.0f, 1.5f, 1.0f, 1.5f};
+    std::shared_ptr<ui::TextResources> shared;
+    std::array<std::unique_ptr<ui::UiContext>, 4> contexts;
+    std::array<std::unique_ptr<ui::FlexBox>, 4> roots;
+    std::array<ui::Label*, 4> labels{};
+    std::array<gfx::DrawList, 4> lists;
+
+    explicit MultiWindowRig(const gfx::FontFace& font)
+        : shared(std::make_shared<ui::TextResources>(font)) {
+        for (std::size_t w = 0; w < 4; ++w) {
+            contexts[w] = std::make_unique<ui::UiContext>(shared);
+            roots[w] = std::make_unique<ui::FlexBox>(ui::Direction::Column, 4.f, 8.f);
+            roots[w]->semanticId = "mw/" + std::to_string(w) + "/root";
+            labels[w] = buildMultiWindowTree(*roots[w], w);
+        }
+    }
+
+    void render(std::size_t w) {
+        contexts[w]->RenderFrame(*roots[w], lists[w], 640.f, 480.f, kScales[w]);
+    }
+};
+
+void stepMultiWindowMeasured(MultiWindowRig& rig, std::size_t step,
+                             MultiWindowAccum& mutating, MultiWindowAccum& idle) {
+    const auto w0L = rig.contexts[0]->layoutPasses;
+    const auto w0S = rig.contexts[0]->semanticPasses;
+    benchResetPeakLiveBytes();
+    const auto w0A0 = benchAllocationStats();
+    const auto w0T0 = std::chrono::steady_clock::now();
+    rig.labels[0]->accessibleName = "Win0 tick " + std::to_string(step);
+    rig.labels[0]->fontSize = 12.f + static_cast<float>(step % 25u) * 0.5f;
+    rig.render(0);
+    const auto w0T1 = std::chrono::steady_clock::now();
+    const auto w0A1 = benchAllocationStats();
+    mutating.samples.push_back(std::chrono::duration<double, std::micro>(w0T1 - w0T0).count());
+    mutating.layoutPasses += rig.contexts[0]->layoutPasses - w0L;
+    mutating.semanticPasses += rig.contexts[0]->semanticPasses - w0S;
+    mutating.recordAlloc(w0A0, w0A1);
+
+    std::uint64_t r0 = 0, l0 = 0, s0 = 0;
+    for (std::size_t w = 1; w < 4; ++w) {
+        r0 += rig.contexts[w]->retainedHits;
+        l0 += rig.contexts[w]->layoutPasses;
+        s0 += rig.contexts[w]->semanticPasses;
+    }
+    benchResetPeakLiveBytes();
+    const auto iA0 = benchAllocationStats();
+    const auto iT0 = std::chrono::steady_clock::now();
+    for (std::size_t w = 1; w < 4; ++w) rig.render(w);
+    const auto iT1 = std::chrono::steady_clock::now();
+    const auto iA1 = benchAllocationStats();
+    std::uint64_t r1 = 0, l1 = 0, s1 = 0;
+    for (std::size_t w = 1; w < 4; ++w) {
+        r1 += rig.contexts[w]->retainedHits;
+        l1 += rig.contexts[w]->layoutPasses;
+        s1 += rig.contexts[w]->semanticPasses;
+    }
+    idle.samples.push_back(std::chrono::duration<double, std::micro>(iT1 - iT0).count());
+    idle.retainedHits += r1 - r0;
+    idle.layoutPasses += l1 - l0;
+    idle.semanticPasses += s1 - s0;
+    idle.recordAlloc(iA0, iA1);
+}
+
+void writeSpritePattern(gfx::SkylineAtlas& atlas, gfx::AtlasRegion reg, std::uint8_t seed) {
+    std::vector<std::uint8_t> pixels(16u * 16u * 4u, 255);
+    for (std::size_t i = 0; i < pixels.size(); i += 4u) {
+        pixels[i] = seed;
+        pixels[i + 1] = static_cast<std::uint8_t>(seed + 37u);
+        pixels[i + 2] = static_cast<std::uint8_t>(seed + 91u);
+    }
+    ensure(atlas.write(reg, pixels), "atlasUploadSimulation write failed");
+}
+
+void uploadTracked(gpu::detail::AtlasUploadTracker& tracker, const gfx::DrawList& list,
+                   gfx::SkylineAtlas& masks, gfx::SkylineAtlas& sprites, bool fresh,
+                   std::uint64_t* uploadBytes = nullptr) {
+    gpu::detail::Frame frame(list, masks, sprites);
+    const auto rect = tracker.dirtyForPage(frame.sprites, 0, fresh);
+    if (uploadBytes) {
+        *uploadBytes += static_cast<std::uint64_t>(rect.width) *
+                        static_cast<std::uint64_t>(rect.height) * 4ULL;
+    }
+    frame.uploaded();
+    tracker.markUploaded(frame.sprites);
+}
+
+Json::Object benchAtlasUploadSimulation(const BenchConfig& cfg) {
+    gfx::SkylineAtlas masks{gfx::AtlasFormat::R8, 1};
+    gfx::SkylineAtlas sprites{gfx::AtlasFormat::RGBA8, 1};
+    const auto regA = sprites.allocate(16, 16);
+    const auto regB = sprites.allocate(16, 16);
+    ensure(regA.has_value() && regB.has_value(), "atlasUploadSimulation allocate failed");
+    writeSpritePattern(sprites, *regA, 1);
+    writeSpritePattern(sprites, *regB, 2);
+    gfx::DrawList list;
+    gfx::Painter painter(list);
+    painter.drawSprite({16.f, 16.f, 16.f, 16.f}, *regA, {255, 255, 255, 255}, 0);
+    painter.drawSprite({64.f, 16.f, 16.f, 16.f}, *regB, {255, 255, 255, 255}, 0);
+
+    gpu::detail::AtlasUploadTracker trackerA, trackerB;
+    uploadTracked(trackerA, list, masks, sprites, true);
+    uploadTracked(trackerB, list, masks, sprites, true);
+
+    std::uint8_t seed = 3;
+    std::uint64_t trackerBUploadBytes = 0;
+    const int iters = cfg.smoke ? 2 : 25;
+    auto obj = measureWorkload(0, iters, nullptr, [&] {
+        writeSpritePattern(sprites, *regA, seed++);
+        uploadTracked(trackerA, list, masks, sprites, false);
+        writeSpritePattern(sprites, *regB, seed++);
+        uploadTracked(trackerB, list, masks, sprites, false, &trackerBUploadBytes);
+    });
+    obj["trackerBUploadBytes"] = jsonInt(trackerBUploadBytes);
+    return obj;
+}
+
+Json::Object benchMultiWindow4SharedText(const gfx::FontFace& font, const BenchConfig& cfg) {
+    MultiWindowRig rig(font);
+    for (int i = 0; i < cfg.warmup; ++i) {
+        for (std::size_t w = 0; w < 4; ++w) rig.render(w);
+    }
+    const int iters = cfg.smoke ? 2 : 25;
+    const auto rasterBefore = rig.shared->glyphs.rasterizations;
+    MultiWindowAccum mutating, idle;
+    mutating.samples.reserve(static_cast<std::size_t>(iters));
+    idle.samples.reserve(static_cast<std::size_t>(iters));
+    for (int i = 0; i < iters; ++i) {
+        stepMultiWindowMeasured(rig, static_cast<std::size_t>(i + 1), mutating, idle);
+    }
+    auto mutObj = mutating.toJson(iters);
+    mutObj["glyphRasterizations"] = jsonInt(rig.shared->glyphs.rasterizations - rasterBefore);
+    auto idleObj = idle.toJson(iters);
+    idleObj["retainedHits"] = jsonInt(idle.retainedHits);
+    return {
+        {"mutatingWindow", std::move(mutObj)},
+        {"idleSiblings", std::move(idleObj)},
+        {"atlasUploadSimulation", benchAtlasUploadSimulation(cfg)},
+    };
+}
+
+Json::Object benchLargeWorkloads(const gfx::FontFace& font, const BenchConfig& cfg) {
+    return {
+        {"table_model_100k", benchTableModel100k(font, cfg)},
+        {"rich_editor_400_blocks", benchRichEditor400Blocks(font, cfg)},
+        {"plain_editor_4k_lines", benchPlainEditor4kLines(font, cfg)},
+        {"multi_window_4_shared_text", benchMultiWindow4SharedText(font, cfg)},
+    };
+}
 
 struct Present1080pScene {
     ui::UiContext context;
@@ -1454,6 +2302,85 @@ void validateAtspi1k(const Json::Object& obj) {
     ensure(wire95 >= wire50, "wire_p95_us < wire_p50_us");
 }
 
+void validateWorkloadEntry(const Json::Object& obj, std::string_view name) {
+    validateTiming(obj, name);
+    ensure(requireInt(obj, "layoutPasses", name) >= 0, "layoutPasses < 0");
+    ensure(requireInt(obj, "semanticPasses", name) >= 0, "semanticPasses < 0");
+    ensure(requireInt(obj, "allocations", name) >= 0, "allocations < 0");
+    ensure(requireInt(obj, "bytesAllocated", name) >= 0, "bytesAllocated < 0");
+    (void)requireInt(obj, "liveBytesDelta", name);
+    ensure(requireInt(obj, "peakLiveBytesDelta", name) >= 0, "peakLiveBytesDelta < 0");
+}
+
+void validateTableModelWorkload(const Json::Object& obj) {
+    constexpr std::string_view name = "table_model_100k";
+    ensure(requireInt(obj, "rowCount", name) == 2000, "table_model_100k smoke rowCount != 2000");
+    for (const auto key : {"build", "scroll", "sort", "filter", "mutate",
+                           "delayedPage128", "shiftSpan5k", "anchorStability"}) {
+        validateWorkloadEntry(requireObject(requireKey(obj, key, name), key), key);
+    }
+    const auto& scroll = requireObject(requireKey(obj, "scroll", name), "scroll");
+    ensure(requireInt(scroll, "visibleRows", "scroll") >= 0, "visibleRows < 0");
+    const auto& filter = requireObject(requireKey(obj, "filter", name), "filter");
+    ensure(requireInt(filter, "filteredRows", "filter") >= 0, "filteredRows < 0");
+    const auto& span = requireObject(requireKey(obj, "shiftSpan5k", name), "shiftSpan5k");
+    ensure(requireInt(span, "selectedCount", "shiftSpan5k") >= 0, "selectedCount < 0");
+    const auto& anchor = requireObject(requireKey(obj, "anchorStability", name), "anchorStability");
+    const auto matched = requireInt(anchor, "anchorTopKeyMatched", "anchorStability");
+    ensure(matched == 0 || matched == 1, "anchorTopKeyMatched must be 0 or 1");
+    const double drift = requireNumber(anchor, "anchorDriftPx", "anchorStability");
+    ensure(std::isfinite(drift) && drift >= 0.0, "invalid anchorDriftPx");
+}
+
+void validateRichEditorWorkload(const Json::Object& obj) {
+    constexpr std::string_view name = "rich_editor_400_blocks";
+    ensure(requireInt(obj, "blockCount", name) == 40, "rich_editor_400_blocks smoke blockCount != 40");
+    ensure(requireInt(obj, "bytes", name) > 0, "rich_editor_400_blocks bytes <= 0");
+    for (const auto key : {"initialLayout", "repaint", "typing", "backspace",
+                           "caretMove", "imePreedit", "undoBurst", "resizeZoom"}) {
+        validateWorkloadEntry(requireObject(requireKey(obj, key, name), key), key);
+    }
+    const auto& undo = requireObject(requireKey(obj, "undoBurst", name), "undoBurst");
+    (void)requireInt(undo, "undoLiveBytesDelta", "undoBurst");
+    ensure(requireInt(undo, "undoPeakBytesDelta", "undoBurst") >= 0, "undoPeakBytesDelta < 0");
+    ensure(requireInt(undo, "undoSteps", "undoBurst") >= 0, "undoSteps < 0");
+    const auto& resize = requireObject(requireKey(obj, "resizeZoom", name), "resizeZoom");
+    const double beforeY = requireNumber(resize, "scrollOffsetYBefore", "resizeZoom");
+    const double afterY = requireNumber(resize, "scrollOffsetYAfter", "resizeZoom");
+    ensure(std::isfinite(beforeY) && beforeY >= 0.0, "invalid scrollOffsetYBefore");
+    ensure(std::isfinite(afterY) && afterY >= 0.0, "invalid scrollOffsetYAfter");
+}
+
+void validatePlainEditorWorkload(const Json::Object& obj) {
+    constexpr std::string_view name = "plain_editor_4k_lines";
+    ensure(requireInt(obj, "lineCount", name) == 400, "plain_editor_4k_lines smoke lineCount != 400");
+    ensure(requireInt(obj, "bytes", name) > 0, "plain_editor_4k_lines bytes <= 0");
+    for (const auto key : {"repaint", "moveCaret", "append", "midInsert", "multiEdit", "resize"}) {
+        validateWorkloadEntry(requireObject(requireKey(obj, key, name), key), key);
+    }
+}
+
+void validateMultiWindowWorkload(const Json::Object& obj) {
+    constexpr std::string_view name = "multi_window_4_shared_text";
+    for (const auto key : {"mutatingWindow", "idleSiblings", "atlasUploadSimulation"}) {
+        validateWorkloadEntry(requireObject(requireKey(obj, key, name), key), key);
+    }
+    const auto& mutating = requireObject(requireKey(obj, "mutatingWindow", name), "mutatingWindow");
+    ensure(requireInt(mutating, "glyphRasterizations", "mutatingWindow") >= 0, "glyphRasterizations < 0");
+    const auto& idle = requireObject(requireKey(obj, "idleSiblings", name), "idleSiblings");
+    ensure(requireInt(idle, "retainedHits", "idleSiblings") >= 0, "retainedHits < 0");
+    const auto& atlas = requireObject(requireKey(obj, "atlasUploadSimulation", name), "atlasUploadSimulation");
+    ensure(requireInt(atlas, "trackerBUploadBytes", "atlasUploadSimulation") >= 0, "trackerBUploadBytes < 0");
+}
+
+void validateLargeWorkloads(const Json::Object& obj) {
+    constexpr std::string_view name = "large_workloads";
+    validateTableModelWorkload(requireObject(requireKey(obj, "table_model_100k", name), "table_model_100k"));
+    validateRichEditorWorkload(requireObject(requireKey(obj, "rich_editor_400_blocks", name), "rich_editor_400_blocks"));
+    validatePlainEditorWorkload(requireObject(requireKey(obj, "plain_editor_4k_lines", name), "plain_editor_4k_lines"));
+    validateMultiWindowWorkload(requireObject(requireKey(obj, "multi_window_4_shared_text", name), "multi_window_4_shared_text"));
+}
+
 void validateSmokeJson(std::string_view jsonText) {
     core::ParseError err;
     const auto parsed = Json::parse(jsonText, &err);
@@ -1493,6 +2420,8 @@ void validateSmokeJson(std::string_view jsonText) {
                                    "store_wal_1k_tx"));
     validateAtspi1k(requireObject(requireKey(benches, "atspi_1k_getchildren", "benchmarks"),
                                   "atspi_1k_getchildren"));
+    validateLargeWorkloads(requireObject(requireKey(benches, "large_workloads", "benchmarks"),
+                                         "large_workloads"));
 }
 
 Json buildReport(const gfx::FontFace& font, const BenchConfig& cfg) {
@@ -1512,6 +2441,7 @@ Json buildReport(const gfx::FontFace& font, const BenchConfig& cfg) {
     benchmarks["canvas_chart_100k_m4"] = benchCanvasChart100kM4(font, cfg);
     benchmarks["store_wal_1k_tx"] = benchStoreWal1kTx(cfg);
     benchmarks["atspi_1k_getchildren"] = benchAtspi1kGetChildren(cfg);
+    benchmarks["large_workloads"] = benchLargeWorkloads(font, cfg);
     return Json::Object{
         {"mode", cfg.smoke ? "smoke" : "benchmark"},
         {"benchmarks", std::move(benchmarks)},

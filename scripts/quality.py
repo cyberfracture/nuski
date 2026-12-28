@@ -25,6 +25,7 @@ REQUIRED = SMOKE | {
     "test_ui_desktop_additions", "test_compact_desktop", "test_layout_spring_dsl", "test_dock", "test_i18n_rtl",
     "test_a11y_bridges", "test_os_edge_cases_ui", "test_devtools_passive_audit", "test_audit_sweep",
     "test_agent", "test_agentic_dx", "test_agent_harness_trace", "test_live_session", "bench_nuski_smoke",
+    "test_bench_allocations",
     "unicode_bidi", "unicode_grapheme", "unicode_line",
     "foundation_tasks", "foundation_items", "foundation_actions", "foundation_stability",
     "desktop_trace", "property_frames", "property_trace", "property_overlays", "property_windows",

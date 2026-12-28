@@ -1016,7 +1016,7 @@ void GlyphAtlasCache::setMonospaceFont(gfx::FontFace face) {
 bool GlyphAtlasCache::drawColor(Painter& p, const gfx::FontFace& face, std::uint32_t faceId,
                                 std::uint16_t glyphId, float, std::uint64_t pxQ, double x,
                                 float baseline, int32_t offsetY, gfx::Rgba8 ink, bool monospace) {
-    if (!sprites_) return false;
+    if (!sprites_ || !face.hasColorGlyph(glyphId)) return false;
     const float snappedPx = float(pxQ) / 64.f;
     const gfx::Rgba8 opaqueInk{ink.r, ink.g, ink.b, 255};
     const auto key = colorGlyphKey(face, faceId, glyphId, pxQ, opaqueInk, monospace);

@@ -878,6 +878,7 @@ struct FontFace::Data {
     CffFont cff;
     bool has_kerning{};
     bool ascii_cache_ready{};
+    bool has_color_tables{};
     std::array<int32_t, 256> ascii_glyph_set{};
     std::vector<PairSlot> ascii_pair_slots;
     std::vector<PairAdjustment> ascii_pair_values;
@@ -1010,6 +1011,11 @@ struct FontFace::Data {
 
 FontFace::FontFace(std::shared_ptr<const Data> data) : data_(std::move(data)) {}
 
+bool hasColorTables(const Tables& t) noexcept {
+    return t[Colr].size() != 0 || t[Sbix].size() != 0 ||
+           (t[Cblc].size() != 0 && t[Cbdt].size() != 0);
+}
+
 std::optional<FontFace> FontFace::parse(std::vector<uint8_t> bytes, uint32_t index) {
     try {
         auto data = std::make_shared<Data>();
@@ -1029,6 +1035,7 @@ std::optional<FontFace> FontFace::parse(std::vector<uint8_t> bytes, uint32_t ind
         data->lookups = safeFeatureLookups(tables[Gpos], tag("kern"));
         data->mark_lookups = safeFeatureLookups(tables[Gpos], tag("mark"));
         data->mkmk_lookups = safeFeatureLookups(tables[Gpos], tag("mkmk"));
+        data->has_color_tables = hasColorTables(tables);
         data->buildPairCache();
         if (tables[Cff].size()) {
             data->cff = parseCff(tables[Cff], data->metrics.glyph_count, data->metrics.units_per_em);
@@ -1604,7 +1611,7 @@ std::optional<BitmapStrike> FontFace::bitmapStrike(uint16_t glyph, double size) 
 }
 
 bool FontFace::hasColorGlyph(uint16_t glyph) const {
-    if (glyph >= metrics().glyph_count) return false;
+    if (!data_->has_color_tables || glyph >= metrics().glyph_count) return false;
     if (!colorLayers(glyph).empty()) return true;
     Strike best;
     auto& t = data_->tables;

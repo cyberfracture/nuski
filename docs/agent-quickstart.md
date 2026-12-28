@@ -27,7 +27,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
-  GIT_TAG        v0.5.0
+  GIT_TAG        v0.6.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
@@ -50,7 +50,7 @@ python3 scripts/package_sdk.py build/sdk
 Pass the SDK prefix to CMake as shown below. In an existing CMake project, link the application and agent targets with these lines.
 
 ```cmake
-find_package(Nuski 0.5.0 REQUIRED COMPONENTS app agent)
+find_package(Nuski 0.6.0 REQUIRED COMPONENTS app agent)
 target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
 

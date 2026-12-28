@@ -23,10 +23,17 @@ Protected values and identifying strings are omitted from native accessibility o
 
 Rebuild the application and any static dependents with the same SDK. Existing `Window` subclasses, `Widget` subclasses, and `InputEvent` visitors continue to compile without source changes.
 
-Four additive public queries are available from v0.6:
+### Reviewed declaration change
 
-- `window::Window::normalLogicalSize() const noexcept` and `window::Window::presentationState() const noexcept` are non-pure virtuals with safe defaults (`logicalSize()` and `{}`) so custom `Window` subclasses require no overrides while built-in backends report accurate floating bounds across maximize, minimize, fullscreen, tiled, and DPI changes.
-- `ui::LineEdit::canUndo() const noexcept` and `ui::LineEdit::canRedo() const noexcept` (inherited by `ui::TextEdit`) expose editor history availability without maintaining a duplicate `UndoStack`.
+- `ui::UiContext::sprites` changed from a value member (`SpriteAtlasCache`) to a reference (`SpriteAtlasCache&`) bound to `TextResources::sprites`, matching `GlyphAtlasCache& glyphs`. This allows multi-window applications sharing a `TextResources` instance to share color emoji sprites safely across windows. Standard member access (`ctx.sprites.atlas`, `ctx.sprites.get(...)`, `&ctx.sprites`) compiles unchanged; only code forming a pointer-to-member `&UiContext::sprites` or asserting the exact non-reference field type needs adjustment. `TextResources` is now explicitly non-copyable. The reviewed transition is recorded across the `v0.2.2`–`v0.5.0` baselines in `tests/fixtures/api-reviewed*.json`.
+
+### Additive public APIs in 0.6
+
+- **Window state and presentation queries:** `window::Window::normalLogicalSize() const noexcept` and `window::Window::presentationState() const noexcept` are non-pure virtuals with safe defaults (`logicalSize()` and `{}`), so custom `Window` subclasses require no overrides while built-in backends report accurate floating bounds across maximize, minimize, fullscreen, tiled, and DPI changes.
+- **Editor history queries:** `ui::LineEdit::canUndo() const noexcept` and `ui::LineEdit::canRedo() const noexcept` (inherited by `ui::TextEdit`) expose editor history availability without maintaining a duplicate `UndoStack`.
+- **Typography, cell width, and color glyphs:** `gfx::FontMetrics` adds monospace, underline, and strikeout fields; `gfx::FontFace` adds `isFixedPitch()` and `hasColorGlyph()`; `gfx::defaultMonospaceFont()` discovers a system monospace font; `gfx::eastAsianCellWidth()` reports terminal cell width (`0`/`1`/`2`); and `ui::GlyphAtlasCache::setMaxPages()` configures the mask atlas page cap (`4`–`16`). `FontFace::bitmapStrike()` preserves native strike metrics while `UiContext` scales color bitmap strikes for display.
+- **Layer-shell, external Vulkan rendering, and terminal windowing:** `window::WindowRole::LayerSurface`, `window::LayerShellConfig`, `window::WindowConfig::externalPresent`, `window::NativeSurfaceHandle::scale120`, extended `window::Key` values and `KeyEvent::{keysym, baseKeysym}`, `gpu::ExternalVulkanRenderer` (`<nuski/gpu/external_vulkan_renderer.h>`), and defaulted `window::Window` virtuals for layer-shell control, deferred external present synchronization, PRIMARY selection, interactive move/resize, and presentation feedback.
+- **Dock chrome styling:** `dock::DockChromeStyle`, `DockWorkspace::setChromeStyle()`, `DockWorkspace::setPanelTitle()`, and the `tabDoubleClicked` and `tabContextMenuRequested` signals.
 
 The `v0.5.0` public API snapshot and frozen consumer (`frozen_v050`) are registered alongside the earlier release baselines in `scripts/check_api_compat.py` and the installed SDK test.
 

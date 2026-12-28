@@ -7,50 +7,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <map>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <utility>
 
 namespace nuski::gpu {
 namespace detail {
-
-constexpr std::size_t kMaxClearEpochEntries = 1024;
-
-struct ClearEpochTable {
-    std::mutex mutex;
-    std::uint64_t globalEpoch = 1;
-    std::uint64_t nextEpoch = 1;
-    std::map<std::pair<std::uint64_t, unsigned>, std::uint64_t> epochs;
-};
-
-static ClearEpochTable& clearEpochTable() {
-    static ClearEpochTable table;
-    return table;
-}
-
-static std::uint64_t currentClearEpoch(std::uint64_t atlasIdentity, unsigned page) {
-    auto& table = clearEpochTable();
-    std::scoped_lock lock(table.mutex);
-    const auto it = table.epochs.find({atlasIdentity, page});
-    return it == table.epochs.end() ? table.globalEpoch : it->second;
-}
-
-static void bumpClearEpoch(std::uint64_t atlasIdentity, unsigned page) {
-    auto& table = clearEpochTable();
-    std::scoped_lock lock(table.mutex);
-    const std::pair<std::uint64_t, unsigned> key{atlasIdentity, page};
-    if (auto it = table.epochs.find(key); it != table.epochs.end()) {
-        it->second = ++table.nextEpoch;
-        return;
-    }
-    if (table.epochs.size() >= kMaxClearEpochEntries) {
-        table.epochs.clear();
-        table.globalEpoch = ++table.nextEpoch;
-    }
-    table.epochs.emplace(key, ++table.nextEpoch);
-}
 
 bool validSize(unsigned width, unsigned height) {
     return width && height && width <= 64 * 1024 * 1024 / height;
@@ -101,12 +63,10 @@ gfx::AtlasRect AtlasUploadTracker::dirtyForPage(const AtlasLayout& layout, unsig
                                                 bool fresh) const {
     const auto id = layout.atlas.identity();
     const auto epoch = layout.atlas.pageEpoch(page);
-    if (fresh || atlasIdentity != id || page >= epochs.size() || epochs[page] != epoch)
+    if (fresh || atlasIdentity != id || page >= epochs.size() || epochs[page] != epoch ||
+        page >= sizes.size() || sizes[page] != layout.atlas.pageSize(page) || page >= serials.size())
         return layout.dirty(page, true);
-    if (serials[page] == layout.atlas.pageMutationSerial(page)) return {};
-    const auto rect = layout.dirty(page, false);
-    if (clearEpochs[page] == currentClearEpoch(id, page) && !rect.empty()) return rect;
-    return layout.dirty(page, true);
+    return layout.atlas.dirtyRectSince(page, serials[page]);
 }
 
 void AtlasUploadTracker::markUploaded(const AtlasLayout& layout) {
@@ -116,10 +76,11 @@ void AtlasUploadTracker::markUploaded(const AtlasLayout& layout) {
     epochs.resize(count);
     serials.resize(count);
     clearEpochs.resize(count);
+    sizes.resize(count);
     for (unsigned i = 0; i < count; ++i) {
         epochs[i] = layout.atlas.pageEpoch(i);
         serials[i] = layout.atlas.pageMutationSerial(i);
-        clearEpochs[i] = currentClearEpoch(id, i);
+        sizes[i] = layout.atlas.pageSize(i);
     }
 }
 
@@ -177,7 +138,6 @@ void Frame::uploaded() {
         for (unsigned i = 0; i < a->pageCount(); ++i) {
             if (a->dirtyRect(i).empty()) continue;
             a->clearDirty(i);
-            bumpClearEpoch(a->identity(), i);
         }
     }
 }
@@ -231,6 +191,10 @@ public:
     Hybrid(NativeSurfaceHandle h, RendererPolicy p, Window* w)
         : handle(h), policy(p), sink(w), paused(h.widthPx == 0 || h.heightPx == 0) {
         if (policy == RendererPolicy::GpuFirst) upgradeToGpu();
+    }
+
+    void setSoftwareThreadPool(ThreadPool* pool) noexcept override {
+        software.setThreadPool(pool);
     }
 
     bool upgradeToGpu() override {

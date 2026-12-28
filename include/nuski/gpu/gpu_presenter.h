@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 
+namespace nuski { class ThreadPool; }
 namespace nuski::window { class Window; }
 
 namespace nuski::gpu {
@@ -35,6 +36,8 @@ public:
     // Hybrid present() leaves PresentResult::frameDigest zero. Hash the last
     // readable frame on demand (software BGRA or offscreen GPU RGBA).
     virtual std::uint64_t frameDigest() const = 0;
+    // The caller owns the pool and must keep it alive while attached.
+    virtual void setSoftwareThreadPool(ThreadPool*) noexcept {}
 };
 
 // The optional software commit sink must outlive the presenter.
@@ -89,6 +92,7 @@ struct AtlasUploadTracker {
     std::vector<std::uint64_t> epochs;
     std::vector<std::uint64_t> serials;
     std::vector<std::uint64_t> clearEpochs;
+    std::vector<unsigned> sizes;
 
     gfx::AtlasRect dirtyForPage(const AtlasLayout& layout, unsigned page, bool fresh) const;
     void markUploaded(const AtlasLayout& layout);

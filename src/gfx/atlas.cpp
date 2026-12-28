@@ -41,6 +41,11 @@ bool validWriteBuffer(AtlasRect r, unsigned channels, std::size_t dataSize, std:
     return stride >= bytes && dataSize >= bytes && (dataSize - bytes) / stride >= r.height - 1u;
 }
 
+bool overlapsWithGutters(AtlasRect a, AtlasRect b) {
+    return a.x < b.x + b.width + 2 && b.x < a.x + a.width + 2 &&
+           a.y < b.y + b.height + 2 && b.y < a.y + a.height + 2;
+}
+
 } // namespace
 
 SkylineAtlas::SkylineAtlas(AtlasFormat format, unsigned maxPages)
@@ -99,25 +104,28 @@ std::optional<AtlasRect> SkylineAtlas::Page::place(unsigned width, unsigned heig
     return rectAt(1, nextY - bucket + 1, width, height);
 }
 
-void SkylineAtlas::Page::markDirty(AtlasRect rect) {
-    if (dirty.empty()) {
-        dirty = rect;
-        return;
-    }
+static AtlasRect unionRect(AtlasRect dirty, AtlasRect rect) {
+    if (dirty.empty()) return rect;
     const unsigned x = std::min(rect.x, dirty.x);
     const unsigned y = std::min(rect.y, dirty.y);
-    dirty = rectAt(x, y, std::max(rect.x + rect.width, dirty.x + dirty.width) - x,
-                         std::max(rect.y + rect.height, dirty.y + dirty.height) - y);
+    return rectAt(x, y, std::max(rect.x + rect.width, dirty.x + dirty.width) - x,
+                       std::max(rect.y + rect.height, dirty.y + dirty.height) - y);
 }
 
-SkylineAtlas::Page SkylineAtlas::makePage(unsigned size) {
+void SkylineAtlas::Page::markDirty(AtlasRect rect, bool fullPage) {
+    ++mutationSerial;
+    history[mutationSerial % history.size()] = {mutationSerial, rect, fullPage};
+    dirty = unionRect(dirty, rect);
+}
+
+SkylineAtlas::Page SkylineAtlas::makePage(unsigned size, std::uint64_t previousSerial) {
     Page page;
     page.pixels.resize(size * size * channels());
     page.size = size;
     page.epoch = nextPageEpoch();
-    page.mutationSerial = 1;
+    page.mutationSerial = previousSerial;
     page.lastUsedTick = ++useTick_;
-    page.dirty = rectAt(0, 0, size, size);
+    page.markDirty(rectAt(0, 0, size, size), true);
     return page;
 }
 
@@ -130,8 +138,9 @@ void SkylineAtlas::grow(Page& page) {
     }
     page.size = maxSize;
     page.pixels.swap(pixels);
-    page.dirty = rectAt(0, 0, maxSize, maxSize);
-    ++page.mutationSerial;
+    page.freshSlots.clear();
+    ++page.contentEpoch;
+    page.markDirty(rectAt(0, 0, maxSize, maxSize), true);
 }
 
 bool SkylineAtlas::consumeFreshSlot(Page& page, AtlasRect rect) {
@@ -160,7 +169,6 @@ std::optional<AtlasRegion> SkylineAtlas::placeExisting(unsigned width, unsigned 
             grow(page);
         }
         if (auto rect = page.place(width, height)) {
-            if (!page.readFences.empty()) page.freshSlots.push_back(*rect);
             page.lastUsedTick = ++useTick_;
             return AtlasRegion{*rect, std::uint8_t(i), page.epoch};
         }
@@ -179,17 +187,21 @@ std::optional<AtlasRegion> SkylineAtlas::replacePage(unsigned width, unsigned he
     const auto victim = findEvictablePage();
     if (!victim) return {};
     auto& page = pages_[*victim];
-    const auto prevSerial = page.mutationSerial;
-    page = makePage(std::max(page.size, size));
-    page.mutationSerial = prevSerial + 1;
+    page = makePage(std::max(page.size, size), page.mutationSerial);
     return AtlasRegion{*page.place(width, height), std::uint8_t(*victim), page.epoch};
 }
 
 std::optional<AtlasRegion> SkylineAtlas::allocate(unsigned width, unsigned height) {
     if (width == 0 || height == 0 || width > maxSize - 2 || height > maxSize - 2) return {};
-    if (auto region = placeExisting(width, height, false)) return region;
-    if (auto region = placeExisting(width, height, true)) return region;
-    return replacePage(width, height);
+    auto region = placeExisting(width, height, false);
+    if (!region) region = placeExisting(width, height, true);
+    if (!region) region = replacePage(width, height);
+    if (!region) return {};
+    auto& slots = pages_[region->page].freshSlots;
+    // A delayed first write beyond this bound is conservatively an overwrite.
+    if (slots.size() == 256) slots.erase(slots.begin());
+    slots.push_back(region->rect);
+    return region;
 }
 
 bool SkylineAtlas::valid(AtlasRegion region) const {
@@ -204,7 +216,15 @@ bool SkylineAtlas::write(AtlasRegion region, std::span<const std::uint8_t> pixel
     auto& page = pages_[region.page];
     if (!page.fences.empty()) return false;
     if (!validWriteBuffer(region.rect, channels(), pixels.size(), stride)) return false;
-    if (!page.readFences.empty() && !consumeFreshSlot(page, region.rect)) return false;
+    if (!consumeFreshSlot(page, region.rect)) {
+        if (!page.readFences.empty()) return false;
+        // A caller can write a subrectangle of an allocation. Its enclosing
+        // slot must no longer admit a first write under a later read fence.
+        std::erase_if(page.freshSlots, [&](AtlasRect slot) {
+            return overlapsWithGutters(slot, region.rect);
+        });
+        ++page.contentEpoch;
+    }
 
     const auto r = region.rect;
     const unsigned bytes = r.width * channels();
@@ -217,7 +237,6 @@ bool SkylineAtlas::write(AtlasRegion region, std::span<const std::uint8_t> pixel
         std::copy_n(source + bytes - channels(), channels(), target + channels() + bytes);
     }
     page.markDirty(rectAt(r.x - 1, r.y - 1, r.width + 2, r.height + 2));
-    ++page.mutationSerial;
     return true;
 }
 
@@ -241,11 +260,14 @@ void SkylineAtlas::releaseFrameFence(std::uint64_t frameFence) {
     for (auto& page : pages_) {
         std::erase(page.fences, frameFence);
         std::erase(page.readFences, frameFence);
-        if (page.readFences.empty()) page.freshSlots.clear();
     }
 }
 
 void SkylineAtlas::touchPage(unsigned page) {
+    std::as_const(*this).touchPage(page);
+}
+
+void SkylineAtlas::touchPage(unsigned page) const {
     if (page < pageCount()) pages_[page].lastUsedTick = ++useTick_;
 }
 
@@ -255,6 +277,10 @@ unsigned SkylineAtlas::pageSize(unsigned page) const {
 
 std::uint64_t SkylineAtlas::pageEpoch(unsigned page) const {
     return page < pageCount() ? pages_[page].epoch : 0;
+}
+
+std::uint64_t SkylineAtlas::pageContentEpoch(unsigned page) const {
+    return page < pageCount() ? pages_[page].contentEpoch : 0;
 }
 
 std::uint64_t SkylineAtlas::pageMutationSerial(unsigned page) const {
@@ -269,6 +295,21 @@ std::span<const std::uint8_t> SkylineAtlas::pagePixels(unsigned page) const {
 AtlasRect SkylineAtlas::dirtyRect(unsigned page) const {
     if (page >= pageCount()) return {};
     return pages_[page].dirty;
+}
+
+AtlasRect SkylineAtlas::dirtyRectSince(unsigned page, std::uint64_t sinceSerial) const noexcept {
+    if (page >= pageCount()) return {};
+    const auto& p = pages_[page];
+    if (sinceSerial >= p.mutationSerial) return {};
+    const auto full = rectAt(0, 0, p.size, p.size);
+    if (!sinceSerial || p.mutationSerial - sinceSerial > p.history.size()) return full;
+    AtlasRect result{};
+    for (auto serial = p.mutationSerial; serial > sinceSerial; --serial) {
+        const auto& change = p.history[serial % p.history.size()];
+        if (change.serial != serial || change.fullPage) return full;
+        result = unionRect(result, change.rect);
+    }
+    return result;
 }
 
 void SkylineAtlas::clearDirty(unsigned page) {

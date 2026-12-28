@@ -2223,6 +2223,128 @@ void glyphAtlasFlatTableAndFallback(gfx::FontFace face) {
     transparentGlyphWarmsAtlasBeforePin();
 }
 
+void sharedAtlasRetention(gfx::FontFace face) {
+    auto resources = std::make_shared<TextResources>(face);
+    UiContext idle(resources), active(resources);
+    Label first("A"), second("New glyphs");
+    gfx::DrawList list;
+    idle.RenderFrame(first, list, 240, 80);
+    check(countGlyphMasks(list) == 1);
+    const auto layouts = idle.layoutPasses;
+    const auto semantics = idle.semanticPasses;
+    const auto generation = idle.glyphs.glyphMapGeneration();
+    active.RenderFrame(second, list, 240, 80, 1.5f);
+    check(active.glyphs.glyphMapGeneration() > generation);
+    const gfx::MaskImage mask{1, 1, {255}};
+    const auto slot = active.glyphs.mask("extra", mask).value();
+    check(slot.page == 0);
+    check(active.sprites.get("extra", {1, 1, {0, 0, 0, 255}}).has_value());
+    idle.RenderFrame(first, list, 240, 80);
+    check(idle.retainedHits == 1 && idle.layoutPasses == layouts && idle.semanticPasses == semantics);
+    auto& atlas = active.glyphs.atlas;
+    check(atlas.pinPage(0, 17));
+    const auto unused = active.glyphs.mask("other", mask).value();
+    atlas.releaseFrameFence(17);
+    check(unused.page == 1 && atlas.write(unused, mask.pixels));
+    idle.RenderFrame(first, list, 240, 80);
+    check(idle.retainedHits == 2 && idle.layoutPasses == layouts);
+    check(atlas.write(slot, mask.pixels));
+    idle.RenderFrame(first, list, 240, 80);
+    check(idle.retainedHits == 2 && idle.layoutPasses == layouts + 1);
+}
+
+void glyphHitEviction(gfx::FontFace face) {
+    GlyphAtlasCache cache(face);
+    cache.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 2);
+    gfx::DrawList list;
+    Painter painter(list);
+    const auto run = gfx::TextLayout::shape("Warm", cache.fonts, 16, 1.0);
+    auto draw = [&] { cache.draw(painter, run, 0, 20, 16, themeTokens().text); };
+    draw();
+    const auto count = cache.rasterizations;
+    check(count > 0);
+    const auto cold = cache.atlas.allocate(2046, 2046).value();
+    check(cold.page == 1);
+    draw();
+    const gfx::MaskImage large{2046, 2046, std::vector<std::uint8_t>(2046 * 2046, 255)};
+    check(cache.mask("full", large).value().page == cold.page);
+    check(!cache.atlas.valid(cold) && cache.pageEvictions == 1);
+    draw();
+    check(cache.rasterizations == count);
+}
+
+void cachePageEvictions(gfx::FontFace face) {
+    GlyphAtlasCache glyphs(face);
+    glyphs.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, 2);
+    auto& masks = glyphs.atlas;
+    const gfx::MaskImage mask{1, 1, {255}};
+    const auto a = glyphs.mask("hot", mask).value();
+    check(masks.allocate(2046, 2042).has_value());
+    const gfx::MaskImage tall{1, 3, {255, 255, 255}};
+    const auto b = glyphs.mask("cold", tall).value();
+    check(masks.allocate(2046, 2038).has_value());
+    check(glyphs.mask("hot", mask).value().epoch == a.epoch);
+    const gfx::MaskImage replacement{1, 7, std::vector<std::uint8_t>(7, 255)};
+    check(glyphs.mask("new", replacement).value().page == b.page);
+    check(glyphs.pageEvictions == 1 && masks.valid(a) && !masks.valid(b));
+    check(glyphs.mask("cold", tall).value().epoch != b.epoch);
+}
+
+void spriteCacheEvictions() {
+    SpriteAtlasCache sprites;
+    sprites.atlas = gfx::SkylineAtlas(gfx::AtlasFormat::RGBA8, 2);
+    const auto x = sprites.get("hot", {1, 1, {0, 0, 0, 255}}).value();
+    check(sprites.atlas.allocate(2046, 2042).has_value());
+    const auto y = sprites.get("cold", {1, 3, std::vector<std::uint8_t>(12, 255)}).value();
+    check(sprites.atlas.allocate(2046, 2038).has_value());
+    check(sprites.find("hot").value().epoch == x.epoch);
+    check(sprites.get("new", {1, 7, std::vector<std::uint8_t>(28, 255)}).value().page == y.page);
+    check(!sprites.find("cold") && sprites.atlas.valid(x));
+    check(sprites.get("hot", {}).value().epoch == x.epoch);
+    check(sprites.atlas.allocate(2046, 2046).value().page == y.page);
+}
+
+void cacheRotation() {
+    struct Counted {
+        unsigned& destroyed;
+        ~Counted() { ++destroyed; }
+    };
+    unsigned destroyed = 0;
+    using Cache = nuski::ui::detail::TwoGenCache<unsigned, std::unique_ptr<Counted>,
+                                               std::hash<unsigned>, std::equal_to<unsigned>>;
+    Cache cache;
+    for (unsigned i = 0; i < 3 * Cache::limit; ++i) {
+        const auto before = destroyed;
+        cache.insert(i, std::make_unique<Counted>(destroyed));
+        check(destroyed - before <= 32);
+        check(cache.find(i) != nullptr);
+    }
+    check(destroyed >= Cache::limit && cache.find(0u) == nullptr);
+}
+
+void mixedDrawTags(gfx::FontFace face) {
+    UiContext context(face);
+    Widget root;
+    auto& first = root.emplace<Label>("First");
+    auto& second = root.emplace<Label>("Second");
+    first.semanticId = second.semanticId = "same";
+    gfx::DrawList list;
+    auto render = [&] { context.RenderFrame(root, list, 240, 80); };
+    render();
+    const auto old = semanticHash(second.semanticId);
+    render();
+    check(context.semanticPasses == 1 && semanticHash(second.semanticId) == old);
+    second.semanticId = "renamed";
+    render();
+    check(!context.frameSemanticId(old));
+    const auto tag = semanticHash(second.semanticId);
+    const auto* current = context.frameSemanticId(tag);
+    check(current && current->nodeId == second.nodeId() && current->semanticId == "renamed");
+    second.visible = false;
+    render();
+    check(!context.frameSemanticId(tag));
+}
+
 void incrementalFrameChanges(gfx::FontFace face) {
     RetainedFixture f(face);
     auto& other = f.root.emplace<FlexBox>(Direction::Row);
@@ -2252,6 +2374,9 @@ void incrementalFrameChanges(gfx::FontFace face) {
     auto& custom = f.root.emplace<Widget>();
     render();
     const auto hits = f.c.retainedSubtreeHits;
+    const auto mixedPasses = f.c.semanticPasses;
+    render();
+    check(f.c.semanticPasses == mixedPasses);
     custom.value = "Changed";
     render();
     check(f.c.retainedSubtreeHits > hits);
@@ -2627,6 +2752,8 @@ void retainedFocusBlurAndSameAtlasInvalidation(gfx::FontFace face) {
                 auto region = f.c.glyphs.atlas.allocate(4, 4);
                 check(region.has_value());
                 std::vector<std::uint8_t> pixels(16, 255);
+                check(f.c.glyphs.atlas.write(*region, pixels));
+                pixels.front() = 0;
                 check(f.c.glyphs.atlas.write(*region, pixels));
                 check(f.c.glyphs.atlas.identity() == atlasId);
                 check(f.c.glyphs.atlas.pageMutationSerial(0) != serialBefore);
@@ -5869,6 +5996,8 @@ int main() {
     try {
         auto face = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
         check(face.has_value());
+        cacheRotation();
+        spriteCacheEvictions();
         for (auto test : {flex, gridAndStack, focusAndLifetime, choices, edit, multiline, scroll, listModes,
                           drag, overlays, kit, render, tooltipRegressions, overlayAndSaveBar, buttonFeedback,
                           selectionContrast, segmentFeedback, clearableEdit, railFeedback, listFeedback,
@@ -5883,6 +6012,7 @@ int main() {
                           labelWrapSanitizeAndTrailing, wrapSoftHyphenLinear, labelWrapMaxWidthClamp,
                           directGlyphFallbackInvalidatesCache, fontCollectionMutationsAndReplacement,
                           labelWrapAvailWidthClamp, wrapMixedInvisiblePrefixEmergency,
+                          sharedAtlasRetention, glyphHitEviction, cachePageEvictions, mixedDrawTags,
                           glyphAtlasFlatTableAndFallback, incrementalFrameChanges, retainedWarmReplayAndFlexScratch,
                           retainedLayoutFieldMutations, retainedPaintAndStateMutations,
                           retainedContextAtlasAndSubclassSoundness,

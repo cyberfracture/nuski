@@ -13,6 +13,7 @@
 #include <limits>
 #include <type_traits>
 #include <typeinfo>
+#include <utility>
 
 namespace nuski::ui {
 namespace {
@@ -431,12 +432,60 @@ void drawTextRun(Painter& p, GlyphAtlasCache& glyphs, RectF clip, const gfx::Sha
 
 enum class RetainedKind : std::uint8_t { FlexBox, Label, Button };
 
+using PageMask = std::array<std::uint64_t, 4>;
+
+void markUsed(PageMask& pages, std::uint8_t page) {
+    pages[page / 64] |= std::uint64_t{1} << (page % 64);
+}
+
+template<class Visit>
+bool visitUsedPages(const PageMask& pages, Visit visit) {
+    for (unsigned i = 0; i < pages.size(); ++i) {
+        for (auto bits = pages[i]; bits; bits &= bits - 1) {
+            if (!visit(i * 64 + static_cast<unsigned>(std::countr_zero(bits)))) return false;
+        }
+    }
+    return true;
+}
+
 struct AtlasSnapshot {
+    struct Page {
+        std::uint64_t epoch, content;
+        unsigned size;
+        bool operator==(const Page&) const = default;
+    };
     std::uint64_t identity{};
-    unsigned pageCount{};
-    std::vector<std::uint64_t> epochs;
-    std::vector<std::uint64_t> serials;
+    std::vector<Page> pages;
+
+    static Page read(const gfx::SkylineAtlas& atlas, unsigned page) {
+        return {atlas.pageEpoch(page), atlas.pageContentEpoch(page), atlas.pageSize(page)};
+    }
+
+    void capture(const gfx::SkylineAtlas& atlas, const PageMask& used) {
+        identity = atlas.identity();
+        pages.clear();
+        visitUsedPages(used, [&](unsigned page) {
+            pages.push_back(read(atlas, page));
+            atlas.touchPage(page);
+            return true;
+        });
+    }
+
+    bool matches(const gfx::SkylineAtlas& atlas, const PageMask& used) const noexcept {
+        if (atlas.identity() != identity) return false;
+        std::size_t index = 0;
+        return visitUsedPages(used, [&](unsigned page) {
+            return pages[index++] == read(atlas, page);
+        });
+    }
 };
+
+void touchUsedPages(const gfx::SkylineAtlas& atlas, const PageMask& used) {
+    visitUsedPages(used, [&](unsigned page) {
+        atlas.touchPage(page);
+        return true;
+    });
+}
 
 struct RetainedNode {
     Widget* ptr{};
@@ -518,14 +567,13 @@ bool sameTheme(const ThemeTokens& a, const ThemeTokens& b) noexcept {
 struct AtlasEpochSnapshot {
     std::uint64_t identity{};
     unsigned pageCount{};
-    std::vector<std::uint64_t> epochs;
+    std::array<std::uint64_t, 256> epochs{};
 };
 
 AtlasEpochSnapshot snapshotAtlasEpochs(const gfx::SkylineAtlas& atlas) {
     AtlasEpochSnapshot snap;
     snap.identity = atlas.identity();
     snap.pageCount = atlas.pageCount();
-    snap.epochs.resize(snap.pageCount);
     for (unsigned i = 0; i < snap.pageCount; ++i) {
         snap.epochs[i] = atlas.pageEpoch(i);
     }
@@ -553,28 +601,6 @@ struct PaintAtlasEpochs {
         return atlasEvictedSince(maskAtlas, masks) || atlasEvictedSince(spriteAtlas, sprites);
     }
 };
-
-void captureAtlasSnapshot(const gfx::SkylineAtlas& atlas, AtlasSnapshot& out) {
-    out.identity = atlas.identity();
-    out.pageCount = atlas.pageCount();
-    out.epochs.resize(out.pageCount);
-    out.serials.resize(out.pageCount);
-    for (unsigned i = 0; i < out.pageCount; ++i) {
-        out.epochs[i] = atlas.pageEpoch(i);
-        out.serials[i] = atlas.pageMutationSerial(i);
-    }
-}
-
-bool matchesAtlasSnapshot(const gfx::SkylineAtlas& atlas, const AtlasSnapshot& snap) noexcept {
-    if (atlas.identity() != snap.identity || atlas.pageCount() != snap.pageCount) return false;
-    for (unsigned i = 0; i < snap.pageCount; ++i) {
-        if (atlas.pageEpoch(i) != snap.epochs[i] ||
-            atlas.pageMutationSerial(i) != snap.serials[i]) {
-            return false;
-        }
-    }
-    return true;
-}
 
 std::optional<RetainedKind> classifyRetainedWidget(const Widget& w) noexcept {
     const auto& ti = typeid(w);
@@ -828,11 +854,12 @@ struct UiContext::RetainedFrame {
     float height{};
     float scale{};
     std::uint64_t tokenRevision{}, controlStyleRevision{};
-    std::uint64_t fontRevision{};
-    std::uint64_t glyphMapGeneration{};
+    std::uint64_t fontRevision{}, monoRevision{};
+    std::uint64_t glyphMapGeneration{}, glyphResetGeneration{};
     LayoutDirection baseDirection{};
     std::string language;
     std::uint64_t missingGlyphDelta{};
+    PageMask usedMaskPages{}, usedSpritePages{};
     AtlasSnapshot maskAtlas;
     AtlasSnapshot spriteAtlas;
     using Position = gfx::detail::DrawReplay::Position;
@@ -858,6 +885,8 @@ struct UiContext::RetainedFrame {
         }
     };
     std::vector<Leaf> leaves;
+    std::vector<std::uint32_t> mixedIds;
+    std::size_t nextId{};
     std::size_t leafBytes{};
     bool mixed{}, mixedAborted{}, semanticDirty{};
     std::vector<RetainedNode> nodes;
@@ -890,6 +919,24 @@ struct UiContext::RetainedFrame {
     }
 
     gfx::DrawList drawList;
+
+    void capturePages(const gfx::SkylineAtlas& masks, const gfx::SkylineAtlas& sprites) {
+        usedMaskPages = {};
+        usedSpritePages = {};
+        for (const auto& p : drawList.prims()) {
+            if (p.kind == unsigned(gfx::PrimKind::GlyphMask)) markUsed(usedMaskPages, p.atlas_page);
+            if (p.kind == unsigned(gfx::PrimKind::SpriteRgba)) markUsed(usedSpritePages, p.atlas_page);
+        }
+        maskAtlas.capture(masks, usedMaskPages);
+        spriteAtlas.capture(sprites, usedSpritePages);
+    }
+
+    bool matchesText(const GlyphAtlasCache& glyphs, std::uint64_t resets) const noexcept {
+        const auto* mono = glyphs.monospaceFonts();
+        return fontRevision == glyphs.fonts.revision() && monoRevision == (mono ? mono->revision() : 0) &&
+               glyphResetGeneration == resets &&
+               (!missingGlyphDelta || glyphMapGeneration == glyphs.glyphMapGeneration());
+    }
 };
 
 void IconMask::set(std::string key, gfx::MaskImage image) {
@@ -931,6 +978,7 @@ void GlyphAtlasCache::clearGlyphTable() const noexcept {
 void GlyphAtlasCache::invalidateGlyphMap() const {
     clearGlyphTable();
     cacheRevision_ = fonts.revision();
+    ++glyphResetGeneration_;
     ++glyphMapGeneration_;
 }
 
@@ -954,14 +1002,14 @@ const GlyphAtlasCache::Glyph* GlyphAtlasCache::findGlyph(std::uint64_t key) cons
     return nullptr;
 }
 
-void GlyphAtlasCache::growGlyphTable(std::size_t minCap) {
+void GlyphAtlasCache::rebuildGlyphTable(std::size_t minCap, bool prune) {
     std::size_t cap = entries_.empty() ? 256 : entries_.size();
     while (cap < minCap) cap <<= 1;
     std::vector<GlyphSlot> next(cap);
     const std::size_t mask = cap - 1;
     std::size_t live = 0;
     for (const auto& slot : entries_) {
-        if (!slot.occupied) continue;
+        if (!slot.occupied || (prune && !slot.glyph.valid(atlas))) continue;
         std::size_t idx = static_cast<std::size_t>(mixGlyphKey(slot.key)) & mask;
         while (next[idx].occupied) idx = (idx + 1) & mask;
         next[idx] = slot;
@@ -973,7 +1021,7 @@ void GlyphAtlasCache::growGlyphTable(std::size_t minCap) {
 
 const GlyphAtlasCache::Glyph& GlyphAtlasCache::storeGlyph(std::uint64_t key, const Glyph& glyph) {
     if (entries_.empty() || (entryCount_ + 1) * 2 > entries_.size()) {
-        growGlyphTable(std::max<std::size_t>(256, entries_.size() * 2));
+        rebuildGlyphTable(std::max<std::size_t>(256, entries_.size() * 2), false);
     }
     const std::size_t mask = entries_.size() - 1;
     std::size_t idx = static_cast<std::size_t>(mixGlyphKey(key)) & mask;
@@ -986,22 +1034,44 @@ const GlyphAtlasCache::Glyph& GlyphAtlasCache::storeGlyph(std::uint64_t key, con
     return entries_[idx].glyph;
 }
 
-std::optional<gfx::AtlasRegion> GlyphAtlasCache::allocateAtlasRegion(unsigned w, unsigned h) {
-    const unsigned prevPages = atlas.pageCount();
-    prevPageEpochs_.resize(prevPages);
-    for (unsigned i = 0; i < prevPages; ++i) {
-        prevPageEpochs_[i] = atlas.pageEpoch(i);
+static bool pagesReplaced(const gfx::SkylineAtlas& atlas, std::vector<std::uint64_t>& epochs) {
+    const auto count = atlas.pageCount();
+    bool replaced = count < epochs.size();
+    epochs.resize(count);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto old = std::exchange(epochs[i], atlas.pageEpoch(i));
+        if (old && old != epochs[i]) replaced = true;
     }
+    return replaced;
+}
+
+std::optional<gfx::AtlasRegion> GlyphAtlasCache::allocateAtlasRegion(unsigned w, unsigned h) {
+    if (atlasIdentity_ != atlas.identity()) reset();
+    // Include pages allocated directly through the public atlas before this call.
+    while (prevPageEpochs_.size() < atlas.pageCount())
+        prevPageEpochs_.push_back(atlas.pageEpoch(static_cast<unsigned>(prevPageEpochs_.size())));
     auto region = atlas.allocate(w, h);
-    if (region && unsigned(region->page) < prevPages &&
-        region->epoch != prevPageEpochs_[region->page]) {
+    if (pagesReplaced(atlas, prevPageEpochs_)) {
         ++pageEvictions;
+        if (entryCount_) rebuildGlyphTable(entries_.size(), true);
+        std::erase_if(masks_, [this](const auto& item) { return !atlas.valid(item.second); });
+        if (sprites_) sprites_->prune();
     }
     return region;
 }
 
+void GlyphAtlasCache::reset() {
+    // The public atlas may be swapped out temporarily. Keep probe chains for
+    // a restored atlas, validating each hit against its original page epoch.
+    atlasIdentity_ = atlas.identity();
+    masks_.clear();
+    prevPageEpochs_.clear();
+    ++glyphResetGeneration_;
+}
+
 void GlyphAtlasCache::setMaxPages(unsigned maxPages) {
     atlas = gfx::SkylineAtlas(gfx::AtlasFormat::R8, std::clamp(maxPages, 4u, 16u));
+    atlasIdentity_ = atlas.identity();
     masks_.clear();
     prevPageEpochs_.clear();
     invalidateGlyphMap();
@@ -1021,16 +1091,17 @@ bool GlyphAtlasCache::drawColor(Painter& p, const gfx::FontFace& face, std::uint
     const gfx::Rgba8 opaqueInk{ink.r, ink.g, ink.b, 255};
     const auto key = colorGlyphKey(face, faceId, glyphId, pxQ, opaqueInk, monospace);
     auto region = sprites_->find(key);
-    auto metric = colorGlyphs_.find(key);
-    if (!region || metric == colorGlyphs_.end()) {
+    auto& metrics = sprites_->colorGlyphs_;
+    auto metric = metrics.find(key);
+    if (!region || metric == metrics.end()) {
         const auto rendered = rasterizeColorGlyph(face, glyphId, snappedPx, opaqueInk);
         if (!rendered) return false;
-        metric = colorGlyphs_.insert_or_assign(key, ColorGlyphMetrics{
+        region = sprites_->get(key, rendered->image);
+        if (!region) return false;
+        metric = metrics.insert_or_assign(key, SpriteAtlasCache::ColorGlyphMetrics{
             rendered->left, rendered->top, float(rendered->image.width), float(rendered->image.height)
         }).first;
-        region = sprites_->get(key, rendered->image);
     }
-    if (!region) return false;
     const auto& color = metric->second;
     const RectF box{float(std::floor(x)) + color.left,
                     std::round(baseline - offsetY / 64.f) - color.top,
@@ -1088,6 +1159,7 @@ void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float
         return;
     }
     const auto pxQ = quantizeGlyphPx(px);
+    unsigned lastPage = 256;
     double pen = x;
     for (const auto& g : run.glyphs) {
         const double pos = std::round((pen + g.offset_x / 64.0) * 4) / 4;
@@ -1101,6 +1173,10 @@ void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float
         const auto phase = static_cast<unsigned>((pos - std::floor(pos)) * 4);
         const auto* glyph = lookup(g.face_id, g.glyph_id, px, pxQ, phase, collection, useMonospace);
         if (!glyph || glyph->empty) continue;
+        if (lastPage != glyph->region.page) {
+            lastPage = glyph->region.page;
+            atlas.touchPage(lastPage);
+        }
         const RectF b{float(std::floor(pos)) + glyph->left,
                       std::round(baseline - g.offset_y / 64.f) - glyph->top,
                       glyph->width, glyph->height};
@@ -1110,7 +1186,10 @@ void GlyphAtlasCache::draw(Painter& p, const gfx::ShapedRun& run, float x, float
 
 std::optional<gfx::AtlasRegion> GlyphAtlasCache::mask(std::string key, const gfx::MaskImage& image) {
     auto it = masks_.find(key);
-    if (it != masks_.end() && atlas.valid(it->second)) return it->second;
+    if (it != masks_.end() && atlas.valid(it->second)) {
+        atlas.touchPage(it->second.page);
+        return it->second;
+    }
     if (!validPixels(image, 1)) return {};
     auto region = allocateAtlasRegion(image.width, image.height);
     if (!region || !atlas.write(*region, image.pixels)) {
@@ -1122,19 +1201,26 @@ std::optional<gfx::AtlasRegion> GlyphAtlasCache::mask(std::string key, const gfx
 
 std::optional<gfx::AtlasRegion> SpriteAtlasCache::find(const std::string& key) const {
     auto it = entries_.find(key);
-    if (it != entries_.end() && atlas.valid(it->second)) return it->second;
-    return {};
+    if (it == entries_.end() || !atlas.valid(it->second)) return {};
+    atlas.touchPage(it->second.page);
+    return it->second;
+}
+
+void SpriteAtlasCache::prune() {
+    if (!pagesReplaced(atlas, prevPageEpochs_)) return;
+    std::erase_if(entries_, [this](const auto& item) { return !atlas.valid(item.second); });
+    std::erase_if(colorGlyphs_, [this](const auto& item) { return !entries_.contains(item.first); });
 }
 
 std::optional<gfx::AtlasRegion> SpriteAtlasCache::get(std::string key, const gfx::Image& image) {
-    auto it = entries_.find(key);
-    if (it != entries_.end() && atlas.valid(it->second)) return it->second;
+    if (auto hit = find(key)) return hit;
     if (!validPixels(image, 4)) return {};
     auto data = image.pixels;
     for (size_t i = 0; i < data.size(); i += 4)
         for (size_t k = i; k < i + 3; ++k)
             data[k] = gfx::Rgba8::multiply(data[k], data[i + 3]);
     auto region = atlas.allocate(image.width, image.height);
+    prune();
     if (!region || !atlas.write(*region, data)) return {};
     return entries_[std::move(key)] = *region;
 }
@@ -1472,12 +1558,11 @@ bool UiContext::matchesRetainedViewport(const Widget& root, float w, float h,
 
 bool UiContext::matchesRetainedContext() const noexcept {
     const auto& rf = *retainedFrame_;
-    return rf.fontRevision == glyphs.fonts.revision() &&
-           rf.glyphMapGeneration == glyphs.glyphMapGeneration() &&
+    return rf.matchesText(glyphs, glyphs.glyphResetGeneration_) &&
            rf.language == language && rf.baseDirection == baseDirection &&
            rf.controlStyleRevision == controlStyleRevision_ &&
-           matchesAtlasSnapshot(glyphs.atlas, rf.maskAtlas) &&
-           matchesAtlasSnapshot(sprites.atlas, rf.spriteAtlas);
+           rf.maskAtlas.matches(glyphs.atlas, rf.usedMaskPages) &&
+           rf.spriteAtlas.matches(sprites.atlas, rf.usedSpritePages);
 }
 
 bool UiContext::canCheckRetained(const Widget& root, float w, float h,
@@ -1639,6 +1724,7 @@ bool UiContext::paintMixedLeaf(Widget& w, Painter& p) {
         w.textTruncated = leaf.node.textTruncated;
         p.setSemanticId(sid);
     } else {
+        rf.semanticDirty = true;
         const auto before = glyphs.missingGlyphs;
         w.paintContents(p, *this);
         captureCommonFields(w, *kind, w.structureVersion(), true, leaf.node);
@@ -1662,7 +1748,10 @@ bool UiContext::paintMixed(Widget& root, Painter& p, float w, float h) {
     rf.reuse = rf.valid && rf.mixed && matchesRetainedViewport(root, w, h, scale) &&
                matchesRetainedContext() && rf.tokenRevision == tokenRevision_;
     rf.valid = false;
-    rf.mixed = rf.semanticDirty = true;
+    rf.mixed = true;
+    rf.semanticDirty = !rf.reuse;
+    if (!rf.reuse) clearFrameIds();
+    rf.nextId = 0;
     rf.mixedAborted = false;
     const auto revision = tokenRevision_;
     rf.nodes.clear();
@@ -1672,6 +1761,9 @@ bool UiContext::paintMixed(Widget& root, Painter& p, float w, float h) {
     ScopedFlag guard(mixing_);
     root.paintTree(p, *this);
     gfx::detail::DrawReplay::end(p);
+    trimMixedIds();
+    rf.semanticDirty |= rf.next != rf.leaves.size();
+    if (!rf.semanticDirty) rf.semanticDirty = !mixedSemanticsMatch(root);
     rf.leaves.resize(rf.next);
     return !rf.mixedAborted && !rf.leaves.empty() && revision == tokenRevision_;
 }
@@ -1785,6 +1877,8 @@ void UiContext::replayRetained(gfx::DrawList& list) {
     for (const auto& node : retainedFrame_->nodes) {
         if (node.painted) node.ptr->textTruncated = node.textTruncated;
     }
+    touchUsedPages(glyphs.atlas, retainedFrame_->usedMaskPages);
+    touchUsedPages(sprites.atlas, retainedFrame_->usedSpritePages);
     glyphs.missingGlyphs += retainedFrame_->missingGlyphDelta;
     ++retainedHits;
     syncCursor();
@@ -1812,13 +1906,15 @@ void UiContext::captureRetained(Widget& root, const gfx::DrawList& list, float w
     rf.tokenRevision = tokenRevision_;
     rf.controlStyleRevision = controlStyleRevision_;
     rf.fontRevision = glyphs.fonts.revision();
+    const auto* mono = glyphs.monospaceFonts();
+    rf.monoRevision = mono ? mono->revision() : 0;
+    rf.glyphResetGeneration = glyphs.glyphResetGeneration_;
     rf.glyphMapGeneration = glyphs.glyphMapGeneration();
     rf.language = language;
     rf.baseDirection = baseDirection;
     rf.missingGlyphDelta = missingGlyphDelta;
-    captureAtlasSnapshot(glyphs.atlas, rf.maskAtlas);
-    captureAtlasSnapshot(sprites.atlas, rf.spriteAtlas);
     rf.drawList = list;
+    rf.capturePages(glyphs.atlas, sprites.atlas);
     retainedPrimBytesCopied += list.prims().size_bytes();
     rf.valid = true;
 }
@@ -1828,7 +1924,40 @@ const FrameSemanticId* UiContext::frameSemanticId(std::uint32_t id) const noexce
     return it == frameIds_.end() ? nullptr : &it->second;
 }
 
+void UiContext::clearFrameIds() {
+    frameIds_.clear();
+    frameKeys_.clear();
+    nextFrameId_ = 1;
+    if (retainedFrame_) retainedFrame_->mixedIds.clear();
+}
+
+// Preserve the stable prefix of registrations. Reassign only the suffix on
+// reorder, rename or virtual row changes, including colliding draw tags.
+void UiContext::trimMixedIds() {
+    auto& rf = *retainedFrame_;
+    if (rf.nextId == rf.mixedIds.size()) return;
+    while (rf.mixedIds.size() > rf.nextId) {
+        const auto key = rf.mixedIds.back();
+        frameKeys_.erase(frameIds_.at(key).nodeId);
+        frameIds_.erase(key);
+        rf.mixedIds.pop_back();
+    }
+    nextFrameId_ = 1;
+    rf.semanticDirty = true;
+}
+
+void UiContext::checkMixedId(NodeId node, std::string_view name) {
+    auto& rf = *retainedFrame_;
+    if (rf.nextId == rf.mixedIds.size()) return;
+    // A freshly painted leaf registers once before and once inside paintContents.
+    if (rf.nextId && frameIds_.at(rf.mixedIds[rf.nextId - 1]).nodeId == node) return;
+    const auto& entry = frameIds_.at(rf.mixedIds[rf.nextId]);
+    if (entry.nodeId == node && entry.semanticId == name) ++rf.nextId;
+    else trimMixedIds();
+}
+
 std::uint32_t UiContext::registerFrameId(NodeId node, std::string_view name) {
+    if (mixing_) checkMixedId(node, name);
     if (auto it = frameKeys_.find(node); it != frameKeys_.end()) return it->second;
     // Preserve legacy draw tags when available. Only node IDs identify widgets.
     auto key = semanticHash(name);
@@ -1839,6 +1968,10 @@ std::uint32_t UiContext::registerFrameId(NodeId node, std::string_view name) {
     }
     frameIds_.emplace(key, FrameSemanticId{node, std::string(name)});
     frameKeys_.emplace(node, key);
+    if (mixing_) {
+        retainedFrame_->mixedIds.push_back(key);
+        ++retainedFrame_->nextId;
+    }
     return key;
 }
 
@@ -1873,19 +2006,16 @@ void UiContext::paintRootBackground(Painter& p, RectF bounds) const {
 
 bool UiContext::paintRoot(Widget& root, Painter& p, float w, float h, bool cleared) {
     const bool recording = prepareRetained(root, p, w, h, !cleared);
-    if (!recording || !retainedFrame_->reuse) {
-        frameIds_.clear();
-        frameKeys_.clear();
-        nextFrameId_ = 1;
-    }
     paintRootBackground(p, root.bounds);
     if (recording) {
+        if (!retainedFrame_->reuse) clearFrameIds();
         ScopedFlag guard(retaining_);
         root.paintTree(p, *this);
         gfx::detail::DrawReplay::end(p);
     } else if (!cleared && !isDragging() && !tooltipReady_ && !root.children().empty()) {
         return paintMixed(root, p, w, h);
     } else {
+        clearFrameIds();
         root.paintTree(p, *this);
     }
     return recording;

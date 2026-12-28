@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+namespace nuski { class ThreadPool; }
+namespace nuski::gpu { class HybridPresenter; }
 namespace nuski::a11y { class PlatformA11y; }
 
 namespace nuski::app {
@@ -53,7 +55,7 @@ private:
 
     ui::UiContext context_;
     std::unique_ptr<ui::Widget> root_;
-    std::unique_ptr<window::Presenter> presenter_;
+    std::unique_ptr<gpu::HybridPresenter> presenter_;
     std::unique_ptr<a11y::PlatformA11y> accessibility_;
     gfx::DrawList frame_;
     bool painting_{};
@@ -83,6 +85,7 @@ public:
     void run();
 
 private:
+    void ensureSoftwarePool();
     window::WindowHandle create(std::unique_ptr<ui::Widget>, window::WindowConfig, bool headless);
     void connect(window::WindowHandle, const std::shared_ptr<WindowSession>&);
     void retire(window::WindowHandle);
@@ -90,6 +93,7 @@ private:
     EventLoop& loop_;
     window::WindowManager windows_;
     std::shared_ptr<ui::TextResources> resources_;
+    std::unique_ptr<ThreadPool> softwarePool_;
     std::vector<std::shared_ptr<WindowSession>> sessions_;
     std::string error_;
     std::uint64_t nextGeneration_{1};

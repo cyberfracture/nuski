@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
+#include <list>
 #include <map>
 #include <numeric>
 #include <tuple>
@@ -27,11 +29,6 @@ struct Widths {
     float minimum{}, preferred{};
 };
 
-struct SpanKey {
-    std::size_t start{}, length{};
-    InlineStyle style;
-};
-
 bool sameOptionalColor(const std::optional<Color>& a, const std::optional<Color>& b) noexcept {
     if (a.has_value() != b.has_value()) return false;
     return !a || (a->r == b->r && a->g == b->g && a->b == b->b && a->a == b->a);
@@ -43,13 +40,11 @@ bool sameInlineFlags(const InlineStyle& a, const InlineStyle& b) noexcept {
 }
 
 bool sameInlineStyle(const InlineStyle& a, const InlineStyle& b) noexcept {
-    return sameInlineFlags(a, b) && a.fontSizePx == b.fontSizePx && a.href == b.href &&
+    const bool sameSize = a.fontSizePx == b.fontSizePx ||
+                          (std::isnan(a.fontSizePx) && std::isnan(b.fontSizePx));
+    return sameInlineFlags(a, b) && sameSize && a.href == b.href &&
            a.fontFamily == b.fontFamily && sameOptionalColor(a.foreground, b.foreground) &&
            sameOptionalColor(a.background, b.background);
-}
-
-bool operator==(const SpanKey& a, const SpanKey& b) noexcept {
-    return a.start == b.start && a.length == b.length && sameInlineStyle(a.style, b.style);
 }
 
 void mixHash(std::size_t& h, std::size_t v) noexcept {
@@ -60,7 +55,7 @@ void hashOptColor(std::size_t& h, const std::optional<Color>& c) noexcept {
     mixHash(h, c ? std::size_t(c->rgba8()) + 1u : 0u);
 }
 
-void hashSpanKey(std::size_t& h, const SpanKey& s) noexcept {
+void hashSpanKey(std::size_t& h, const InlineSpan& s) noexcept {
     mixHash(h, s.start);
     mixHash(h, s.length);
     const std::size_t bits = (s.style.bold ? 1u : 0u) | (s.style.italic ? 2u : 0u) |
@@ -68,7 +63,7 @@ void hashSpanKey(std::size_t& h, const SpanKey& s) noexcept {
                              (s.style.monospace ? 16u : 0u) |
                              (static_cast<std::size_t>(s.style.verticalAlign) << 5);
     mixHash(h, bits);
-    mixHash(h, std::hash<float>{}(s.style.fontSizePx));
+    mixHash(h, std::isnan(s.style.fontSizePx) ? 0 : std::hash<float>{}(s.style.fontSizePx));
     mixHash(h, std::hash<std::string_view>{}(s.style.href));
     mixHash(h, std::hash<std::string_view>{}(s.style.fontFamily));
     hashOptColor(h, s.style.foreground);
@@ -81,17 +76,38 @@ bool hasImageSpan(const Block& b) noexcept {
     return false;
 }
 
+struct TextShapeKeyView {
+    BlockKind kind;
+    int headingLevel;
+    gfx::BidiDirection dir;
+    std::string_view text;
+    std::span<const InlineSpan> spans;
+};
+
 struct TextShapeKey {
-    BlockKind kind{BlockKind::Paragraph};
-    int headingLevel{};
-    gfx::BidiDirection dir{gfx::BidiDirection::Auto};
+    BlockKind kind;
+    int headingLevel;
+    gfx::BidiDirection dir;
     std::string text;
-    std::vector<SpanKey> spans;
-    bool operator==(const TextShapeKey&) const = default;
+    std::vector<InlineSpan> spans;
+
+    operator TextShapeKeyView() const noexcept { return {kind, headingLevel, dir, text, spans}; }
+};
+
+struct TextShapeKeyEqual {
+    using is_transparent = void;
+    bool operator()(TextShapeKeyView a, TextShapeKeyView b) const noexcept {
+        auto equal = [](const InlineSpan& x, const InlineSpan& y) {
+            return x.start == y.start && x.length == y.length && sameInlineStyle(x.style, y.style);
+        };
+        return a.kind == b.kind && a.headingLevel == b.headingLevel && a.dir == b.dir &&
+               a.text == b.text && std::ranges::equal(a.spans, b.spans, equal);
+    }
 };
 
 struct TextShapeKeyHash {
-    std::size_t operator()(const TextShapeKey& k) const noexcept {
+    using is_transparent = void;
+    std::size_t operator()(TextShapeKeyView k) const noexcept {
         std::size_t h = std::hash<std::string_view>{}(k.text);
         mixHash(h, static_cast<std::size_t>(k.kind));
         mixHash(h, static_cast<std::size_t>(k.headingLevel));
@@ -100,17 +116,6 @@ struct TextShapeKeyHash {
         return h;
     }
 };
-
-TextShapeKey makeTextShapeKey(const Block& b, gfx::BidiDirection dir) {
-    TextShapeKey key;
-    key.kind = b.kind;
-    key.headingLevel = b.kind == BlockKind::Heading ? b.style.headingLevel : 0;
-    key.dir = dir;
-    key.text = b.text;
-    key.spans.reserve(b.spans.size());
-    for (const auto& s : b.spans) key.spans.push_back({s.start, s.length, s.style});
-    return key;
-}
 
 struct RichLayoutCache {
     static constexpr std::size_t kMaxShapedEntries = 4096;
@@ -133,19 +138,54 @@ struct RichLayoutCache {
     const gfx::FontCollection* mono{};
     std::uint64_t monoRevision{};
     gfx::DocumentImageCache* images{};
-    std::size_t imageCount{};
+    std::uint64_t imageRevision{};
     float base{};
     float scale{};
     std::unordered_map<Key, std::vector<Piece>, KeyHash> imagePieces;
-    std::unordered_map<Key, const std::vector<Piece>*, KeyHash> blockPieces;
-    std::unordered_map<TextShapeKey, std::vector<Piece>, TextShapeKeyHash> shapedText;
+    // Map nodes survive rehash. Only the list borrows their keys, and no
+    // block-address cache holds pointers to evictable entries.
+    using Recency = std::list<const TextShapeKey*>;
+    struct Shaped {
+        std::vector<Piece> pieces;
+        Recency::iterator age;
+    };
+    Recency recent;
+    std::unordered_map<TextShapeKey, Shaped, TextShapeKeyHash, TextShapeKeyEqual> shapedText;
+
+    template<class Shape>
+    const std::vector<Piece>& lookup(const Block& b, gfx::BidiDirection dir, Shape shape) {
+        TextShapeKeyView view{b.kind, b.kind == BlockKind::Heading ? b.style.headingLevel : 0,
+                              dir, b.text, b.spans};
+        auto it = shapedText.find(view);
+        if (it != shapedText.end()) {
+            recent.splice(recent.begin(), recent, it->second.age);
+            return it->second.pieces;
+        }
+        if (recent.size() >= kMaxShapedEntries) {
+            auto old = shapedText.find(*recent.back());
+            recent.pop_back();
+            shapedText.erase(old);
+        }
+        TextShapeKey key{view.kind, view.headingLevel, dir, b.text, b.spans};
+        it = shapedText.emplace(std::move(key), Shaped{shape(), {}}).first;
+        try {
+            it->second.age = recent.insert(recent.begin(), &it->first);
+        } catch (...) {
+            shapedText.erase(it);
+            throw;
+        }
+        return it->second.pieces;
+    }
+
     std::unordered_map<Key, Widths, KeyHash> intrinsics;
 
     void clear(bool clearShaped) noexcept {
         imagePieces.clear();
-        blockPieces.clear();
         intrinsics.clear();
-        if (clearShaped) shapedText.clear();
+        if (clearShaped) {
+            recent.clear();
+            shapedText.clear();
+        }
         document = nullptr;
     }
 
@@ -156,20 +196,16 @@ struct RichLayoutCache {
     }
 
     bool matchesDoc(const RichDocument& doc, gfx::DocumentImageCache* img) const noexcept {
-        const auto count = img ? img->size() : 0;
-        return document == &doc && generation == doc.generation && images == img && imageCount == count;
+        const auto revision = img ? img->revision() : 0;
+        return document == &doc && generation == doc.generation && images == img && imageRevision == revision;
     }
 
     void sync(const RichDocument& doc, const gfx::FontCollection& f, const gfx::FontCollection* m,
               gfx::DocumentImageCache* img, float b, float s) {
         const bool sameFonts = matchesFonts(f, m, b, s);
-        if (!sameFonts || shapedText.size() > kMaxShapedEntries) {
-            blockPieces.clear();
-            shapedText.clear();
-        }
+        if (!sameFonts) clear(true);
         if (sameFonts && matchesDoc(doc, img)) return;
         imagePieces.clear();
-        blockPieces.clear();
         intrinsics.clear();
         document = &doc;
         generation = doc.generation;
@@ -178,7 +214,7 @@ struct RichLayoutCache {
         mono = m;
         monoRevision = m ? m->revision() : 0;
         images = img;
-        imageCount = img ? img->size() : 0;
+        imageRevision = img ? img->revision() : 0;
         base = b;
         scale = s;
     }
@@ -362,19 +398,11 @@ struct Shaper {
     std::vector<Piece> pieces(const Block& b, std::size_t index) const;
     const std::vector<Piece>& cachedPieces(const Block& b) const {
         const RichLayoutCache::Key key{&b, inherited};
-        if (auto it = layoutCache->blockPieces.find(key); it != layoutCache->blockPieces.end())
-            return *it->second;
-        if (detail::hasImageSpan(b)) {
-            auto& stored = layoutCache->imagePieces.emplace(key, pieces(b, 0)).first->second;
-            layoutCache->blockPieces.emplace(key, &stored);
-            return stored;
-        }
-        auto textKey = detail::makeTextShapeKey(b, inherited);
-        auto it = layoutCache->shapedText.find(textKey);
-        if (it == layoutCache->shapedText.end())
-            it = layoutCache->shapedText.emplace(std::move(textKey), pieces(b, 0)).first;
-        layoutCache->blockPieces.emplace(key, &it->second);
-        return it->second;
+        if (!detail::hasImageSpan(b))
+            return layoutCache->lookup(b, inherited, [&] { return pieces(b, 0); });
+        auto& images = layoutCache->imagePieces;
+        if (auto it = images.find(key); it != images.end()) return it->second;
+        return images.emplace(key, pieces(b, 0)).first->second;
     }
 };
 
@@ -737,9 +765,20 @@ class LayoutBuilder {
         for (auto& p : markers) {
             p.run.baseline = baseline;
             p.run.rect.y = baseline - p.ascent;
+            out.runMetrics_.push_back({p.ascent, 0});
             addRun(std::move(p.run));
         }
         markers.clear();
+    }
+
+    void measureLine(const LineBox& line, RichLayout::LineMetrics& metrics) const {
+        metrics.top = line.rect.y;
+        metrics.bottom = line.rect.bottom();
+        for (auto j = line.firstRun; j < line.firstRun + line.runCount; ++j) {
+            const auto& r = out.runs_[j].rect;
+            metrics.top = std::min(metrics.top, r.y);
+            metrics.bottom = std::max(metrics.bottom, r.bottom());
+        }
     }
 
     void commit(Row& row, Lane lane, float& y, bool justify) {
@@ -756,21 +795,25 @@ class LayoutBuilder {
         for (auto i : row.visual()) {
             auto& p = row.pieces[i];
             auto& r = p.run;
+            r.start.blockIndex = r.end.blockIndex = index;
             r.rect.x = x;
             r.baseline = baseline + p.shift;
             r.rect.y = r.baseline - p.ascent;
             line.rect.width = r.rect.right() - line.rect.x;
             x = r.rect.right() + (p.breakAfter ? gap : 0);
+            out.runMetrics_.push_back({p.ascent, p.shift});
             addRun(std::move(r));
         }
         line.runCount = out.runs_.size() - line.firstRun;
+        out.lineMetrics_.push_back({row.ascent, 0, 0});
+        measureLine(line, out.lineMetrics_.back());
         out.lines_.push_back(line);
         y += line.rect.height;
         row = {};
     }
 
     // Emergency wrap only at extended grapheme boundaries.
-    void split(const Block& b, const Flow& flow, Piece& p, Row& row, Lane& lane, float& y) {
+    void split(const Block& b, const Flow& flow, const Piece& p, Row& row, Lane& lane, float& y) {
         auto start = p.run.start.utf8Offset;
         auto str = std::string_view(b.text).substr(start, p.run.end.utf8Offset - start);
         for (auto cluster : segmentGraphemes(str)) {
@@ -802,11 +845,7 @@ class LayoutBuilder {
     }
 
     float paragraph(const Block& b, const Flow& flow, float y) {
-        auto parts = shaper.cachedPieces(b);
-        for (auto& p : parts) {
-            p.run.start.blockIndex = index;
-            p.run.end.blockIndex = index;
-        }
+        const auto& parts = shaper.cachedPieces(b);
         Row row{};
         Lane lane = flow.area;
         bool wrap = b.kind != BlockKind::Pre;
@@ -819,7 +858,7 @@ class LayoutBuilder {
             word = p.endsWord();
             if (wrap && p.needsSplit(lane.width))
                 split(b, flow, p, row, lane, y);
-            else row.add(std::move(p));
+            else row.add(p);
             if (newline) commit(row, lane, y, false);
         }
         ++index;
@@ -891,6 +930,34 @@ class LayoutBuilder {
         return block(b, std::move(placed), top + outer.top);
     }
 
+    using Slice = RichLayout::BlockSlice;
+
+    static bool simpleBlock(const Block& b) {
+        return b.children.empty() && b.kind != BlockKind::Table && b.style.floatMode == FloatMode::None;
+    }
+
+    Slice startSlice() const {
+        return {out.lines_.size(), 0, out.runs_.size(), 0, out.fills_.size(), 0,
+                out.borders_.size(), 0, index, 0};
+    }
+
+    void finishSlice(Slice slice, RectF rect, const Block& b) {
+        slice.lineCount = out.lines_.size() - slice.firstLine;
+        slice.runCount = out.runs_.size() - slice.firstRun;
+        slice.fillCount = out.fills_.size() - slice.firstFill;
+        slice.borderCount = out.borders_.size() - slice.firstBorder;
+        slice.textBlockCount = index - slice.firstTextBlock;
+        slice.right = rect.right();
+        slice.bottom = rect.bottom();
+        for (auto i = slice.firstRun; i < out.runs_.size(); ++i) {
+            slice.right = std::max(slice.right, out.runs_[i].rect.right());
+            slice.bottom = std::max(slice.bottom, out.runs_[i].rect.bottom());
+        }
+        if (!simpleBlock(b)) out.simpleFlow_ = false;
+        out.blockBounds_.push_back(rect);
+        out.blockSlices_.push_back(slice);
+    }
+
     float sequence(const std::vector<Block>& blocks, Lane area, float y, bool topLevel = false) {
         Flow flow{area};
         float margin = 0;
@@ -901,8 +968,9 @@ class LayoutBuilder {
             // Floats clear and reserve their full margin box. Only normal
             // flow collapses margins before positioning the border box.
             auto top = flow.clear(y + (floating ? margin : collapse(margin, m.top)), s.clear);
+            auto slice = startSlice();
             auto rect = place(b, flow, top, floating ? m : EdgeInsets{});
-            if (topLevel) out.blockBounds_.push_back(rect);
+            if (topLevel) finishSlice(slice, rect, b);
             if (floating) {
                 rect.x -= m.left;
                 rect.width += m.left + m.right;
@@ -1033,12 +1101,133 @@ class LayoutBuilder {
         return rect;
     }
 
+    template<class T>
+    static void splice(std::vector<T>& dst, std::size_t first, std::size_t count, std::vector<T>& src) {
+        auto at = dst.begin() + first;
+        const auto common = std::min(count, src.size());
+        std::move(src.begin(), src.begin() + common, at);
+        at += common;
+        if (count > common) dst.erase(at, at + (count - common));
+        if (src.size() > common)
+            dst.insert(at, std::make_move_iterator(src.begin() + common), std::make_move_iterator(src.end()));
+    }
+
+    void replaceSlice(RichLayout& dst, std::size_t k) {
+        auto& old = dst.blockSlices_[k];
+        auto next = out.blockSlices_.front();
+        for (auto& line : out.lines_) line.firstRun += old.firstRun;
+        splice(dst.lines_, old.firstLine, old.lineCount, out.lines_);
+        splice(dst.lineMetrics_, old.firstLine, old.lineCount, out.lineMetrics_);
+        splice(dst.runs_, old.firstRun, old.runCount, out.runs_);
+        splice(dst.runMetrics_, old.firstRun, old.runCount, out.runMetrics_);
+        splice(dst.fills_, old.firstFill, old.fillCount, out.fills_);
+        splice(dst.borders_, old.firstBorder, old.borderCount, out.borders_);
+        next.firstLine = old.firstLine;
+        next.firstRun = old.firstRun;
+        next.firstFill = old.firstFill;
+        next.firstBorder = old.firstBorder;
+        old = next;
+        dst.blockBounds_[k] = out.blockBounds_.front();
+    }
+
+    void moveLine(std::size_t i, float y, std::size_t& fill, Slice& slice) {
+        auto& line = out.lines_[i];
+        line.rect.y = y;
+        auto& metrics = out.lineMetrics_[i];
+        const float baseline = y + metrics.ascent;
+        metrics.top = y;
+        metrics.bottom = line.rect.bottom();
+        for (auto j = line.firstRun; j < line.firstRun + line.runCount; ++j) {
+            auto& r = out.runs_[j];
+            r.baseline = baseline + out.runMetrics_[j].shift;
+            r.rect.y = r.baseline - out.runMetrics_[j].ascent;
+            metrics.top = std::min(metrics.top, r.rect.y);
+            metrics.bottom = std::max(metrics.bottom, r.rect.bottom());
+            slice.bottom = std::max(slice.bottom, r.rect.bottom());
+            if (r.style.background) out.fills_[fill++].rect = r.rect;
+        }
+    }
+
+    void moveBlock(std::size_t k, const Block& b, float top) {
+        auto& slice = out.blockSlices_[k];
+        auto& rect = out.blockBounds_[k];
+        rect.y = top;
+        auto pad = insets(b.style);
+        float y = top + pad.top;
+        auto fill = slice.firstFill + b.style.background.has_value();
+        slice.bottom = 0;
+        if (b.kind == BlockKind::Hr) {
+            out.fills_[fill].rect.y = y;
+            y += 1;
+        }
+        for (auto i = slice.firstLine; i < slice.firstLine + slice.lineCount; ++i) {
+            moveLine(i, y, fill, slice);
+            y += out.lines_[i].rect.height;
+        }
+        rect.height = y - top + pad.bottom;
+        slice.bottom = std::max(slice.bottom, rect.bottom());
+        if (b.style.background) out.fills_[slice.firstFill].rect = rect;
+        for (auto i = slice.firstBorder; i < slice.firstBorder + slice.borderCount; ++i) {
+            auto& edge = out.borders_[i];
+            edge.from.y = edge.bottomEdge ? rect.bottom() : top;
+            edge.to.y = edge.from.x == edge.to.x ? rect.bottom() : edge.from.y;
+        }
+    }
+
+    static float blockTop(const RichLayout& layout, const RichDocument& doc, std::size_t k) {
+        float y = k ? layout.blockBounds_[k - 1].bottom() : 0;
+        float margin = k ? margins(doc.blocks[k - 1].style).bottom : 0;
+        return y + collapse(margin, margins(doc.blocks[k].style).top);
+    }
+
+    void shiftFollowing(const RichDocument& doc, std::size_t k) {
+        for (++k; k < doc.blocks.size(); ++k) {
+            auto& s = out.blockSlices_[k];
+            const auto& prev = out.blockSlices_[k - 1];
+            auto first = prev.firstRun + prev.runCount;
+            s.firstLine = prev.firstLine + prev.lineCount;
+            s.firstFill = prev.firstFill + prev.fillCount;
+            s.firstBorder = prev.firstBorder + prev.borderCount;
+            if (first != s.firstRun) {
+                for (auto i = s.firstLine; i < s.firstLine + s.lineCount; ++i)
+                    out.lines_[i].firstRun = out.lines_[i].firstRun - s.firstRun + first;
+                s.firstRun = first;
+            }
+            auto top = blockTop(out, doc, k);
+            if (top != out.blockBounds_[k].y) moveBlock(k, doc.blocks[k], top);
+        }
+        out.width_ = out.viewportWidth_;
+        out.height_ = out.blockBounds_.back().bottom() + margins(doc.blocks.back().style).bottom;
+        for (const auto& s : out.blockSlices_) {
+            out.width_ = std::max(out.width_, s.right);
+            out.height_ = std::max(out.height_, s.bottom);
+        }
+    }
+
 public:
     explicit LayoutBuilder(Shaper s) : shaper(s) {}
+    RichLayout patch(const RichDocument& doc, float width, RichLayout&& previous, std::size_t k) {
+        if (!previous.simpleFlow_ || previous.viewportWidth_ != width ||
+            previous.blockSlices_.size() != doc.blocks.size() || k >= doc.blocks.size() ||
+            previous.generation_ != doc.generation || !simpleBlock(doc.blocks[k])) return build(doc, width);
+        index = previous.blockSlices_[k].firstTextBlock;
+        auto before = startSlice();
+        auto top = blockTop(previous, doc, k);
+        const auto& b = doc.blocks[k];
+        auto rect = place(b, Flow{{0, width}}, top, {});
+        finishSlice(before, rect, b);
+        previous.text_[before.firstTextBlock] = b.text;
+        replaceSlice(previous, k);
+        out = std::move(previous);
+        shiftFollowing(doc, k);
+        out.buildIndexes();
+        return std::move(out);
+    }
+
     RichLayout build(const RichDocument& doc, float width) {
         out.generation_ = doc.generation;
         out.scale_ = shaper.scale;
-        out.width_ = width;
+        out.viewportWidth_ = out.width_ = width;
         for (auto part : doc.textBlocks()) {
             out.text_.push_back(part.block->text);
             out.separators_.push_back(part.separator);
@@ -1046,6 +1235,7 @@ public:
         out.blockBounds_.reserve(doc.blocks.size());
         float bottom = sequence(doc.blocks, {0, width}, 0, true);
         out.height_ = std::max(out.height_, bottom);
+        out.buildIndexes();
         return std::move(out);
     }
 };
@@ -1058,6 +1248,18 @@ RichLayout detail::layoutCached(const RichDocument& doc, const FontCollection& f
     cache.sync(doc, fonts, monospace, images, clampedBase, clampedScale);
     Shaper shaper{fonts, monospace, images, doc.generation, clampedBase, clampedScale, &cache};
     return LayoutBuilder(shaper).build(doc, std::max(1.f, dimension(width)));
+}
+
+RichLayout detail::layoutCachedPatch(const RichDocument& doc, const FontCollection& fonts, float width,
+                                     float base, float scale, DocumentImageCache* images,
+                                     const FontCollection* mono, RichLayoutCache& cache,
+                                     RichLayout&& previous, std::size_t block) {
+    const bool reuse = cache.matchesFonts(fonts, mono, base, scale) && cache.matchesDoc(doc, images);
+    cache.clear(false);
+    if (!reuse) return layoutCached(doc, fonts, width, base, scale, images, mono, cache);
+    cache.sync(doc, fonts, mono, images, base, scale);
+    Shaper shaper{fonts, mono, images, doc.generation, base, scale, &cache};
+    return LayoutBuilder(shaper).patch(doc, std::max(1.f, dimension(width)), std::move(previous), block);
 }
 
 RichLayout RichLayoutEngine::layout(const RichDocument& doc, const FontCollection& fonts, float width,
@@ -1083,10 +1285,99 @@ DocPos RichLayout::end() const {
     return {text_.size() - 1, text_.back().size()};
 }
 
+void detail::VerticalIndex::add(float top, float bottom) {
+    minTop.push_back(top);
+    maxBottom.push_back(maxBottom.empty() ? bottom : std::max(bottom, maxBottom.back()));
+}
+
+void detail::VerticalIndex::finish() {
+    for (auto i = minTop.size(); i > 1; --i)
+        minTop[i - 2] = std::min(minTop[i - 2], minTop[i - 1]);
+}
+
+TableBox::Range detail::VerticalIndex::range(float top, float bottom) const {
+    auto first = std::lower_bound(maxBottom.begin(), maxBottom.end(), top) - maxBottom.begin();
+    auto last = std::upper_bound(minTop.begin(), minTop.end(), bottom) - minTop.begin();
+    return {std::size_t(first), std::size_t(std::max(first, last) - first)};
+}
+
+void RichLayout::buildIndexes() {
+    auto reset = [](detail::VerticalIndex& v) {
+        v.maxBottom.clear();
+        v.minTop.clear();
+    };
+    reset(lineMaxBottom_);
+    reset(paintLines_);
+    reset(fillIndex_);
+    reset(borderIndex_);
+    textBlockFirstRun_.assign(text_.size(), runs_.size());
+    textBlockRunCount_.assign(text_.size(), 0);
+    for (std::size_t i = 0; i < lines_.size(); ++i) {
+        const auto& line = lines_[i];
+        lineMaxBottom_.add(line.rect.y, line.rect.bottom());
+        paintLines_.add(lineMetrics_[i].top, lineMetrics_[i].bottom);
+        // Every committed line ends in a paragraph run, even for empty
+        // paragraphs. Leading markers can belong to an enclosing wrapper.
+        if (!line.runCount) continue;
+        auto stop = line.firstRun + line.runCount;
+        auto block = runs_[stop - 1].start.blockIndex;
+        auto& first = textBlockFirstRun_[block];
+        first = std::min(first, line.firstRun);
+        textBlockRunCount_[block] = stop - first;
+    }
+    for (const auto& f : fills_) fillIndex_.add(f.rect.y, f.rect.bottom());
+    for (const auto& b : borders_) borderIndex_.add(b.from.y - b.edge.width / 2, b.to.y + b.edge.width / 2);
+    lineMaxBottom_.finish();
+    paintLines_.finish();
+    fillIndex_.finish();
+    borderIndex_.finish();
+}
+
+std::span<const InlineRun> RichLayout::visibleRuns(float top, float bottom) const {
+    auto [first, count] = paintLines_.range(top, bottom);
+    if (!count) return {};
+    const auto& last = lines_[first + count - 1];
+    const auto start = lines_[first].firstRun;
+    return std::span(runs_).subspan(start, last.firstRun + last.runCount - start);
+}
+
+const InlineRun* RichLayout::caretRun(DocPos p, const LineBox** active) const {
+    if (p.blockIndex >= textBlockFirstRun_.size()) return nullptr;
+    const auto start = textBlockFirstRun_[p.blockIndex];
+    const auto stop = start + textBlockRunCount_[p.blockIndex];
+    const InlineRun* match = nullptr;
+    for (auto j = start; j < stop; ++j) {
+        const auto& r = runs_[j];
+        if (r.marker || p < r.start || p > r.end) continue;
+        match = &r;
+        if (p < r.end) break;
+    }
+    if (match && active) {
+        const auto index = std::size_t(match - runs_.data());
+        auto it = std::upper_bound(lines_.begin(), lines_.end(), index,
+                                   [](auto n, const LineBox& line) { return n < line.firstRun; });
+        *active = &*std::prev(it);
+    }
+    return match;
+}
+
+namespace {
+TableBox::Range nearestLines(const detail::VerticalIndex& index, float y) {
+    auto [first, count] = index.range(y, y);
+    // In a gap include all ties on either side. With overlapping source
+    // order the candidate interval can be nonempty even inside a gap.
+    auto last = first + count;
+    float above = first ? index.maxBottom[first - 1] : y;
+    float below = last < index.minTop.size() ? index.minTop[last] : y;
+    return index.range(above, below);
+}
+} // namespace
+
 DocPos RichLayout::hitTest(PointF point) const {
     auto best = std::pair{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
     const InlineRun* match = nullptr;
-    for (const auto& line : lines_) {
+    auto [first, count] = nearestLines(lineMaxBottom_, point.y);
+    for (const auto& line : std::span(lines_).subspan(first, count)) {
         float dy = std::max({0.f, line.rect.y - point.y, point.y - line.rect.bottom()});
         if (dy > best.first) continue;
         for (std::size_t i = 0; i < line.runCount; ++i) {
@@ -1108,7 +1399,8 @@ DocPos RichLayout::hitTest(PointF point) const {
 }
 
 std::string RichLayout::linkAt(PointF point) const {
-    for (auto it = runs_.rbegin(); it != runs_.rend(); ++it) {
+    const auto visible = visibleRuns(point.y, point.y);
+    for (auto it = visible.rbegin(); it != visible.rend(); ++it) {
         const auto& r = *it;
         if (r.style.href.empty()) continue;
         auto b = r.rect;
@@ -1150,7 +1442,15 @@ struct Folded {
         return !pos || offsets[pos] != offsets[pos - 1];
     }
     explicit Folded(std::string_view source) {
+        bytes.reserve(source.size());
+        offsets.reserve(source.size() + 1);
         for (std::size_t i = 0; i < source.size();) {
+            const char c = source[i];
+            if (static_cast<unsigned char>(c) < 128) {
+                bytes += c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) : c;
+                offsets.push_back(i++);
+                continue;
+            }
             auto next = decodeUtf8(source, i).next_byte;
             auto scalar = source.substr(i, next - i);
             bytes += core::caseFold(scalar);
@@ -1180,7 +1480,18 @@ std::vector<RectF> RichLayout::selectionRects(DocPos a, DocPos b) const {
     if (b < a) std::swap(a, b);
     std::vector<RectF> result;
     if (a == b) return result;
-    for (const auto& r : runs_) appendSelection(result, r, a, b, scale_);
+    for (auto i = a.blockIndex; i < textBlockFirstRun_.size() && i <= b.blockIndex; ++i) {
+        auto runs = std::span(runs_).subspan(textBlockFirstRun_[i], textBlockRunCount_[i]);
+        for (const auto& r : runs) appendSelection(result, r, a, b, scale_);
+    }
+    return result;
+}
+
+std::vector<RectF> RichLayout::visibleSelection(DocPos a, DocPos b, std::span<const InlineRun> runs) const {
+    if (a == b) return {};
+    if (b < a) std::swap(a, b);
+    std::vector<RectF> result;
+    for (const auto& r : runs) appendSelection(result, r, a, b, scale_);
     return result;
 }
 

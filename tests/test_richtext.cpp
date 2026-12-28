@@ -194,6 +194,60 @@ Block table() {
     return t;
 }
 
+bool sameBox(gfx::RectF a, gfx::RectF b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+void compareLayout(const RichLayout& actual, const RichLayout& cold) {
+    CHECK(actual.width() == cold.width());
+    CHECK(actual.height() == cold.height());
+    CHECK(std::ranges::equal(actual.blockBounds(), cold.blockBounds(), sameBox));
+    CHECK(actual.lines().size() == cold.lines().size());
+    for (std::size_t i = 0; i < cold.lines().size(); ++i) {
+        CHECK(sameBox(actual.lines()[i].rect, cold.lines()[i].rect));
+        CHECK(actual.lines()[i].firstRun == cold.lines()[i].firstRun);
+        CHECK(actual.lines()[i].runCount == cold.lines()[i].runCount);
+    }
+    CHECK(actual.runs().size() == cold.runs().size());
+    for (std::size_t i = 0; i < cold.runs().size(); ++i) {
+        const auto& a = actual.runs()[i];
+        const auto& b = cold.runs()[i];
+        CHECK(a.start == b.start && a.end == b.end);
+        CHECK(a.baseline == b.baseline && sameBox(a.rect, b.rect));
+        CHECK(a.style.href == b.style.href);
+        CHECK(actual.hitTest({b.rect.x, b.baseline}) == cold.hitTest({b.rect.x, b.baseline}));
+    }
+    CHECK(actual.fills().size() == cold.fills().size());
+    for (std::size_t i = 0; i < cold.fills().size(); ++i)
+        CHECK(sameBox(actual.fills()[i].rect, cold.fills()[i].rect));
+    CHECK(actual.borders().size() == cold.borders().size());
+    for (std::size_t i = 0; i < cold.borders().size(); ++i) {
+        CHECK(actual.borders()[i].from.y == cold.borders()[i].from.y);
+        CHECK(actual.borders()[i].to.y == cold.borders()[i].to.y);
+    }
+}
+
+void incrementalLayout(gfx::FontCollection& fonts, bool withTable) {
+    auto item = linked();
+    item.kind = BlockKind::ListItem;
+    item.style.listMarker = ListMarker::Decimal;
+    item.style.background = Color{11, 25, 45};
+    item.style.borders.bottom = {1.5f, {45, 78, 34}, BorderStyle::Solid};
+    item.spans.front().style.background = Color{67, 89, 23};
+    RichDocument doc{{paragraph("first"), item, paragraph("אבג דהו"), item}};
+    if (withTable) doc.blocks.push_back(table());
+    auto cache = richtext::detail::createRichLayoutCache();
+    auto layout = richtext::detail::layoutCached(doc, fonts, 123, 14, 1, nullptr, nullptr, *cache);
+    for (auto text : {"Link to a much longer paragraph with more lines", "Link"}) {
+        auto glyphs = layout.runs().front().shaped.glyphs.data();
+        doc.blocks[1].text = text;
+        layout = richtext::detail::layoutCachedPatch(doc, fonts, 123, 14, 1, nullptr, nullptr,
+                                                      *cache, std::move(layout), 1);
+        if (!withTable) CHECK(layout.runs().front().shaped.glyphs.data() == glyphs);
+        compareLayout(layout, RichLayoutEngine::layout(doc, fonts, 123));
+    }
+}
+
 void tables(gfx::FontCollection& fonts) {
     auto t = table();
     RichDocument doc{{t}};
@@ -704,6 +758,84 @@ void gradient(ui::UiContext& ctx) {
     CHECK(ctx.sprites.atlas.pageCount() <= 4);
 }
 
+void imageRevisions() {
+    gfx::DocumentImageCache images(8);
+    gfx::Image pixel{1, 1, {32, 42, 52, 255}};
+    CHECK(images.revision() == 0);
+    CHECK(images.insert(1, "a", pixel));
+    CHECK(images.insert(1, "b", pixel));
+    auto b = images.entryRevision(1, "b");
+    CHECK(images.entryRevision(1, "a") != 0);
+    CHECK(images.insert(2, "a", pixel));
+    CHECK(images.entryRevision(1, "a") == 0);
+    CHECK(images.entryRevision(1, "b") == b);
+    auto revision = images.revision();
+    CHECK(!images.insert(1, "b", {}));
+    CHECK(!images.erase(1, "a"));
+    CHECK(images.purgeGeneration(3) == 0);
+    CHECK(images.revision() == revision);
+    CHECK(images.purgeGeneration(1) == 1);
+    CHECK(images.revision() == ++revision);
+    CHECK(images.erase(2, "a"));
+    CHECK(images.revision() == ++revision);
+    images.clear();
+    CHECK(images.revision() == ++revision);
+}
+
+void implicitAnchor(ui::UiContext& ctx) {
+    gfx::DocumentImageCache cache;
+    RichDocument doc;
+    doc.blocks.resize(80, paragraph("An introduction to text wrapping across several columns."));
+    doc.blocks[0] = paragraph("\ufffc");
+    doc.blocks[0].spans.push_back({0, 3, {}, true, "photo", {}, 0, 0});
+    DocumentView view(std::move(doc), &cache);
+    gfx::DrawList list;
+    ctx.RenderFrame(view, list, 620, 90);
+    view.setScrollOffset({0, view.layout().blockBounds()[37].y + 3});
+    auto verify = [&] {
+        ctx.RenderFrame(view, list, 185, 90);
+        CHECK(view.scrollOffset().y == view.layout().blockBounds()[37].y + 3);
+    };
+    verify();
+    view.setZoom(1.5f);
+    verify();
+    gfx::Image photo{32, 90, std::vector<std::uint8_t>(32 * 90 * 4, 255)};
+    CHECK(cache.insert(0, "photo", photo));
+    verify();
+    CHECK(view.layout().runs().front().rect.height == 90);
+    photo.pixels[0] = 0;
+    CHECK(cache.insert(0, "photo", photo));
+    verify();
+    std::swap(photo.width, photo.height);
+    CHECK(cache.insert(0, "photo", photo));
+    verify();
+    CHECK(view.layout().runs().front().rect.height == 32);
+    std::swap(photo.width, photo.height);
+    CHECK(cache.insert(0, "photo", photo));
+    view.setScrollOffset({0, 400});
+    ctx.RenderFrame(view, list, 185, 90);
+    CHECK(view.scrollOffset().y == 400);
+}
+
+void findAnchor(ui::UiContext& ctx) {
+    RichDocument doc;
+    doc.blocks.resize(40, paragraph("other"));
+    for (auto i : {8, 15, 23}) doc.blocks[i].text = "target";
+    DocumentView view(doc);
+    gfx::DrawList list;
+    ctx.RenderFrame(view, list, 240, 60);
+    view.setFindQuery("TARGET");
+    CHECK(view.nextFindMatch());
+    doc.blocks[3].text = "target";
+    view.updateDocument(std::move(doc));
+    view.setZoom(1.5f);
+    view.setFindQuery("TARGET");
+    CHECK(view.findMatches().size() == 4);
+    CHECK(view.scrollOffset().y == view.layout().blockBounds()[15].y - 10);
+    CHECK(view.nextFindMatch());
+    CHECK(view.scrollOffset().y == view.layout().blockBounds()[23].y - 10);
+}
+
 void tileReplacement(const gfx::FontFace& face) {
     ui::UiContext ctx(face);
     gfx::DocumentImageCache cache;
@@ -719,7 +851,11 @@ void tileReplacement(const gfx::FontFace& face) {
     gfx::DrawList list;
     auto insert = [&](std::uint8_t red) {
         image.pixels[image.pixels.size() - 4] = red;
+        const auto oldRevision = cache.revision();
+        const auto oldEntry = cache.entryRevision(13, "replace");
         CHECK(cache.insert(13, "replace", image));
+        CHECK(cache.revision() == oldRevision + 1);
+        CHECK(cache.entryRevision(13, "replace") > oldEntry);
     };
     auto verify = [&](unsigned red) {
         ctx.RenderFrame(v, list, 32, 32);
@@ -988,6 +1124,8 @@ int main() {
     nested(fonts);
     flow(fonts);
     tables(fonts);
+    incrementalLayout(fonts, false);
+    incrementalLayout(fonts, true);
     fractionalBorders(fonts);
     floatIntervals(fonts);
     lowerShelf(fonts);
@@ -1004,6 +1142,9 @@ int main() {
     view(ctx);
     images(ctx);
     gradient(ctx);
+    imageRevisions();
+    implicitAnchor(ctx);
+    findAnchor(ctx);
     tileReplacement(*face);
     tileShelves(*face, false);
     tileShelves(*face, true);

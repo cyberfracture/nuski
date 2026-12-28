@@ -57,6 +57,8 @@ public:
     void endTransaction();
     bool canUndo() const;
     bool canRedo() const;
+    // Storage charged to the shared undo and redo budget.
+    std::size_t historyBytes() const noexcept;
     bool undo();
     bool redo();
 

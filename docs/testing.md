@@ -124,6 +124,14 @@ python3 scripts/compare_frames.py --before build/before-*.json --after build/aft
 
 The comparator checks the iteration count and final primitive count. It takes the median of each set of run medians and requires at least 20% lower mutation time with at most 5% higher unchanged time. Use `--min-gain 0` to guard an existing mutation baseline. Reports predating the dedicated mutation entry are accepted as baselines.
 
+### Larger workloads (`large_workloads`)
+
+`bench_nuski` also records four representative larger workloads under `large_workloads`: `table_model_100k` (100,000-row table build, scroll, sort, filter, shift-span selection, mutation, delayed 128-row pages, and scroll/selection anchor stability), `rich_editor_400_blocks` (400-block mixed document with headings, lists, links, inline images, and tables across initial layout, idle repaint, typing, backspace, caret movement, IME preedit, undo bursts, and resize/zoom), `plain_editor_4k_lines` (4,000-line wrapped editor across repaint, caret movement, append, mid-document insert, multi-edit, and resize), and `multi_window_4_shared_text` (four windows sharing one `TextResources`, measuring mutating window, idle sibling reuse, and multi-presenter atlas upload bytes). Each operation measures frame time (`p50_us`, `p95_us`), `layoutPasses`, `semanticPasses`, ordinary C++ `allocations`, `bytesAllocated`, `liveBytesDelta`, and `peakLiveBytesDelta` separately (verified by `test_bench_allocations`). Compare matched physical-host Release LTO reports with:
+
+```sh
+python3 scripts/compare_v07.py --before build/before-*.json --after build/after-*.json
+```
+
 ## Desktop behavior and lifetime checks
 
 `foundation_items` covers row identity, projection order, scroll anchors, shared selection and asynchronous page delivery. `foundation_tasks` checks progress, failure, cancellation and 256 generated teardown schedules. `foundation_actions` drives scoped shortcuts, a modal, an accessible click and undo/redo. [Desktop state and background work](desktop-foundations.md) describes the corresponding APIs.
@@ -137,7 +145,7 @@ build/sanitize/test_foundations soak
 
 ## Public API and Unicode conformance
 
-`scripts/check_api_compat.py` compares the generated declarations with the compressed release specs in [the fixtures](../tests/fixtures/README.md) (`v0.2.2` through `v0.5.0`). It checks names, headers, bases, members, signatures, aliases, enum positions and struct field order. The nine differences predating this gate plus the reviewed v0.6 `UiContext::sprites` reference transition are listed in `tests/fixtures/api-reviewed.json`, and later baselines each have separate review files recording the `UiContext::sprites` reference transition. Each record names the exact replacement declaration. Further changes to that replacement fail the check. The installed SDK test also compiles the published starters (`v0.3.0`, `v0.4.0`, and `v0.5.0` frozen consumers) and a window subclass that visits every v0.4.0 input event. Rebuild static consumers with a matching SDK and compiler.
+`scripts/check_api_compat.py` compares the generated declarations with the compressed release specs in [the fixtures](../tests/fixtures/README.md) (`v0.2.2` through `v0.6.0`). It checks names, headers, bases, members, signatures, aliases, enum positions and struct field order. The nine differences predating this gate plus the reviewed v0.6 `UiContext::sprites` reference transition are listed in `tests/fixtures/api-reviewed.json`, and later baselines each have separate review files (`api-reviewed-v0.6.0.json` is empty). Each record names the exact replacement declaration. Further changes to that replacement fail the check. The installed SDK test also compiles the published starters (`v0.3.0`, `v0.4.0`, `v0.5.0`, and `v0.6.0` frozen consumers) and a window subclass that visits every v0.4.0 input event. Rebuild static consumers with a matching SDK and compiler.
 
 The Unicode tests run all 91,707 bidirectional character cases, 766 grapheme cases and 19,338 line-breaking cases from the pinned [Unicode 17 UCD](https://www.unicode.org/Public/17.0.0/ucd/). They require zero failures and the expected number of cases. A failure reports the original UCD line number. The Python driver decompresses the local data and feeds the C++ binary without network access. For example, run `python3 scripts/unicode_conformance.py build/sanitize/test_conformance line`.
 

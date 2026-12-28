@@ -37,6 +37,18 @@ Rebuild the application and any static dependents with the same SDK. Existing `W
 
 The `v0.5.0` public API snapshot and frozen consumer (`frozen_v050`) are registered alongside the earlier release baselines in `scripts/check_api_compat.py` and the installed SDK test.
 
+## Moving a 0.6 application to 0.7
+
+Rebuild the application and any static dependents with the same SDK. Version 0.7 introduces **zero breaking public declaration changes** relative to 0.6.0; existing `Window` subclasses, `Widget` subclasses, `InputEvent` visitors, and frozen `v0.3.0`–`v0.6.0` consumers compile unchanged.
+
+### Additive public APIs in 0.7
+
+- **Large-table & list projection updates:** `ui::ItemModel::load(..., std::string_view supersedeKey)` adds an optional task superseding key for concurrent or per-range delayed page loads without canceling unrelated loads; `ui::KeyedSelectionModel::revision()` exposes a monotonic selection revision; `ui::TableView::rowsUpdated(first, last)` invalidates only the affected painted row range; and `ui::VirtualList` adds `spliceItems(...)`, `moveItem(...)`, `updateRange(...)`, and `select(index, bool reveal)` for in-place updates that preserve active scrollbar/reorder drag state and scroll anchors.
+- **Document layout & rich-text editing:** `richtext::RichLayout::blockBounds()` exposes per-block layout rectangles; `richtext::DocumentView` adds `setScrollOffset(gfx::PointF)` and `scrollToBlock(std::size_t)` alongside implicit `DocPos` scroll anchoring across edits, resizes, zoom changes, and image updates; and `richtext::RichTextEditor::historyBytes()` reports live undo/redo delta memory usage (bounded to 8 MiB / 256 transactions).
+- **Multi-window atlas sharing & software threading:** `gfx::DocumentImageCache` adds `revision()` and `entryRevision(documentGeneration, key)` for zero-copy cache invalidation; `gfx::SkylineAtlas` adds `pageContentEpoch(page)`, `dirtyRectSince(page, sinceSerial)`, and a `const` `touchPage(page)` overload so multiple presenters upload only incremental dirty rectangles without mutating shared atlas state; and `gpu::HybridPresenter::setSoftwareThreadPool(ThreadPool*) noexcept` lets `Application` share one worker pool across windows on software presentation paths.
+
+The `v0.6.0` public API snapshot (`tests/fixtures/nuski-v0.6.0.json.gz`), empty reviewed-change list (`tests/fixtures/api-reviewed-v0.6.0.json`), and standalone frozen consumer (`frozen_v060`) are registered alongside `v0.2.2`–`v0.5.0` in `scripts/check_api_compat.py` and `tests/sdk/CMakeLists.txt`.
+
 See the [desktop roadmap](roadmap.md) for subsequent milestones.
 
 ## Candidate checklist
@@ -59,6 +71,6 @@ The `sdk` preset builds Release libraries and demos without test hooks, local fo
 
 The package command stages local files only. Publish a release candidate after the automated checks pass. Promote it to 1.0 only after all desktop evidence is collected and regressions are resolved.
 
-The `installed_sdk` test builds the `sdk` preset in a separate directory and tests the extracted distribution, including the frozen v0.3.0, v0.4.0 and v0.5.0 applications. The Linux, macOS and Windows jobs retain the verified ZIP and matching checksum. To recheck the same artifact with another compatible toolchain, run `python3 tests/test_installed_sdk.py path/to/nuski.zip c++` with its adjacent `.zip.sha256` file. Pass `--lto` only for a separately packaged LTO build.
+The `installed_sdk` test builds the `sdk` preset in a separate directory and tests the extracted distribution, including the frozen v0.3.0, v0.4.0, v0.5.0 and v0.6.0 applications. The Linux, macOS and Windows jobs retain the verified ZIP and matching checksum. To recheck the same artifact with another compatible toolchain, run `python3 tests/test_installed_sdk.py path/to/nuski.zip c++` with its adjacent `.zip.sha256` file. Pass `--lto` only for a separately packaged LTO build.
 
 The v0.4.1 starter and API specification are byte-identical to v0.4.0. The two releases share frozen consumers and retain separate declaration checks. For 0.4.x maintenance tags run `python3 scripts/check_api_compat.py --exact v0.4.0` to catch additions as well as removals.

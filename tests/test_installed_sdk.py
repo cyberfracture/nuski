@@ -90,6 +90,7 @@ def consumer(work, package, compiler, generator):
     run("cmake", "--build", build, "--parallel", "2")
     run(executable(build / "installed_composition"))
     run(executable(build / "frozen_v050"))
+    run(executable(build / "frozen_v060"))
     for name in ("app/nuski_consumer", "frozen_consumer", "frozen_app", "installed_settings"):
         audit(executable(build / name))
 

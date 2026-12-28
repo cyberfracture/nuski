@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone source-compatibility probe for Nuski v0.6.0. Only use installed public headers.
+#include <nuski/core/event_loop.h>
+#include <nuski/dock/dock_workspace.h>
+#include <nuski/gfx/font.h>
+#include <nuski/gfx/unicode_props.h>
+#include <nuski/gpu/external_vulkan_renderer.h>
+#include <nuski/ui/controls.h>
+#include <nuski/ui/text_controls.h>
+#include <nuski/ui/ui_context.h>
+#include <nuski/window/window.h>
+
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <utility>
+
+namespace nuski_sdk_v060 {
+namespace ui = nuski::ui;
+namespace win = nuski::window;
+namespace dock = nuski::dock;
+namespace gfx = nuski::gfx;
+namespace gpu = nuski::gpu;
+
+static_assert(!std::is_copy_constructible_v<ui::GlyphAtlasCache>);
+static_assert(!std::is_copy_assignable_v<ui::GlyphAtlasCache>);
+static_assert(!std::is_copy_constructible_v<ui::TextResources>);
+static_assert(!std::is_copy_assignable_v<ui::TextResources>);
+static_assert(std::is_same_v<decltype(ui::UiContext::sprites), ui::SpriteAtlasCache&>);
+
+bool checkFontsAndGlyphs(const gfx::FontFace& face, ui::UiContext& ctx) {
+    const auto metrics = face.metrics();
+    (void)metrics.fixed_pitch;
+    (void)metrics.panose_monospace;
+    (void)metrics.underline_position;
+    (void)metrics.underline_thickness;
+    (void)metrics.strikeout_position;
+    (void)metrics.strikeout_size;
+    (void)face.isFixedPitch();
+    if (face.hasColorGlyph(0)) return false;
+    (void)gfx::defaultMonospaceFont();
+    ctx.glyphs.setMaxPages(4);
+    return gfx::eastAsianCellWidth(U'A') == 1 && gfx::eastAsianCellWidth(U'\u4E2D') == 2;
+}
+
+bool checkDockAndEditor() {
+    dock::DockWorkspace ws;
+    dock::DockChromeStyle style;
+    style.useCustomColors = true;
+    style.tabRadius = 4.f;
+    style.tabFontSize = 12.f;
+    style.showTabStrip = true;
+    style.showLeafBorder = true;
+    ws.setChromeStyle(style);
+    if (ws.chromeStyle().tabRadius != 4.f) return false;
+    if (!ws.addPanel("p1", "Initial", std::make_unique<ui::Label>("Panel"))) return false;
+    if (!ws.setPanelTitle("p1", "Renamed")) return false;
+    auto c1 = ws.tabDoubleClicked.connect([](const std::string&) {});
+    auto c2 = ws.tabContextMenuRequested.connect([](const std::string&, float, float) {});
+    (void)c1;
+    (void)c2;
+
+    ui::LineEdit edit("seed");
+    if (edit.canUndo() || edit.canRedo()) return false;
+    edit.insert("!");
+    if (!edit.canUndo() || edit.canRedo()) return false;
+    edit.undo();
+    return !edit.canUndo() && edit.canRedo();
+}
+
+bool checkWindowAndGpu(win::Window& window) {
+    win::LayerShellConfig ls;
+    ls.layer = win::LayerShellLayer::Overlay;
+    ls.anchor = win::LayerAnchor::Top | win::LayerAnchor::Left;
+    ls.anchor |= win::LayerAnchor::Right;
+    if ((ls.anchor & win::LayerAnchor::Top) == win::LayerAnchor::None) return false;
+    ls.keyboardMode = win::LayerKeyboardMode::OnDemand;
+    ls.namespaceName = "nuski-v060";
+
+    win::WindowConfig cfg;
+    cfg.role = win::WindowRole::LayerSurface;
+    cfg.externalPresent = false;
+    cfg.layerShell = ls;
+    (void)cfg;
+
+    win::KeyEvent ke;
+    ke.key = win::Key::Kp0;
+    ke.keysym = 0x30;
+    ke.baseKeysym = 0x30;
+    (void)ke;
+
+    const auto state = window.presentationState();
+    (void)state;
+    const auto surface = window.surfaceHandle();
+    (void)surface.scale120;
+
+    gpu::ExternalVulkanRenderer renderer;
+    gpu::ExternalVulkanConfig vkCfg{};
+    (void)vkCfg;
+    return !renderer.valid();
+}
+
+} // namespace nuski_sdk_v060
+
+int main() {
+    auto font = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    if (!font) return 2;
+    nuski::HeadlessEventLoop loop;
+    auto window = nuski::window::Window::createHeadless({}, loop);
+    if (!window) return 2;
+    nuski::ui::UiContext ctx(*font, nuski::themeTokens(), &loop);
+    if (!nuski_sdk_v060::checkFontsAndGlyphs(*font, ctx)) return 1;
+    if (!nuski_sdk_v060::checkDockAndEditor()) return 1;
+    if (!nuski_sdk_v060::checkWindowAndGpu(*window)) return 1;
+    return 0;
+}

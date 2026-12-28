@@ -23,10 +23,16 @@ add_executable(frozen_v050 "${CMAKE_CURRENT_BINARY_DIR}/consumer-v0.5.0.cpp")
 target_link_libraries(frozen_v050 PRIVATE Nuski::app Nuski::agent Nuski::dock Nuski::richtext)
 target_compile_definitions(frozen_v050 PRIVATE
   NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/test_sans.ttf")
+configure_file(../fixtures/consumer-v0.6.0.cpp.in consumer-v0.6.0.cpp COPYONLY)
+add_executable(frozen_v060 "${CMAKE_CURRENT_BINARY_DIR}/consumer-v0.6.0.cpp")
+target_link_libraries(frozen_v060 PRIVATE Nuski::app Nuski::agent Nuski::dock Nuski::gpu)
+target_compile_definitions(frozen_v060 PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/test_sans.ttf")
 if(APPLE)
   target_link_options(frozen_consumer PRIVATE "LINKER:-fatal_warnings")
   target_link_options(frozen_app PRIVATE "LINKER:-fatal_warnings")
   target_link_options(frozen_v050 PRIVATE "LINKER:-fatal_warnings")
+  target_link_options(frozen_v060 PRIVATE "LINKER:-fatal_warnings")
 endif()
 
 # Derive the list from the source tree so a missing installed header fails too.
@@ -55,7 +61,7 @@ add_executable(installed_composition ../test_composition.cpp)
 target_link_libraries(installed_composition PRIVATE Nuski::ui)
 target_compile_definitions(installed_composition PRIVATE
   NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/test_sans.ttf")
-foreach(example IN ITEMS frozen_consumer frozen_app frozen_v050 installed_settings installed_composition)
+foreach(example IN ITEMS frozen_consumer frozen_app frozen_v050 frozen_v060 installed_settings installed_composition)
   if(MSVC)
     target_compile_options(${example} PRIVATE /W4 /utf-8 /permissive-)
   else()

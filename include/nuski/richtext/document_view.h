@@ -5,6 +5,8 @@
 #include <nuski/richtext/layout.h>
 #include <nuski/ui/widget.h>
 
+#include <optional>
+
 namespace nuski::richtext {
 
 class DocumentView : public ui::Widget {
@@ -20,6 +22,12 @@ public:
     float zoom() const { return zoom_; }
     const RichLayout& layout() const { return layout_; }
     gfx::PointF scrollOffset() const { return offset_; }
+    // Restore an absolute offset in unzoomed layout units, clamped at layout time.
+    void setScrollOffset(gfx::PointF);
+    // Align a top-level document().blocks entry to the viewport on each reflow
+    // until the next scroll, find navigation or replacement. Invalid indices
+    // return false without changing the view. Both setters work before paint.
+    bool scrollToBlock(std::size_t index);
     std::string selectedPlainText() const;
     void selectAll();
     void setFindQuery(std::string query);
@@ -50,6 +58,8 @@ private:
     float zoom_{1}, width_{}, scale_{};
     std::uint64_t fontRevision_{}, monoRevision_{};
     gfx::PointF offset_{};
+    std::optional<std::size_t> targetBlock_;
+    std::optional<gfx::PointF> pendingOffset_;
     DocPos anchor_{}, caret_{};
     std::string pressedLink_, hoverLink_, query_;
     std::vector<FindMatch> matches_;
@@ -58,7 +68,9 @@ private:
 
     void ensureLayout(ui::UiContext&);
     void selectWord(DocPos);
-    void scrollTo(gfx::PointF);
+    gfx::PointF boundedOffset(gfx::PointF) const;
+    bool scrollKey(window::Key);
+    void restorePosition();
     void revealMatch();
     gfx::PointF local(float x, float y) const;
     void hover(std::string);

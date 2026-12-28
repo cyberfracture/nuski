@@ -121,4 +121,24 @@ Register ordinary commands with `registerAction`. Reuse their IDs with `MenuBar`
 
 Focused controls get the first chance to handle a key. Then the nearest bound ancestor wins. A disabled local command shadows the same shortcut on its parent. The current modal scope limits traversal. The one-argument `bindShortcuts(ctx)` installs window-wide defaults. `shortcutConflict` returns the ID of another action using the combination in that registry. `setShortcut` rejects conflicts and unknown IDs. Use `Key::Unknown` to clear a shortcut and supply the platform-appropriate hint when rebinding.
 
+## Navigate a document
+
+Link `Nuski::richtext`. Keep stable section names in your document model and resolve each name to a top-level index in `RichDocument::blocks` when loading a new revision.
+
+```cpp
+#include <nuski/richtext/document_view.h>
+
+bool showSection(nuski::richtext::DocumentView& view, std::size_t index) {
+    return view.scrollToBlock(index);
+}
+```
+
+`scrollToBlock` accepts a zero-based index even before the first paint. An invalid index leaves the view unchanged and returns false. A table or a container counts as one block regardless of its descendants. `DocPos` instead counts individual text blocks in depth-first order.
+
+The selected block stays aligned to the viewport top across resize, zoom and `updateDocument` while enough content remains below it. Scrolling, navigating to a find result or calling `setDocument` ends the alignment. After layout, `view.layout().blockBounds()` gives the top-level border boxes in source order.
+
+For an exact return on the same layout, save `view.scrollOffset()` before leaving. Call `view.setScrollOffset(saved)` after restoring the document. These coordinates use unzoomed layout units. The view clamps both axes once geometry is available. Neither navigation method moves the selection.
+
+With the view focused, the arrow keys scroll on either axis, Page Up and Page Down retain a little overlap, and Home and End jump to the beginning and end. At a scroll boundary the key can bubble up to an enclosing view.
+
 See [Testing Nuski](testing.md) for the automated checks and replay commands.

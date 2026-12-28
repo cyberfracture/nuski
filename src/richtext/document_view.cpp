@@ -287,6 +287,8 @@ void DocumentView::setDocument(RichDocument doc) {
     anchor_ = caret_ = {};
     pendingSelectAll_ = false;
     offset_ = {};
+    targetBlock_.reset();
+    pendingOffset_.reset();
     matches_.clear();
     current_ = 0;
     reveal_ = !query_.empty();
@@ -334,8 +336,10 @@ void DocumentView::ensureLayout(ui::UiContext& ctx) {
     auto& fonts = ctx.glyphs.fonts;
     auto mono = ctx.glyphs.monospaceFonts();
     auto revision = mono ? mono->revision() : 0;
-    if (width == width_ && scale == scale_ && fonts.revision() == fontRevision_ && monoRevision_ == revision)
+    if (width == width_ && scale == scale_ && fonts.revision() == fontRevision_ && monoRevision_ == revision) {
+        restorePosition(); // Height-only changes still affect the scroll range.
         return;
+    }
     layout_ = detail::layoutCached(document_, fonts, width, 14, scale, images_, mono, *layoutCache_);
     anchor_ = clampPosition(layout_, anchor_);
     caret_ = clampPosition(layout_, caret_);
@@ -349,13 +353,12 @@ void DocumentView::ensureLayout(ui::UiContext& ctx) {
     monoRevision_ = revision;
     matches_ = layout_.findText(query_);
     if (current_ >= matches_.size()) current_ = 0;
-    scrollTo(offset_);
+    restorePosition();
     if (reveal_) revealMatch();
 }
 
 void DocumentView::paint(Painter& painter, ui::UiContext& ctx) {
     ensureLayout(ctx);
-    scrollTo(offset_);
     float factor = zoom_ * ctx.scale;
     auto box = ctx.physical(bounds);
     auto clip = ctx.physical(clippedBounds);
@@ -463,16 +466,45 @@ void DocumentView::onFocus(bool focused) {
     hover({});
 }
 
-void DocumentView::scrollTo(PointF point) {
-    offset_ = {clamped(point.x, layout_.width() - bounds.width / zoom_),
-               clamped(point.y, layout_.height() - bounds.height / zoom_)};
+PointF DocumentView::boundedOffset(PointF point) const {
+    return {clamped(point.x, layout_.width() - bounds.width / zoom_),
+            clamped(point.y, layout_.height() - bounds.height / zoom_)};
+}
+
+void DocumentView::restorePosition() {
+    if (width_ != std::max(1.f, bounds.width / zoom_)) return;
+    auto point = pendingOffset_.value_or(offset_);
+    pendingOffset_.reset();
+    const auto& blocks = layout_.blockBounds();
+    if (targetBlock_ && *targetBlock_ >= blocks.size()) targetBlock_.reset();
+    if (targetBlock_) point = {0, blocks[*targetBlock_].y};
+    offset_ = boundedOffset(point);
+}
+
+void DocumentView::setScrollOffset(PointF point) {
+    targetBlock_.reset();
+    reveal_ = false;
+    pendingOffset_ = point;
+    restorePosition();
+    repaint(contextPtr());
+    hover({});
+}
+
+bool DocumentView::scrollToBlock(std::size_t index) {
+    if (index >= document_.blocks.size()) return false;
+    targetBlock_ = index;
+    reveal_ = false;
+    pendingOffset_.reset();
+    restorePosition();
+    repaint(contextPtr());
+    hover({});
+    return true;
 }
 
 bool DocumentView::canConsumeScroll(float dx, float dy) const {
     if (!std::isfinite(dx) || !std::isfinite(dy)) return false;
-    auto x = clamped(offset_.x + dx / zoom_, layout_.width() - bounds.width / zoom_);
-    auto y = clamped(offset_.y + dy / zoom_, layout_.height() - bounds.height / zoom_);
-    return x != offset_.x || y != offset_.y;
+    auto point = boundedOffset(offset_ + PointF{dx / zoom_, dy / zoom_});
+    return point.x != offset_.x || point.y != offset_.y;
 }
 
 bool DocumentView::onScroll(const window::ScrollEvent& e, ui::UiContext& ctx) {
@@ -484,14 +516,43 @@ bool DocumentView::onScroll(const window::ScrollEvent& e, ui::UiContext& ctx) {
     }
     if ((e.mods & window::ModShift) && !dx) std::swap(dx, dy);
     if (!canConsumeScroll(dx, dy)) return false;
-    scrollTo(offset_ + PointF{dx / zoom_, dy / zoom_});
+    targetBlock_.reset();
+    offset_ = boundedOffset(offset_ + PointF{dx / zoom_, dy / zoom_});
     hover(ui::contains(clippedBounds, e.x, e.y) ? layout_.linkAt(local(e.x, e.y)) : std::string{});
     return true;
 }
 
+namespace {
+PointF keyOffset(window::Key key, PointF from, float page, float height) {
+    using window::Key;
+    constexpr float step = 24;
+    switch (key) {
+    case Key::Up: return {from.x, from.y - step};
+    case Key::Down: return {from.x, from.y + step};
+    case Key::Left: return {from.x - step, from.y};
+    case Key::Right: return {from.x + step, from.y};
+    case Key::PageUp: return {from.x, from.y - page};
+    case Key::PageDown: return {from.x, from.y + page};
+    case Key::Home: return {};
+    case Key::End: return {0, height};
+    default: return from;
+    }
+}
+} // namespace
+
+bool DocumentView::scrollKey(window::Key key) {
+    auto page = .9f * bounds.height / zoom_;
+    auto point = boundedOffset(keyOffset(key, offset_, page, layout_.height()));
+    if (point.x == offset_.x && point.y == offset_.y) return false;
+    setScrollOffset(point);
+    return true;
+}
+
 bool DocumentView::onKey(const window::KeyEvent& e, ui::UiContext& ctx) {
-    if (!e.pressed || !(e.mods & (window::ModCtrl | window::ModSuper))) return false;
+    if (!e.pressed) return false;
     ensureLayout(ctx);
+    if (!e.mods) return scrollKey(e.key);
+    if (!(e.mods & (window::ModCtrl | window::ModSuper))) return false;
     if (e.key == window::Key::A) selectAll();
     else if (e.key == window::Key::C && anchor_ != caret_) ctx.copy(selectedPlainText());
     else return false;
@@ -510,8 +571,10 @@ void DocumentView::setFindQuery(std::string query) {
 void DocumentView::revealMatch() {
     if (matches_.empty() || matches_[current_].rects.empty()) return;
     reveal_ = false;
+    targetBlock_.reset();
+    pendingOffset_.reset();
     auto rect = matches_[current_].rects.front();
-    scrollTo({rect.x - 8, rect.y - bounds.height / zoom_ * .25f});
+    offset_ = boundedOffset({rect.x - 8, rect.y - bounds.height / zoom_ * .25f});
 }
 
 bool DocumentView::nextFindMatch() {

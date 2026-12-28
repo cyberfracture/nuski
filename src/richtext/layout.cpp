@@ -891,7 +891,7 @@ class LayoutBuilder {
         return block(b, std::move(placed), top + outer.top);
     }
 
-    float sequence(const std::vector<Block>& blocks, Lane area, float y) {
+    float sequence(const std::vector<Block>& blocks, Lane area, float y, bool topLevel = false) {
         Flow flow{area};
         float margin = 0;
         for (const auto& b : blocks) {
@@ -902,6 +902,7 @@ class LayoutBuilder {
             // flow collapses margins before positioning the border box.
             auto top = flow.clear(y + (floating ? margin : collapse(margin, m.top)), s.clear);
             auto rect = place(b, flow, top, floating ? m : EdgeInsets{});
+            if (topLevel) out.blockBounds_.push_back(rect);
             if (floating) {
                 rect.x -= m.left;
                 rect.width += m.left + m.right;
@@ -1042,7 +1043,8 @@ public:
             out.text_.push_back(part.block->text);
             out.separators_.push_back(part.separator);
         }
-        float bottom = sequence(doc.blocks, {0, width}, 0);
+        out.blockBounds_.reserve(doc.blocks.size());
+        float bottom = sequence(doc.blocks, {0, width}, 0, true);
         out.height_ = std::max(out.height_, bottom);
         return std::move(out);
     }

@@ -938,7 +938,7 @@ class LayoutBuilder {
 
     Slice startSlice() const {
         return {out.lines_.size(), 0, out.runs_.size(), 0, out.fills_.size(), 0,
-                out.borders_.size(), 0, index, 0};
+                out.borders_.size(), 0, out.tables_.size(), 0, index, 0};
     }
 
     void finishSlice(Slice slice, RectF rect, const Block& b) {
@@ -946,6 +946,7 @@ class LayoutBuilder {
         slice.runCount = out.runs_.size() - slice.firstRun;
         slice.fillCount = out.fills_.size() - slice.firstFill;
         slice.borderCount = out.borders_.size() - slice.firstBorder;
+        slice.tableCount = out.tables_.size() - slice.firstTable;
         slice.textBlockCount = index - slice.firstTextBlock;
         slice.right = rect.right();
         slice.bottom = rect.bottom();
@@ -953,7 +954,7 @@ class LayoutBuilder {
             slice.right = std::max(slice.right, out.runs_[i].rect.right());
             slice.bottom = std::max(slice.bottom, out.runs_[i].rect.bottom());
         }
-        if (!simpleBlock(b)) out.simpleFlow_ = false;
+        if (b.style.floatMode != FloatMode::None) out.simpleFlow_ = false;
         out.blockBounds_.push_back(rect);
         out.blockSlices_.push_back(slice);
     }
@@ -1122,10 +1123,17 @@ class LayoutBuilder {
         splice(dst.runMetrics_, old.firstRun, old.runCount, out.runMetrics_);
         splice(dst.fills_, old.firstFill, old.fillCount, out.fills_);
         splice(dst.borders_, old.firstBorder, old.borderCount, out.borders_);
+        for (auto& tbl : out.tables_) {
+            tbl.lines.first += old.firstLine;
+            tbl.fills.first += old.firstFill;
+            tbl.borders.first += old.firstBorder;
+        }
+        splice(dst.tables_, old.firstTable, old.tableCount, out.tables_);
         next.firstLine = old.firstLine;
         next.firstRun = old.firstRun;
         next.firstFill = old.firstFill;
         next.firstBorder = old.firstBorder;
+        next.firstTable = old.firstTable;
         old = next;
         dst.blockBounds_[k] = out.blockBounds_.front();
     }
@@ -1180,21 +1188,66 @@ class LayoutBuilder {
         return y + collapse(margin, margins(doc.blocks[k].style).top);
     }
 
+    static void shiftTable(TableBox& table, float dy) {
+        if (table.headerBottom > table.rect.y) table.headerBottom += dy;
+        table.rect.y += dy;
+        for (float& bottom : table.rowBottoms) bottom += dy;
+        for (auto& cell : table.cells) cell.y += dy;
+        for (float& bottom : table.groupBottoms) bottom += dy;
+    }
+
+    void translateBlock(std::size_t k, float top) {
+        auto& slice = out.blockSlices_[k];
+        auto& rect = out.blockBounds_[k];
+        const float dy = top - rect.y;
+        rect.y = top;
+        slice.bottom += dy;
+        for (auto i = slice.firstLine; i < slice.firstLine + slice.lineCount; ++i) {
+            out.lines_[i].rect.y += dy;
+            out.lineMetrics_[i].top += dy;
+            out.lineMetrics_[i].bottom += dy;
+        }
+        for (auto i = slice.firstRun; i < slice.firstRun + slice.runCount; ++i) {
+            out.runs_[i].rect.y += dy;
+            out.runs_[i].baseline += dy;
+        }
+        for (auto i = slice.firstFill; i < slice.firstFill + slice.fillCount; ++i)
+            out.fills_[i].rect.y += dy;
+        for (auto i = slice.firstBorder; i < slice.firstBorder + slice.borderCount; ++i) {
+            out.borders_[i].from.y += dy;
+            out.borders_[i].to.y += dy;
+        }
+        for (auto i = slice.firstTable; i < slice.firstTable + slice.tableCount; ++i)
+            shiftTable(out.tables_[i], dy);
+    }
+
+    void rebaseSlice(const Slice& prev, Slice& s) {
+        const auto oldLine = s.firstLine, oldRun = s.firstRun;
+        const auto oldFill = s.firstFill, oldBorder = s.firstBorder;
+        s.firstLine = prev.firstLine + prev.lineCount;
+        s.firstRun = prev.firstRun + prev.runCount;
+        s.firstFill = prev.firstFill + prev.fillCount;
+        s.firstBorder = prev.firstBorder + prev.borderCount;
+        s.firstTable = prev.firstTable + prev.tableCount;
+        if (s.firstRun != oldRun) {
+            for (auto i = s.firstLine; i < s.firstLine + s.lineCount; ++i)
+                out.lines_[i].firstRun = out.lines_[i].firstRun - oldRun + s.firstRun;
+        }
+        for (auto i = s.firstTable; i < s.firstTable + s.tableCount; ++i) {
+            auto& tbl = out.tables_[i];
+            tbl.lines.first = tbl.lines.first - oldLine + s.firstLine;
+            tbl.fills.first = tbl.fills.first - oldFill + s.firstFill;
+            tbl.borders.first = tbl.borders.first - oldBorder + s.firstBorder;
+        }
+    }
+
     void shiftFollowing(const RichDocument& doc, std::size_t k) {
         for (++k; k < doc.blocks.size(); ++k) {
-            auto& s = out.blockSlices_[k];
-            const auto& prev = out.blockSlices_[k - 1];
-            auto first = prev.firstRun + prev.runCount;
-            s.firstLine = prev.firstLine + prev.lineCount;
-            s.firstFill = prev.firstFill + prev.fillCount;
-            s.firstBorder = prev.firstBorder + prev.borderCount;
-            if (first != s.firstRun) {
-                for (auto i = s.firstLine; i < s.firstLine + s.lineCount; ++i)
-                    out.lines_[i].firstRun = out.lines_[i].firstRun - s.firstRun + first;
-                s.firstRun = first;
-            }
+            rebaseSlice(out.blockSlices_[k - 1], out.blockSlices_[k]);
             auto top = blockTop(out, doc, k);
-            if (top != out.blockBounds_[k].y) moveBlock(k, doc.blocks[k], top);
+            if (top == out.blockBounds_[k].y) continue;
+            if (simpleBlock(doc.blocks[k])) moveBlock(k, doc.blocks[k], top);
+            else translateBlock(k, top);
         }
         out.width_ = out.viewportWidth_;
         out.height_ = std::max(0.f, out.blockBounds_.back().bottom() + margins(doc.blocks.back().style).bottom);
@@ -1204,23 +1257,77 @@ class LayoutBuilder {
         }
     }
 
-    bool canPatch(const RichDocument& doc, float width, const RichLayout& previous, std::size_t k) const {
+    static void collectTableText(const TableData& data, std::vector<std::string_view>& texts,
+                                 std::vector<char>& seps, char sep) {
+        const auto first = texts.size();
+        for (const auto& row : data.rows) {
+            char cellSep = '\n';
+            for (const auto& cell : row.cells) {
+                for (const auto& cb : cell.content()) {
+                    collectBlockText(cb, texts, seps, cellSep);
+                    cellSep = '\n';
+                }
+                cellSep = '\t';
+            }
+        }
+        if (first < seps.size()) seps[first] = sep;
+    }
+
+    static void collectBlockText(const Block& b, std::vector<std::string_view>& texts,
+                                 std::vector<char>& seps, char sep) {
+        if (b.kind == BlockKind::Table) return collectTableText(b.table, texts, seps, sep);
+        if (!b.text.empty() || b.children.empty()) {
+            texts.push_back(b.text);
+            seps.push_back(sep);
+            sep = '\n';
+        }
+        for (const auto& child : b.children) {
+            collectBlockText(child, texts, seps, sep);
+            sep = '\n';
+        }
+    }
+
+    static void updateSliceText(const Block& b, RichLayout& dst, std::size_t first) {
+        if (simpleBlock(b)) {
+            dst.text_[first] = b.text;
+            return;
+        }
+        std::vector<std::string_view> texts;
+        std::vector<char> seps;
+        collectBlockText(b, texts, seps, first ? '\n' : char{});
+        for (std::size_t i = 0; i < texts.size(); ++i) {
+            dst.text_[first + i] = texts[i];
+            dst.separators_[first + i] = seps[i];
+        }
+    }
+
+    bool sameFrame(const RichDocument& doc, float width, const RichLayout& previous) const {
         return previous.simpleFlow_ && previous.viewportWidth_ == width && previous.scale_ == shaper.scale &&
-               previous.blockSlices_.size() == doc.blocks.size() && k < doc.blocks.size() &&
-               previous.generation_ == doc.generation && simpleBlock(doc.blocks[k]);
+               previous.generation_ == doc.generation && previous.blockSlices_.size() == doc.blocks.size();
+    }
+
+    bool canPatch(const RichDocument& doc, float width, const RichLayout& previous, std::size_t k) const {
+        return sameFrame(doc, width, previous) && k < doc.blocks.size() &&
+               doc.blocks[k].style.floatMode == FloatMode::None;
     }
 
 public:
     explicit LayoutBuilder(Shaper s) : shaper(s) {}
     RichLayout patch(const RichDocument& doc, float width, RichLayout&& previous, std::size_t k) {
         if (!canPatch(doc, width, previous, k)) return build(doc, width);
-        index = previous.blockSlices_[k].firstTextBlock;
+        const auto& oldSlice = previous.blockSlices_[k];
+        index = oldSlice.firstTextBlock;
         auto before = startSlice();
         auto top = blockTop(previous, doc, k);
         const auto& b = doc.blocks[k];
         auto rect = place(b, Flow{{0, width}}, top, {});
         finishSlice(before, rect, b);
-        previous.text_[before.firstTextBlock] = b.text;
+        if (out.blockSlices_.front().textBlockCount != oldSlice.textBlockCount) {
+            out = {};
+            index = 0;
+            return build(doc, width);
+        }
+        updateSliceText(b, previous, oldSlice.firstTextBlock);
         replaceSlice(previous, k);
         out = std::move(previous);
         shiftFollowing(doc, k);

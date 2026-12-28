@@ -838,6 +838,34 @@ void richTextSemantics(gfx::FontFace font) {
     check(sec->text->lengthBytes == 0);
 }
 
+void unchangedNonRetainedSemantics(const gfx::FontFace& font) {
+    Scene s(font);
+    Observer observer;
+    s.ctx.addSemanticSnapshotObserver(&observer);
+    auto& edit = s.root.emplace<TextEdit>("hello world");
+    edit.semanticId = "doc/edit";
+    s.render();
+    const auto passesAfterFirst = s.ctx.semanticPasses;
+    const auto callsAfterFirst = observer.calls;
+
+    s.render();
+    s.render();
+    check(s.ctx.semanticPasses == passesAfterFirst);
+    check(observer.calls == callsAfterFirst);
+
+    edit.select(2, 5);
+    s.render();
+    check(s.ctx.semanticPasses == passesAfterFirst + 1);
+    check(observer.calls == callsAfterFirst + 1);
+    const auto* node = s.ctx.semanticSnapshot()->find(edit.nodeId());
+    check(node && node->text && node->text->anchorByte == 2 && node->text->caretByte == 5);
+
+    edit.insert("!");
+    s.render();
+    check(s.ctx.semanticPasses == passesAfterFirst + 2);
+    check(observer.latest->find(edit.nodeId())->value == "he! world");
+}
+
 } // namespace
 
 int main() {
@@ -868,6 +896,7 @@ int main() {
         documentSelection(*font);
         unobservedSnapshots(*font);
         richTextSemantics(*font);
+        unchangedNonRetainedSemantics(*font);
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;

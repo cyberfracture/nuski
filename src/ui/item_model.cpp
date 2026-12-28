@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/item_model.h>
 #include <array>
+#include <limits>
 
 namespace nuski::ui {
 namespace {
@@ -292,23 +293,50 @@ void ItemBinding::sortColumn(std::size_t column, SortOrder order) {
     });
 }
 
+constexpr std::uint32_t kEmptyPos = std::numeric_limits<std::uint32_t>::max();
+
+std::size_t positionTableCapacity(std::size_t count) noexcept {
+    constexpr std::size_t kHalf = std::size_t(-1) >> 1;
+    const std::size_t target = count < kHalf ? count * 2 + 1 : std::size_t(-1);
+    std::size_t cap = 16;
+    while (cap < target && cap <= kHalf) cap <<= 1;
+    return cap;
+}
+
+void insertPosition(std::vector<std::uint32_t>& table, const Keys& keys, std::size_t index) {
+    const std::string_view key = keys[index];
+    if (key.empty() || table.empty()) return;
+    const std::size_t mask = table.size() - 1;
+    std::size_t slot = std::hash<std::string_view>{}(key) & mask;
+    while (table[slot] != kEmptyPos && keys[table[slot]] != key) slot = (slot + 1) & mask;
+    table[slot] = static_cast<std::uint32_t>(index);
+}
+
 void ItemBinding::rebuildIndex() const {
-    positions_.clear();
-    positions_.reserve(keys_.size());
-    for (std::size_t i = 0; i < keys_.size(); ++i) {
-        auto it = model_->rows_.find(keys_[i]);
-        if (it != model_->rows_.end()) positions_.emplace(it->first, i);
-    }
-    indexedEraseEpoch_ = model_->eraseEpoch_;
     indexValid_ = true;
+    if (keys_.empty() || keys_.size() >= kEmptyPos) {
+        std::vector<std::uint32_t>{}.swap(positions_);
+        return;
+    }
+    const std::size_t cap = positionTableCapacity(keys_.size());
+    if (positions_.capacity() > cap * 4) std::vector<std::uint32_t>(cap, kEmptyPos).swap(positions_);
+    else positions_.assign(cap, kEmptyPos);
+    for (std::size_t i = 0; i < keys_.size(); ++i) insertPosition(positions_, keys_, i);
 }
 
 std::size_t ItemBinding::index(std::string_view key) const {
     if (key.empty()) return std::string::npos;
     if (!filter_ && !less_) return model_->indexOf(key);
-    if (!indexValid_ || indexedEraseEpoch_ != model_->eraseEpoch_) rebuildIndex();
-    auto it = positions_.find(key);
-    return it == positions_.end() ? std::string::npos : it->second;
+    if (!indexValid_) rebuildIndex();
+    if (positions_.empty()) return std::string::npos;
+    const std::size_t mask = positions_.size() - 1;
+    std::size_t slot = std::hash<std::string_view>{}(key) & mask;
+    while (positions_[slot] != kEmptyPos) {
+        const auto idx = positions_[slot];
+        if (keys_[idx] == key) return idx;
+        slot = (slot + 1) & mask;
+    }
+    return std::string::npos;
 }
 
 const ItemRow& ItemBinding::at(std::size_t i) const { return model_->rows_.at(keys_.at(i)).row; }
@@ -373,6 +401,7 @@ void ItemBinding::filterKeys() {
 }
 
 bool ItemBinding::projectDirect(const ItemChange& change) {
+    indexValid_ = false;
     switch (change.kind) {
     case ItemChangeKind::Update:
     case ItemChangeKind::Page:
@@ -454,6 +483,7 @@ bool ItemBinding::project(const ItemChange* change) {
 
 void ItemBinding::rebuildProjection() {
     indexValid_ = false;
+    if (!filter_ && !less_) std::vector<std::uint32_t>{}.swap(positions_);
     if (filter_) filterKeys();
     else keys_ = model_->keys();
     if (!less_) return;

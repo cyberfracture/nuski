@@ -456,7 +456,7 @@ private:
     void trimMixedIds();
     void checkMixedId(NodeId, std::string_view);
     bool mixedSemanticsMatch(const Widget&) const;
-    bool semanticUnchanged() const noexcept;
+    bool semanticUnchanged(const Widget&) const;
     bool canReuseLayout(Widget& root, float w, float h, float nextScale) const;
     void replayRetained(gfx::DrawList& list);
     void arrangeRoot(Widget& root, float w, float h);

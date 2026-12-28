@@ -1052,6 +1052,32 @@ void desktopScroll(ui::UiContext& ctx) {
     ctx.setCompactDesktop(false);
 }
 
+void tableCellIncrementalSync(ui::UiContext& ctx) {
+    Block tbl;
+    tbl.kind = BlockKind::Table;
+    tbl.table.rows.resize(2);
+    tbl.table.rows[0].cells.resize(2);
+    tbl.table.rows[1].cells.resize(2);
+    tbl.table.rows[0].cells[0].blocks.push_back(paragraph("alpha"));
+    tbl.table.rows[0].cells[1].blocks.push_back(paragraph("beta"));
+    tbl.table.rows[1].cells[0].blocks.push_back(paragraph("gamma"));
+    tbl.table.rows[1].cells[1].blocks.push_back(paragraph("delta"));
+    RichDocument doc{{paragraph("before"), std::move(tbl), paragraph("after")}};
+    RichTextEditor editor(std::move(doc));
+    gfx::DrawList list;
+    ctx.RenderFrame(editor, list, 320, 200);
+    auto beforeGlyphs = editor.layout().runs().front().shaped.glyphs.data();
+    editor.setCaret({2, 4}); // End of "beta" in row 0 col 1
+    CHECK(editor.onText(window::TextInputEvent{"-edited"}, ctx));
+    ctx.RenderFrame(editor, list, 320, 200);
+    CHECK(editor.layout().runs().front().shaped.glyphs.data() == beforeGlyphs);
+    CHECK(editor.value == editor.document().plainText());
+    CHECK(editor.value == "before\nalpha\tbeta-edited\ngamma\tdelta\nafter");
+    CHECK(editor.undo());
+    ctx.RenderFrame(editor, list, 320, 200);
+    CHECK(editor.value == "before\nalpha\tbeta\ngamma\tdelta\nafter");
+}
+
 } // namespace
 
 int main() {
@@ -1099,4 +1125,5 @@ int main() {
     pointerSignals(ctx);
     input(ctx);
     desktopScroll(ctx);
+    tableCellIncrementalSync(ctx);
 }

@@ -101,6 +101,7 @@ private:
     struct BlockSlice {
         std::size_t firstLine{}, lineCount{}, firstRun{}, runCount{};
         std::size_t firstFill{}, fillCount{}, firstBorder{}, borderCount{};
+        std::size_t firstTable{}, tableCount{};
         std::size_t firstTextBlock{}, textBlockCount{};
         float right{}, bottom{};
     };

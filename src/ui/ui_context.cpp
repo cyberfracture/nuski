@@ -1868,8 +1868,9 @@ bool UiContext::reuseArrangement(const Widget& box, RectF rect) const noexcept {
     return sameRect(clip, box.clippedBounds);
 }
 
-bool UiContext::semanticUnchanged() const noexcept {
-    return retainedFrame_ && retainedFrame_->valid && !retainedFrame_->semanticDirty;
+bool UiContext::semanticUnchanged(const Widget& root) const {
+    if (retainedFrame_ && retainedFrame_->valid) return !retainedFrame_->semanticDirty;
+    return mixedSemanticsMatch(root);
 }
 
 void UiContext::replayRetained(gfx::DrawList& list) {
@@ -2075,7 +2076,7 @@ void UiContext::RenderFrame(Widget& root, gfx::DrawList& list, float w, float h,
         captureRetained(root, list, w, h, nextScale, glyphs.missingGlyphs - missingBefore);
     }
     lastPaintTreeUs = elapsedMicroseconds(paintStart);
-    syncA11yTree(root, semanticUnchanged());
+    syncA11yTree(root, semanticUnchanged(root));
 }
 
 std::string_view UiContext::tooltipText(const Widget& w) const {

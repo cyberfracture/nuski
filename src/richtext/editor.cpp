@@ -697,15 +697,116 @@ struct RichTextEditor::Impl {
         }
     }
 
-    bool syncBlock(std::size_t top) {
-        auto& old = view.document_.blocks[top];
-        const auto& next = state.doc.blocks[top];
-        if (!simple(old) || !simple(next)) return false;
+    static void collectTableTexts(const TableData& data, std::vector<std::string_view>& texts,
+                                  std::vector<char>& seps, char sep) {
+        const auto first = texts.size();
+        for (const auto& row : data.rows) {
+            char cellSep = '\n';
+            for (const auto& cell : row.cells) {
+                for (const auto& cb : cell.content()) {
+                    collectBlockTexts(cb, texts, seps, cellSep);
+                    cellSep = '\n';
+                }
+                cellSep = '\t';
+            }
+        }
+        if (first < seps.size()) seps[first] = sep;
+    }
+
+    static void collectBlockTexts(const Block& b, std::vector<std::string_view>& texts,
+                                  std::vector<char>& seps, char sep) {
+        if (b.kind == BlockKind::Table) return collectTableTexts(b.table, texts, seps, sep);
+        if (!b.text.empty() || b.children.empty()) {
+            texts.push_back(b.text);
+            seps.push_back(sep);
+            sep = '\n';
+        }
+        for (const auto& child : b.children) {
+            collectBlockTexts(child, texts, seps, sep);
+            sep = '\n';
+        }
+    }
+
+    static std::size_t plainSpanBytes(const std::vector<std::string_view>& texts) {
+        std::size_t bytes = texts.empty() ? 0 : texts.size() - 1;
+        for (auto text : texts) bytes += text.size();
+        return bytes;
+    }
+
+    static std::string joinBlockTexts(const std::vector<std::string_view>& texts,
+                                      const std::vector<char>& seps) {
+        std::string out;
+        out.reserve(plainSpanBytes(texts));
+        for (std::size_t i = 0; i < texts.size(); ++i) {
+            if (i) out += seps[i];
+            out += texts[i];
+        }
+        return out;
+    }
+
+    static bool tableHasImages(const TableData& data) {
+        for (const auto& row : data.rows)
+            for (const auto& cell : row.cells)
+                for (const auto& cb : cell.content())
+                    if (blockHasImages(cb)) return true;
+        return false;
+    }
+
+    static bool blockHasImages(const Block& b) {
+        if (hasImages(b)) return true;
+        if (b.kind == BlockKind::Table) return tableHasImages(b.table);
+        return std::ranges::any_of(b.children, blockHasImages);
+    }
+
+    std::size_t firstLocation(std::size_t top) const {
         auto it = std::lower_bound(locations.begin(), locations.end(), top,
                                    [](const Location& l, auto n) { return l.top < n; });
-        owner.value.replace(it->plainOffset, old.text.size(), next.text);
-        auto i = std::size_t(it - locations.begin());
-        if (old.text != next.text) cache[i].reset();
+        return std::size_t(it - locations.begin());
+    }
+
+    bool canSyncRange(std::size_t lo, std::size_t count, std::size_t top, std::size_t oldBytes) const {
+        if (lo + count > locations.size() || locations[lo].top != top) return false;
+        const auto off = locations[lo].plainOffset;
+        return off <= owner.value.size() && oldBytes <= owner.value.size() - off;
+    }
+
+    void invalidateChangedSpell(std::size_t lo, const std::vector<std::string_view>& oldTexts,
+                                const std::vector<std::string_view>& nextTexts) {
+        cache.resize(locations.size());
+        for (std::size_t j = 0; j < nextTexts.size(); ++j)
+            if (oldTexts[j] != nextTexts[j]) cache[lo + j].reset();
+    }
+
+    bool syncComplexBlock(std::size_t top) {
+        auto& old = view.document_.blocks[top];
+        const auto& next = state.doc.blocks[top];
+        if (old.style.floatMode != FloatMode::None || next.style.floatMode != FloatMode::None) return false;
+        std::vector<std::string_view> oldTexts, nextTexts;
+        std::vector<char> oldSeps, nextSeps;
+        collectBlockTexts(old, oldTexts, oldSeps, '\n');
+        collectBlockTexts(next, nextTexts, nextSeps, '\n');
+        if (oldTexts.empty() || oldTexts.size() != nextTexts.size()) return false;
+        const auto lo = firstLocation(top);
+        const auto oldBytes = plainSpanBytes(oldTexts);
+        if (!canSyncRange(lo, nextTexts.size(), top, oldBytes)) return false;
+        owner.value.replace(locations[lo].plainOffset, oldBytes, joinBlockTexts(nextTexts, nextSeps));
+        invalidateChangedSpell(lo, oldTexts, nextTexts);
+        if (blockHasImages(old) || blockHasImages(next)) refreshCaches();
+        old = next;
+        view.invalidateEdit(top);
+        return true;
+    }
+
+    bool syncBlock(std::size_t top) {
+        if (top >= view.document_.blocks.size() || view.document_.blocks.size() != state.doc.blocks.size())
+            return false;
+        auto& old = view.document_.blocks[top];
+        const auto& next = state.doc.blocks[top];
+        if (!simple(old) || !simple(next)) return syncComplexBlock(top);
+        const auto lo = firstLocation(top);
+        if (!canSyncRange(lo, 1, top, old.text.size())) return false;
+        owner.value.replace(locations[lo].plainOffset, old.text.size(), next.text);
+        if (old.text != next.text) cache[lo].reset();
         if (hasImages(old) || hasImages(next)) refreshCaches();
         old = next;
         view.invalidateEdit(top);

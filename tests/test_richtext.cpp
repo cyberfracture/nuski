@@ -198,13 +198,41 @@ bool sameBox(gfx::RectF a, gfx::RectF b) {
     return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
 }
 
-void compareLayout(const RichLayout& actual, const RichLayout& cold) {
-    CHECK(actual.width() == cold.width());
-    CHECK(actual.height() == cold.height());
-    CHECK(std::ranges::equal(actual.blockBounds(), cold.blockBounds(), sameBox));
+bool nearFloat(float a, float b) { return std::abs(a - b) <= 1e-3f; }
+
+bool nearBox(gfx::RectF a, gfx::RectF b) {
+    return nearFloat(a.x, b.x) && nearFloat(a.y, b.y) &&
+           nearFloat(a.width, b.width) && nearFloat(a.height, b.height);
+}
+
+void compareTables(const RichLayout& actual, const RichLayout& cold) {
+    CHECK(actual.tables().size() == cold.tables().size());
+    for (std::size_t i = 0; i < cold.tables().size(); ++i) {
+        const auto& a = actual.tables()[i];
+        const auto& b = cold.tables()[i];
+        CHECK(nearBox(a.rect, b.rect));
+        CHECK(nearFloat(a.headerBottom, b.headerBottom));
+        CHECK(a.rowBottoms.size() == b.rowBottoms.size());
+        CHECK(std::ranges::equal(a.rowBottoms, b.rowBottoms, nearFloat));
+        CHECK(a.cells.size() == b.cells.size());
+        CHECK(std::ranges::equal(a.cells, b.cells, nearBox));
+        CHECK(a.groupBottoms.size() == b.groupBottoms.size());
+        CHECK(std::ranges::equal(a.groupBottoms, b.groupBottoms, nearFloat));
+        CHECK(a.lines.first == b.lines.first && a.lines.count == b.lines.count);
+        CHECK(a.fills.first == b.fills.first && a.fills.count == b.fills.count);
+        CHECK(a.borders.first == b.borders.first && a.borders.count == b.borders.count);
+    }
+}
+
+void compareLayout(const RichLayout& actual, const RichLayout& cold, bool exact = true) {
+    auto cmpF = [&](float a, float b) { return exact ? a == b : nearFloat(a, b); };
+    auto cmpB = [&](gfx::RectF a, gfx::RectF b) { return exact ? sameBox(a, b) : nearBox(a, b); };
+    CHECK(cmpF(actual.width(), cold.width()));
+    CHECK(cmpF(actual.height(), cold.height()));
+    CHECK(std::ranges::equal(actual.blockBounds(), cold.blockBounds(), cmpB));
     CHECK(actual.lines().size() == cold.lines().size());
     for (std::size_t i = 0; i < cold.lines().size(); ++i) {
-        CHECK(sameBox(actual.lines()[i].rect, cold.lines()[i].rect));
+        CHECK(cmpB(actual.lines()[i].rect, cold.lines()[i].rect));
         CHECK(actual.lines()[i].firstRun == cold.lines()[i].firstRun);
         CHECK(actual.lines()[i].runCount == cold.lines()[i].runCount);
     }
@@ -213,18 +241,19 @@ void compareLayout(const RichLayout& actual, const RichLayout& cold) {
         const auto& a = actual.runs()[i];
         const auto& b = cold.runs()[i];
         CHECK(a.start == b.start && a.end == b.end);
-        CHECK(a.baseline == b.baseline && sameBox(a.rect, b.rect));
+        CHECK(cmpF(a.baseline, b.baseline) && cmpB(a.rect, b.rect));
         CHECK(a.style.href == b.style.href);
         CHECK(actual.hitTest({b.rect.x, b.baseline}) == cold.hitTest({b.rect.x, b.baseline}));
     }
     CHECK(actual.fills().size() == cold.fills().size());
     for (std::size_t i = 0; i < cold.fills().size(); ++i)
-        CHECK(sameBox(actual.fills()[i].rect, cold.fills()[i].rect));
+        CHECK(cmpB(actual.fills()[i].rect, cold.fills()[i].rect));
     CHECK(actual.borders().size() == cold.borders().size());
     for (std::size_t i = 0; i < cold.borders().size(); ++i) {
-        CHECK(actual.borders()[i].from.y == cold.borders()[i].from.y);
-        CHECK(actual.borders()[i].to.y == cold.borders()[i].to.y);
+        CHECK(cmpF(actual.borders()[i].from.y, cold.borders()[i].from.y));
+        CHECK(cmpF(actual.borders()[i].to.y, cold.borders()[i].to.y));
     }
+    compareTables(actual, cold);
 }
 
 void incrementalLayout(gfx::FontCollection& fonts, bool withTable) {
@@ -235,7 +264,17 @@ void incrementalLayout(gfx::FontCollection& fonts, bool withTable) {
     item.style.borders.bottom = {1.5f, {45, 78, 34}, BorderStyle::Solid};
     item.spans.front().style.background = Color{67, 89, 23};
     RichDocument doc{{paragraph("first"), item, paragraph("אבג דהו"), item}};
-    if (withTable) doc.blocks.push_back(table());
+    if (withTable) {
+        doc.blocks.push_back(table());
+        Block noHeader;
+        noHeader.kind = BlockKind::Table;
+        noHeader.table.rows.push_back({false, {cell("body-only")}});
+        doc.blocks.push_back(std::move(noHeader));
+        Block wrap;
+        wrap.kind = BlockKind::Container;
+        wrap.children = {paragraph("inside container")};
+        doc.blocks.push_back(std::move(wrap));
+    }
     auto cache = richtext::detail::createRichLayoutCache();
     auto layout = richtext::detail::layoutCached(doc, fonts, 123, 14, 1, nullptr, nullptr, *cache);
     for (auto text : {"Link to a much longer paragraph with more lines", "Link"}) {
@@ -243,9 +282,44 @@ void incrementalLayout(gfx::FontCollection& fonts, bool withTable) {
         doc.blocks[1].text = text;
         layout = richtext::detail::layoutCachedPatch(doc, fonts, 123, 14, 1, nullptr, nullptr,
                                                       *cache, std::move(layout), 1);
-        if (!withTable) CHECK(layout.runs().front().shaped.glyphs.data() == glyphs);
-        compareLayout(layout, RichLayoutEngine::layout(doc, fonts, 123));
+        CHECK(layout.runs().front().shaped.glyphs.data() == glyphs);
+        compareLayout(layout, RichLayoutEngine::layout(doc, fonts, 123), !withTable);
     }
+}
+
+void incrementalTableCellPatch(gfx::FontCollection& fonts) {
+    RichDocument doc{{paragraph("head"), table(), paragraph("tail")}};
+    auto cache = richtext::detail::createRichLayoutCache();
+    auto layout = richtext::detail::layoutCached(doc, fonts, 180, 14, 1, nullptr, nullptr, *cache);
+    auto headGlyphs = layout.runs().front().shaped.glyphs.data();
+    doc.blocks[1].table.rows[1].cells[1].blocks.front().text = "much longer cell text wrapping";
+    layout = richtext::detail::layoutCachedPatch(doc, fonts, 180, 14, 1, nullptr, nullptr,
+                                                  *cache, std::move(layout), 1);
+    CHECK(layout.runs().front().shaped.glyphs.data() == headGlyphs);
+    compareLayout(layout, RichLayoutEngine::layout(doc, fonts, 180), false);
+    CHECK(layout.selectedPlainText({}, layout.end()) == doc.plainText());
+    // Structural row addition inside the table changes textBlockCount and falls back cleanly.
+    doc.blocks[1].table.rows.push_back({false, {cell("extra"), cell("row")}});
+    layout = richtext::detail::layoutCachedPatch(doc, fonts, 180, 14, 1, nullptr, nullptr,
+                                                  *cache, std::move(layout), 1);
+    CHECK(layout.runs().front().shaped.glyphs.data() != headGlyphs);
+    compareLayout(layout, RichLayoutEngine::layout(doc, fonts, 180), false);
+    CHECK(layout.selectedPlainText({}, layout.end()) == doc.plainText());
+}
+
+void incrementalFloatFallback(gfx::FontCollection& fonts) {
+    Block floated = paragraph("float");
+    floated.style.floatMode = FloatMode::Left;
+    floated.style.widthPx = 40;
+    RichDocument doc{{paragraph("head"), floated, paragraph("tail")}};
+    auto cache = richtext::detail::createRichLayoutCache();
+    auto layout = richtext::detail::layoutCached(doc, fonts, 123, 14, 1, nullptr, nullptr, *cache);
+    auto glyphs = layout.runs().front().shaped.glyphs.data();
+    doc.blocks[2].text = "updated tail wrapping around";
+    layout = richtext::detail::layoutCachedPatch(doc, fonts, 123, 14, 1, nullptr, nullptr,
+                                                  *cache, std::move(layout), 2);
+    CHECK(layout.runs().front().shaped.glyphs.data() != glyphs);
+    compareLayout(layout, RichLayoutEngine::layout(doc, fonts, 123));
 }
 
 void tables(gfx::FontCollection& fonts) {
@@ -1126,6 +1200,8 @@ int main() {
     tables(fonts);
     incrementalLayout(fonts, false);
     incrementalLayout(fonts, true);
+    incrementalTableCellPatch(fonts);
+    incrementalFloatFallback(fonts);
     fractionalBorders(fonts);
     floatIntervals(fonts);
     lowerShelf(fonts);

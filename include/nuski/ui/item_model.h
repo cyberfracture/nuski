@@ -114,9 +114,7 @@ private:
     const ItemRow& at(std::size_t) const;
     std::shared_ptr<ItemModel> model_;
     ItemModel::Keys keys_;
-    mutable std::unordered_map<std::string_view, std::size_t, KeyedSelectionModel::StringHash,
-                               KeyedSelectionModel::StringEq> positions_;
-    mutable std::uint64_t indexedEraseEpoch_{};
+    mutable std::vector<std::uint32_t> positions_;
     mutable bool indexValid_{};
     std::uint64_t projectedEpoch_{};
     std::uint64_t syncedRevision_{std::uint64_t(-1)};

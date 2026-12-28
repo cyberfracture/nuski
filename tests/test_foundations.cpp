@@ -133,7 +133,220 @@ void pages(const std::shared_ptr<ItemModel>& model) {
     check(pagesApplied == 1 && model->indexOf(keys[2]) == 0);
 }
 
+std::shared_ptr<ItemModel> numberedRows(int count) {
+    auto model = std::make_shared<ItemModel>();
+    for (int i = 0; i < count; ++i) {
+        auto id = std::to_string(i);
+        check(model->insert({id, {id}}));
+    }
+    return model;
+}
+
+void frozenEdits() {
+    auto model = numberedRows(4);
+    auto& selection = model->selection();
+    selection.setSelectAllMode(true, 4);
+    selection.toggleKey("1");
+    auto revision = selection.revision();
+    check(model->insert({"new", {}}));
+    check(selection.revision() > revision && selection.frozenTotalCount() == 5);
+    check(!selection.isSelected("new") && selection.effectiveSelectedCount() == 3);
+    check(model->erase("1"));
+    check(selection.focusKey().empty() && selection.anchorKey().empty());
+    check(selection.effectiveSelectedCount() == 3 && selection.frozenTotalCount() == 4);
+    check(model->erase("2"));
+    check(selection.effectiveSelectedCount() == 2 && selection.frozenTotalCount() == 3);
+    check(model->insert({"child", {}, "0"}, 0));
+    check(model->insert({"leaf", {}, "child"}, 0));
+    check(model->erase("0"));
+    check(model->indexOf("3") == 0 && !model->find("leaf"));
+    check(selection.effectiveSelectedCount() == 1 && selection.frozenTotalCount() == 2);
+}
+
+void equalSelectionOnAttach() {
+    auto model = numberedRows(4);
+    check(model->move("0", 2));
+    model->selection().selectOnly("0");
+    TableView table;
+    table.setVirtualModel(1, {});
+    table.selectRow(0);
+    const auto revision = table.selectionModel().revision();
+    ItemBinding binding(model, table);
+    check(table.selectionModel().revision() == revision);
+    check(table.selectedRow() == 2 && table.value == "2");
+    check(table.rowKey(table.selectedRow()) == "0");
+}
+
+void anchorFallbacks() {
+    auto model = numberedRows(40);
+    TableView table;
+    ItemBinding binding(model, table);
+    table.arrange({0, 0, 240, 140});
+    table.scrollTo(0, 10 * table.rowHeight() + 3.25f);
+    binding.setFilter([](const ItemRow& row) {
+        return row.key != "10" && row.key != "11" && row.key != "12";
+    });
+    check(table.rowKey(table.visibleRowRange().first) == "9");
+    check(table.scrollY() == 9 * table.rowHeight() + 3.25f);
+    // The next projection loses all four candidates and the old index.
+    binding.setFilter([](const ItemRow& row) { return row.key.size() == 1 && row.key < "8"; });
+    check(table.maxScrollY() > 0 && table.scrollY() == table.maxScrollY());
+    check(table.visibleRowRange().second == 8);
+}
+
+void anchorEdits() {
+    auto model = numberedRows(40);
+    TableView table;
+    VirtualList list;
+    TreeView tree;
+    ItemBinding a(model, table), b(model, list), c(model, tree);
+    model->selection().selectOnly("30");
+    table.scrollTo(0, 180);
+    list.scrollTo(180);
+    tree.scrollTo(180);
+    check(model->insert({"initial", {}}, 0));
+    check(table.scrollY() == 180 && list.offset() == 180 && tree.scrollY() == 180);
+    for (Widget* view : std::vector<Widget*>{&table, &list, &tree}) view->arrange({0, 0, 240, 140});
+    table.scrollTo(0, 11 * table.rowHeight() + 3.25f);
+    list.scrollTo(11 * list.listStride + 3.25f);
+    tree.scrollTo(11 * tree.rowHeight() + 3.25f);
+    check(model->erase("10"));
+    check(a.keys()[table.visibleRowRange().first] == "11");
+    check(b.keys()[list.visibleRange().first] == "11");
+    check(tree.visibleRows()[tree.visibleRange().first].id == "11");
+    for (auto* binding : {&a, &b, &c})
+        binding->setFilter([](const ItemRow& row) { return row.key != "11" && row.key != "30"; });
+    check(a.keys()[table.visibleRowRange().first] == "12");
+    check(b.keys()[list.visibleRange().first] == "12");
+    check(tree.visibleRows()[tree.visibleRange().first].id == "12");
+    check(list.currentIndex() == VirtualList::none && tree.selectedId().empty());
+    for (auto* binding : {&a, &b, &c}) binding->setFilter({});
+    check(list.items().at(list.currentIndex()).key == "30" && tree.selectedId() == "30");
+    check(table.scrollY() == 12 * table.rowHeight() + 3.25f);
+    check(list.offset() == 12 * list.listStride + 3.25f);
+    check(tree.scrollY() == 12 * tree.rowHeight() + 3.25f);
+}
+
+void pageGestures() {
+    auto model = numberedRows(40);
+    UiContext ctx(gfx::FontFace::loadFile(NUSKI_TEST_FONT).value());
+    HeadlessEventLoop loop;
+    ThreadPool pool(1);
+    VirtualList list;
+    ItemBinding binding(model, list);
+    list.arrange({0, 0, 240, 160});
+    auto fetch = [&](std::size_t i) {
+        return model->load(i, 1, pool, loop, [](auto, const auto&) {
+            return ItemModel::Page{{"received"}};
+        }, unexpected, "viewport");
+    };
+    const auto* storage = list.items().data();
+    auto thumb = list.handle();
+    check(list.onPointer({thumb.x + 1, thumb.y + 1, MouseButton::Left, true}, ctx));
+    auto stale = fetch(0);
+    check(stale.posted.get());
+    auto current = fetch(1);
+    check(current.posted.get() && stale.source.stop_requested());
+    loop.run();
+    check(list.items()[0].title == "0" && list.items()[1].title == "received");
+    check(list.onMove({thumb.x + 1, thumb.y + 25}, ctx) && list.offset() > 0);
+    check(list.onPointer({thumb.x + 1, thumb.y + 25, MouseButton::Left, false}, ctx));
+    list.scrollTo(0);
+    check(list.onPointer({10, 10, MouseButton::Left, true}, ctx));
+    check(list.onMove({10, 100}, ctx) && list.dragging());
+    auto next = fetch(0);
+    check(next.posted.get());
+    loop.run();
+    check(list.items().data() == storage && list.items()[0].title == "received");
+    check(list.dragging() && list.insertionIndex() == 2);
+    check(model->insert({"before", {}}, 0));
+    check(list.dragging() && list.insertionIndex() == 3);
+    check(list.onPointer({10, 100, MouseButton::Left, false}, ctx));
+    check(model->indexOf("0") == 2);
+}
+
+void erasedDrag() {
+    auto model = numberedRows(8);
+    UiContext ctx(gfx::FontFace::loadFile(NUSKI_TEST_FONT).value());
+    VirtualList list;
+    ItemBinding binding(model, list);
+    list.arrange({0, 0, 240, 160});
+    int drops = 0;
+    auto watch = list.reorderRequested.connect([&](auto, auto) { ++drops; });
+    check(list.onPointer({10, 10, MouseButton::Left, true}, ctx));
+    check(list.onMove({10, 100}, ctx) && list.dragging());
+    check(model->erase("0"));
+    check(!list.dragging() && list.insertionIndex() == VirtualList::none);
+    check(list.currentIndex() == VirtualList::none);
+    check(list.onPointer({10, 100, MouseButton::Left, false}, ctx));
+    check(drops == 0 && model->keys().front() == "1");
+}
+
+void noOpMove() {
+    auto model = numberedRows(3);
+    int changes = 0;
+    auto watch = model->changed.connect([&](const ItemChange&) { ++changes; });
+    check(model->move("1", 1));
+    check(changes == 0);
+    check(model->move("1", 0));
+    check(changes == 1);
+}
+
+void projectedPages() {
+    auto model = numberedRows(100);
+    HeadlessEventLoop loop;
+    ThreadPool pool(1);
+    VirtualList list;
+    ItemBinding binding(model, list);
+    int probes = 0;
+    binding.setFilter([&](const ItemRow& row) { ++probes; return row.cell(0) != "hidden"; });
+    binding.setSort([](const ItemRow& a, const ItemRow& b) { return a.cell(0) < b.cell(0); });
+    auto deliver = [&](ItemModel::Page data) {
+        probes = 0;
+        auto task = model->load(0, 2, pool, loop, [data](auto, const auto&) { return data; }, unexpected);
+        check(task.posted.get());
+        loop.run();
+        check(probes == 2);
+    };
+    deliver({{"0"}, {"1"}});
+    deliver({{"z"}, {"hidden"}});
+    check(list.items().size() == 99 && list.items().back().key == "0");
+    deliver({{"a"}, {"a"}});
+    check(list.items().size() == 100 && list.items()[98].key == "0");
+    check(list.items().back().key == "1" && list.items().back().title == "a");
+}
+
+void selectionDuringUpdate() {
+    auto model = numberedRows(40);
+    auto watch = model->changed.connect([&](const ItemChange& change) {
+        if (change.kind == ItemChangeKind::Update) model->selection().selectOnly(change.key);
+    });
+    TableView table;
+    VirtualList list;
+    ItemBinding a(model, table), b(model, list);
+    table.arrange({0, 0, 240, 160});
+    list.arrange({0, 0, 240, 160});
+    check(model->update("35", {"updated"}));
+    check(table.selectedRow() == 35 && list.currentIndex() == 35);
+    check(table.scrollY() == 0 && list.offset() == 0);
+    const auto* storage = list.items().data();
+    b.setFilter([](const ItemRow& row) { return row.key != "35"; });
+    check(list.currentIndex() == VirtualList::none);
+    b.setFilter({});
+    check(list.items().data() == storage);
+    check(list.currentIndex() == 35 && list.items()[35].title == "updated");
+}
+
 void items() {
+    frozenEdits();
+    equalSelectionOnAttach();
+    anchorFallbacks();
+    anchorEdits();
+    pageGestures();
+    erasedDrag();
+    noOpMove();
+    projectedPages();
+    selectionDuringUpdate();
     auto model = std::make_shared<ItemModel>();
     for (int i = 0; i < 18; ++i) {
         auto key = std::to_string(i);
@@ -150,7 +363,10 @@ void items() {
     list.select(5);
     check(table.selectedRow() == 5 && tree.selectedId() == "5");
     table.scrollTo(0, 6 * table.rowHeight() + 4);
+    float notifiedOffset = 0;
+    auto watch = table.selectionChanged.connect([&](auto) { notifiedOffset = table.scrollY(); });
     check(model->insert({"new", {"Before"}}, 0));
+    check(notifiedOffset == 7 * table.rowHeight() + 4);
     check(table.selectedRow() == 6 && table.scrollY() == 7 * table.rowHeight() + 4);
     const auto revision = table.modelRevision();
     check(model->update("5", {"Edited"}));

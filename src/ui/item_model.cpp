@@ -1,22 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/item_model.h>
+#include <array>
 
 namespace nuski::ui {
 namespace {
 using Keys = ItemModel::Keys;
 
-std::size_t position(const Keys& keys, std::string_view key) {
-    const auto it = std::find(keys.begin(), keys.end(), key);
-    return it == keys.end() ? std::string::npos : std::size_t(it - keys.begin());
-}
-
 struct Guard {
-    bool& value;
+    WeakRef<bool> flag;
     bool saved;
-    explicit Guard(bool& flag) : value(flag), saved(std::exchange(flag, true)) {}
-    ~Guard() { value = saved; }
+    Guard(ItemBinding& owner, bool& value) : flag(owner, value), saved(std::exchange(value, true)) {}
+    ~Guard() { flag.invoke([&](bool& value) { value = saved; }); }
 };
+
+struct ScrollAnchor {
+    std::array<std::string, 4> candidates;
+    std::size_t first{std::string::npos};
+    double insetPx{};
+
+    template<class KeyAt>
+    ScrollAnchor(const Widget& view, std::pair<std::size_t, std::size_t> range, std::size_t count,
+                 double inset, KeyAt keyAt) {
+        if (view.bounds.empty() || view.clippedBounds.empty() || range.first >= range.second) return;
+        first = range.first;
+        insetPx = inset;
+        std::size_t slot = 0;
+        for (auto i : {first, first + 1, first + 2, first - 1})
+            if (i < count) candidates[slot++] = keyAt(i);
+    }
+
+    template<class Find>
+    std::size_t resolve(std::size_t count, Find find) const {
+        if (first == std::string::npos || !count) return std::string::npos;
+        for (const auto& key : candidates) {
+            if (key.empty()) break;
+            auto pos = find(key);
+            if (pos < count) return pos;
+        }
+        return std::min(first, count - 1);
+    }
+};
+
+VirtualList::Item listItem(const ItemRow& row) {
+    return {row.key, std::string(row.cell(0)), std::string(row.cell(1))};
+}
 
 void moveKey(Keys& keys, std::size_t from, std::size_t to) {
     auto key = std::move(keys[from]);
@@ -52,25 +80,46 @@ bool ItemModel::validParent(std::string_view parent) const {
     return true;
 }
 
+void ItemModel::linkChild(const ItemRow& row) {
+    if (row.parent.empty()) return;
+    childrenByParent_[row.parent].insert(row.key);
+    ++rows_.at(row.parent).childCount;
+}
+
+void ItemModel::unlinkChild(const ItemRow& row) {
+    if (row.parent.empty()) return;
+    auto it = childrenByParent_.find(row.parent);
+    if (it == childrenByParent_.end()) return;
+    if (it->second.erase(row.key)) --rows_.at(row.parent).childCount;
+    if (it->second.empty()) childrenByParent_.erase(it);
+}
+
 bool ItemModel::insert(ItemRow row, std::size_t index) {
     if (index == std::string::npos) index = order_.size();
     if (row.key.empty() || find(row.key) || index > order_.size() || !validParent(row.parent)) return false;
     auto key = row.key;
-    rows_.emplace(key, Record{std::move(row), ++version_});
+    auto it = rows_.emplace(key, Record{std::move(row), ++version_, index, nextRowId_++}).first;
     try {
+        linkChild(it->second.row);
         order_.insert(order_.begin() + index, key);
     } catch (...) {
-        rows_.erase(key);
+        unlinkChild(it->second.row);
+        rows_.erase(it);
         throw;
     }
     reindex(index, order_.size());
-    changed.emit({ItemChangeKind::Insert, key, std::string::npos, index});
+    ++changeEpoch_;
+    WeakRef<ItemModel> self(*this);
+    selection_.onUniverseInserted(key);
+    if (self.alive()) changed.emit({ItemChangeKind::Insert, key, std::string::npos, index});
     return true;
 }
 
 bool ItemModel::move(std::string_view key, std::size_t destination) {
     auto from = indexOf(key);
     if (from == std::string::npos || destination >= order_.size()) return false;
+    if (from == destination) return true;
+    ++changeEpoch_;
     moveKey(order_, from, destination);
     reindex(std::min(from, destination), std::max(from, destination) + 1);
     changed.emit({ItemChangeKind::Move, order_[destination], from, destination});
@@ -83,25 +132,44 @@ bool ItemModel::update(std::string_view key, std::vector<std::string> cells) {
     it->second.row.cells = std::move(cells);
     it->second.version = ++version_;
     auto i = it->second.index;
+    ++changeEpoch_;
     changed.emit({ItemChangeKind::Update, it->first, i, i});
     return true;
 }
 
+void ItemModel::collect(const Record& record, KeyedSelectionModel::KeySet& removed,
+                        std::size_t& minRemoved) const {
+    removed.insert(record.row.key);
+    minRemoved = std::min(minRemoved, record.index);
+    if (!record.childCount) return;
+    for (const auto& child : childrenByParent_.at(record.row.key))
+        collect(rows_.at(child), removed, minRemoved);
+}
+
 bool ItemModel::erase(std::string_view key) {
-    if (!find(key)) return false;
-    const std::string root(key);
-    auto old = indexOf(root);
-    KeyedSelectionModel::KeySet removed{root};
-    for (const auto& candidate : order_) {
-        auto* p = find(candidate);
-        while (p && !removed.contains(p->key)) p = find(p->parent);
-        if (p) removed.insert(candidate);
+    auto it = rows_.find(key);
+    if (it == rows_.end()) return false;
+    const auto root = it->first;
+    const auto old = it->second.index;
+    auto minRemoved = old;
+    KeyedSelectionModel::KeySet removed;
+    collect(it->second, removed, minRemoved);
+    unlinkChild(it->second.row);
+    auto first = order_.begin() + minRemoved;
+    if (removed.size() == 1) order_.erase(first);
+    else order_.erase(std::remove_if(first, order_.end(), [&](const auto& id) {
+        return removed.contains(id);
+    }), order_.end());
+    ++eraseEpoch_;
+    ++changeEpoch_;
+    for (const auto& id : removed) {
+        if (rows_.at(id).childCount) childrenByParent_.erase(id);
+        rows_.erase(id);
     }
-    std::erase_if(order_, [&](const auto& id) { return removed.contains(id); });
-    for (const auto& id : removed) rows_.erase(id);
-    reindex(0, order_.size());
-    selection_.reconcile(order_);
-    changed.emit({ItemChangeKind::Remove, root, old, std::string::npos});
+    reindex(minRemoved, order_.size());
+    WeakRef<ItemModel> self(*this);
+    selection_.onUniverseErased(removed);
+    if (self.alive()) changed.emit({ItemChangeKind::Remove, root, old, std::string::npos});
     return true;
 }
 
@@ -117,27 +185,41 @@ void ItemModel::applyPage(const Keys& keys, Page page, std::uint64_t version) {
         first = std::min(first, record.index);
         last = std::max(last, record.index);
     }
-    if (first != std::string::npos) changed.emit({ItemChangeKind::Page, {}, first, last});
+    if (first == std::string::npos) return;
+    ++changeEpoch_;
+    changed.emit({ItemChangeKind::Page, {}, first, last});
 }
 
 TaskHandle ItemModel::load(std::size_t first, std::size_t count, ThreadPool& pool,
                            EventLoop& loop, Loader loader, TaskScope::Failure failed) {
+    return load(first, count, pool, loop, std::move(loader), std::move(failed), {});
+}
+
+TaskHandle ItemModel::load(std::size_t first, std::size_t count, ThreadPool& pool,
+                           EventLoop& loop, Loader loader, TaskScope::Failure failed,
+                           std::string_view supersedeKey) {
     if (first > order_.size() || count > order_.size() - first) throw std::out_of_range("Item page");
-    Keys keys(order_.begin() + first, order_.begin() + first + count);
+    auto keys = std::make_shared<const Keys>(order_.begin() + first, order_.begin() + first + count);
     auto version = ++version_;
     auto work = [keys, loader = std::move(loader)](TaskStopToken token, const auto&) {
-        auto page = loader(token, keys);
-        if (page.size() != keys.size()) throw std::runtime_error("Wrong item page size");
+        auto page = loader(token, *keys);
+        if (page.size() != keys->size()) throw std::runtime_error("Wrong item page size");
         return page;
     };
     auto done = [weak = WeakRef<ItemModel>(*this), keys, version](Page page) {
-        weak.invoke([&](ItemModel& m) { m.applyPage(keys, std::move(page), version); });
+        weak.invoke([&](ItemModel& m) { m.applyPage(*keys, std::move(page), version); });
     };
     // Distinct ranges can overlap. Per-record versions also handle edits,
     // reordering and delete/reinsert while a worker owns an older key list.
-    auto task = loads_.run(pool, loop, {},
+    WeakRef<ItemModel> self(*this);
+    auto task = loads_.run(pool, loop, std::string(supersedeKey),
                            std::move(work), std::move(done), std::move(failed));
-    for (const auto& key : keys) rows_.at(key).version = version;
+    if (!self.alive()) return task;
+    // Requesting stop may synchronously run a callback that edits the model.
+    for (const auto& key : *keys) {
+        auto it = rows_.find(key);
+        if (it != rows_.end() && it->second.version < version) it->second.version = version;
+    }
     return task;
 }
 
@@ -210,11 +292,26 @@ void ItemBinding::sortColumn(std::size_t column, SortOrder order) {
     });
 }
 
-std::size_t ItemBinding::index(std::string_view key) const {
-    if (filter_ || less_) return position(keys_, key);
-    return model_->indexOf(key);
+void ItemBinding::rebuildIndex() const {
+    positions_.clear();
+    positions_.reserve(keys_.size());
+    for (std::size_t i = 0; i < keys_.size(); ++i) {
+        auto it = model_->rows_.find(keys_[i]);
+        if (it != model_->rows_.end()) positions_.emplace(it->first, i);
+    }
+    indexedEraseEpoch_ = model_->eraseEpoch_;
+    indexValid_ = true;
 }
-const ItemRow& ItemBinding::at(std::size_t i) const { return *model_->find(keys_.at(i)); }
+
+std::size_t ItemBinding::index(std::string_view key) const {
+    if (key.empty()) return std::string::npos;
+    if (!filter_ && !less_) return model_->indexOf(key);
+    if (!indexValid_ || indexedEraseEpoch_ != model_->eraseEpoch_) rebuildIndex();
+    auto it = positions_.find(key);
+    return it == positions_.end() ? std::string::npos : it->second;
+}
+
+const ItemRow& ItemBinding::at(std::size_t i) const { return model_->rows_.at(keys_.at(i)).row; }
 
 void ItemBinding::select(const std::string& key) {
     if (syncing_) return;
@@ -222,97 +319,272 @@ void ItemBinding::select(const std::string& key) {
     else model_->selection().selectOnly(key);
 }
 
-void ItemBinding::syncSelection() {
-    Guard guard(syncing_);
+void ItemBinding::syncListSelection(VirtualList& v, const std::string& key) {
+    v.requestFrame();
+    auto i = index(key);
+    if (i != std::string::npos) return v.select(i, false);
+    if (key.empty()) return v.clearSelection();
+    v.desiredKey_ = key;
+    v.current_ = VirtualList::none;
+    v.value.clear();
+}
+
+void ItemBinding::syncSelection(bool remap) {
+    // Structural changes notify selection listeners before the projection is updated.
+    if (projectedEpoch_ != model_->changeEpoch_) return;
+    Guard guard(*this, syncing_);
     auto& selection = model_->selection();
+    syncedRevision_ = selection.revision();
     auto key = selection.focusKey();
-    table_.invoke([&](TableView& v) {
+    const auto table = table_;
+    if (table.invoke([&](TableView& v) {
+        v.requestFrame();
+        const auto before = v.selectionModel().revision();
         v.selectionModel().copyFrom(selection);
-        v.requestFrame();
-    });
-    list_.invoke([&](VirtualList& v) {
-        v.requestFrame();
-        auto i = index(key);
-        if (i == std::string::npos) v.clearSelection();
-        else if (i != v.currentIndex()) v.select(i);
-    });
+        // Only a changed selection remaps rows through its synchronous signal.
+        if (remap && table.alive() && v.selectionModel().revision() == before) v.syncSelection();
+    })) return;
+    if (list_.invoke([&](VirtualList& v) { syncListSelection(v, key); })) return;
     tree_.invoke([&](TreeView& v) {
         v.requestFrame();
+        if (index(key) == std::string::npos) return v.clearSelection();
         if (key == v.selectedId()) return;
-        if (index(key) == std::string::npos) v.clearSelection();
-        else v.selectId(key);
+        auto i = v.findFlatIndex(key);
+        if (i == TreeView::kNone) return v.clearSelection();
+        v.selectFlatIndex(i, false);
     });
 }
 
 void ItemBinding::filterKeys() {
+    keys_.clear();
+    if (model_->childrenByParent_.empty()) {
+        for (const auto& id : model_->keys())
+            if (filter_(*model_->find(id))) keys_.push_back(id);
+        return;
+    }
     KeyedSelectionModel::KeySet keep;
-    for (const auto& key : keys_) {
+    for (const auto& key : model_->keys()) {
         auto* row = model_->find(key);
         if (!filter_(*row)) continue;
         while (row && keep.insert(row->key).second) row = model_->find(row->parent);
     }
-    std::erase_if(keys_, [&](const auto& key) { return !keep.contains(key); });
+    for (const auto& key : model_->keys())
+        if (keep.contains(key)) keys_.push_back(key);
 }
 
-void ItemBinding::project(const ItemChange* change) {
-    if (change && !filter_ && !less_) {
-        if (change->kind == ItemChangeKind::Update) return;
-        if (change->kind == ItemChangeKind::Insert) {
-            keys_.insert(keys_.begin() + change->to, change->key);
-            return;
-        }
-        if (change->kind == ItemChangeKind::Move) return moveKey(keys_, change->from, change->to);
+bool ItemBinding::projectDirect(const ItemChange& change) {
+    switch (change.kind) {
+    case ItemChangeKind::Update:
+    case ItemChangeKind::Page:
+        return false;
+    case ItemChangeKind::Insert:
+        keys_.insert(keys_.begin() + change.to, change.key);
+        break;
+    case ItemChangeKind::Move:
+        moveKey(keys_, change.from, change.to);
+        break;
+    case ItemChangeKind::Remove:
+        if (keys_.size() == model_->keys().size() + 1) keys_.erase(keys_.begin() + change.from);
+        else std::erase_if(keys_, [&](const auto& key) { return !model_->find(key); });
+        break;
     }
-    keys_ = model_->keys();
-    if (filter_) filterKeys();
-    if (less_) std::stable_sort(keys_.begin(), keys_.end(), [&](const auto& a, const auto& b) {
-        return less_(*model_->find(a), *model_->find(b));
+    return true;
+}
+
+// Equal sort keys retain their order in the model, including across page merges.
+bool ItemBinding::precedes(const ItemRow& a, const ItemRow& b) const {
+    if (less_) {
+        if (less_(a, b)) return true;
+        if (less_(b, a)) return false;
+    }
+    return model_->indexOf(a.key) < model_->indexOf(b.key);
+}
+
+bool ItemBinding::fits(std::size_t i) const {
+    if (!less_) return true;
+    if (i && precedes(at(i), at(i - 1))) return false;
+    return i + 1 == keys_.size() || !precedes(at(i + 1), at(i));
+}
+
+void ItemBinding::mergePage(const ItemChange& change, std::vector<const ItemRow*>& page) {
+    if (less_) std::stable_sort(page.begin(), page.end(), [&](auto* a, auto* b) {
+        return less_(*a, *b);
     });
+    std::vector<const ItemRow*> merged;
+    merged.reserve(keys_.size() + page.size());
+    auto next = page.begin();
+    for (const auto& key : keys_) {
+        const auto& record = model_->rows_.at(key);
+        if (record.index >= change.from && record.index <= change.to) continue;
+        while (next != page.end() && precedes(**next, record.row)) merged.push_back(*next++);
+        merged.push_back(&record.row);
+    }
+    merged.insert(merged.end(), next, page.end());
+    keys_.resize(merged.size());
+    for (std::size_t i = 0; i < merged.size(); ++i) keys_[i] = merged[i]->key;
+    indexValid_ = false;
+}
+
+bool ItemBinding::projectPage(const ItemChange& change) {
+    bool stable = true;
+    std::vector<const ItemRow*> page;
+    page.reserve(change.to - change.from + 1);
+    for (auto i = change.from; i <= change.to; ++i) {
+        auto* row = model_->find(model_->keys()[i]);
+        bool keep = !filter_ || filter_(*row);
+        if (keep) page.push_back(row);
+        auto pos = index(row->key);
+        if (keep != (pos != std::string::npos)) stable = false;
+        if (stable && keep && !fits(pos)) stable = false;
+    }
+    if (!stable) mergePage(change, page);
+    return !stable;
+}
+
+bool ItemBinding::project(const ItemChange* change) {
+    projectedEpoch_ = model_->changeEpoch_;
+    if (change && !filter_ && !less_) return projectDirect(*change);
+    if (change && model_->childrenByParent_.empty() &&
+        (change->kind == ItemChangeKind::Update || change->kind == ItemChangeKind::Page))
+        return projectPage(*change);
+
+    rebuildProjection();
+    return true;
+}
+
+void ItemBinding::rebuildProjection() {
+    indexValid_ = false;
+    if (filter_) filterKeys();
+    else keys_ = model_->keys();
+    if (!less_) return;
+    std::vector<const ItemRow*> rows;
+    rows.reserve(keys_.size());
+    for (const auto& key : keys_) rows.push_back(model_->find(key));
+    std::stable_sort(rows.begin(), rows.end(), [&](auto* a, auto* b) { return less_(*a, *b); });
+    for (std::size_t i = 0; i < rows.size(); ++i) keys_[i] = rows[i]->key;
 }
 
 void ItemBinding::refresh(const ItemChange* change) {
-    Guard guard(syncing_);
-    table_.invoke([&](TableView& v) { refreshTable(v, change); });
-    list_.invoke([&](VirtualList& v) { refreshList(v, change); });
+    Guard guard(*this, syncing_);
+    if (change && projectedEpoch_ == model_->changeEpoch_) return;
+    // A nested edit can overtake the outer notification. Reproject once in that case.
+    if (projectedEpoch_ + 1 != model_->changeEpoch_) change = nullptr;
+    if (table_.invoke([&](TableView& v) { refreshTable(v, change); })) return;
+    if (list_.invoke([&](VirtualList& v) { refreshList(v, change); })) return;
     tree_.invoke([&](TreeView& v) { refreshTree(v, change); });
 }
 
+void ItemBinding::updateTablePage(TableView& v, const ItemChange& change) {
+    if (!filter_ && !less_) return v.rowsUpdated(change.from, change.to);
+    auto first = std::string::npos;
+    std::size_t last = 0;
+    for (auto i = change.from; i <= change.to; ++i) {
+        auto pos = index(model_->keys()[i]);
+        if (pos == std::string::npos) continue;
+        first = std::min(first, pos);
+        last = std::max(last, pos);
+    }
+    v.rowsUpdated(first, last);
+}
+
 void ItemBinding::refreshTable(TableView& v, const ItemChange* change) {
-    if (change && change->kind == ItemChangeKind::Update && !filter_ && !less_)
-        return v.rowUpdated(change->to);
-    auto first = v.visibleRowRange().first;
-    auto key = first < keys_.size() ? keys_[first] : std::string{};
-    float inset = v.scrollY() - float(first) * v.rowHeight();
-    project(change);
-    v.setVirtualModel(keys_.size(), [self = WeakRef<ItemBinding>(*this)](auto row, auto col) {
+    const auto range = v.visibleRowRange();
+    ScrollAnchor anchor(v, range, keys_.size(), v.scrollYExact_ - double(range.first) * v.rowHeight(),
+                        [&](auto i) -> const auto& { return keys_[i]; });
+    if (!project(change)) {
+        updateTablePage(v, *change);
+        // An earlier change listener may have selected a row during delivery.
+        if (syncedRevision_ != model_->selection().revision()) syncSelection();
+        return;
+    }
+    v.filteredUniverse_ = filter_ ? std::optional(model_->keys().size()) : std::nullopt;
+    WeakRef<ItemBinding> self(*this);
+    v.replaceVirtualModel(keys_.size(), [self](auto row, auto col) {
         std::string result;
-        self.invoke([&](auto& b) { if (row < b.keys_.size()) result = b.at(row).cell(col); });
+        self.invoke([&](auto& b) {
+            if (row >= b.keys_.size()) return;
+            if (auto* item = b.model_->find(b.keys_[row])) result = item->cell(col);
+        });
         return result;
-    });
-    syncSelection();
-    auto i = index(key);
-    if (i != std::string::npos) v.scrollTo(v.scrollX(), float(i) * v.rowHeight() + inset);
+    }, true);
+    auto i = anchor.resolve(keys_.size(), [&](const auto& key) { return index(key); });
+    if (i != std::string::npos) v.scrollExact(v.scrollXExact_, double(i) * v.rowHeight() + anchor.insetPx);
+    syncSelection(true);
+}
+
+void ItemBinding::updateListPage(VirtualList& v, const ItemChange& change) {
+    if (!filter_ && !less_) {
+        std::vector<VirtualList::Item> page;
+        constexpr std::size_t batch = 256;
+        page.reserve(std::min(batch, change.to - change.from + 1));
+        for (auto first = change.from; first <= change.to; first += page.size()) {
+            page.clear();
+            const auto count = std::min(batch, change.to - first + 1);
+            for (std::size_t i = 0; i < count; ++i) page.push_back(listItem(at(first + i)));
+            v.updateRange(first, page);
+        }
+        return;
+    }
+    for (auto i = change.from; i <= change.to; ++i) {
+        auto pos = index(model_->keys()[i]);
+        if (pos == std::string::npos) continue;
+        const auto& row = at(pos);
+        v.updateItem(pos, std::string(row.cell(0)), std::string(row.cell(1)));
+    }
+}
+
+// Permute surviving items in place. Only newly visible keys need new cell strings.
+void ItemBinding::reorderList(VirtualList& v) {
+    auto& items = v.items_;
+    auto before = v.before_ < items.size() ? items[v.before_].key : std::string{};
+    const bool append = v.before_ == items.size();
+    if (items.size() < keys_.size()) items.resize(keys_.size());
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        auto dest = index(items[i].key);
+        while (dest < keys_.size() && dest != i && items[dest].key != items[i].key) {
+            std::swap(items[i], items[dest]);
+            dest = index(items[i].key);
+        }
+    }
+    items.resize(keys_.size());
+    for (std::size_t i = 0; i < items.size(); ++i)
+        if (items[i].key != keys_[i]) items[i] = listItem(at(i));
+    v.remapItems(std::move(before), append);
+}
+
+void ItemBinding::patchList(VirtualList& v, const ItemChange& change) {
+    if (!filter_ && !less_) {
+        if (change.kind == ItemChangeKind::Insert) return v.spliceItems(change.to, 0, {listItem(at(change.to))});
+        if (change.kind == ItemChangeKind::Move) return v.moveItem(change.from, change.to);
+        if (change.kind == ItemChangeKind::Remove && v.items().size() == keys_.size() + 1)
+            return v.spliceItems(change.from, 1, {});
+    }
+    reorderList(v);
+    if (change.kind == ItemChangeKind::Page || change.kind == ItemChangeKind::Update)
+        updateListPage(v, change);
 }
 
 void ItemBinding::refreshList(VirtualList& v, const ItemChange* change) {
-    auto first = v.visibleRange().first;
-    auto key = first < keys_.size() ? keys_[first] : std::string{};
-    auto top = v.itemBounds(first).y;
-    project(change);
-    if (change && change->kind == ItemChangeKind::Update && !filter_ && !less_) {
-        const auto& row = at(change->to);
-        return v.updateItem(change->to, std::string(row.cell(0)), std::string(row.cell(1)));
+    const auto range = v.visibleRange();
+    ScrollAnchor anchor(v, range, keys_.size(), v.offsetExact_ - v.itemTop(range.first),
+                        [&](auto i) -> const auto& { return keys_[i]; });
+    const bool reordering = projectedEpoch_ == model_->changeEpoch_ && projectedEpoch_ != 0;
+    if (!project(change)) {
+        updateListPage(v, *change);
+        if (syncedRevision_ != model_->selection().revision()) syncSelection();
+        return;
     }
-    std::vector<VirtualList::Item> items;
-    items.reserve(keys_.size());
-    for (const auto& id : keys_) {
-        const auto& row = *model_->find(id);
-        items.push_back({id, std::string(row.cell(0)), std::string(row.cell(1))});
+    if (change) patchList(v, *change);
+    else if (reordering) reorderList(v);
+    else {
+        std::vector<VirtualList::Item> items;
+        items.reserve(keys_.size() + keys_.size() / 16);
+        for (const auto& id : keys_) items.push_back(listItem(*model_->find(id)));
+        v.setItems(std::move(items));
     }
-    v.setItems(std::move(items));
+    auto i = anchor.resolve(keys_.size(), [&](const auto& key) { return index(key); });
+    if (i != std::string::npos) v.scrollExact(v.itemTop(i) + anchor.insetPx);
     syncSelection();
-    auto i = index(key);
-    if (i != std::string::npos) v.scrollTo(v.offset() + v.itemBounds(i).y - top);
 }
 
 namespace {
@@ -335,18 +607,18 @@ std::vector<TreeView::Node> branch(const Branches& branches, const std::string& 
 } // namespace
 
 void ItemBinding::refreshTree(TreeView& v, const ItemChange* change) {
-    auto first = v.visibleRange().first;
-    auto key = first < v.visibleRowCount() ? v.visibleRows()[first].id : std::string{};
-    auto inset = v.scrollY() - float(first) * v.rowHeight();
+    const auto range = v.visibleRange();
+    ScrollAnchor anchor(v, range, v.visibleRowCount(), v.scrollYExact_ - double(range.first) * v.rowHeight(),
+                        [&](auto i) -> const auto& { return v.visibleRows()[i].id; });
     project(change);
     Branches branches;
     for (const auto& id : keys_) {
         auto* row = model_->find(id);
         branches[row->parent].push_back(row);
     }
-    v.reconcileRoots(branch(branches, {}));
+    v.replaceRoots(branch(branches, {}));
+    auto i = anchor.resolve(v.visibleRowCount(), [&](const auto& key) { return v.findFlatIndex(key); });
+    if (i != std::string::npos) v.scrollExact(double(i) * v.rowHeight() + anchor.insetPx);
     syncSelection();
-    for (std::size_t i = 0; i < v.visibleRowCount(); ++i)
-        if (v.visibleRows()[i].id == key) v.scrollTo(float(i) * v.rowHeight() + inset);
 }
 } // namespace nuski::ui

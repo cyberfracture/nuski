@@ -15,8 +15,8 @@ public:
     ScrollPolicy verticalPolicy{ScrollPolicy::Auto};
     ScrollPolicy horizontalPolicy{ScrollPolicy::Never};
 
-    float offset() const { return offset_; }
-    float offsetX() const { return offsetX_; }
+    float offset() const { return float(offsetExact_); }
+    float offsetX() const { return float(offsetXExact_); }
     float maximum() const;
     float maximumX() const;
     bool scrollTo(float);
@@ -42,6 +42,12 @@ protected:
     bool tracking_{};
 
 private:
+    friend class VirtualList;
+    friend class ItemBinding;
+    double maximumExact() const;
+    double maximumXExact() const;
+    bool scrollExact(double);
+    bool scrollXExact(double);
     float viewportWidth() const;
     float viewportHeight() const;
     float trackWidth() const;
@@ -50,8 +56,9 @@ private:
     bool barsVisible(const UiContext& c) const;
     void measureExtents(float width, float height);
     void placeContent();
-    float extent_{}, offset_{}, grab_{};
-    float extentX_{}, offsetX_{}, grabX_{};
+    double extent_{}, offsetExact_{}, offsetXExact_{};
+    float extentX_{}, grab_{}, grabX_{};
+    double measuredHeight_{};
     float reserveV_{}, reserveH_{};
     bool trackingX_{};
 };

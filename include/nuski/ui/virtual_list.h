@@ -13,6 +13,9 @@ public:
     using Delegate = std::function<void(Painter&, UiContext&, RectF, const Item&, bool)>;
     explicit VirtualList(std::vector<Item> items = {});
     void setItems(std::vector<Item>);
+    void spliceItems(std::size_t index, std::size_t eraseCount, std::vector<Item> inserted);
+    void moveItem(std::size_t from, std::size_t to);
+    void updateRange(std::size_t first, const std::vector<Item>& updated);
     void updateItem(std::size_t index, std::string title, std::string subtitle);
     const auto& items() const { return items_; }
     void setMode(Mode);
@@ -20,6 +23,7 @@ public:
     static constexpr size_t none = std::string::npos;
     size_t currentIndex() const { return current_; }
     void select(size_t);
+    void select(std::size_t index, bool reveal);
     void clearSelection();
     void revealItem(size_t index);
     RectF itemBounds(size_t) const;
@@ -50,6 +54,11 @@ protected:
     float contentHeight(float, float) override;
 
 private:
+    friend class ItemBinding;
+    std::string desiredKey_, dragKey_;
+    size_t locate(std::string_view key, size_t hint) const;
+    void remapItems(std::string beforeKey, bool append);
+    double itemTop(size_t index) const;
     std::vector<Item> items_;
     Mode mode_{Mode::List};
     size_t current_{none}, drag_{none}, before_{none}, hoveredIndex_{none};

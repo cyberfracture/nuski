@@ -390,6 +390,76 @@ std::optional<SystemFont> fastDefaultFont(std::string_view preferred) {
     return std::nullopt;
 }
 
+bool monospaceProbe(const FontFace& face) {
+    if (face.isFixedPitch()) return true;
+    const auto narrow = face.glyphId(U'i');
+    const auto wide = face.glyphId(U'W');
+    return narrow && wide && face.glyphMetrics(narrow).advance == face.glyphMetrics(wide).advance;
+}
+
+std::optional<SystemFont> loadMonospaceCandidate(const Path& path, uint32_t index = 0) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return std::nullopt;
+    auto face = FontFace::loadFile(path, index);
+    if (!face || !monospaceProbe(*face)) return std::nullopt;
+    return SystemFont{path, index, face->names()};
+}
+
+std::optional<SystemFont> fastMonospaceFont() {
+#if defined(_WIN32)
+    const Path winFonts = under(environment(L"WINDIR"), "Fonts");
+    const std::array<Path, 4> candidates{under(winFonts, "consola.ttf"), under(winFonts, "CascadiaMono.ttf"),
+                                         under(winFonts, "cour.ttf"), under(winFonts, "lucon.ttf")};
+#elif defined(__APPLE__)
+    const std::array<Path, 4> candidates{"/System/Library/Fonts/Menlo.ttc",
+                                         "/System/Library/Fonts/Monaco.ttf",
+                                         "/System/Library/Fonts/Courier.ttc",
+                                         "/System/Library/Fonts/Supplemental/Courier New.ttf"};
+#else
+    const std::array<Path, 8> candidates{
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/TTF/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/TTF/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/ubuntu/UbuntuMono-Regular.ttf",
+    };
+#endif
+    for (const auto& path : candidates) {
+        if (auto font = loadMonospaceCandidate(path)) return font;
+    }
+    return std::nullopt;
+}
+
+std::optional<SystemFont> findMonospaceFamily(std::span<const SystemFont> fonts,
+                                              std::span<const std::string_view> families) {
+    for (auto family : families) {
+        const auto desired = folded(fromBytes(family));
+        for (const auto& font : fonts) {
+            if (folded(fromBytes(font.names.family)) != desired) continue;
+            if (auto loaded = loadMonospaceCandidate(font.path, font.face_index)) return loaded;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<SystemFont> scanFixedPitchFaces(std::span<const SystemFont> fonts) {
+    const SystemFont* best = nullptr;
+    int bestScore = 0;
+    for (const auto& font : fonts) {
+        auto face = FontFace::loadFile(font.path, font.face_index);
+        if (!face || !face->isFixedPitch()) continue;
+        const int score = styleScore(font);
+        if (!best || score < bestScore) {
+            best = &font;
+            bestScore = score;
+        }
+    }
+    return best ? std::optional<SystemFont>(*best) : std::nullopt;
+}
+
 std::string preferredUiFamily() {
 #if !defined(_WIN32) && !defined(__APPLE__)
     return kdeFamily();
@@ -424,13 +494,13 @@ struct UnicodeRangeBit {
 };
 
 int unicodeRangeBit(char32_t cp) {
-    constexpr std::array<UnicodeRangeBit, 22> table{{
+    constexpr std::array<UnicodeRangeBit, 23> table{{
         {0x0000, 0x007f, 0},  {0x0080, 0x00ff, 1},  {0x0100, 0x017f, 2},  {0x0180, 0x024f, 3},
         {0x0300, 0x036f, 6},  {0x0370, 0x03ff, 7},  {0x0400, 0x04ff, 9},  {0x0590, 0x05ff, 11},
         {0x0600, 0x06ff, 13}, {0x0900, 0x097f, 15}, {0x0e00, 0x0e7f, 24}, {0x2000, 0x206f, 31},
         {0x2190, 0x21ff, 37}, {0x2200, 0x22ff, 38}, {0x25a0, 0x25ff, 45}, {0x2600, 0x26ff, 46},
         {0x2700, 0x27bf, 47}, {0x3000, 0x303f, 48}, {0x3040, 0x309f, 49}, {0x30a0, 0x30ff, 50},
-        {0x4e00, 0x9fff, 59}, {0xac00, 0xd7af, 56},
+        {0x4e00, 0x9fff, 59}, {0xac00, 0xd7af, 56}, {0x1f300, 0x1faff, 57},
     }};
     for (const auto& entry : table) {
         if (cp >= entry.first && cp <= entry.last) return entry.bit;
@@ -539,6 +609,18 @@ std::optional<uint32_t> findLoadedFace(const std::deque<FontFace>& faces, char32
         if (tryCandidateFace(faces, i, cp, weight, italic, bestId, bestPenalty, found)) return bestId;
     }
     return found ? std::optional<uint32_t>(bestId) : std::nullopt;
+}
+
+bool isSmpEmoji(char32_t cp) noexcept {
+    return cp >= 0x1f300 && cp <= 0x1faff;
+}
+
+std::optional<uint32_t> findLoadedColorFace(const std::deque<FontFace>& faces, char32_t cp) {
+    for (uint32_t i = 0; i < faces.size(); ++i) {
+        const auto glyph = faces[i].glyphId(cp);
+        if (glyph && faces[i].hasColorGlyph(glyph)) return i;
+    }
+    return std::nullopt;
 }
 
 std::uint64_t nextFontCollectionRevision() noexcept {
@@ -669,27 +751,46 @@ void FontCollection::cacheMissing(char32_t cp) const {
     if (it == missing_cache_.end() || *it != cp) missing_cache_.insert(it, cp);
 }
 
-std::optional<std::uint32_t> FontCollection::tryLazyCandidates(char32_t cp, bool hintedPass) const {
+namespace {
+
+bool useLazyCandidate(const FontNames& names, char32_t cp, bool hintedPass, bool colorOnly) {
+    return colorOnly || matchesLazyPass(names, cp, hintedPass);
+}
+
+bool faceHasRequestedGlyph(const FontFace& face, char32_t cp, bool colorOnly) {
+    const auto glyph = face.glyphId(cp);
+    return glyph != 0 && (!colorOnly || face.hasColorGlyph(glyph));
+}
+
+} // namespace
+
+std::optional<std::uint32_t> FontCollection::tryLazyCandidates(char32_t cp, bool hintedPass, bool colorOnly) const {
     for (size_t i = 0; i < fallback_candidates_.size(); ++i) {
         if (tried_candidates_[i]) continue;
         const auto& cand = fallback_candidates_[i];
-        if (!matchesLazyPass(cand.names, cp, hintedPass)) continue;
+        if (!useLazyCandidate(cand.names, cp, hintedPass, colorOnly)) continue;
         tried_candidates_[i] = 1;
         auto loaded = FontFace::loadFile(cand.path, cand.face_index);
         if (!loaded || faces_.size() >= std::numeric_limits<std::uint16_t>::max()) continue;
         auto id = static_cast<std::uint32_t>(faces_.size());
         faces_.push_back(std::move(*loaded));
         revision_ = nextFontCollectionRevision();
-        if (faces_[id].glyphId(cp) != 0) return id;
+        if (faceHasRequestedGlyph(faces_[id], cp, colorOnly)) return id;
     }
     return std::nullopt;
+}
+
+std::optional<std::uint32_t> FontCollection::resolveLazyColor(char32_t cp) const {
+    ensureSystemFallbacks();
+    if (auto id = tryLazyCandidates(cp, true, true)) return id;
+    return tryLazyCandidates(cp, false, true);
 }
 
 std::optional<std::uint32_t> FontCollection::resolveLazy(char32_t cp) const {
     if (isMissingCached(cp)) return std::nullopt;
     ensureSystemFallbacks();
-    if (auto id = tryLazyCandidates(cp, true)) return id;
-    if (auto id = tryLazyCandidates(cp, false)) return id;
+    if (auto id = tryLazyCandidates(cp, true, false)) return id;
+    if (auto id = tryLazyCandidates(cp, false, false)) return id;
     cacheMissing(cp);
     return std::nullopt;
 }
@@ -727,6 +828,10 @@ bool FontCollection::hasGlyph(char32_t cp) const {
 
 std::uint32_t FontCollection::resolve(char32_t cp, std::uint16_t weight, bool italic) const {
     std::lock_guard lock(mutex_);
+    if (isSmpEmoji(cp)) {
+        if (auto color = findLoadedColorFace(faces_, cp)) return *color;
+        if (auto lazyColor = resolveLazyColor(cp)) return *lazyColor;
+    }
     if (auto id = findLoadedFace(faces_, cp, weight, italic)) return *id;
     if (auto lazyId = resolveLazy(cp)) return *lazyId;
     return 0;
@@ -750,6 +855,24 @@ std::optional<SystemFont> defaultSystemFont() {
     return selectDefaultFrom(fonts, preferred);
 }
 
+std::optional<SystemFont> defaultMonospaceFont() {
+    if (auto fast = fastMonospaceFont()) return fast;
+    auto fonts = discoverSystemFonts();
+    if (fonts.empty()) return std::nullopt;
+#if defined(_WIN32)
+    constexpr std::array<std::string_view, 4> families{"Consolas", "Cascadia Mono", "Courier New", "Lucida Console"};
+#elif defined(__APPLE__)
+    constexpr std::array<std::string_view, 4> families{"Menlo", "Monaco", "Courier New", "Courier"};
+#else
+    constexpr std::array<std::string_view, 8> families{
+        "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "Ubuntu Mono",
+        "FreeMono", "Source Code Pro", "Courier New", "Monospace",
+    };
+#endif
+    if (auto named = findMonospaceFamily(fonts, families)) return named;
+    return scanFixedPitchFaces(fonts);
+}
+
 std::vector<SystemFont> defaultFallbackFonts(const FontFace& primary) {
     auto fonts = discoverSystemFonts();
     if (fonts.empty()) return {};
@@ -767,10 +890,10 @@ std::vector<SystemFont> defaultFallbackFonts(const FontFace& primary) {
         "Hiragino Sans", "PingFang SC", "PingFang TC", "Apple SD Gothic Neo", "Songti SC",
     };
 #else
-    constexpr std::array<std::string_view, 18> families{
+    constexpr std::array<std::string_view, 19> families{
         "Noto Sans", "DejaVu Sans", "Liberation Sans", "Ubuntu", "FreeSans",
         "Noto Sans Symbols 2", "Noto Sans Symbols", "Noto Sans Math", "STIX Two Math", "Symbola",
-        "Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK TC", "Noto Sans CJK KR",
+        "Noto Color Emoji", "Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK TC", "Noto Sans CJK KR",
         "Source Han Sans SC", "Source Han Sans JP", "WenQuanYi Zen Hei", "Droid Sans Fallback",
     };
 #endif

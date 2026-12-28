@@ -1,1 +1,16 @@
-[]
+[
+  {
+    "published": [
+      "classes",
+      "nuski::ui::UiContext",
+      "fields",
+      "{\"name\": \"sprites\", \"type\": \"SpriteAtlasCache\"}"
+    ],
+    "replacement": [
+      "classes",
+      "nuski::ui::UiContext",
+      "fields",
+      "{\"name\": \"sprites\", \"type\": \"SpriteAtlasCache&\"}"
+    ]
+  }
+]

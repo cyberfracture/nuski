@@ -31,12 +31,12 @@ constexpr uint32_t tag(const char (&name)[5]) {
            (uint32_t(name[2]) << 8) | uint32_t(name[3]);
 }
 
-enum Table { Head, Maxp, Hhea, Hmtx, Cmap, Loca, Glyf, Name, Os2, Kern, Gdef, Gpos, Cff, Gsub, Colr, Cpal, Cbdt, Cblc, Sbix, Fvar, Avar, Gvar, TableCount };
+enum Table { Head, Maxp, Hhea, Hmtx, Cmap, Loca, Glyf, Name, Os2, Kern, Gdef, Gpos, Cff, Gsub, Colr, Cpal, Cbdt, Cblc, Sbix, Fvar, Avar, Gvar, Post, TableCount };
 constexpr std::array table_tags{
     tag("head"), tag("maxp"), tag("hhea"), tag("hmtx"), tag("cmap"), tag("loca"),
     tag("glyf"), tag("name"), tag("OS/2"), tag("kern"), tag("GDEF"), tag("GPOS"), tag("CFF "),
     tag("GSUB"), tag("COLR"), tag("CPAL"), tag("CBDT"), tag("CBLC"), tag("sbix"),
-    tag("fvar"), tag("avar"), tag("gvar")
+    tag("fvar"), tag("avar"), tag("gvar"), tag("post")
 };
 using Tables = std::array<Bytes, TableCount>;
 
@@ -238,6 +238,9 @@ void readNames(Bytes table, FontNames& names) {
 void readOs2(Bytes table, FontNames& names, FontMetrics& metrics) {
     if (!table.has(0, 64)) return;
     names.weight = table.u16(4);
+    metrics.strikeout_size = table.s16(26);
+    metrics.strikeout_position = table.s16(28);
+    metrics.panose_monospace = table.u8(35) == 9;
     auto selection = table.u16(62);
     names.italic = (selection & 1) != 0;
     for (size_t i = 0; i < names.unicode_ranges.size(); ++i) {
@@ -250,6 +253,13 @@ void readOs2(Bytes table, FontNames& names, FontMetrics& metrics) {
     metrics.ascent = asc;
     metrics.descent = desc;
     metrics.line_gap = table.s16(72);
+}
+
+void readPost(Bytes table, FontMetrics& metrics) {
+    if (!table.has(0, 16)) return;
+    metrics.underline_position = table.s16(8);
+    metrics.underline_thickness = table.s16(10);
+    metrics.fixed_pitch = table.u32(12) != 0;
 }
 
 void normalizeVerticalMetrics(Bytes os2, FontMetrics& metrics) {
@@ -1013,6 +1023,7 @@ std::optional<FontFace> FontFace::parse(std::vector<uint8_t> bytes, uint32_t ind
         readNames(tables[Name], data->names);
         data->names.italic = (tables[Head].u16(44) & 2) != 0;
         readOs2(tables[Os2], data->names, data->metrics);
+        readPost(tables[Post], data->metrics);
         normalizeVerticalMetrics(tables[Os2], data->metrics);
         data->gdef_glyph_class_def = readGdefGlyphClassDef(tables[Gdef]);
         data->lookups = safeFeatureLookups(tables[Gpos], tag("kern"));
@@ -1042,6 +1053,11 @@ std::optional<FontFace> FontFace::loadFile(const std::filesystem::path& path, ui
 }
 
 const FontMetrics& FontFace::metrics() const noexcept { return data_->metrics; }
+
+bool FontFace::isFixedPitch() const noexcept {
+    return metrics().fixed_pitch || metrics().panose_monospace;
+}
+
 const FontNames& FontFace::names() const noexcept { return data_->names; }
 
 uint16_t FontFace::glyphId(char32_t codepoint) const {
@@ -1567,12 +1583,82 @@ void findCbdt(Bytes t, Bytes data, uint16_t glyph, double size, Strike& best) {
 } // namespace
 
 namespace {
-std::optional<BitmapStrike> decodeBitmapStrike(Strike best) {
+struct PremulSample {
+    double r{}, g{}, b{}, a{};
+};
+
+PremulSample premulAt(const Image& image, int x, int y) {
+    x = std::clamp(x, 0, int(image.width) - 1);
+    y = std::clamp(y, 0, int(image.height) - 1);
+    const size_t at = (size_t(y) * image.width + size_t(x)) * 4;
+    const double alpha = image.pixels[at + 3] / 255.0;
+    return {image.pixels[at] * alpha, image.pixels[at + 1] * alpha,
+            image.pixels[at + 2] * alpha, alpha};
+}
+
+PremulSample mixSamples(PremulSample a, PremulSample b, double t) {
+    return {std::lerp(a.r, b.r, t), std::lerp(a.g, b.g, t),
+            std::lerp(a.b, b.b, t), std::lerp(a.a, b.a, t)};
+}
+
+PremulSample bilinearSample(const Image& image, double x, double y) {
+    x = std::clamp(x, 0.0, double(image.width) - 1);
+    y = std::clamp(y, 0.0, double(image.height) - 1);
+    const int x0 = int(std::floor(x));
+    const int y0 = int(std::floor(y));
+    const int x1 = std::min(x0 + 1, int(image.width) - 1);
+    const int y1 = std::min(y0 + 1, int(image.height) - 1);
+    const auto top = mixSamples(premulAt(image, x0, y0), premulAt(image, x1, y0), x - x0);
+    const auto bottom = mixSamples(premulAt(image, x0, y1), premulAt(image, x1, y1), x - x0);
+    return mixSamples(top, bottom, y - y0);
+}
+
+uint8_t sampleByte(double value) {
+    return static_cast<uint8_t>(std::clamp(std::lround(value), 0l, 255l));
+}
+
+void writeSample(std::vector<uint8_t>& pixels, size_t at, PremulSample sample) {
+    const double alpha = std::clamp(sample.a, 0.0, 1.0);
+    const double divisor = std::max(alpha, 1e-9);
+    pixels[at] = sampleByte(sample.r / divisor);
+    pixels[at + 1] = sampleByte(sample.g / divisor);
+    pixels[at + 2] = sampleByte(sample.b / divisor);
+    pixels[at + 3] = sampleByte(alpha * 255.0);
+}
+
+Image resampleImage(const Image& source, unsigned width, unsigned height) {
+    Image result{width, height, std::vector<uint8_t>(size_t(width) * height * 4)};
+    for (unsigned y = 0; y < height; ++y) {
+        const double sy = (double(y) + 0.5) * source.height / height - 0.5;
+        for (unsigned x = 0; x < width; ++x) {
+            const double sx = (double(x) + 0.5) * source.width / width - 0.5;
+            writeSample(result.pixels, (size_t(y) * width + x) * 4, bilinearSample(source, sx, sy));
+        }
+    }
+    return result;
+}
+
+std::optional<BitmapStrike> scaleStrike(BitmapStrike strike, double target) {
+    if (!strike.ppem || !std::isfinite(target) || target <= 0) return strike;
+    const double factor = target / strike.ppem;
+    const auto width = unsigned(std::max(1, int(std::lround(strike.image.width * factor))));
+    const auto height = unsigned(std::max(1, int(std::lround(strike.image.height * factor))));
+    if (width > 4096 || height > 4096) return {};
+    strike.ppem = static_cast<uint16_t>(std::clamp(std::lround(target), 1l, 65535l));
+    strike.bearing_x = int(std::lround(strike.bearing_x * factor));
+    strike.bearing_y = int(std::lround(strike.bearing_y * factor));
+    if (width != strike.image.width || height != strike.image.height) {
+        strike.image = resampleImage(strike.image, width, height);
+    }
+    return strike;
+}
+
+std::optional<BitmapStrike> decodeBitmapStrike(Strike best, double target) {
     if (!best.png.has(0, 24) || best.png.u32(16) > 4096 || best.png.u32(20) > 4096) return {};
     auto image = decodePng(best.png.span());
     if (!image) return {};
     if (best.bottom) best.y += int(image->height);
-    return BitmapStrike{best.ppem, best.x, best.y, std::move(*image)};
+    return scaleStrike(BitmapStrike{best.ppem, best.x, best.y, std::move(*image)}, target);
 }
 } // namespace
 
@@ -1584,7 +1670,19 @@ std::optional<BitmapStrike> FontFace::bitmapStrike(uint16_t glyph, double size) 
     catch (const InvalidFont&) {}
     try { findCbdt(t[Cblc], t[Cbdt], glyph, size, best); }
     catch (const InvalidFont&) {}
-    return decodeBitmapStrike(best);
+    return decodeBitmapStrike(best, size);
+}
+
+bool FontFace::hasColorGlyph(uint16_t glyph) const {
+    if (glyph >= metrics().glyph_count) return false;
+    if (!colorLayers(glyph).empty()) return true;
+    Strike best;
+    auto& t = data_->tables;
+    try { findSbix(t[Sbix], glyph, metrics().glyph_count, 1, best); }
+    catch (const InvalidFont&) {}
+    try { findCbdt(t[Cblc], t[Cbdt], glyph, 1, best); }
+    catch (const InvalidFont&) {}
+    return best.png.size() != 0;
 }
 
 std::vector<ColorLayer> FontFace::colorLayers(uint16_t glyph, uint16_t palette) const {

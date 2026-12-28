@@ -22,6 +22,12 @@ float validScale(float scale);
 unsigned pixels(unsigned logical, float scale);
 unsigned logicalFromPhysical(unsigned physical, float scale);
 
+// xdg_toplevel.resize_edge to EWMH directions. Negative entries are invalid.
+inline int resizeDirection(std::uint32_t edge) noexcept {
+    constexpr int directions[]{-1, 1, 5, -1, 7, 0, 6, -1, 3, 2, 4};
+    return edge < std::size(directions) ? directions[edge] : -1;
+}
+
 struct PixelRect {
     unsigned x{}, y{}, width{}, height{};
     bool empty() const noexcept { return width == 0 || height == 0; }

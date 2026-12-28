@@ -31,8 +31,35 @@ namespace nuski::window {
 enum class WindowDecorationMode : std::uint8_t { None, System, Client };
 
 // NotificationToast is a transient passive surface. It must never receive keyboard focus.
-enum class WindowRole : std::uint8_t { TopLevel, NotificationToast };
+enum class WindowRole : std::uint8_t { TopLevel, NotificationToast, LayerSurface };
 enum class ToastAnchor : std::uint8_t { BottomRight, TopRight, BottomLeft, TopLeft };
+
+// Values match zwlr_layer_shell_v1. A zero dimension requires both opposing anchors.
+enum class LayerShellLayer : std::uint32_t { Background, Bottom, Top, Overlay };
+enum class LayerAnchor : std::uint32_t { None = 0, Top = 1, Bottom = 2, Left = 4, Right = 8 };
+enum class LayerKeyboardMode : std::uint32_t { None, Exclusive, OnDemand };
+
+constexpr LayerAnchor operator|(LayerAnchor a, LayerAnchor b) noexcept {
+    return LayerAnchor(std::uint32_t(a) | std::uint32_t(b));
+}
+constexpr LayerAnchor operator&(LayerAnchor a, LayerAnchor b) noexcept {
+    return LayerAnchor(std::uint32_t(a) & std::uint32_t(b));
+}
+constexpr LayerAnchor& operator|=(LayerAnchor& a, LayerAnchor b) noexcept {
+    return a = a | b;
+}
+
+struct LayerShellConfig {
+    LayerShellLayer layer = LayerShellLayer::Top;
+    LayerAnchor anchor = LayerAnchor::Top | LayerAnchor::Left | LayerAnchor::Right;
+    LayerKeyboardMode keyboardMode = LayerKeyboardMode::None;
+    std::int32_t exclusiveZone = 0;
+    std::int32_t marginTop = 0;
+    std::int32_t marginRight = 0;
+    std::int32_t marginBottom = 0;
+    std::int32_t marginLeft = 0;
+    std::string namespaceName;
+};
 
 struct WindowConfig {
     std::string title = "Nuski";
@@ -50,6 +77,10 @@ struct WindowConfig {
     ToastAnchor toastAnchor = ToastAnchor::BottomRight;
     std::uint32_t toastMarginX = 16;
     std::uint32_t toastMarginY = 16;
+    LayerShellConfig layerShell{};
+    // The external presenter owns all Wayland buffer attachments and commits
+    // after the initial empty commit, including any null-buffer unmap.
+    bool externalPresent = false;
 };
 
 struct PopupConfig {
@@ -127,6 +158,25 @@ public:
         return {float(logicalWidth()), float(logicalHeight())};
     }
     virtual WindowStateEvent presentationState() const noexcept { return {}; }
+
+    virtual bool setLayerKeyboardInteractivity(LayerKeyboardMode) { return false; }
+    virtual bool setLayerSize(std::uint32_t, std::uint32_t) { return false; }
+    // Logical pixels in top, right, bottom, left order.
+    virtual bool setLayerMargins(std::int32_t, std::int32_t, std::int32_t, std::int32_t) { return false; }
+    // In external mode the host must commit a null attachment after unmap,
+    // then commit without a buffer after remap and wait for a new configure.
+    virtual bool unmapLayerSurface() { return false; }
+    virtual bool remapLayerSurface() { return false; }
+    // Call immediately before presenting a buffer of the current physical size.
+    virtual bool flushPendingExternalPresent(std::uint32_t, std::uint32_t) { return false; }
+    virtual std::uint32_t pendingConfigureSerial() const noexcept { return 0; }
+    virtual void setPrimarySelectionText(std::string_view) {}
+    virtual std::string primarySelectionText() const { return {}; }
+    // During a pointer press. Edges use xdg_toplevel.resize_edge on both backends.
+    virtual bool startInteractiveMove() { return false; }
+    virtual bool startInteractiveResize(std::uint32_t) { return false; }
+    // One shot, in compositor clock nanoseconds. Discarded frames report zero.
+    virtual bool requestPresentationFeedback(std::function<void(std::uint64_t)>) { return false; }
 
     // Native host for accessibility, independent of the GPU surface. Borrowed.
     virtual void* accessibilityHost() const noexcept { return nullptr; }

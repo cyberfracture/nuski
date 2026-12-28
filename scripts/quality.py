@@ -16,9 +16,9 @@ SMOKE = {"test_core_runtime", "gfx_core", "window", "test_ui", "test_semantics",
 DESKTOP = {"xcb_desktop", "kwin_scale", "kwin_ime"}
 REQUIRED = SMOKE | {
     "test_core_data", "test_core_crypto_unicode", "test_store_net", "test_os_edge_cases_core",
-    "test_gfx_simd_damage", "test_gfx_font", "test_unicode_bidi", "test_ot_shaper",
-    "test_gpu_hybrid", "test_gpu_parity", "test_os_edge_cases_gfx", "test_canvas_charts_codecs",
-    "test_gfx_codecs", "test_pdf", "test_window_close_clipboard", "test_os_edge_cases_window", "test_window_manager", "test_application",
+    "test_gfx_simd_damage", "test_gfx_font", "test_terminal_text", "test_unicode_bidi", "test_ot_shaper",
+    "test_gpu_hybrid", "test_gpu_parity", "test_external_vulkan_renderer", "test_os_edge_cases_gfx", "test_canvas_charts_codecs",
+    "test_gfx_codecs", "test_pdf", "test_window_close_clipboard", "test_terminal_window", "test_os_edge_cases_window", "test_window_manager", "test_application",
     "test_desktop", "test_buttons", "test_theme_buttons", "test_dialogs", "test_composition", "test_text_input",
     "test_window_dnd_clip", "test_dataviews_rich", "test_dnd", "test_richtext",
     "test_richtext_editor", "test_html", "editor_reflow", "test_desktop_controls", "test_data_chrome", "test_spec_probe",

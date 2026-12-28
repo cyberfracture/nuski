@@ -85,6 +85,8 @@ struct GlyphSelection {
     bool contains(std::size_t byte) const noexcept { return byte >= begin && byte < end; }
 };
 
+class SpriteAtlasCache;
+
 class GlyphAtlasCache {
 public:
     explicit GlyphAtlasCache(gfx::FontFace face)
@@ -99,6 +101,7 @@ public:
     std::uint64_t allocationFailures{};
     std::uint64_t pageEvictions{};
     std::uint32_t addFallback(gfx::FontFace face) { return fonts.addFace(std::move(face)); }
+    void setMaxPages(unsigned maxPages);
     void setMonospaceFont(gfx::FontFace face);
     const gfx::FontCollection* monospaceFonts() const noexcept {
         return monospaceFonts_ ? &*monospaceFonts_ : nullptr;
@@ -110,6 +113,11 @@ public:
     std::optional<gfx::AtlasRegion> mask(std::string key, const gfx::MaskImage&);
 
 private:
+    friend class TextResources;
+    void setSpriteAtlasCache(SpriteAtlasCache* sprites) noexcept { sprites_ = sprites; }
+    bool drawColor(Painter&, const gfx::FontFace&, std::uint32_t faceId, std::uint16_t glyphId,
+                   float px, std::uint64_t pxQ, double x, float baseline, int32_t offsetY,
+                   gfx::Rgba8 ink, bool monospace);
     struct Glyph {
         gfx::AtlasRegion region{};
         int left{}, top{};
@@ -122,6 +130,10 @@ private:
         Glyph glyph{};
         bool occupied{};
     };
+    struct ColorGlyphMetrics {
+        int left{}, top{};
+        float width{}, height{};
+    };
     void syncFontRevision() const;
     void clearGlyphTable() const noexcept;
     const Glyph* findGlyph(std::uint64_t key) const noexcept;
@@ -131,12 +143,14 @@ private:
     const Glyph* lookup(std::uint32_t faceId, std::uint16_t id, float px, std::uint64_t pxQ,
                         unsigned phase, const gfx::FontCollection& collection, bool monospace);
     std::optional<gfx::FontCollection> monospaceFonts_;
+    SpriteAtlasCache* sprites_{};
     mutable std::uint64_t cacheRevision_{0};
     mutable std::uint64_t glyphMapGeneration_{0};
     mutable std::vector<GlyphSlot> entries_;
     mutable std::size_t entryCount_{0};
     std::vector<std::uint64_t> prevPageEpochs_;
     std::map<std::string, gfx::AtlasRegion> masks_;
+    std::map<std::string, ColorGlyphMetrics> colorGlyphs_;
 };
 
 class SpriteAtlasCache {
@@ -153,11 +167,16 @@ private:
 // Share the font collection, glyph atlas and bounded caches on the same UI thread.
 class TextResources {
 public:
-    explicit TextResources(gfx::FontFace font) : glyphs(std::move(font)) {}
+    explicit TextResources(gfx::FontFace font) : glyphs(std::move(font)) {
+        glyphs.setSpriteAtlasCache(&sprites);
+    }
+    TextResources(const TextResources&) = delete;
+    TextResources& operator=(const TextResources&) = delete;
     GlyphAtlasCache glyphs;
 
 private:
     friend class UiContext;
+    SpriteAtlasCache sprites;
     template <class Key, class Value, class Hash, class Eq, std::size_t Limit = 2048>
     struct TwoGenCache {
         static constexpr size_t limit = Limit;
@@ -257,7 +276,7 @@ public:
     std::uint64_t tokenRevision() const noexcept { return tokenRevision_; }
     std::uint64_t controlStyleRevision() const noexcept { return controlStyleRevision_; }
     GlyphAtlasCache& glyphs;
-    SpriteAtlasCache sprites;
+    SpriteAtlasCache& sprites;
     const gfx::FontFace& font() const {
         return glyphs.fonts.faceCount() > 0 ? glyphs.fonts.face(0) : glyphs.font;
     }

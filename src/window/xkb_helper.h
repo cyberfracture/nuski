@@ -4,6 +4,7 @@
 
 #include <nuski/window/input.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -53,46 +54,41 @@ inline std::array<std::string, 5> parseXkbRulesNames(std::string_view raw) {
 }
 
 inline Key keyFromXkbKeysym(std::uint32_t sym) noexcept {
-    if (sym - 0x0061u < 26u) return static_cast<Key>(std::uint32_t(Key::A) + (sym - 0x0061u));
-    if (sym - 0x0041u < 26u) return static_cast<Key>(std::uint32_t(Key::A) + (sym - 0x0041u));
-    if (sym - 0x0030u < 10u) return static_cast<Key>(std::uint32_t(Key::Digit0) + (sym - 0x0030u));
-    if (sym - 0xFFB0u < 10u) return static_cast<Key>(std::uint32_t(Key::Digit0) + (sym - 0xFFB0u));
-    if (sym - 0xFFBEu < 12u) return static_cast<Key>(std::uint32_t(Key::F1) + (sym - 0xFFBEu));
-    struct Entry {
-        std::uint32_t sym;
-        Key key;
+    struct Range { std::uint32_t first, count; Key key; };
+    static constexpr Range ranges[]{
+        {0x30, 10, Key::Digit0}, {0x41, 26, Key::A}, {0x61, 26, Key::A},
+        {0xffb0, 10, Key::Kp0}, {0xffbe, 12, Key::F1},
     };
-    static constexpr Entry kSpecials[] = {
-        {0x0020u, Key::Space},
-        {0xFF08u, Key::Backspace},
-        {0xFF09u, Key::Tab},
-        {0xFE20u, Key::Tab},
-        {0xFF0Du, Key::Return},
-        {0xFF8Du, Key::Return},
-        {0xFF1Bu, Key::Escape},
-        {0xFF50u, Key::Home},
-        {0xFF51u, Key::Left},
-        {0xFF52u, Key::Up},
-        {0xFF53u, Key::Right},
-        {0xFF54u, Key::Down},
-        {0xFF55u, Key::PageUp},
-        {0xFF56u, Key::PageDown},
-        {0xFF57u, Key::End},
-        {0xFFFFu, Key::Delete},
-        {0xFF95u, Key::Home},
-        {0xFF96u, Key::Left},
-        {0xFF97u, Key::Up},
-        {0xFF98u, Key::Right},
-        {0xFF99u, Key::Down},
-        {0xFF9Au, Key::PageUp},
-        {0xFF9Bu, Key::PageDown},
-        {0xFF9Cu, Key::End},
-        {0xFF9Fu, Key::Delete},
-    };
-    for (const auto& entry : kSpecials) {
-        if (entry.sym == sym) return entry.key;
+    for (auto r : ranges) {
+        if (sym - r.first < r.count) return Key(std::uint32_t(r.key) + (sym - r.first));
     }
-    return Key::Unknown;
+    struct Entry { std::uint32_t sym; Key key; };
+    static constexpr Entry specials[]{
+        {0x20, Key::Space}, {0x27, Key::Apostrophe}, {0x2c, Key::Comma},
+        {0x2d, Key::Minus}, {0x2e, Key::Period}, {0x2f, Key::Slash},
+        {0x3b, Key::Semicolon}, {0x3d, Key::Equal}, {0x5b, Key::LeftBracket},
+        {0x5c, Key::Backslash}, {0x5d, Key::RightBracket}, {0x60, Key::Grave},
+        {0xfe03, Key::RightAlt}, {0xfe20, Key::Tab}, {0xff08, Key::Backspace},
+        {0xff09, Key::Tab}, {0xff0d, Key::Return}, {0xff13, Key::Pause},
+        {0xff14, Key::ScrollLock}, {0xff15, Key::PrintScreen}, {0xff1b, Key::Escape},
+        {0xff50, Key::Home}, {0xff51, Key::Left}, {0xff52, Key::Up},
+        {0xff53, Key::Right}, {0xff54, Key::Down}, {0xff55, Key::PageUp},
+        {0xff56, Key::PageDown}, {0xff57, Key::End}, {0xff61, Key::PrintScreen},
+        {0xff63, Key::Insert}, {0xff67, Key::Menu}, {0xff7f, Key::NumLock},
+        {0xff8d, Key::Return}, {0xff95, Key::Home}, {0xff96, Key::Left},
+        {0xff97, Key::Up}, {0xff98, Key::Right}, {0xff99, Key::Down},
+        {0xff9a, Key::PageUp}, {0xff9b, Key::PageDown}, {0xff9c, Key::End},
+        {0xff9d, Key::Kp5}, {0xff9e, Key::Insert}, {0xff9f, Key::Delete},
+        {0xffaa, Key::KpMultiply}, {0xffab, Key::KpAdd}, {0xffac, Key::KpDecimal},
+        {0xffad, Key::KpSubtract}, {0xffae, Key::KpDecimal}, {0xffaf, Key::KpDivide},
+        {0xffe1, Key::LeftShift}, {0xffe2, Key::RightShift}, {0xffe3, Key::LeftCtrl},
+        {0xffe4, Key::RightCtrl}, {0xffe5, Key::CapsLock}, {0xffe9, Key::LeftAlt},
+        {0xffea, Key::RightAlt}, {0xffeb, Key::LeftSuper}, {0xffec, Key::RightSuper},
+        {0xffff, Key::Delete},
+    };
+    static_assert(std::ranges::is_sorted(specials, {}, &Entry::sym));
+    auto it = std::ranges::lower_bound(specials, sym, {}, &Entry::sym);
+    return it != std::end(specials) && it->sym == sym ? it->key : Key::Unknown;
 }
 
 class XkbHelper {
@@ -170,7 +166,9 @@ public:
         auto e = evdevKey(code, down, mods);
         if (!state_) return e;
         const U keycode = code + 8u;
-        e.key = mapKeysym(lookupBaseKeysym(keycode), e.key);
+        e.keysym = keyOneSym_ ? keyOneSym_(state_, keycode) : 0;
+        e.baseKeysym = lookupBaseKeysym(keycode);
+        e.key = eventKey(e);
         if (!down) return e;
         if (mods & (ModCtrl | ModAlt | ModSuper)) {
             resetCompose();
@@ -181,6 +179,14 @@ public:
     }
 
 private:
+    static Key eventKey(const KeyEvent& e) noexcept {
+        // Preserve the legacy logical Return mapping in keyFromXkbKeysym.
+        // NumLock changes the effective keypad symbol, unlike shifted letters.
+        if (e.keysym == 0xff8d) return Key::KpEnter;
+        if (e.keysym >= 0xff95 && e.keysym <= 0xffb9) return mapKeysym(e.keysym, e.key);
+        return mapKeysym(e.baseKeysym, e.key);
+    }
+
     static const char* nonEmpty(const char* value) noexcept {
         return (value && *value) ? value : nullptr;
     }

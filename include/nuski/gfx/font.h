@@ -43,6 +43,10 @@ struct FontMetrics {
     uint16_t units_per_em{};
     int16_t ascent{}, descent{}, line_gap{};
     uint16_t glyph_count{};
+    bool fixed_pitch{};
+    bool panose_monospace{};
+    int16_t underline_position{}, underline_thickness{};
+    int16_t strikeout_position{}, strikeout_size{};
 };
 
 struct GlyphMetrics {
@@ -123,6 +127,7 @@ public:
     static std::optional<FontFace> loadFile(const std::filesystem::path& path, uint32_t index = 0);
 
     const FontMetrics& metrics() const noexcept;
+    bool isFixedPitch() const noexcept;
     const FontNames& names() const noexcept;
     uint16_t glyphId(char32_t codepoint) const;
     GlyphMetrics glyphMetrics(uint16_t glyph) const;
@@ -136,6 +141,7 @@ public:
     std::span<const FontAxis> axes() const noexcept;
     FontInstanceKey instanceKey(std::span<const FontVariation> values = {}, uint16_t palette = 0) const;
     std::vector<ColorLayer> colorLayers(uint16_t glyph, uint16_t palette = 0) const;
+    bool hasColorGlyph(uint16_t glyph) const;
     std::optional<BitmapStrike> bitmapStrike(uint16_t glyph, double px_size) const;
     GlyphMetrics glyphMetrics(uint16_t glyph, const FontInstanceKey& instance) const;
     std::optional<GlyphOutline> outline(uint16_t glyph, const FontInstanceKey& instance) const;
@@ -184,7 +190,8 @@ public:
 
 private:
     void ensureSystemFallbacks() const;
-    std::optional<std::uint32_t> tryLazyCandidates(char32_t cp, bool hintedPass) const;
+    std::optional<std::uint32_t> tryLazyCandidates(char32_t cp, bool hintedPass, bool colorOnly) const;
+    std::optional<std::uint32_t> resolveLazyColor(char32_t cp) const;
     std::optional<std::uint32_t> resolveLazy(char32_t cp) const;
     bool isMissingCached(char32_t cp) const noexcept;
     void cacheMissing(char32_t cp) const;
@@ -201,6 +208,7 @@ private:
 
 std::vector<SystemFont> discoverSystemFonts();
 std::optional<SystemFont> defaultSystemFont();
+std::optional<SystemFont> defaultMonospaceFont();
 std::vector<SystemFont> defaultFallbackFonts(const FontFace& primary);
 
 namespace font_detail {

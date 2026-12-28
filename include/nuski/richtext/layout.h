@@ -9,6 +9,7 @@
 
 #include <compare>
 #include <memory>
+#include <span>
 #include <string_view>
 
 namespace nuski::richtext {
@@ -60,6 +61,16 @@ struct TableBox {
     Range lines, fills, borders;
 };
 
+namespace detail {
+// Prefix bottoms and suffix tops stay sorted even across overlapping cells.
+struct VerticalIndex {
+    std::vector<float> maxBottom, minTop;
+    void add(float top, float bottom);
+    void finish();
+    TableBox::Range range(float top, float bottom) const;
+};
+} // namespace detail
+
 // Immutable snapshot. Geometry is in logical pixels. No document, font
 // collection or cache entry is borrowed by a layout.
 class RichLayout {
@@ -85,6 +96,28 @@ public:
 
 private:
     friend class LayoutBuilder;
+    friend class DocumentView;
+    friend class RichTextEditor;
+    struct BlockSlice {
+        std::size_t firstLine{}, lineCount{}, firstRun{}, runCount{};
+        std::size_t firstFill{}, fillCount{}, firstBorder{}, borderCount{};
+        std::size_t firstTextBlock{}, textBlockCount{};
+        float right{}, bottom{};
+    };
+    std::vector<BlockSlice> blockSlices_;
+    // Replay the same float additions as cold layout when moving a paragraph.
+    struct RunMetrics { float ascent, shift; };
+    std::vector<RunMetrics> runMetrics_;
+    struct LineMetrics { float ascent, top, bottom; };
+    std::vector<LineMetrics> lineMetrics_;
+    detail::VerticalIndex lineMaxBottom_, paintLines_, fillIndex_, borderIndex_;
+    std::vector<std::size_t> textBlockFirstRun_, textBlockRunCount_;
+    bool simpleFlow_{true};
+    float viewportWidth_{};
+    void buildIndexes();
+    std::span<const InlineRun> visibleRuns(float top, float bottom) const;
+    const InlineRun* caretRun(DocPos, const LineBox** line) const;
+    std::vector<gfx::RectF> visibleSelection(DocPos, DocPos, std::span<const InlineRun>) const;
     float width_{}, height_{}, scale_{1};
     std::uint64_t generation_{};
     std::vector<std::string> text_;
@@ -112,6 +145,11 @@ void clearRichLayoutCache(RichLayoutCache&, bool clearShapedText = true) noexcep
 RichLayout layoutCached(const RichDocument&, const gfx::FontCollection&, float viewportWidth,
                         float baseFontSize, float scale, gfx::DocumentImageCache* images,
                         const gfx::FontCollection* monospace, RichLayoutCache& cache);
+// Caller guarantees that only the indicated top-level block was edited.
+RichLayout layoutCachedPatch(const RichDocument&, const gfx::FontCollection&, float viewportWidth,
+                             float baseFontSize, float scale, gfx::DocumentImageCache* images,
+                             const gfx::FontCollection* monospace, RichLayoutCache& cache,
+                             RichLayout&& previous, std::size_t block);
 } // namespace detail
 
 // Resolve tiles only while painting, so eviction cannot leave dangling pixels.

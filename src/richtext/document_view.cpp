@@ -5,9 +5,8 @@
 #include <nuski/ui/ui_context.h>
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
-#include <cstring>
+#include <limits>
 #include <map>
 #include <utility>
 
@@ -59,24 +58,6 @@ Image reduced(const Image& image, unsigned width, unsigned height) {
     return result;
 }
 
-// Tile storage can be recycled between paints, even with the same document
-// generation and image key. Hash unaligned RGBA words and the final odd pixel.
-std::uint64_t pixelHash(const Image& image) {
-    std::uint64_t hash = 14695981039346656037ull;
-    auto data = image.pixels.data();
-    auto remaining = image.pixels.size();
-    while (remaining >= 8) {
-        std::uint64_t word;
-        std::memcpy(&word, data, 8);
-        hash = std::rotl((hash ^ word) * 1099511628211ull, 27);
-        data += 8;
-        remaining -= 8;
-    }
-    std::uint64_t tail = 0;
-    if (remaining) std::memcpy(&tail, data, remaining);
-    return (hash ^ tail) * 1099511628211ull;
-}
-
 // Mirror SkylineAtlas::Page::place. A partial shelf only accepts its own
 // height bucket, and spare height cannot be pooled across pinned pages.
 struct ShelfPage {
@@ -125,17 +106,17 @@ struct TileSprite {
 struct TileSprites {
     ui::SpriteAtlasCache& sprites;
     // Scope borrowed tiles and their content keys to this paint. Repeated
-    // runs and upload retries share one hash, with no stale keys next frame.
+    // runs and upload retries share the same revision key.
     using Id = std::pair<std::string_view, std::size_t>;
     std::map<Id, TileSprite> tiles{};
     std::uint64_t token{reinterpret_cast<std::uintptr_t>(this)};
     ~TileSprites() { sprites.atlas.releaseFrameFence(token); }
 
-    void add(std::uint64_t generation, Id id, const Image& image) {
+    void add(const DocumentImageCache& cache, std::uint64_t generation, Id id, const Image& image) {
         if (tiles.contains(id)) return;
-        auto key = "richtext/" + std::to_string(generation) + "/" + std::string(id.first) + "/" +
-                   std::to_string(id.second) + "/" + std::to_string(image.width) + "/" +
-                   std::to_string(image.height) + "/" + std::to_string(pixelHash(image));
+        auto key = "richtext/" + std::to_string(reinterpret_cast<std::uintptr_t>(&cache)) + "/" +
+                   std::to_string(generation) + "/" + std::to_string(cache.entryRevision(generation, id.first)) +
+                   "/" + std::to_string(id.second);
         tiles.emplace(id, TileSprite{image, std::move(key)});
     }
 
@@ -225,16 +206,16 @@ struct Canvas {
         painter.popClip();
     }
 
-    void collectTiles(TileSprites& sprites) const {
+    void collectTiles(TileSprites& sprites, std::span<const InlineRun> runs) const {
         if (!cache) return;
-        for (const auto& r : layout.runs()) {
+        for (const auto& r : runs) {
             if (!r.image || map(r.rect).intersected(clip).empty()) continue;
             auto entry = cache->find(layout.generation(), r.imageKey);
             if (!entry) continue;
             for (std::size_t i = 0; i < entry->tiles.size(); ++i) {
                 const auto& tile = entry->tiles[i];
                 if (!snappedTile(map(r.rect), *entry, tile).intersected(clip).empty())
-                    sprites.add(layout.generation(), {r.imageKey, i}, tile.image);
+                    sprites.add(*cache, layout.generation(), {r.imageKey, i}, tile.image);
             }
         }
     }
@@ -283,6 +264,8 @@ void DocumentView::setDocument(RichDocument doc) {
     document_ = std::move(doc);
     value = std::move(plain);
     layout_ = {};
+    matchIndex_ = {};
+    dirtyBlock_.reset();
     width_ = 0;
     anchor_ = caret_ = {};
     pendingSelectAll_ = false;
@@ -301,11 +284,8 @@ void DocumentView::updateDocumentWithoutRepaint(RichDocument doc) {
     detail::clearRichLayoutCache(*layoutCache_, false);
     document_ = std::move(doc);
     value = std::move(plain);
+    dirtyBlock_.reset();
     width_ = 0;
-    if (!contextPtr()) {
-        layout_ = {};
-        matches_.clear();
-    }
 }
 
 void DocumentView::updateDocument(RichDocument doc) {
@@ -330,29 +310,73 @@ void DocumentView::setZoom(float zoom) {
     hover({});
 }
 
-void DocumentView::ensureLayout(ui::UiContext& ctx) {
-    float width = std::max(1.f, bounds.width / zoom_);
-    float scale = zoom_ * ctx.scale;
-    auto& fonts = ctx.glyphs.fonts;
-    auto mono = ctx.glyphs.monospaceFonts();
-    auto revision = mono ? mono->revision() : 0;
-    if (width == width_ && scale == scale_ && fonts.revision() == fontRevision_ && monoRevision_ == revision) {
-        restorePosition(); // Height-only changes still affect the scroll range.
+void DocumentView::invalidateEdit(std::optional<std::size_t> block) {
+    if (block && width_ && (!dirtyBlock_ || dirtyBlock_ == block)) {
+        dirtyBlock_ = block;
         return;
     }
-    layout_ = detail::layoutCached(document_, fonts, width, 14, scale, images_, mono, *layoutCache_);
-    anchor_ = clampPosition(layout_, anchor_);
-    caret_ = clampPosition(layout_, caret_);
-    if (pendingSelectAll_) {
-        caret_ = layout_.end();
-        pendingSelectAll_ = false;
+    dirtyBlock_.reset();
+    width_ = 0;
+    detail::clearRichLayoutCache(*layoutCache_, false);
+}
+
+std::optional<DocumentView::ScrollAnchor> DocumentView::captureAnchor() const {
+    if (pendingOffset_ || targetBlock_ || layout_.lines().empty()) return {};
+    const auto& lines = layout_.lines();
+    const auto& bottoms = layout_.lineMaxBottom_.maxBottom;
+    auto it = std::upper_bound(bottoms.begin(), bottoms.end(), offset_.y);
+    if (it == bottoms.end()) return {};
+    const auto& line = lines[std::size_t(it - bottoms.begin())];
+    DocPos pos = layout_.end();
+    for (const auto& run : std::span(layout_.runs()).subspan(line.firstRun, line.runCount))
+        if (!run.marker) pos = std::min(pos, run.start);
+    return ScrollAnchor{pos, double(offset_.y) - line.rect.y};
+}
+
+void DocumentView::restoreAnchor(const std::optional<ScrollAnchor>& anchor) {
+    if (!anchor) return;
+    const LineBox* line = nullptr;
+    layout_.caretRun(clampPosition(layout_, anchor->position), &line);
+    if (line) offset_.y = float(line->rect.y + anchor->dy);
+}
+
+bool DocumentView::layoutCurrent(ui::UiContext& ctx, float width, float scale) const {
+    const auto& fonts = ctx.glyphs.fonts;
+    auto mono = ctx.glyphs.monospaceFonts();
+    auto revision = mono ? mono->revision() : 0;
+    auto imageRevision = images_ ? images_->revision() : 0;
+    return fonts_ == &fonts && mono_ == mono && fonts.revision() == fontRevision_ &&
+           monoRevision_ == revision && width == width_ && scale == scale_ && imageRevision == imageRevision_;
+}
+
+void DocumentView::ensureLayout(ui::UiContext& ctx) {
+    const float width = std::max(1.f, bounds.width / zoom_);
+    const float scale = zoom_ * ctx.scale;
+    auto& fonts = ctx.glyphs.fonts;
+    auto mono = ctx.glyphs.monospaceFonts();
+    const bool stable = layoutCurrent(ctx, width, scale);
+    if (stable && !dirtyBlock_) return restorePosition();
+    auto anchor = captureAnchor();
+    if (stable)
+        layout_ = detail::layoutCachedPatch(document_, fonts, width, 14, scale, images_, mono,
+                                             *layoutCache_, std::move(layout_), *dirtyBlock_);
+    else {
+        if (dirtyBlock_) detail::clearRichLayoutCache(*layoutCache_, false);
+        layout_ = detail::layoutCached(document_, fonts, width, 14, scale, images_, mono, *layoutCache_);
     }
+    dirtyBlock_.reset();
     width_ = width;
     scale_ = scale;
+    fonts_ = &fonts;
+    mono_ = mono;
     fontRevision_ = fonts.revision();
-    monoRevision_ = revision;
-    matches_ = layout_.findText(query_);
-    if (current_ >= matches_.size()) current_ = 0;
+    monoRevision_ = mono ? mono->revision() : 0;
+    imageRevision_ = images_ ? images_->revision() : 0;
+    anchor_ = clampPosition(layout_, anchor_);
+    caret_ = pendingSelectAll_ ? layout_.end() : clampPosition(layout_, caret_);
+    pendingSelectAll_ = false;
+    refreshMatches();
+    restoreAnchor(anchor);
     restorePosition();
     if (reveal_) revealMatch();
 }
@@ -365,17 +389,25 @@ void DocumentView::paint(Painter& painter, ui::UiContext& ctx) {
     Canvas canvas{painter, ctx, layout_, images_, {box.x - factor * offset_.x, box.y - factor * offset_.y},
                   clip, factor};
     painter.pushClip(clip);
-    for (const auto& fill : layout_.fills()) canvas.fill(fill.rect, fill.color);
-    for (const auto& edge : layout_.borders()) canvas.border(edge);
-    for (std::size_t i = 0; i < matches_.size(); ++i) {
+    const float top = offset_.y + (clippedBounds.y - bounds.y) / zoom_;
+    const float bottom = top + clippedBounds.height / zoom_;
+    auto visible = [=](const auto& items, const detail::VerticalIndex& index) {
+        auto [first, count] = index.range(top, bottom);
+        return std::span(items).subspan(first, count);
+    };
+    for (const auto& fill : visible(layout_.fills(), layout_.fillIndex_)) canvas.fill(fill.rect, fill.color);
+    for (const auto& edge : visible(layout_.borders(), layout_.borderIndex_)) canvas.border(edge);
+    auto [first, count] = matchIndex_.range(top, bottom);
+    for (auto i = first; i < first + count; ++i) {
         Color ink = i == current_ ? Color{255, 154, 0, 180} : Color{255, 224, 60, 130};
         for (auto rect : matches_[i].rects) canvas.fill(rect, ink);
     }
-    for (auto rect : layout_.selectionRects(anchor_, caret_)) canvas.fill(rect, ctx.theme.selection);
+    auto runs = layout_.visibleRuns(top, bottom);
+    for (auto rect : layout_.visibleSelection(anchor_, caret_, runs)) canvas.fill(rect, ctx.theme.selection);
     TileSprites sprites{ctx.sprites};
-    canvas.collectTiles(sprites);
+    canvas.collectTiles(sprites, runs);
     sprites.prepare();
-    for (const auto& run : layout_.runs()) canvas.run(run, sprites);
+    for (const auto& run : runs) canvas.run(run, sprites);
     painter.popClip();
     // UiContext clears Widget::hovered on leave without dispatching onMove.
     if (!hovered) hover({});
@@ -472,7 +504,7 @@ PointF DocumentView::boundedOffset(PointF point) const {
 }
 
 void DocumentView::restorePosition() {
-    if (width_ != std::max(1.f, bounds.width / zoom_)) return;
+    if (dirtyBlock_ || width_ != std::max(1.f, bounds.width / zoom_)) return;
     auto point = pendingOffset_.value_or(offset_);
     pendingOffset_.reset();
     const auto& blocks = layout_.blockBounds();
@@ -485,7 +517,14 @@ void DocumentView::setScrollOffset(PointF point) {
     targetBlock_.reset();
     reveal_ = false;
     pendingOffset_ = point;
-    restorePosition();
+    // Keep the request pending if the last layout predates an image or font
+    // update. Otherwise the next reflow would anchor the old, clamped value.
+    if (auto* ctx = contextPtr()) {
+        if (layoutCurrent(*ctx, std::max(1.f, bounds.width / zoom_), zoom_ * ctx->scale))
+            restorePosition();
+    } else if (!images_ || images_->revision() == imageRevision_) {
+        restorePosition();
+    }
     repaint(contextPtr());
     hover({});
 }
@@ -559,10 +598,32 @@ bool DocumentView::onKey(const window::KeyEvent& e, ui::UiContext& ctx) {
     return true;
 }
 
-void DocumentView::setFindQuery(std::string query) {
-    query_ = std::move(query);
+void DocumentView::refreshMatches() {
+    const DocPos previous = current_ < matches_.size() ? matches_[current_].start : DocPos{};
     matches_ = layout_.findText(query_);
+    matchIndex_ = {};
     current_ = 0;
+    auto distance = [previous](DocPos p) {
+        auto delta = [](auto a, auto b) { return std::max(a, b) - std::min(a, b); };
+        return std::pair{delta(p.blockIndex, previous.blockIndex), delta(p.utf8Offset, previous.utf8Offset)};
+    };
+    for (std::size_t i = 0; i < matches_.size(); ++i) {
+        if (distance(matches_[i].start) < distance(matches_[current_].start)) current_ = i;
+        float top = std::numeric_limits<float>::infinity(), bottom = -top;
+        for (auto rect : matches_[i].rects) {
+            top = std::min(top, rect.y);
+            bottom = std::max(bottom, rect.bottom());
+        }
+        matchIndex_.add(top, bottom);
+    }
+    matchIndex_.finish();
+}
+
+void DocumentView::setFindQuery(std::string query) {
+    if (auto* ctx = contextPtr()) ensureLayout(*ctx);
+    if (query != query_) matches_.clear();
+    query_ = std::move(query);
+    refreshMatches();
     reveal_ = !query_.empty();
     revealMatch();
     repaint(contextPtr());

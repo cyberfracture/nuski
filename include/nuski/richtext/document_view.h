@@ -51,6 +51,21 @@ protected:
     void updateDocumentWithoutRepaint(RichDocument);
 
 private:
+    friend class RichTextEditor;
+    struct ScrollAnchor {
+        DocPos position;
+        double dy;
+    };
+    std::optional<ScrollAnchor> captureAnchor() const;
+    void restoreAnchor(const std::optional<ScrollAnchor>&);
+    void invalidateEdit(std::optional<std::size_t> block);
+    void refreshMatches();
+    bool layoutCurrent(ui::UiContext&, float width, float scale) const;
+    std::optional<std::size_t> dirtyBlock_;
+    detail::VerticalIndex matchIndex_;
+    std::uint64_t imageRevision_{};
+    const gfx::FontCollection* fonts_{};
+    const gfx::FontCollection* mono_{};
     RichDocument document_;
     RichLayout layout_;
     std::shared_ptr<detail::RichLayoutCache> layoutCache_;

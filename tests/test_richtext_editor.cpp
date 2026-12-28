@@ -151,6 +151,160 @@ void history(ui::UiContext& ctx) {
     CHECK(!e.canRedo());
 }
 
+void longHistory(ui::UiContext& ctx, Key operation) {
+    RichDocument doc;
+    doc.blocks.resize(400, paragraph(std::string(1024, 'a')));
+    RichTextEditor e(std::move(doc));
+    const auto original = e.value;
+    for (int i = 0; i < 256; ++i) {
+        e.setCaret({200, 512});
+        if (operation == Key::Unknown) CHECK(e.onText({"X"}, ctx));
+        else key(e, ctx, operation);
+    }
+    const auto edited = e.value;
+    CHECK(edited == e.plainText());
+    CHECK(edited != original);
+    CHECK(e.historyBytes() <= 8u * 1024 * 1024);
+    for (int i = 0; i < 256; ++i) CHECK(e.undo());
+    CHECK(!e.canUndo() && e.value == original);
+    CHECK(e.historyBytes() <= 8u * 1024 * 1024);
+    for (int i = 0; i < 256; ++i) CHECK(e.redo());
+    CHECK(!e.canRedo() && e.value == edited);
+    CHECK(e.historyBytes() <= 8u * 1024 * 1024);
+}
+
+void byteBudget() {
+    RichTextEditor e;
+    auto block = paragraph("link");
+    auto& span = block.spans.emplace_back();
+    span.length = block.text.size();
+    span.style.href.assign(64 * 1024, 'x');
+    e.setDocument({{block}});
+    e.selectAll();
+    for (int i = 0; i < 80; ++i) {
+        e.toggleItalic();
+        CHECK(e.historyBytes() <= 8u * 1024 * 1024);
+    }
+    int undone = 0;
+    while (e.undo()) ++undone;
+    CHECK(undone > 0 && undone < 80);
+    CHECK(e.historyBytes() <= 8u * 1024 * 1024);
+    while (e.redo()) --undone;
+    CHECK(undone == 0 && !e.typingStyle().italic);
+}
+
+void deletionRuns(ui::UiContext& ctx) {
+    RichTextEditor e;
+    e.setPlainText("abcdef");
+    e.setCaret({0, 3});
+    key(e, ctx, Key::Backspace);
+    key(e, ctx, Key::Backspace);
+    key(e, ctx, Key::Delete);
+    key(e, ctx, Key::Delete);
+    CHECK(e.value == "af");
+    CHECK(e.undo() && e.value == "adef");
+    CHECK(e.undo() && !e.canUndo());
+    CHECK(e.value == "abcdef" && e.caret() == DocPos{0, 3});
+    CHECK(e.redo() && e.redo() && e.value == "af");
+    e.beginTransaction();
+    e.selectAll();
+    CHECK(e.pastePlain("one\ntwo"));
+    e.beginTransaction();
+    e.setCaret({});
+    e.toggleBold();
+    CHECK(e.onText({"!"}, ctx));
+    e.endTransaction();
+    e.endTransaction();
+    CHECK(e.undo() && e.value == "af");
+    CHECK(e.redo() && e.value == "!one\ntwo");
+}
+
+void repeatedLetters(ui::UiContext& ctx) {
+    RichTextEditor e;
+    e.setPlainText("head\naaaa\ntail");
+    e.setCaret({1, 1});
+    for (auto c : {"a", "b", "c", "a"}) CHECK(e.onText({c}, ctx));
+    CHECK(e.value == "head\naabcaaaa\ntail");
+    e.setSelection({2, 0}, {2, 4});
+    CHECK(e.selectedPlainText() == "tail");
+    CHECK(e.undo() && !e.canUndo());
+    CHECK(e.value == "head\naaaa\ntail");
+    CHECK(e.redo() && e.caret() == DocPos{1, 5});
+    for (int i = 0; i < 4; ++i) key(e, ctx, Key::Backspace);
+    CHECK(e.value == "head\naaaa\ntail");
+    CHECK(e.undo() && e.value == "head\naabcaaaa\ntail");
+    e.setCaret({1, 1});
+    for (int i = 0; i < 4; ++i) key(e, ctx, Key::Delete);
+    CHECK(e.value == "head\naaaa\ntail");
+    CHECK(e.undo() && e.value == "head\naabcaaaa\ntail");
+    CHECK(e.redo() && e.value == e.plainText());
+}
+
+void largeComposition(ui::UiContext& ctx) {
+    RichDocument doc;
+    doc.blocks.resize(240, paragraph("abc def"));
+    RichTextEditor e(std::move(doc));
+    e.setCaret({120, 0});
+    CHECK(e.onText({"X"}, ctx));
+    e.setSelection({120, 4}, {120, 1});
+    const auto before = e.historyBytes();
+    gfx::DrawList list;
+    ctx.RenderFrame(e, list, 220, 60);
+    auto glyphs = e.layout().runs().front().shaped.glyphs.data();
+    CHECK(e.onPreedit({"more words", 4, 4}, ctx));
+    ctx.RenderFrame(e, list, 220, 60);
+    CHECK(e.layout().text(120) == "Xmore words def");
+    CHECK(e.layout().runs().front().shaped.glyphs.data() == glyphs);
+    CHECK(e.document().blocks[120].text == "Xabc def");
+    key(e, ctx, Key::Escape);
+    ctx.RenderFrame(e, list, 220, 60);
+    CHECK(e.layout().text(120) == "Xabc def");
+    CHECK(e.layout().runs().front().shaped.glyphs.data() == glyphs);
+    CHECK(e.selectedPlainText() == "abc" && e.historyBytes() == before);
+    CHECK(e.onPreedit({"new", 3, 3}, ctx));
+    CHECK(e.onText({"new"}, ctx));
+    CHECK(e.document().blocks[120].text == "Xnew def");
+    CHECK(e.undo() && e.selectedPlainText() == "abc");
+    CHECK(e.anchor() == DocPos{120, 4} && e.caret() == DocPos{120, 1});
+    CHECK(e.undo() && !e.canUndo());
+}
+
+void reflowPixels(ui::UiContext& ctx, bool withTable) {
+    auto item = paragraph("Link");
+    item.kind = BlockKind::ListItem;
+    item.style.listMarker = ListMarker::Decimal;
+    item.style.background = Color{50, 60, 70};
+    item.style.borders.bottom = {1, {10, 20, 30}, BorderStyle::Solid};
+    auto& span = item.spans.emplace_back();
+    span.length = 4;
+    span.style.href = "link";
+    RichDocument doc{{paragraph("first"), item, paragraph("אבג דהו"), item}};
+    if (withTable) {
+        auto& table = doc.blocks.emplace_back();
+        table.kind = BlockKind::Table;
+        auto& cell = table.table.rows.emplace_back().cells.emplace_back();
+        cell.blocks.push_back(paragraph("cell"));
+    }
+    gfx::SoftwareBackend sw;
+    CHECK(sw.resize(154, 320));
+    gfx::DrawList list;
+    auto render = [&](RichTextEditor& e) {
+        ctx.RenderFrame(e, list, 154, 320);
+        sw.render(list, ctx.glyphs.atlas, ctx.sprites.atlas);
+        return sw.frameDigest();
+    };
+    RichTextEditor editor(std::move(doc));
+    const auto initial = render(editor);
+    editor.setCaret({1, 4});
+    CHECK(editor.onText({" with enough words to wrap twice"}, ctx));
+    const auto edited = render(editor);
+    RichTextEditor cold(editor.document());
+    CHECK(edited != initial);
+    CHECK(edited == render(cold));
+    CHECK(editor.undo());
+    CHECK(initial == render(editor));
+}
+
 void formatting(ui::UiContext& ctx) {
     RichTextEditor e;
     e.toggleBold();
@@ -579,6 +733,34 @@ void spellViewport(ui::UiContext& ctx) {
     CHECK(checker.calls == 4);
 }
 
+void largeSpellViewport(ui::UiContext& ctx) {
+    Checker checker;
+    RichDocument doc;
+    doc.blocks.resize(400, paragraph("wrng"));
+    RichTextEditor editor(std::move(doc));
+    editor.setSpellChecker(&checker);
+    gfx::DrawList list;
+    ctx.RenderFrame(editor, list, 280, 90);
+    const float target = editor.layout().blockBounds()[200].y;
+    CHECK(editor.onScroll({0, 0, 0, target}, ctx));
+    ctx.RenderFrame(editor, list, 185, 90);
+    CHECK(editor.scrollOffset().y == target);
+    CHECK(editor.caret() == DocPos{});
+    CHECK(checker.calls < 30);
+    const auto& run = editor.layout().runs()[200];
+    auto rects = editor.layout().selectionRects({200, 0}, {200, 4});
+    CHECK(rects.size() == 1);
+    CHECK(rects[0].x == run.rect.x && rects[0].y == run.rect.y);
+    CHECK(rects[0].width == run.rect.width && rects[0].height == run.rect.height);
+    auto red = Color{220, 30, 30}.rgba8();
+    CHECK(std::any_of(list.prims().begin(), list.prims().end(), [&](const auto& p) {
+        return p.fill_rgba == red && std::abs(p.y0 - (run.rect.bottom() - target - 1)) < 1;
+    }));
+    editor.setPlainText("replacement");
+    ctx.RenderFrame(editor, list, 185, 90);
+    CHECK(editor.scrollOffset().y == 0);
+}
+
 void spellRefreshDuringCheck() {
     Checker checker;
     RichTextEditor editor;
@@ -879,6 +1061,15 @@ int main() {
     typing(ctx);
     keyEventTyping(ctx);
     history(ctx);
+    longHistory(ctx, Key::Unknown);
+    longHistory(ctx, Key::Backspace);
+    longHistory(ctx, Key::Delete);
+    byteBudget();
+    deletionRuns(ctx);
+    repeatedLetters(ctx);
+    largeComposition(ctx);
+    reflowPixels(ctx, false);
+    reflowPixels(ctx, true);
     formatting(ctx);
     backwardsSelection();
     selectionAtBlockEnd();
@@ -896,6 +1087,7 @@ int main() {
     callbacks(ctx);
     spelling(ctx);
     spellViewport(ctx);
+    largeSpellViewport(ctx);
     spellRefreshDuringCheck();
     spellTeardown(ctx);
     spellRelayout(ctx);

@@ -44,6 +44,9 @@ public:
     std::size_t purgeGeneration(std::uint64_t documentGeneration);
     void clear();
 
+    std::uint64_t revision() const noexcept { return revision_; }
+    // Zero denotes absence. Reading the revision does not change recency.
+    std::uint64_t entryRevision(std::uint64_t documentGeneration, std::string_view key) const noexcept;
     std::size_t size() const noexcept { return entries_.size(); }
     std::size_t bytesUsed() const noexcept { return bytes_; }
     std::size_t byteBudget() const noexcept { return budget_; }
@@ -53,12 +56,14 @@ private:
         std::uint64_t generation;
         std::string key;
         Entry entry;
+        std::uint64_t contentRevision{};
     };
     // Views point into stable list nodes. Remove the index before freeing a node.
     using Key = std::pair<std::uint64_t, std::string_view>;
     using Index = std::map<Key, std::list<Node>::iterator>;
     Index::iterator remove(Index::iterator it);
 
+    std::uint64_t revision_{0};
     std::size_t budget_, bytes_{};
     std::list<Node> entries_;
     Index index_;

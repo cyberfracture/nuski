@@ -9,6 +9,7 @@
 #include "../ui/vertical_bar.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <iterator>
@@ -46,6 +47,7 @@ struct Location {
     Cell cell;
     std::size_t structuralFills{};
     std::size_t plainOffset{};
+    std::size_t top{};
 
     const Block& read() const {
         if (parent->empty()) return cell.table->rows[cell.row].cells[cell.col].content().front();
@@ -64,17 +66,20 @@ struct Index {
     std::vector<Location> entries;
     // Layout emits block backgrounds, cell backgrounds and rules in tree
     // order. Inline backgrounds are counted separately once runs exist.
-    std::size_t fills{};
+    std::size_t fills{}, top{};
+    Blocks* root{};
 
     void visit(Blocks& blocks, Cell cell = {}) {
+        if (!root) root = &blocks;
         for (std::size_t i = 0; i < blocks.size(); ++i) {
+            if (&blocks == root) top = i;
             auto& b = blocks[i];
             if (b.style.background) ++fills;
             if (b.kind == BlockKind::Table) {
                 table(b.table, cell.locked);
                 continue;
             }
-            if (!b.text.empty() || b.children.empty()) entries.push_back({&blocks, i, cell, fills});
+            if (!b.text.empty() || b.children.empty()) entries.push_back({&blocks, i, cell, fills, 0, top});
             if (b.kind == BlockKind::Hr) ++fills;
             visit(b.children, cell);
         }
@@ -89,7 +94,7 @@ struct Index {
                 auto& blocks = row.cells[c].blocks;
                 Cell cell{&data, r, c, locked};
                 if (blocks.empty())
-                    entries.push_back({&blocks, 0, cell});
+                    entries.push_back({&blocks, 0, cell, fills, 0, top});
                 else
                     visit(blocks, cell);
             }
@@ -272,31 +277,226 @@ bool word(std::string_view text, std::size_t offset) {
     return cp == '_' || core::isLetterOrNumber(cp);
 }
 
-std::size_t wordJump(const Block& b, std::size_t at, bool forward) {
-    auto offsets = stops(b);
-    auto it = std::lower_bound(offsets.begin(), offsets.end(), at);
+// Adjacent ASCII scalars always break except CR/LF. Delegate other boundaries
+// to the Unicode segmenter, including combining marks and regional indicators.
+bool asciiBreak(std::string_view text, std::size_t at) {
+    if (!at || at >= text.size()) return true;
+    return static_cast<unsigned char>(text[at - 1]) < 128 && static_cast<unsigned char>(text[at]) < 128 &&
+           !(text[at - 1] == '\r' && text[at] == '\n');
+}
+
+std::size_t cluster(const Block& b, std::size_t at, bool forward) {
     if (forward) {
-        while (*it < b.text.size() && word(b.text, *it)) ++it;
-        while (*it < b.text.size() && !word(b.text, *it)) ++it;
+        if (at >= b.text.size()) return b.text.size();
+        at = asciiBreak(b.text, at + 1) ? at + 1 : gfx::nextGraphemeCluster(b.text, at);
     } else {
-        while (*it && !word(b.text, *std::prev(it))) --it;
-        while (*it && word(b.text, *std::prev(it))) --it;
+        if (!at) return 0;
+        at = asciiBreak(b.text, at - 1) ? at - 1 : gfx::prevGraphemeCluster(b.text, at);
     }
-    return *it;
+    if (auto span = spanAt(b, at); span && span->isImage && at > span->start)
+        return forward ? span->start + span->length : span->start;
+    return at;
+}
+
+std::size_t previousWord(const Block& b, std::size_t at) {
+    while (at && !word(b.text, cluster(b, at, false))) at = cluster(b, at, false);
+    while (at && word(b.text, cluster(b, at, false))) at = cluster(b, at, false);
+    return at;
 }
 
 std::size_t jump(const Block& b, std::size_t at, bool forward, bool byWord) {
-    if (byWord) return wordJump(b, at, forward);
-    auto offsets = stops(b);
-    auto it = std::lower_bound(offsets.begin(), offsets.end(), at);
-    return forward ? *std::next(it) : *std::prev(it);
+    if (!byWord) return cluster(b, at, forward);
+    if (!forward) return previousWord(b, at);
+    while (at < b.text.size() && word(b.text, at)) at = cluster(b, at, true);
+    while (at < b.text.size() && !word(b.text, at)) at = cluster(b, at, true);
+    return at;
 }
 
-struct EditTransaction {
-    RichDocument doc;
+struct Selection {
     DocPos anchor{}, caret{};
     InlineStyle style;
     bool plain{};
+};
+
+struct EditState : Selection {
+    RichDocument doc;
+};
+
+std::size_t styleBytes(const InlineStyle& style) {
+    return style.href.capacity() + style.fontFamily.capacity() + 2;
+}
+
+std::size_t blockBytes(const Blocks& blocks) {
+    auto bytes = blocks.capacity() * sizeof(Block);
+    for (const auto& b : blocks) {
+        bytes += b.text.capacity() + 1 + b.spans.capacity() * sizeof(InlineSpan);
+        for (const auto& span : b.spans)
+            bytes += styleBytes(span.style) + span.imageKey.capacity() + span.altText.capacity() + 2;
+        bytes += blockBytes(b.children) + b.table.rows.capacity() * sizeof(TableRow);
+        for (const auto& row : b.table.rows) {
+            bytes += row.cells.capacity() * sizeof(TableCell);
+            for (const auto& cell : row.cells) bytes += blockBytes(cell.blocks);
+        }
+    }
+    return bytes;
+}
+
+void replaceBlocks(Blocks& blocks, std::size_t first, std::size_t count, Blocks parts) {
+    if (count == parts.size()) {
+        std::move(parts.begin(), parts.end(), blocks.begin() + first);
+        return;
+    }
+    auto at = blocks.erase(blocks.begin() + first, blocks.begin() + first + count);
+    blocks.insert(at, std::make_move_iterator(parts.begin()), std::make_move_iterator(parts.end()));
+}
+
+struct Delta {
+    std::size_t first{}, outside{};
+    Blocks removed, inserted;
+    std::size_t prefix{}, suffix{};
+
+    Delta(const Blocks& doc, std::size_t start, std::size_t count)
+        : first(start), outside(doc.size() - count), removed(doc.begin() + start, doc.begin() + start + count) {}
+
+    bool single() const { return removed.size() == 1 && inserted.size() == 1; }
+
+    std::size_t bytes() const { return blockBytes(removed) + blockBytes(inserted); }
+
+    bool adjacent(const Delta& next) const {
+        return single() && next.single() && first == next.first &&
+               (prefix == next.prefix || suffix == next.suffix);
+    }
+
+    // Keep only the first and last formatting snapshots of adjacent
+    // insertions or deletions. Repeated letters can move the common prefix,
+    // so use the actual trimmed boundaries to choose concatenation order.
+    bool merge(Delta& next) {
+        if (!adjacent(next)) return false;
+        auto& a = removed.front().text;
+        auto& b = inserted.front().text;
+        auto& c = next.removed.front().text;
+        auto& d = next.inserted.front().text;
+        if (a.empty() && c.empty()) {
+            if (prefix == next.prefix) d += b;
+            else {
+                b += d;
+                d = std::move(b);
+            }
+        } else if (b.empty() && d.empty()) {
+            if (prefix == next.prefix) a += c;
+            else a.insert(0, c);
+        } else return false;
+        prefix = std::min(prefix, next.prefix);
+        suffix = std::min(suffix, next.suffix);
+        inserted = std::move(next.inserted);
+        return true;
+    }
+
+    void finish(const Blocks& doc) {
+        inserted.assign(doc.begin() + first, doc.begin() + first + (doc.size() - outside));
+        if (!single()) return;
+        auto& a = removed.front().text;
+        auto& b = inserted.front().text;
+        const auto n = std::min(a.size(), b.size());
+        while (prefix < n && a[prefix] == b[prefix]) ++prefix;
+        while (suffix < n - prefix && a[a.size() - 1 - suffix] == b[b.size() - 1 - suffix]) ++suffix;
+        auto trim = [&](std::string& text) {
+            auto middle = text.substr(prefix, text.size() - prefix - suffix);
+            text.swap(middle);
+        };
+        trim(a);
+        trim(b);
+    }
+
+    void apply(Blocks& doc, bool redo) const {
+        Blocks target = redo ? inserted : removed;
+        if (prefix || suffix) {
+            auto text = std::move(doc[first].text);
+            text.replace(prefix, text.size() - prefix - suffix, target.front().text);
+            target.front().text = std::move(text);
+        }
+        replaceBlocks(doc, first, doc.size() - outside, std::move(target));
+    }
+};
+
+struct Pending {
+    Selection selection;
+    Delta change;
+};
+
+struct EditTransaction {
+    Selection before, after;
+    std::vector<Delta> changes;
+    std::size_t payload{};
+
+    std::size_t bytes() const {
+        return sizeof(*this) + styleBytes(before.style) + styleBytes(after.style) +
+               changes.capacity() * sizeof(Delta) + payload;
+    }
+
+    void append(Delta delta, const Selection& selection, bool join) {
+        after = selection;
+        if (join && !changes.empty()) {
+            const auto old = changes.back().bytes();
+            if (changes.back().merge(delta)) {
+                payload = payload - old + changes.back().bytes();
+                return;
+            }
+        }
+        payload += delta.bytes();
+        changes.push_back(std::move(delta));
+    }
+
+    std::optional<std::size_t> dirty() const {
+        auto first = changes.front().first;
+        for (const auto& d : changes)
+            if (!d.single() || d.first != first) return {};
+        return first;
+    }
+};
+
+enum class EditRun { None, Typing, Backspace, Delete };
+
+struct History {
+    std::deque<EditTransaction> past, future;
+    std::size_t bytes{};
+    EditRun run{};
+    Clock::Time last{};
+
+    void trim() {
+        while (!past.empty() && (bytes > 8u * 1024 * 1024 || past.size() > 256)) {
+            bytes -= past.front().bytes();
+            past.pop_front();
+        }
+    }
+
+    bool contiguous(EditRun kind, Clock::Time now) const {
+        return kind != EditRun::None && kind == run && now >= last && now - last <= Clock::Time{500};
+    }
+
+    void closeGroup(const Selection& selection) {
+        if (past.empty()) return;
+        bytes -= past.back().bytes();
+        past.back().after = selection;
+        bytes += past.back().bytes();
+        trim();
+    }
+
+    void record(Pending pending, const Selection& after, EditRun kind, Clock::Time now,
+                bool grouped, const std::optional<Selection>& groupStart) {
+        for (const auto& tx : future) bytes -= tx.bytes();
+        future.clear();
+        const bool join = contiguous(kind, now);
+        run = kind;
+        last = now;
+        if (grouped && past.empty()) return; // An oversized group was discarded.
+        if (past.empty() || (!grouped && !join)) {
+            past.emplace_back().before = groupStart.value_or(pending.selection);
+        } else bytes -= past.back().bytes();
+        past.back().append(std::move(pending.change), after, join);
+        bytes += past.back().bytes();
+        trim();
+    }
 };
 
 struct SpellCache {
@@ -341,18 +541,23 @@ auto blockFormat(const Block& b) {
 struct RichTextEditor::Impl {
     RichTextEditor& owner;
     DocumentView view;
-    EditTransaction state;
-    std::deque<EditTransaction> past, future;
-    std::optional<EditTransaction> groupStart;
+    EditState state;
+    History history;
+    std::optional<Selection> groupStart;
+    std::optional<ui::A11yTextInfo> semantic;
+    std::size_t semanticRevision{};
     std::vector<Location> locations;
     std::set<std::string> keys;
     std::size_t grouping{}, revision{};
-    bool grouped{}, typing{}, reveal{}, multiClick{}, checking{};
-    gfx::PointF restoreScroll{};
+    bool grouped{}, reveal{}, multiClick{}, checking{};
     std::string pressedLink;
     struct Composition {
         DocPos start, end, cursor, replacedEnd;
         bool hidden{};
+        Blocks* parent{};
+        std::size_t first{}, inserted{};
+        std::optional<std::size_t> dirty;
+        Blocks original;
 
         DocPos documentPosition(DocPos hit) const {
             if (hit <= start) return hit;
@@ -384,8 +589,12 @@ struct RichTextEditor::Impl {
 
     DocPos clamp(DocPos p) const {
         if (p.blockIndex >= locations.size()) return end();
-        auto offsets = stops(block(p.blockIndex));
-        p.utf8Offset = *std::prev(std::upper_bound(offsets.begin(), offsets.end(), p.utf8Offset));
+        const auto& b = block(p.blockIndex);
+        auto& offset = p.utf8Offset;
+        offset = std::min(offset, b.text.size());
+        if (offset < b.text.size() && !asciiBreak(b.text, offset))
+            offset = gfx::prevGraphemeCluster(b.text, offset + 1);
+        if (auto span = spanAt(b, offset); span && span->isImage) offset = span->start;
         return p;
     }
 
@@ -399,10 +608,13 @@ struct RichTextEditor::Impl {
 
     void index() {
         Index index;
+        index.entries.swap(locations);
+        index.entries.clear();
         index.visit(state.doc.blocks);
         if (index.entries.empty()) {
             state.doc.blocks.emplace_back();
-            index.entries.push_back({&state.doc.blocks, state.doc.blocks.size() - 1, {}});
+            auto last = state.doc.blocks.size() - 1;
+            index.entries.push_back({&state.doc.blocks, last, {}, index.fills, 0, last});
         }
         locations = std::move(index.entries);
         std::size_t offset{};
@@ -414,20 +626,44 @@ struct RichTextEditor::Impl {
         state.caret = clamp(state.caret);
     }
 
+    // A leaf replacement preserves every parent and table address. Only
+    // offsets following the edited text need to change.
+    bool updateIndex(const Delta& d) {
+        if (d.removed.size() != 1 || state.doc.blocks.size() != d.outside + 1) return false;
+        const auto& old = d.removed.front();
+        const auto& next = state.doc.blocks[d.first];
+        if (!simple(old) || !simple(next) || old.style.background != next.style.background) return false;
+        auto it = std::upper_bound(locations.begin(), locations.end(), d.first,
+                                   [](auto top, const Location& loc) { return top < loc.top; });
+        if (it == locations.begin()) return false;
+        if (it != locations.end()) {
+            auto offset = std::prev(it)->plainOffset + next.text.size() + 1;
+            auto previous = it->plainOffset;
+            for (; it != locations.end(); ++it) it->plainOffset = it->plainOffset - previous + offset;
+        }
+        state.anchor = clamp(state.anchor);
+        state.caret = clamp(state.caret);
+        return true;
+    }
+
     void reset(RichDocument doc, bool plain) {
         (void)doc.textBlocks();
         state = {};
         state.doc = std::move(doc);
         state.plain = plain;
-        past.clear();
-        future.clear();
+        history = {};
+        preview.reset();
         grouping = 0;
         groupStart.reset();
-        typing = grouped = false;
+        grouped = false;
         cache.clear();
         index();
         refreshStyle();
-        sync();
+        view.setDocument(state.doc);
+        owner.value = view.value;
+        refreshCaches();
+        owner.onCancel();
+        notify(true);
     }
 
     void repaint() const {
@@ -451,9 +687,7 @@ struct RichTextEditor::Impl {
         if (alive.alive() && id == revision) owner.formattingChanged.emit();
     }
 
-    void sync() {
-        preview.reset();
-        owner.onCancel();
+    void refreshCaches() {
         keys.clear();
         cache.resize(locations.size());
         for (std::size_t i = 0; i < locations.size(); ++i) {
@@ -461,33 +695,88 @@ struct RichTextEditor::Impl {
             for (const auto& span : block(i).spans)
                 if (span.isImage && !span.imageKey.empty()) keys.insert(span.imageKey);
         }
-        if (!view.layout().runs().empty()) restoreScroll = view.scrollOffset();
-        view.setDocument(state.doc);
-        owner.value = view.value;
+    }
+
+    bool syncBlock(std::size_t top) {
+        auto& old = view.document_.blocks[top];
+        const auto& next = state.doc.blocks[top];
+        if (!simple(old) || !simple(next)) return false;
+        auto it = std::lower_bound(locations.begin(), locations.end(), top,
+                                   [](const Location& l, auto n) { return l.top < n; });
+        owner.value.replace(it->plainOffset, old.text.size(), next.text);
+        auto i = std::size_t(it - locations.begin());
+        if (old.text != next.text) cache[i].reset();
+        if (hasImages(old) || hasImages(next)) refreshCaches();
+        old = next;
+        view.invalidateEdit(top);
+        return true;
+    }
+
+    static bool hasImages(const Block& b) {
+        return std::ranges::any_of(b.spans, [](const auto& span) { return span.isImage; });
+    }
+
+    void sync(std::optional<std::size_t> dirty) {
+        clearPreview();
+        owner.onCancel();
+        if (!dirty || !syncBlock(*dirty)) {
+            refreshCaches();
+            view.updateDocumentWithoutRepaint(state.doc);
+            owner.value = view.value;
+        }
         notify(true);
     }
 
-    void commit(EditTransaction before, bool run = false) {
-        if (!grouped && !(typing && run)) {
-            past.push_back(groupStart ? std::move(*groupStart) : std::move(before));
-            groupStart.reset();
-            if (past.size() > 256) past.pop_front();
-        }
-        grouped = grouping != 0;
-        typing = run && !grouping;
-        future.clear();
-        index();
-        sync();
+    Pending capture(std::size_t a, std::size_t b) const {
+        auto top = locations[a].top;
+        return {state, Delta(state.doc.blocks, top, locations[b].top - top + 1)};
     }
 
-    bool restore(std::deque<EditTransaction>& src, std::deque<EditTransaction>& dst) {
-        if (src.empty() || grouping) return false;
-        dst.push_back(std::move(state));
-        state = std::move(src.back());
-        src.pop_back();
-        typing = false;
+    Pending capture() const { return capture(first().blockIndex, last().blockIndex); }
+
+    Pending captureAll() const { return {state, Delta(state.doc.blocks, 0, state.doc.blocks.size())}; }
+
+    void rollback(Pending before) {
+        static_cast<Selection&>(state) = std::move(before.selection);
+        auto& d = before.change;
+        replaceBlocks(state.doc.blocks, d.first, state.doc.blocks.size() - d.outside, std::move(d.removed));
         index();
-        sync();
+    }
+
+    Clock::Time now() const {
+        auto* ctx = owner.contextPtr();
+        if (ctx && ctx->loop) return ctx->loop->now();
+        return std::chrono::duration_cast<Clock::Time>(std::chrono::steady_clock::now().time_since_epoch());
+    }
+
+    void commit(Pending before, EditRun kind = EditRun::None) {
+        auto& d = before.change;
+        if (!updateIndex(d)) index();
+        d.finish(state.doc.blocks);
+        std::optional<std::size_t> dirty;
+        if (d.single()) dirty = d.first;
+        history.record(std::move(before), state, grouping ? EditRun::None : kind, now(), grouped, groupStart);
+        grouped = grouping != 0;
+        sync(dirty);
+    }
+
+    bool restore(bool redo) {
+        auto& src = redo ? history.future : history.past;
+        auto& dst = redo ? history.past : history.future;
+        if (src.empty() || grouping) return false;
+        auto& tx = src.back();
+        if (redo) {
+            for (const auto& change : tx.changes) change.apply(state.doc.blocks, true);
+        } else {
+            for (auto i = tx.changes.rbegin(); i != tx.changes.rend(); ++i) i->apply(state.doc.blocks, false);
+        }
+        static_cast<Selection&>(state) = redo ? tx.after : tx.before;
+        const auto dirty = tx.dirty();
+        dst.push_back(std::move(tx));
+        src.pop_back();
+        history.run = EditRun::None;
+        index();
+        sync(dirty);
         return true;
     }
 
@@ -522,11 +811,9 @@ struct RichTextEditor::Impl {
 
     // Splice a sequence of blocks. Only the two open paragraph ends merge.
     // Whole tables, rules and wrappers keep their own structural boundaries.
-    DocPos splice(Blocks parts, bool inherit) {
-        auto a = first(), b = last();
-        auto start = locations[a.blockIndex], finish = locations[b.blockIndex];
-        auto& left = start.write();
-        auto& right = finish.write();
+    DocPos prepareParts(Blocks& parts, bool inherit, DocPos a, DocPos b) const {
+        const auto& left = block(a.blockIndex);
+        const auto& right = block(b.blockIndex);
         Block prefix = slice(left, 0, a.utf8Offset);
         Block suffix = slice(right, b.utf8Offset, right.text.size());
         if (!simple(prefix)) prefix = {};
@@ -555,52 +842,65 @@ struct RichTextEditor::Impl {
         inserted.visit(parts);
         DocPos target{a.blockIndex + inserted.entries.size() - 1, parts.back().text.size()};
         appendSlice(parts.back(), suffix, 0, suffix.text.size());
+        return target;
+    }
+
+    DocPos splice(Blocks parts, bool inherit) {
+        auto target = prepareParts(parts, inherit, first(), last());
+        auto start = locations[first().blockIndex], finish = locations[last().blockIndex];
         auto& siblings = *start.parent;
-        auto it = siblings.erase(siblings.begin() + start.index, siblings.begin() + finish.index + 1);
-        siblings.insert(it, std::make_move_iterator(parts.begin()), std::make_move_iterator(parts.end()));
+        auto count = siblings.empty() ? 0 : finish.index + 1 - start.index;
+        replaceBlocks(siblings, start.index, count, std::move(parts));
         return target;
     }
 
     // Whole-document replacement also covers selections spanning editable cells.
-    bool prepareReplacement(std::optional<DocPos> deletion) {
-        if (deletion) state.anchor = *deletion;
-        if (replaceable()) return true;
-        if (deletion || !canReplaceSelection()) return false;
-        state.doc.blocks = {Block{}};
-        index();
-        return true;
-    }
-
     struct Replacement {
-        bool inherit = true, run = false, enterTable = false;
+        bool inherit = true;
+        EditRun run{};
+        bool enterTable = false;
         std::optional<DocPos> deletion{};
         std::optional<std::pair<DocPos, DocPos>> inputRange{};
     };
 
-    bool replace(Blocks parts, Replacement options) {
-        EditTransaction before = state;
+    std::optional<Pending> prepareReplacement(const Replacement& options) {
+        Selection original = state;
         if (options.inputRange) {
             state.anchor = options.inputRange->first;
             state.caret = options.inputRange->second;
         }
-        if (parts.empty() || !prepareReplacement(options.deletion)) {
-            state.anchor = before.anchor;
-            state.caret = before.caret;
-            return false;
+        if (options.deletion) state.anchor = *options.deletion;
+        bool local = replaceable();
+        if (!local && (options.deletion || !canReplaceSelection())) {
+            static_cast<Selection&>(state) = std::move(original);
+            return {};
         }
+        auto pending = local ? capture() : captureAll();
+        pending.selection = std::move(original);
+        if (!local) {
+            state.doc.blocks = {Block{}};
+            index();
+        }
+        return pending;
+    }
+
+    bool replace(Blocks parts, Replacement options) {
+        if (parts.empty()) return false;
+        auto before = prepareReplacement(options);
+        if (!before) return false;
+        const bool leaf = parts.size() == 1 && simple(parts.front());
         auto target = first();
         if (target.utf8Offset) ++target.blockIndex;
         target.utf8Offset = 0;
         auto after = splice(std::move(parts), options.inherit);
         state.anchor = state.caret = options.enterTable ? target : after;
         try {
-            (void)state.doc.textBlocks();
+            if (!leaf) (void)state.doc.textBlocks();
         } catch (const std::invalid_argument&) {
-            state = std::move(before);
-            index();
+            rollback(std::move(*before));
             return false;
         }
-        commit(std::move(before), options.run);
+        commit(std::move(*before), options.run);
         return true;
     }
 
@@ -608,7 +908,8 @@ struct RichTextEditor::Impl {
 
     bool insert(std::string text, bool run) {
         if (text.empty()) return false;
-        return replace({styled(std::move(text), state.style)}, {.run = run && !owner.hasSelection()});
+        auto kind = run && !owner.hasSelection() ? EditRun::Typing : EditRun::None;
+        return replace({styled(std::move(text), state.style)}, {.run = kind});
     }
 
     DocPos step(bool forward, bool byWord) const {
@@ -623,7 +924,8 @@ struct RichTextEditor::Impl {
         if (owner.hasSelection()) return replace({Block{}});
         auto next = step(forward, byWord);
         if (next == state.caret) return false;
-        return replace({Block{}}, {.deletion = next});
+        const auto kind = forward ? EditRun::Delete : EditRun::Backspace;
+        return replace({Block{}}, {.run = kind, .deletion = next});
     }
 
     void enter(bool soft) {
@@ -665,13 +967,13 @@ struct RichTextEditor::Impl {
 
     void format(const Change& change, bool clear = false) {
         if (state.plain || locked()) return;
-        typing = false;
+        history.run = EditRun::None;
         if (!owner.hasSelection()) {
             change(state.style);
             if (!grouping) owner.formattingChanged.emit();
             return;
         }
-        EditTransaction before = state;
+        auto before = capture();
         for (auto i = first().blockIndex; i <= last().blockIndex; ++i) formatRange(i, change, clear);
         change(state.style);
         commit(std::move(before));
@@ -679,7 +981,7 @@ struct RichTextEditor::Impl {
 
     void blocks(const std::function<void(Block&)>& op) {
         if (state.plain || locked()) return;
-        std::optional<EditTransaction> before;
+        std::optional<Pending> before;
         auto stop = last().blockIndex;
         if (!last().utf8Offset && stop > first().blockIndex) --stop;
         for (auto i = first().blockIndex; i <= stop; ++i) {
@@ -690,7 +992,7 @@ struct RichTextEditor::Impl {
             updated.style = original.style;
             op(updated);
             if (blockFormat(original) == blockFormat(updated)) continue;
-            if (!before) before = state;
+            if (!before) before = capture();
             auto& b = locations[i].write();
             b.kind = updated.kind;
             b.style = updated.style;
@@ -717,6 +1019,7 @@ struct RichTextEditor::Impl {
     std::vector<SpellRange> errors(std::size_t i);
     std::vector<std::size_t> visibleBlocks() const;
     bool paintErrors(gfx::Painter&, ui::UiContext&);
+    void paintRanges(gfx::Painter&, ui::UiContext&, std::size_t, std::span<const SpellRange>) const;
     std::size_t flat(DocPos p) const { return locations[p.blockIndex].plainOffset + p.utf8Offset; }
     std::optional<DocPos> position(std::size_t offset) const;
     using InputRange = std::pair<DocPos, DocPos>;
@@ -724,7 +1027,8 @@ struct RichTextEditor::Impl {
     void eraseInterval(DocPos start, DocPos finish);
     bool trimSelection(InputRange);
     bool commitInput(const window::TextInputEdit&, InputRange);
-    void showDocument(RichDocument doc);
+    void showDocument(std::optional<std::size_t> dirty);
+    void overlay(Composition&, Blocks);
     void clearPreview();
     DocPos pointerPosition(gfx::PointF point, bool pressed) {
         const auto hit = view.layout().hitTest(point);
@@ -745,19 +1049,32 @@ struct RichTextEditor::Impl {
         return {ui::inset(owner.bounds, 1, 1), view.layout().height() - view.bounds.height,
                 view.scrollOffset().y};
     }
-    void dragScroll(float y, ui::UiContext& ctx) {
-        const float dy = scrollBar().offsetAt(y, scrollGrab) - view.scrollOffset().y;
-        view.onScroll({0, 0, 0, dy}, ctx);
+    void dragScroll(float y) {
+        view.offset_ = view.boundedOffset({view.offset_.x, scrollBar().offsetAt(y, scrollGrab)});
     }
     bool scrollPointer(const window::PointerButtonEvent& e, ui::UiContext& ctx) {
         if (!ctx.compactMetrics()) return false;
         if (!scrollBar().pointer(e, scrollGrab)) return false;
         owner.states.pressed = e.pressed;
-        if (e.pressed) dragScroll(e.y, ctx);
+        if (e.pressed) dragScroll(e.y);
         return true;
     }
     gfx::RectF cursor(const LineBox** active = nullptr) const;
     gfx::RectF structuralCursor() const;
+    bool sameColumn(const LineBox& line) const {
+        const auto here = locations[state.caret.blockIndex].cell;
+        if (!here.table || here.locked) return true;
+        const auto cell = locations[view.layout().runs()[line.firstRun].start.blockIndex].cell;
+        return cell.table != here.table || cell.col == here.col;
+    }
+    static float lineGap(gfx::RectF box, float edge, bool forward) {
+        return forward ? box.y - edge : edge - box.bottom();
+    }
+
+    static float remainingGap(const detail::VerticalIndex& index, std::size_t j, float edge, bool forward) {
+        return forward ? index.minTop[j] - edge : edge - index.maxBottom[j];
+    }
+
     const LineBox* adjacentLine(gfx::RectF band, float x, bool forward) const;
     gfx::RectF screen(gfx::RectF r) const;
     gfx::PointF local(float x, float y) const;
@@ -820,7 +1137,7 @@ void RichTextEditor::setImageCache(gfx::DocumentImageCache* cache) {
 
 void RichTextEditor::setSelection(DocPos a, DocPos b) {
     auto& d = *impl_;
-    d.typing = false;
+    d.history.run = EditRun::None;
     d.state.anchor = d.clamp(a);
     d.state.caret = d.clamp(b);
     d.refreshStyle();
@@ -833,20 +1150,12 @@ void RichTextEditor::selectAll() { setSelection({}, impl_->end()); }
 
 std::string RichTextEditor::selectedPlainText() const {
     auto a = impl_->first(), b = impl_->last();
-    auto entries = document().textBlocks();
-    std::string result;
-    for (auto i = a.blockIndex; i <= b.blockIndex; ++i) {
-        if (i != a.blockIndex) result += entries[i].separator;
-        auto& text = entries[i].block->text;
-        auto start = i == a.blockIndex ? a.utf8Offset : 0;
-        auto end = i == b.blockIndex ? b.utf8Offset : text.size();
-        result.append(text, start, end - start);
-    }
-    return result;
+    const auto start = impl_->flat(a);
+    return value.substr(start, impl_->flat(b) - start);
 }
 
 void RichTextEditor::beginTransaction() {
-    impl_->typing = false;
+    impl_->history.run = EditRun::None;
     if (!impl_->grouping) impl_->groupStart = impl_->state;
     ++impl_->grouping;
 }
@@ -855,21 +1164,24 @@ void RichTextEditor::endTransaction() {
     auto& d = *impl_;
     if (!d.grouping || --d.grouping) return;
     d.groupStart.reset();
+    if (d.grouped) d.history.closeGroup(d.state);
     d.notify(std::exchange(d.grouped, false));
 }
 
-bool RichTextEditor::canUndo() const { return !impl_->grouping && !impl_->past.empty(); }
+bool RichTextEditor::canUndo() const { return !impl_->grouping && !impl_->history.past.empty(); }
 
-bool RichTextEditor::canRedo() const { return !impl_->grouping && !impl_->future.empty(); }
+bool RichTextEditor::canRedo() const { return !impl_->grouping && !impl_->history.future.empty(); }
 
-bool RichTextEditor::undo() { return impl_->restore(impl_->past, impl_->future); }
+std::size_t RichTextEditor::historyBytes() const noexcept { return impl_->history.bytes; }
 
-bool RichTextEditor::redo() { return impl_->restore(impl_->future, impl_->past); }
+bool RichTextEditor::undo() { return impl_->restore(false); }
+
+bool RichTextEditor::redo() { return impl_->restore(true); }
 
 void RichTextEditor::setPlainTextMode(bool plain) {
     auto& d = *impl_;
     if (plain == plainTextMode()) return;
-    EditTransaction before = d.state;
+    auto before = d.captureAll();
     if (plain) {
         auto doc = paragraphs(plainText());
         doc.generation = document().generation;
@@ -1020,7 +1332,7 @@ void RichTextEditor::removeLink() {
         d.format([](InlineStyle& s) { s.href.clear(); });
         return;
     }
-    EditTransaction before = d.state;
+    auto before = d.capture();
     auto& b = d.locations[pos.blockIndex].write();
     unlink(b, std::size_t(span - b.spans.data()));
     d.state.style.href.clear();
@@ -1121,14 +1433,13 @@ bool resizeColumns(Cell& c, bool insert, bool after) {
 bool RichTextEditor::Impl::resizeTable(bool rows, bool insert, bool after) {
     auto cell = locations[state.caret.blockIndex].cell;
     if (!cell.table || cell.locked || locked()) return false;
-    EditTransaction before = state;
+    auto before = capture();
     bool ok = rows ? resizeRows(cell, insert, after) : resizeColumns(cell, insert, after);
     if (!ok) return false;
     try {
         (void)state.doc.textBlocks();
     } catch (const std::invalid_argument&) {
-        state = std::move(before);
-        index();
+        rollback(std::move(before));
         return false;
     }
     index();
@@ -1419,7 +1730,7 @@ bool RichTextEditor::replaceSpellRange(std::size_t i, SpellRange range, std::str
     auto& b = d.block(i);
     if (!simple(b)) return false;
     auto text = clean(replacement);
-    EditTransaction before = d.state;
+    auto before = d.capture(i, i);
     auto style = styleAt(b, range.start);
     d.state.anchor = start;
     d.state.caret = {i, range.start + range.length};
@@ -1471,25 +1782,12 @@ DocPos hitLine(const RichLayout& layout, const LineBox& line, float x) {
     return pos;
 }
 
-const InlineRun* caretRun(const RichLayout& layout, DocPos p, const LineBox** active) {
-    const InlineRun* match = nullptr;
-    for (const auto& line : layout.lines()) {
-        for (std::size_t i = 0; i < line.runCount; ++i) {
-            const auto& r = layout.runs()[line.firstRun + i];
-            if (r.marker || p < r.start || p > r.end) continue;
-            match = &r;
-            if (active) *active = &line;
-            if (p < r.end) return match;
-        }
-    }
-    return match;
-}
 } // namespace
 
 gfx::RectF RichTextEditor::Impl::cursor(const LineBox** active) const {
     const auto& layout = view.layout();
     auto p = preview ? preview->cursor : state.caret;
-    auto match = caretRun(layout, p, active);
+    auto match = layout.caretRun(p, active);
     if (!match) return structuralCursor();
     const auto& r = *match;
     float dx = float(r.shaped.caretX26_6(p.utf8Offset - r.start.utf8Offset)) / (64 * layout.scale());
@@ -1514,17 +1812,17 @@ void RichTextEditor::Impl::prepare(ui::UiContext& ctx) {
         box = ui::inset(box, 9, 7);
         box.width = std::max(0.f, box.width - ui::detail::VerticalBar::gutter);
     }
-    if (view.bounds.width != box.width || view.bounds.height != box.height) reveal = true;
+    const bool resized = view.bounds.width != box.width || view.bounds.height != box.height;
+    if (resized && !reveal && !view.layout().lines().empty())
+        reveal = !screen(cursor()).intersected(view.clippedBounds).empty();
     view.bounds = box;
     view.clippedBounds = box.intersected(owner.clippedBounds);
-    // Synchronize lazy layout and restore the previous viewport after an edit.
-    view.onScroll({0, 0, restoreScroll.x, restoreScroll.y}, ctx);
-    restoreScroll = {};
+    view.ensureLayout(ctx);
     if (!std::exchange(reveal, false)) return;
     auto c = screen(cursor());
     float dx = std::min(0.f, c.x - box.x) + std::max(0.f, c.right() - box.right());
     float dy = std::min(0.f, c.y - box.y) + std::max(0.f, c.bottom() - box.bottom());
-    view.onScroll({0, 0, dx, dy}, ctx);
+    view.offset_ = view.boundedOffset(view.offset_ + gfx::PointF{dx, dy});
 }
 
 void RichTextEditor::Impl::underline(gfx::Painter& p, ui::UiContext& ctx, gfx::RectF r) const {
@@ -1542,12 +1840,42 @@ void RichTextEditor::Impl::underline(gfx::Painter& p, ui::UiContext& ctx, gfx::R
 
 std::vector<std::size_t> RichTextEditor::Impl::visibleBlocks() const {
     std::vector<std::size_t> blocks;
-    for (const auto& run : view.layout().runs()) {
+    const auto top = view.scrollOffset().y + view.clippedBounds.y - view.bounds.y;
+    for (const auto& run : view.layout().visibleRuns(top, top + view.clippedBounds.height)) {
         auto i = run.start.blockIndex;
         if (run.marker || (!blocks.empty() && blocks.back() == i)) continue;
         if (!screen(run.rect).intersected(owner.clippedBounds).empty()) blocks.push_back(i);
     }
     return blocks;
+}
+
+void RichTextEditor::Impl::paintRanges(gfx::Painter& p, ui::UiContext& ctx, std::size_t i,
+                                       std::span<const SpellRange> ranges) const {
+    if (ranges.empty()) return;
+    const auto& layout = view.layout();
+    const float top = view.scrollOffset().y;
+    const auto visible = layout.visibleRuns(top, top + view.bounds.height);
+    if (visible.empty()) return;
+    const auto start = layout.textBlockFirstRun_[i];
+    const auto first = std::max(start, std::size_t(visible.data() - layout.runs().data()));
+    const auto last = std::min(start + layout.textBlockRunCount_[i],
+                               std::size_t(visible.data() - layout.runs().data()) + visible.size());
+    if (first >= last) return;
+    auto runs = std::span(layout.runs()).subspan(first, last - first);
+    // A forward cursor serves the usual sorted, non-overlapping errors.
+    // Preserve visual order for bidi and checker-defined range ordering.
+    const bool ordered = std::ranges::is_sorted(runs, {}, &InlineRun::start) &&
+                         std::ranges::is_sorted(ranges, {}, &SpellRange::start);
+    for (auto range : ranges) {
+        DocPos a{i, range.start}, b{i, range.start + range.length};
+        auto candidates = runs;
+        if (ordered) {
+            while (!runs.empty() && runs.front().end <= a) runs = runs.subspan(1);
+            auto stop = std::find_if(runs.begin(), runs.end(), [b](const auto& run) { return run.start >= b; });
+            candidates = runs.first(std::size_t(stop - runs.begin()));
+        }
+        for (auto r : layout.visibleSelection(a, b, candidates)) underline(p, ctx, r);
+    }
 }
 
 bool RichTextEditor::Impl::paintErrors(gfx::Painter& p, ui::UiContext& ctx) {
@@ -1557,11 +1885,8 @@ bool RichTextEditor::Impl::paintErrors(gfx::Painter& p, ui::UiContext& ctx) {
     // A checker may trigger a new layout. Never retain run iterators across it.
     for (auto i : visibleBlocks()) {
         auto ranges = errors(i);
-        if (!alive.alive() || generation != std::pair{revision, spellGeneration}) return false;
-        for (auto range : ranges) {
-            DocPos a{i, range.start}, b{i, range.start + range.length};
-            for (auto r : view.layout().selectionRects(a, b)) underline(p, ctx, r);
-        }
+        if (!alive.alive() || preview || generation != std::pair{revision, spellGeneration}) return false;
+        paintRanges(p, ctx, i, ranges);
     }
     return true;
 }
@@ -1578,7 +1903,11 @@ void RichTextEditor::paint(gfx::Painter& p, ui::UiContext& ctx) {
     auto color = ctx.theme.selection;
     color.a = std::min<std::uint8_t>(color.a, 110);
     if (d.preview) d.paintPreview(p, ctx);
-    else for (auto r : layout().selectionRects(anchor(), caret())) ctx.fill(p, d.screen(r), color);
+    else if (hasSelection()) {
+        auto top = d.view.scrollOffset().y;
+        auto runs = layout().visibleRuns(top, top + d.view.bounds.height);
+        for (auto r : layout().visibleSelection(anchor(), caret(), runs)) ctx.fill(p, d.screen(r), color);
+    }
     if ((d.preview || d.paintErrors(p, ctx)) && states.focused) d.paintCaret(p, ctx);
     p.popClip();
 }
@@ -1612,17 +1941,39 @@ RichTextEditor::Impl::inputRange(std::optional<window::TextInputRange> range) co
     return InputRange{*a, *b};
 }
 
-void RichTextEditor::Impl::showDocument(RichDocument doc) {
-    if (!view.layout().runs().empty()) restoreScroll = view.scrollOffset();
-    view.setDocument(std::move(doc));
+void RichTextEditor::Impl::showDocument(std::optional<std::size_t> dirty) {
+    view.invalidateEdit(dirty);
     reveal = true;
     repaint();
 }
 
 void RichTextEditor::Impl::clearPreview() {
     if (!preview) return;
+    auto pending = std::move(*preview);
     preview.reset();
-    showDocument(state.doc);
+    replaceBlocks(*pending.parent, pending.first, pending.inserted, std::move(pending.original));
+    showDocument(pending.dirty);
+}
+
+// Only the view's sibling range changes. Its parent vector lives until the
+// overlay is removed, before any sync replaces the view document.
+void RichTextEditor::Impl::overlay(Composition& pending, Blocks parts) {
+    const auto& a = locations[pending.start.blockIndex];
+    const auto& b = locations[pending.replacedEnd.blockIndex];
+    pending.parent = &view.document_.blocks;
+    if (a.parent != &state.doc.blocks) {
+        Index mirror;
+        mirror.visit(view.document_.blocks);
+        pending.parent = mirror.entries[pending.start.blockIndex].parent;
+    }
+    auto& siblings = *pending.parent;
+    auto count = siblings.empty() ? 0 : b.index + 1 - a.index;
+    pending.first = a.index;
+    pending.inserted = parts.size();
+    if (a.top == b.top && count == parts.size()) pending.dirty = a.top;
+    auto it = siblings.begin() + pending.first;
+    pending.original.assign(std::make_move_iterator(it), std::make_move_iterator(it + count));
+    replaceBlocks(siblings, pending.first, count, std::move(parts));
 }
 
 static DocPos previewPosition(DocPos start, std::string_view text) {
@@ -1638,7 +1989,7 @@ static bool validInputSize(std::string_view text) {
 }
 
 bool RichTextEditor::Impl::showPreview(const window::ImePreeditEvent& event, InputRange range, bool hidden) {
-    typing = false;
+    history.run = EditRun::None;
     if (event.text.empty()) {
         clearPreview();
         return true;
@@ -1646,22 +1997,18 @@ bool RichTextEditor::Impl::showPreview(const window::ImePreeditEvent& event, Inp
     if (!validInputSize(event.text)) return false;
     auto text = clean(event.text);
     if (text.empty() || !validInputSize(text)) return false;
-    // Use the editor's own block splice on a copy. The committed document,
-    // history, selection and semantic value stay untouched until a result arrives.
-    Impl projection(owner, nullptr);
-    projection.state = state;
-    projection.state.anchor = range.first;
-    projection.state.caret = range.second;
-    projection.index();
-    const auto end = projection.splice(paragraphs(text, state.style).blocks, true);
+    auto parts = paragraphs(text, state.style).blocks;
+    Composition pending{};
+    pending.start = range.first;
+    pending.replacedEnd = range.second;
+    pending.end = prepareParts(parts, true, range.first, range.second);
     const auto prefix = clean(std::string_view(event.text).substr(0, event.cursorEnd));
-    auto caret = previewPosition(range.first, prefix);
-    try {
-        showDocument(std::move(projection.state.doc));
-    } catch (const std::invalid_argument&) {
-        return false;
-    }
-    preview = Composition{range.first, end, caret, range.second, hidden};
+    pending.cursor = std::min(previewPosition(range.first, prefix), pending.end);
+    pending.hidden = hidden;
+    clearPreview();
+    overlay(pending, std::move(parts));
+    preview = std::move(pending);
+    showDocument(preview->dirty);
     isolateCommit = true;
     return true;
 }
@@ -1683,6 +2030,7 @@ std::uint32_t RichTextEditor::semanticActions() const {
 }
 
 std::optional<ui::A11yTextInfo> RichTextEditor::semanticTextInfo() const {
+    if (impl_->semantic && impl_->semanticRevision == impl_->revision) return impl_->semantic;
     const auto doc = textInputDocument();
     ui::A11yTextInfo info{doc.cursor, doc.anchor, doc.text.size(), false, doc.readOnly, true};
     for (const auto& location : impl_->locations) {
@@ -1693,7 +2041,9 @@ std::optional<ui::A11yTextInfo> RichTextEditor::semanticTextInfo() const {
                                    style.monospace, !style.href.empty()});
         }
     }
-    return info;
+    impl_->semanticRevision = impl_->revision;
+    impl_->semantic = std::move(info);
+    return impl_->semantic;
 }
 
 bool RichTextEditor::setTextInputSelection(std::size_t anchor, std::size_t cursor) {
@@ -1716,15 +2066,14 @@ bool RichTextEditor::Impl::trimSelection(InputRange range) {
     if (range.first > start || range.second < finish) return false;
     const auto delta = flat(start) - flat(range.first);
     const auto a = flat(state.anchor) - delta, b = flat(state.caret) - delta;
-    auto before = state;
+    auto before = capture(range.first.blockIndex, range.second.blockIndex);
     // Erase right to left so the first interval's coordinates stay stable.
     // Both splices retain the original spans inside the selection.
     eraseInterval(finish, range.second);
     eraseInterval(range.first, start);
     auto anchor = position(a), cursor = position(b);
     if (!anchor || !cursor) {
-        state = std::move(before);
-        index();
+        rollback(std::move(before));
         return false;
     }
     state.anchor = *anchor;
@@ -1793,16 +2142,21 @@ void RichTextEditor::Impl::navigate(Key key, bool control, bool extend, ui::UiCo
 // can share a row or belong to different vertical bands in the same row.
 const LineBox* RichTextEditor::Impl::adjacentLine(gfx::RectF band, float x, bool forward) const {
     const auto& layout = view.layout();
-    auto here = locations[state.caret.blockIndex].cell;
+    const auto& index = layout.lineMaxBottom_;
+    const auto edge = forward ? band.bottom() : band.y;
+    auto [first, count] = index.range(edge, edge);
+    auto i = forward ? first : first + count;
     const LineBox* target = nullptr;
-    auto best = std::pair{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity()};
-    for (const auto& line : layout.lines()) {
+    auto best = std::tuple{std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(),
+                           layout.lines().size()};
+    while (forward ? i < layout.lines().size() : i > 0) {
+        const auto j = forward ? i++ : --i;
+        if (remainingGap(index, j, edge, forward) > std::get<0>(best)) break;
+        const auto& line = layout.lines()[j];
         auto box = line.rect;
-        float gap = forward ? box.y - band.bottom() : band.y - box.bottom();
-        if (gap < 0 || !line.runCount) continue;
-        auto cell = locations[layout.runs()[line.firstRun].start.blockIndex].cell;
-        if (here.table && cell.table == here.table && cell.col != here.col && !here.locked) continue;
-        auto distance = std::pair{gap, std::max({0.f, box.x - x, x - box.right()})};
+        float gap = lineGap(box, edge, forward);
+        if (gap < 0 || !sameColumn(line)) continue;
+        auto distance = std::tuple{gap, std::max({0.f, box.x - x, x - box.right()}), j};
         if (distance < best) {
             best = distance;
             target = &line;
@@ -1889,16 +2243,15 @@ bool RichTextEditor::onKey(const window::KeyEvent& e, ui::UiContext& ctx) {
 void RichTextEditor::Impl::selectWord(DocPos pos) {
     auto& b = block(pos.blockIndex);
     if (b.text.empty()) return owner.setCaret(pos);
-    auto offsets = stops(b);
-    auto it = std::lower_bound(offsets.begin(), offsets.end(), pos.utf8Offset);
-    if (*it == b.text.size()) --it;
-    if (*it && !word(b.text, *it)) --it;
-    auto finish = std::next(it);
-    if (word(b.text, *it)) {
-        while (*it && word(b.text, *std::prev(it))) --it;
-        while (*finish < b.text.size() && word(b.text, *finish)) ++finish;
+    auto at = clamp(pos).utf8Offset;
+    if (at == b.text.size()) at = cluster(b, at, false);
+    if (at && !word(b.text, at)) at = cluster(b, at, false);
+    auto finish = cluster(b, at, true);
+    if (word(b.text, at)) {
+        at = previousWord(b, finish);
+        while (finish < b.text.size() && word(b.text, finish)) finish = cluster(b, finish, true);
     }
-    owner.setSelection({pos.blockIndex, *it}, {pos.blockIndex, *finish});
+    owner.setSelection({pos.blockIndex, at}, {pos.blockIndex, finish});
 }
 
 window::CursorShape RichTextEditor::cursorShape() const { return window::CursorShape::Text; }
@@ -1933,7 +2286,7 @@ bool RichTextEditor::onMove(const window::PointerMoveEvent& e, ui::UiContext& ct
     if (!states.pressed || impl_->multiClick) return false;
     impl_->prepare(ctx);
     if (impl_->scrollGrab >= 0) {
-        impl_->dragScroll(e.y, ctx);
+        impl_->dragScroll(e.y);
         return true;
     }
     impl_->pressedLink.clear();
@@ -1961,7 +2314,7 @@ void RichTextEditor::onCancel() {
 }
 
 void RichTextEditor::onFocus(bool focused) {
-    impl_->typing = false;
+    impl_->history.run = EditRun::None;
     if (!focused) onCancel();
     impl_->reveal = focused;
     impl_->repaint();

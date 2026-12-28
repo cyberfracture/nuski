@@ -3,6 +3,8 @@
 #include <nuski/app/application.h>
 #include <nuski/ui/text_controls.h>
 #include <nuski/ui/overlays.h>
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <iostream>
 
@@ -135,6 +137,42 @@ void input() {
     check(!second.context().focused(), "isolated focus");
 }
 
+void renderAndClose(const std::array<unsigned, 3>& order) {
+    unsigned frames = 0;
+    Fixture f;
+    auto& app = f.application;
+    const std::array handles{f.open(), f.open(1.5f), f.open(2)};
+    for (auto handle : handles) {
+        auto* session = app.session(handle);
+        session->onFrame = [&](const app::FrameReport& frame) {
+            check(frame.result.ok && !frame.result.usedGpu, "software render in shared pool");
+            ++frames;
+        };
+    }
+    for (auto index : order) {
+        unsigned live = 0;
+        frames = 0;
+        for (auto handle : handles) {
+            if (auto* session = app.session(handle)) {
+                ++live;
+                session->requestFrame();
+            }
+        }
+        f.loop.run();
+        check(frames == live, "each remaining window presented");
+        check(app.close(handles[index]), "close in permutation");
+        f.loop.run();
+        check(!app.session(handles[index]), "closed session retired");
+    }
+}
+
+void sharedSoftwareWindows() {
+    std::array<unsigned, 3> order{0, 1, 2};
+    do {
+        renderAndClose(order);
+    } while (std::next_permutation(order.begin(), order.end()));
+}
+
 void teardown() {
     HeadlessEventLoop loop;
     int closed{}, rendered{};
@@ -217,6 +255,7 @@ int main() {
     hiddenResizeAndClose();
     frames();
     input();
+    sharedSoftwareWindows();
     teardown();
     queuedTextBeforeCloseVetoDrainAndTwoWindowSurvival();
 }

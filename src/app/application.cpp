@@ -2,9 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/app/application.h>
 #include <nuski/a11y/platform_a11y.h>
+#include <nuski/core/thread_pool.h>
 #include <nuski/gpu/gpu_presenter.h>
 
+#include <algorithm>
 #include <chrono>
+#include <thread>
 #include <utility>
 
 namespace nuski::app {
@@ -162,6 +165,12 @@ WindowHandle Application::createHeadless(std::unique_ptr<ui::Widget> root, Windo
     return create(std::move(root), std::move(config), true);
 }
 
+void Application::ensureSoftwarePool() {
+    if (softwarePool_) return;
+    const auto workers = std::clamp(std::thread::hardware_concurrency(), 2u, 4u);
+    softwarePool_ = std::make_unique<ThreadPool>(workers);
+}
+
 WindowHandle Application::create(std::unique_ptr<ui::Widget> root, WindowConfig config, bool headless) {
     error_.clear();
     if (shuttingDown_ || !root) {
@@ -173,6 +182,7 @@ WindowHandle Application::create(std::unique_ptr<ui::Widget> root, WindowConfig 
         error_ = "No usable UI font";
         return {};
     }
+    ensureSoftwarePool();
     const bool visible = std::exchange(config.visible, false);
     const auto h = headless ? windows_.createHeadless(config) : windows_.createNative(config);
     auto* win = windows_.get(h);
@@ -187,6 +197,7 @@ WindowHandle Application::create(std::unique_ptr<ui::Widget> root, WindowConfig 
         windows_.close(h);
         return {};
     }
+    s->presenter_->setSoftwareThreadPool(softwarePool_.get());
     connect(h, s);
     if (!headless) s->attachAccessibility(loop_, s);
     if (visible) s->show();

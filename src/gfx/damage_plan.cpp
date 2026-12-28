@@ -39,11 +39,13 @@ std::uint64_t hashPrim(const DrawPrim& p, std::uint64_t clipHash,
     for (const auto w : words) h = mixHash(h, w);
     if (p.kind == std::uint8_t(PrimKind::GlyphMask)) {
         h = mixHash(h, masks.identity());
-        h = mixHash(h, masks.pageMutationSerial(p.atlas_page));
+        h = mixHash(h, masks.pageContentEpoch(p.atlas_page));
+        h = mixHash(h, masks.pageSize(p.atlas_page));
         h = mixHash(h, masks.pageEpoch(p.atlas_page));
     } else if (p.kind == std::uint8_t(PrimKind::SpriteRgba)) {
         h = mixHash(h, sprites.identity());
-        h = mixHash(h, sprites.pageMutationSerial(p.atlas_page));
+        h = mixHash(h, sprites.pageContentEpoch(p.atlas_page));
+        h = mixHash(h, sprites.pageSize(p.atlas_page));
         h = mixHash(h, sprites.pageEpoch(p.atlas_page));
     }
     return h;

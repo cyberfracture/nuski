@@ -336,6 +336,29 @@ void testFrameValidation(Scene& scene) {
     require(pagedFrame.prims[2].p1 == paged.list.prims()[2].p1, "page-local UV mutated");
 }
 
+bool coversRegion(AtlasRect upload, AtlasRect region) {
+    return upload.x <= region.x && upload.y <= region.y &&
+           upload.x + upload.width >= region.x + region.width &&
+           upload.y + upload.height >= region.y + region.height;
+}
+
+void testTrackerOverflow() {
+    SkylineAtlas atlas{AtlasFormat::R8};
+    const auto slot = atlas.allocate(4, 4).value();
+    gpu::detail::AtlasLayout layout(atlas);
+    gpu::detail::AtlasUploadTracker tracker;
+    tracker.markUploaded(layout);
+    for (unsigned i = 0; i < 64; ++i) {
+        writeMask(atlas, slot, i);
+        atlas.clearDirty(0);
+    }
+    require(tracker.dirtyForPage(layout, 0, false) == AtlasRect{0, 0, 6, 6},
+            "all 64 changes fit the upload history");
+    writeMask(atlas, slot, 64);
+    require(tracker.dirtyForPage(layout, 0, false) == AtlasRect{0, 0, 1024, 1024},
+            "lagging presenter needs full page after history overflow");
+}
+
 void testTrackerCoherence() {
     SkylineAtlas masks{AtlasFormat::R8};
     SkylineAtlas sprites{AtlasFormat::RGBA8, 1};
@@ -375,9 +398,9 @@ void testTrackerCoherence() {
     writeUniqueOpaqueSprite(sprites, regY, 4);
     {
         gpu::detail::Frame f(list, masks, sprites);
-        const auto fullB = trackerB.dirtyForPage(f.sprites, 0, false);
-        require(fullB.width == SkylineAtlas::initialSize && fullB.height == SkylineAtlas::initialSize,
-                "shared-atlas peer did not fall back to full page after peer cleared dirty");
+        const auto incB = trackerB.dirtyForPage(f.sprites, 0, false);
+        require(incB.width < SkylineAtlas::initialSize && coversRegion(incB, regX.rect) &&
+                coversRegion(incB, regY.rect), "peer upload must cover both edits incrementally");
         f.uploaded();
         trackerB.markUploaded(f.sprites);
     }
@@ -1135,6 +1158,7 @@ int main(int argc, char** argv) {
         hybrid(window::RendererPolicy::HybridAuto, scene);
         testFrameValidation(scene);
         testTrackerCoherence();
+        testTrackerOverflow();
         testFramePinRelease();
         hybridFallbackAndMixed(scene);
         hybridRapidResize(scene);

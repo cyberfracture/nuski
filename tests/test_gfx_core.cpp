@@ -101,6 +101,39 @@ void testAtlasPacking() {
     require(atlas.dirtyRect(full->page) == AtlasRect{0, 0, 2048, 2048}, "reset dirties the page");
 }
 
+void testAtlasHistory() {
+    SkylineAtlas atlas(AtlasFormat::R8, 1);
+    const auto a = atlas.allocate(1, 1).value();
+    const auto b = atlas.allocate(1, 1).value();
+    const std::uint8_t pixel[]{128};
+    const auto start = atlas.pageMutationSerial(0);
+    require(atlas.pageContentEpoch(0) == 1 && !atlas.pageContentEpoch(1), "initial content epoch");
+    require(atlas.dirtyRectSince(0, 0) == AtlasRect{0, 0, 1024, 1024}, "new consumer needs full page");
+    require(atlas.dirtyRectSince(1, 0).empty(), "absent page has no changes");
+    require(atlas.write(a, pixel), "first write");
+    atlas.clearDirty(0);
+    const auto middle = atlas.pageMutationSerial(0);
+    require(atlas.write(b, pixel), "second slot write");
+    atlas.clearDirty(0);
+    require(atlas.dirtyRectSince(0, start) == AtlasRect{0, 0, 6, 3}, "independent union with gutters");
+    require(atlas.dirtyRectSince(0, middle) == AtlasRect{3, 0, 3, 3}, "later consumer sees one write");
+    require(atlas.dirtyRectSince(0, middle + 1).empty(), "up to date consumer");
+    require(atlas.pageContentEpoch(0) == 1, "fresh writes preserve content epoch");
+    require(atlas.write(a, pixel) && atlas.pageContentEpoch(0) == 2, "overwrite bumps content epoch");
+    const auto serial = atlas.pageMutationSerial(0);
+    for (unsigned i = 0; i < 65; ++i) require(atlas.write(a, pixel), "fill history");
+    require(atlas.dirtyRectSince(0, serial) == AtlasRect{0, 0, 1024, 1024}, "history overflow");
+    const auto beforeGrow = atlas.pageMutationSerial(0);
+    const auto content = atlas.pageContentEpoch(0);
+    require(atlas.allocate(1500, 1500).has_value(), "grow page");
+    atlas.clearDirty(0);
+    require(atlas.pageContentEpoch(0) == content + 1, "growth changes content epoch");
+    require(atlas.dirtyRectSince(0, beforeGrow) == AtlasRect{0, 0, 2048, 2048}, "growth needs full page");
+    const auto beforeReset = atlas.pageMutationSerial(0);
+    require(atlas.allocate(2046, 2046).has_value(), "replace page");
+    require(atlas.dirtyRectSince(0, beforeReset) == AtlasRect{0, 0, 2048, 2048}, "reset needs full page");
+}
+
 void testAtlasFences() {
     SkylineAtlas atlas(AtlasFormat::RGBA8, 2);
     const auto a = atlas.allocate(1, 1);
@@ -679,6 +712,25 @@ void testPainterRoundedAndGradient() {
     require(pixel(backend, 23, 12).b > 200, "vertical gradient bottom favors bottomColor");
 }
 
+void testPartialAtlasWrite() {
+    SkylineAtlas atlas(AtlasFormat::R8, 1);
+    const auto slot = atlas.allocate(4, 4).value();
+    const auto adjacent = atlas.allocate(4, 4).value();
+    auto partial = slot;
+    partial.rect.width = 2;
+    const std::array<std::uint8_t, 16> pixels{255};
+    require(atlas.write(partial, pixels), "write a subrectangle");
+    const auto epoch = atlas.pageContentEpoch(0);
+    require(atlas.pinPageForRead(0, 19), "pin partially written slot");
+    require(!atlas.write(slot, pixels), "partial write consumes freshness of the full slot");
+    require(!atlas.write(adjacent, {}), "invalid input leaves fresh slot available");
+    require(atlas.write(adjacent, pixels), "adjacent slot remains fresh under read fence");
+    require(atlas.pageContentEpoch(0) == epoch, "rejections and adjacent write preserve epoch");
+    atlas.releaseFrameFence(19);
+    require(atlas.write(slot, pixels) && atlas.pageContentEpoch(0) == epoch + 1,
+            "full write after partial write invalidates retained content");
+}
+
 void testAtlasReadPinAndSerial() {
     SkylineAtlas atlas(AtlasFormat::R8, 1);
     const auto a = atlas.allocate(4, 4);
@@ -865,6 +917,10 @@ void testIncrementalCoreMutations() {
     inc.renderIncremental(list, masks, sprites, clearA);
     require(inc.damagedRects().size() == 1, "rounded clip mutation localizes to one tile");
     requireMatchesFreshRender(inc, list, masks, sprites, clearA, "rounded clip matches fresh render");
+
+    require(sprites.write(sprites.allocate(1, 1).value(), texelB), "append independent sprite");
+    inc.renderIncremental(list, masks, sprites, clearA);
+    require(inc.damagedRects().empty(), "fresh sprite leaves prior tile unchanged");
 
     require(sprites.write(*sprite, texelB), "in-place atlas write");
     inc.renderIncremental(list, masks, sprites, clearA);
@@ -1653,6 +1709,7 @@ void testResizeUnchangedPreservesCache() {
 int main() {
     testClips();
     testAtlasPacking();
+    testAtlasHistory();
     testAtlasFences();
     testPngRoundTrip();
     testDynamicPng();
@@ -1674,6 +1731,7 @@ int main() {
     testSoftwareBackend();
     testClipInterningAndAncestry();
     testPainterRoundedAndGradient();
+    testPartialAtlasWrite();
     testAtlasReadPinAndSerial();
     testAtlasLruEviction();
     testRectClipFastPathParity();

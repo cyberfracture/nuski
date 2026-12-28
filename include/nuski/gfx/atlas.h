@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -46,15 +47,20 @@ public:
     bool pinPageForRead(unsigned page, std::uint64_t frameFence);
     void releaseFrameFence(std::uint64_t frameFence);
     void touchPage(unsigned page);
+    void touchPage(unsigned page) const;
 
     std::uint64_t identity() const noexcept { return identity_; }
     AtlasFormat format() const { return format_; }
     unsigned pageCount() const { return static_cast<unsigned>(pages_.size()); }
     unsigned pageSize(unsigned page) const;
     std::uint64_t pageEpoch(unsigned page) const;
+    // Changes for overwrites and growth, but not for first writes to new slots.
+    std::uint64_t pageContentEpoch(unsigned page) const;
     std::uint64_t pageMutationSerial(unsigned page) const;
     std::span<const std::uint8_t> pagePixels(unsigned page) const;
     AtlasRect dirtyRect(unsigned page) const;
+    // Per-consumer history is independent of the legacy dirty rectangle.
+    AtlasRect dirtyRectSince(unsigned page, std::uint64_t sinceSerial) const noexcept;
     void clearDirty(unsigned page);
 
 private:
@@ -63,7 +69,14 @@ private:
         unsigned size{}, nextY{};
         std::uint64_t epoch{};
         std::uint64_t mutationSerial{};
-        std::uint64_t lastUsedTick{};
+        std::uint64_t contentEpoch{1};
+        mutable std::uint64_t lastUsedTick{};
+        struct Mutation {
+            std::uint64_t serial{};
+            AtlasRect rect;
+            bool fullPage{};
+        };
+        std::array<Mutation, 64> history{};
         std::vector<Shelf> shelves;
         std::vector<std::uint64_t> fences;
         std::vector<std::uint64_t> readFences;
@@ -72,7 +85,7 @@ private:
         AtlasRect dirty;
 
         std::optional<AtlasRect> place(unsigned width, unsigned height);
-        void markDirty(AtlasRect rect);
+        void markDirty(AtlasRect rect, bool fullPage = false);
         bool unlocked() const { return fences.empty() && readFences.empty(); }
     };
 
@@ -82,12 +95,12 @@ private:
     std::optional<AtlasRegion> placeExisting(unsigned width, unsigned height, bool growPages);
     std::optional<AtlasRegion> replacePage(unsigned width, unsigned height);
     unsigned channels() const { return static_cast<unsigned>(format_); }
-    Page makePage(unsigned size);
+    Page makePage(unsigned size, std::uint64_t previousSerial = 0);
 
     AtlasFormat format_;
     unsigned maxPages_;
     std::uint64_t identity_{};
-    std::uint64_t useTick_{};
+    mutable std::uint64_t useTick_{};
     std::vector<Page> pages_;
 };
 

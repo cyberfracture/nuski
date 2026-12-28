@@ -60,6 +60,33 @@ struct ScopedFlexScratch {
     ScopedFlexScratch(const ScopedFlexScratch&) = delete;
     ScopedFlexScratch& operator=(const ScopedFlexScratch&) = delete;
 };
+
+template <class Key, class Value, class Hash, class Eq, std::size_t Limit = 2048>
+struct TwoGenCache {
+    static constexpr size_t limit = Limit;
+    std::unordered_map<Key, Value, Hash, Eq> current, previous;
+    void rotateIfFull() {
+        if (current.size() <= limit / 2) return;
+        // Promotions also pass here. Drain the old generation before the swap.
+        const unsigned budget = current.size() < limit ? 8u : 32u;
+        for (unsigned i = 0; i < budget && !previous.empty(); ++i)
+            previous.erase(previous.begin());
+        if (current.size() >= limit && previous.empty()) previous.swap(current);
+    }
+    template <class Lookup>
+    Value* find(const Lookup& key) {
+        if (auto it = current.find(key); it != current.end()) return &it->second;
+        auto it = previous.find(key);
+        if (it == previous.end()) return nullptr;
+        auto node = previous.extract(it);
+        rotateIfFull();
+        return &current.insert(std::move(node)).position->second;
+    }
+    Value& insert(Key key, Value value) {
+        rotateIfFull();
+        return current.emplace(std::move(key), std::move(value)).first->second;
+    }
+};
 } // namespace detail
 
 class IconMask {
@@ -116,6 +143,8 @@ public:
 
 private:
     friend class TextResources;
+    friend class UiContext;
+    void reset();
     void setSpriteAtlasCache(SpriteAtlasCache* sprites) noexcept { sprites_ = sprites; }
     bool drawColor(Painter&, const gfx::FontFace&, std::uint32_t faceId, std::uint16_t glyphId,
                    float px, std::uint64_t pxQ, double x, float baseline, int32_t offsetY,
@@ -132,14 +161,10 @@ private:
         Glyph glyph{};
         bool occupied{};
     };
-    struct ColorGlyphMetrics {
-        int left{}, top{};
-        float width{}, height{};
-    };
     void syncFontRevision() const;
     void clearGlyphTable() const noexcept;
     const Glyph* findGlyph(std::uint64_t key) const noexcept;
-    void growGlyphTable(std::size_t minCap);
+    void rebuildGlyphTable(std::size_t minCap, bool prune);
     const Glyph& storeGlyph(std::uint64_t key, const Glyph& glyph);
     std::optional<gfx::AtlasRegion> allocateAtlasRegion(unsigned w, unsigned h);
     const Glyph* lookup(std::uint32_t faceId, std::uint16_t id, float px, std::uint64_t pxQ,
@@ -148,11 +173,12 @@ private:
     SpriteAtlasCache* sprites_{};
     mutable std::uint64_t cacheRevision_{0};
     mutable std::uint64_t glyphMapGeneration_{0};
+    mutable std::uint64_t glyphResetGeneration_{0};
+    std::uint64_t atlasIdentity_{atlas.identity()};
     mutable std::vector<GlyphSlot> entries_;
     mutable std::size_t entryCount_{0};
     std::vector<std::uint64_t> prevPageEpochs_;
     std::map<std::string, gfx::AtlasRegion> masks_;
-    std::map<std::string, ColorGlyphMetrics> colorGlyphs_;
 };
 
 class SpriteAtlasCache {
@@ -163,7 +189,15 @@ public:
     std::optional<gfx::AtlasRegion> get(std::string key, const gfx::Image&);
 
 private:
+    friend class GlyphAtlasCache;
+    struct ColorGlyphMetrics {
+        int left{}, top{};
+        float width{}, height{};
+    };
+    void prune();
+    std::vector<std::uint64_t> prevPageEpochs_;
     std::map<std::string, gfx::AtlasRegion> entries_;
+    std::map<std::string, ColorGlyphMetrics> colorGlyphs_;
 };
 
 // Share the font collection, glyph atlas and bounded caches on the same UI thread.
@@ -180,28 +214,7 @@ private:
     friend class UiContext;
     SpriteAtlasCache sprites;
     template <class Key, class Value, class Hash, class Eq, std::size_t Limit = 2048>
-    struct TwoGenCache {
-        static constexpr size_t limit = Limit;
-        std::unordered_map<Key, Value, Hash, Eq> current, previous;
-        void rotateIfFull() {
-            if (current.size() < limit) return;
-            previous.clear();
-            previous.swap(current);
-        }
-        template <class Lookup>
-        Value* find(const Lookup& key) {
-            if (auto it = current.find(key); it != current.end()) return &it->second;
-            auto it = previous.find(key);
-            if (it == previous.end()) return nullptr;
-            auto node = previous.extract(it);
-            rotateIfFull();
-            return &current.insert(std::move(node)).position->second;
-        }
-        Value& insert(Key key, Value value) {
-            rotateIfFull();
-            return current.emplace(std::move(key), std::move(value)).first->second;
-        }
-    };
+    using TwoGenCache = detail::TwoGenCache<Key, Value, Hash, Eq, Limit>;
     template<class String> struct Key {
         String text, language;
         std::uint64_t fontRevision;
@@ -439,6 +452,10 @@ private:
     bool reuseArrangement(const Widget&, RectF box) const noexcept;
     bool paintMixedLeaf(Widget&, Painter&);
     bool paintMixed(Widget&, Painter&, float w, float h);
+    void clearFrameIds();
+    void trimMixedIds();
+    void checkMixedId(NodeId, std::string_view);
+    bool mixedSemanticsMatch(const Widget&) const;
     bool semanticUnchanged() const noexcept;
     bool canReuseLayout(Widget& root, float w, float h, float nextScale) const;
     void replayRetained(gfx::DrawList& list);

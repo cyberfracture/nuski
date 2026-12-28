@@ -8,43 +8,76 @@
 #include <nuski/ui/virtual_list.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace nuski::ui {
 namespace detail {
 
+struct RecycleBudget {
+    std::size_t links{16384}, bytes{1024 * 1024};
+
+    void clear(std::string& text, bool sensitive) noexcept {
+        if (sensitive) window::detail::wipeString(text);
+        else text.clear();
+        if (text.capacity() > std::min<std::size_t>(bytes, 4096)) std::string{}.swap(text);
+        else bytes -= text.capacity();
+    }
+
+    void reset(A11yNode& node) noexcept {
+        const bool sensitive = node.sensitive || (node.text && node.text->password);
+        clear(node.semanticId, sensitive);
+        clear(node.name, sensitive);
+        clear(node.description, sensitive);
+        clear(node.value, sensitive);
+        clear(node.rowKey, sensitive);
+        if (node.tableCell && sensitive) window::detail::wipeString(node.tableCell->headerText);
+        if (node.children.capacity() > links) std::vector<NodeId>{}.swap(node.children);
+        links -= node.children.capacity();
+        node.children.clear();
+        // snapshotWidget overwrites the remaining fields, even for the root.
+        node.parentId = kInvalidNodeId;
+        node.level = node.posInSet = node.setSize = 0;
+        node.text.reset();
+        node.tableCell.reset();
+    }
+};
+
 // Only the last reader returns storage. A platform observer can outlive the
 // context and release its immutable snapshot from another thread.
 struct SnapshotPool {
-    std::atomic<SemanticSnapshot*> spare{};
-    ~SnapshotPool() { delete spare.load(); }
+    std::array<std::atomic<SemanticSnapshot*>, 4> spares{};
+    ~SnapshotPool() {
+        for (auto& slot : spares) delete slot.load();
+    }
 
-    void recycle(SemanticSnapshot* snapshot) {
-        if (snapshot->nodes.capacity() > 8192) {
-            delete snapshot;
-            return;
+    SemanticSnapshot* take() {
+        for (auto& slot : spares)
+            if (auto* snapshot = slot.exchange(nullptr)) return snapshot;
+        return new SemanticSnapshot;
+    }
+
+    void recycle(SemanticSnapshot* snapshot) noexcept {
+        RecycleBudget budget;
+        for (auto& node : snapshot->nodes) budget.reset(node);
+        if (snapshot->nodes.capacity() <= 8192) {
+            for (auto& slot : spares) {
+                SemanticSnapshot* empty = nullptr;
+                if (slot.compare_exchange_strong(empty, snapshot)) return;
+            }
         }
-        std::size_t available = 16384;
-        for (auto& node : snapshot->nodes) {
-            auto links = std::move(node.children);
-            node = {};
-            if (links.capacity() > available) continue;
-            available -= links.capacity();
-            links.clear();
-            node.children = std::move(links);
-        }
-        delete spare.exchange(snapshot);
+        delete snapshot;
     }
 };
 } // namespace detail
 namespace {
 std::shared_ptr<SemanticSnapshot> acquire(const std::shared_ptr<detail::SnapshotPool>& pool) {
-    auto* next = pool->spare.exchange(nullptr);
-    if (!next) next = new SemanticSnapshot;
+    auto* next = pool->take();
     return {next, [pool](SemanticSnapshot* s) { pool->recycle(s); }};
 }
 
@@ -397,6 +430,59 @@ void collectWidget(const Widget& w, Collection& out, std::size_t parent, std::si
         collectWidget(*child, out, here, childIndex++, subtreeSensitive);
 }
 
+// Mixed frames may include unpainted children and custom widgets whose public
+// values changed independently of the reused leaves. Verify them in preorder.
+bool sameMixedState(const Widget& w, const A11yNode& node) {
+    auto states = w.states;
+    states.focusable = w.focusable();
+    states.enabled = w.interactive();
+    if (w.role == SemanticRole::Radio) states.selected = states.checked;
+    return eqStates(states, node.states) && w.textTruncated == node.textTruncated &&
+           eqRect(w.bounds, node.bounds) && eqRect(w.clippedBounds, node.clippedBounds);
+}
+
+bool sameMixedMetadata(const Widget& w, const A11yNode& node) {
+    if (node.sensitive || w.sensitiveData || w.isPasswordProtected()) return false;
+    return w.accessibleName == node.name && w.value == node.value &&
+           w.semanticDescription() == node.description && w.semanticActions() == node.actions &&
+           w.semanticRange() == node.range && w.semanticTextInfo() == node.text;
+}
+
+bool sameMixedIdentity(const Widget& w, const A11yNode& node, const A11yNode* parent,
+                       std::size_t index) {
+    if (w.nodeId() != node.id || w.role != node.role) return false;
+    if (node.parentId != (parent ? parent->id : kInvalidNodeId)) return false;
+    if (!w.semanticId.empty()) return w.semanticId == node.semanticId;
+    std::string_view path = node.semanticId;
+    if (parent) {
+        if (!path.starts_with(parent->semanticId)) return false;
+        path.remove_prefix(parent->semanticId.size());
+    }
+    return path.starts_with("/@") && path.substr(2) == std::to_string(index);
+}
+
+bool requiresCollection(const Widget& w) {
+    return dynamic_cast<const RichText*>(&w) || dynamic_cast<const VirtualList*>(&w) ||
+           dynamic_cast<const TableView*>(&w) || dynamic_cast<const TreeView*>(&w);
+}
+
+struct MixedCheck {
+    const SemanticSnapshot& previous;
+    std::size_t next{};
+
+    bool matches(const Widget& w, const A11yNode* parent, std::size_t index) {
+        if (!w.visible || w.isDevToolsOverlay) return true;
+        if (next >= previous.nodes.size() || requiresCollection(w)) return false;
+        const auto& node = previous.nodes[next++];
+        if (!sameMixedIdentity(w, node, parent, index) || !sameMixedState(w, node) ||
+            !sameMixedMetadata(w, node)) return false;
+        std::size_t childIndex = 0;
+        for (const auto& child : w.children())
+            if (!matches(*child, &node, childIndex++)) return false;
+        return true;
+    }
+};
+
 bool sameIdentityMetadata(const A11yNode& a, const A11yNode& b) {
     return a.semanticId == b.semanticId && a.role == b.role && a.name == b.name &&
            a.description == b.description && a.value == b.value;
@@ -424,26 +510,36 @@ bool sameNode(const A11yNode& a, const A11yNode& b) {
 
 using Batch = detail::QueuedA11yBatch;
 
-struct NodeMatch {
-    const A11yNode& current;
-    const A11yNode* previous{};
+struct NodeIndex {
+    const SemanticSnapshot& snapshot;
+    std::unordered_map<NodeId, std::size_t> indices;
+
+    explicit NodeIndex(const SemanticSnapshot& source) : snapshot(source) {
+        indices.reserve(source.nodes.size());
+        for (std::size_t i = 0; i < source.nodes.size(); ++i) indices.emplace(source.nodes[i].id, i);
+    }
+
+    const A11yNode* find(NodeId id) const {
+        auto it = indices.find(id);
+        return it == indices.end() ? nullptr : &snapshot.nodes[it->second];
+    }
 };
 
 // Legacy observers key by semanticId. Retire every old binding before reusing a path.
-void emitRemovals(const SemanticSnapshot& prev, std::unordered_map<NodeId, NodeMatch>& matches,
-                  Batch& batch, bool legacy) {
+void emitRemovals(const SemanticSnapshot& prev, const NodeIndex& next,
+                  std::vector<const A11yNode*>& matches, Batch& batch, bool legacy) {
     for (const auto& n : prev.nodes) {
-        auto it = matches.find(n.id);
-        if (it == matches.end()) {
+        auto it = next.indices.find(n.id);
+        if (it == next.indices.end()) {
             batch.delta.removed.push_back(n.id);
             if (legacy) batch.diffUpdates.push_back(makeUpdate(A11yUpdateKind::Removed, n));
             continue;
         }
-        const auto& cur = it->second.current;
+        const auto& cur = next.snapshot.nodes[it->second];
         if (legacy && (cur.role != n.role || cur.semanticId != n.semanticId))
             batch.diffUpdates.push_back(removedBeforeRename(n, cur));
         else
-            it->second.previous = &n;
+            matches[it->second] = &n;
     }
 }
 
@@ -471,12 +567,11 @@ void diffNodes(const SemanticSnapshot& prev, SemanticSnapshot& next,
                Batch& batch, bool legacy) {
     // Legacy observers must retire old bindings before a path or role can be reused.
     if (!legacy && diffStableOrder(prev, next, batch)) return;
-    std::unordered_map<NodeId, NodeMatch> matches;
-    matches.reserve(next.nodes.size());
-    for (const auto& n : next.nodes) matches.emplace(n.id, NodeMatch{n});
-    emitRemovals(prev, matches, batch, legacy);
-    for (auto& n : next.nodes) {
-        const auto* old = matches.at(n.id).previous;
+    std::vector<const A11yNode*> matches(next.nodes.size());
+    emitRemovals(prev, NodeIndex(next), matches, batch, legacy);
+    for (std::size_t i = 0; i < next.nodes.size(); ++i) {
+        auto& n = next.nodes[i];
+        const auto* old = matches[i];
         preserveDocumentSelection(old, n);
         if (old && sameNode(*old, n)) continue;
         batch.delta.upserts.push_back(n);
@@ -751,6 +846,15 @@ void UiContext::dispatchA11yUpdates(Batch batch) {
     }
 }
 
+bool UiContext::mixedSemanticsMatch(const Widget& root) const {
+    const auto previous = snapshot_;
+    if (!previous || previous->layoutRevision != layoutRevision) return false;
+    const auto* focus = focused();
+    if (previous->focusedId != (focus ? focus->nodeId() : kInvalidNodeId)) return false;
+    MixedCheck check{*previous};
+    return check.matches(root, nullptr, 0) && check.next == previous->nodes.size();
+}
+
 void UiContext::syncA11yTree(Widget& root, bool retained) {
     pruneA11yObservers();
     const bool reset = !snapshot_ || snapshot_->windowGeneration != windowGeneration;
@@ -877,8 +981,12 @@ bool rowAction(Widget& owner, const A11yNode& node, SemanticAction action, const
 
 NodeId ownerId(const SemanticSnapshot& snapshot, const A11yNode& node) {
     auto id = node.parentId;
+    if (!isVirtualNodeId(id)) return id;
+    const NodeIndex index(snapshot);
+    auto remaining = snapshot.nodes.size();
     while (isVirtualNodeId(id)) {
-        const auto* parent = snapshot.find(id);
+        if (!remaining--) return kInvalidNodeId;
+        const auto* parent = index.find(id);
         if (!parent) return kInvalidNodeId;
         id = parent->parentId;
     }

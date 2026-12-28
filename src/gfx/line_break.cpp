@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <iterator>
 
 namespace nuski::gfx {
 namespace {
@@ -98,6 +97,97 @@ void advanceGraphemeState(GraphemeState& st, GraphemeBreakClass gb,
                     : 0;
     advanceEmojiState(st.emoji_state, gb, ext_pict);
     advanceIndicState(st.indic_state, incb);
+}
+
+struct GraphemeProps {
+    GraphemeBreakClass gb{GraphemeBreakClass::Other};
+    IndicConjunctBreak incb{IndicConjunctBreak::None};
+    bool ext_pict{false};
+};
+
+GraphemeProps graphemeProps(char32_t cp) noexcept {
+    return {graphemeBreakClass(cp), indicConjunctBreak(cp), isExtendedPictographic(cp)};
+}
+
+bool isAsciiByte(char ch) noexcept {
+    return static_cast<uint8_t>(ch) < 0x80u;
+}
+
+bool isUtf8Continuation(uint8_t byte) noexcept {
+    return (byte & 0xc0u) == 0x80u;
+}
+
+size_t utf8BoundaryBefore(std::string_view utf8, size_t at) noexcept {
+    if (at == 0) return 0;
+    size_t back = at - 1;
+    for (int step = 0; step < 3 && back > 0 &&
+                       isUtf8Continuation(static_cast<uint8_t>(utf8[back]));
+         ++step) {
+        --back;
+    }
+    size_t cur = back;
+    while (cur < at) {
+        const auto sc = decodeUtf8(utf8, cur);
+        if (sc.next_byte >= at) return cur;
+        cur = sc.next_byte;
+    }
+    return cur;
+}
+
+bool possibleContextJoin(const GraphemeProps& prev, const GraphemeProps& curr) noexcept {
+    if (prev.gb == GraphemeBreakClass::RegionalIndicator &&
+        curr.gb == GraphemeBreakClass::RegionalIndicator) {
+        return true;
+    }
+    if (curr.ext_pict && prev.gb == GraphemeBreakClass::ZWJ) return true;
+    if (curr.incb != IndicConjunctBreak::Consonant) return false;
+    return prev.incb == IndicConjunctBreak::Linker || prev.incb == IndicConjunctBreak::Extend;
+}
+
+bool guaranteedGraphemeBreak(const GraphemeProps& prev, const GraphemeProps& curr) noexcept {
+    if (prev.gb == GraphemeBreakClass::CR && curr.gb == GraphemeBreakClass::LF) return false;
+    if (isControlGb(prev.gb) || isControlGb(curr.gb)) return true;
+    if (isSimpleClusterJoin(prev.gb, curr.gb)) return false;
+    return !possibleContextJoin(prev, curr);
+}
+
+size_t findGraphemeSync(std::string_view utf8, size_t pos) noexcept {
+    size_t boundaryPos = std::min(pos, utf8.size());
+    while (boundaryPos > 0) {
+        const size_t prevStart = utf8BoundaryBefore(utf8, boundaryPos);
+        if (boundaryPos < utf8.size()) {
+            const auto prev = graphemeProps(decodeUtf8(utf8, prevStart).codepoint);
+            const auto curr = graphemeProps(decodeUtf8(utf8, boundaryPos).codepoint);
+            if (guaranteedGraphemeBreak(prev, curr)) return boundaryPos;
+        }
+        boundaryPos = prevStart;
+    }
+    return 0;
+}
+
+bool tryAsciiNextGrapheme(std::string_view utf8, size_t byte_offset, size_t& out) noexcept {
+    if (!isAsciiByte(utf8[byte_offset])) return false;
+    const size_t next = byte_offset + 1;
+    if (next == utf8.size()) {
+        out = next;
+        return true;
+    }
+    if (!isAsciiByte(utf8[next])) return false;
+    out = (utf8[byte_offset] == '\r' && utf8[next] == '\n') ? next + 1 : next;
+    return true;
+}
+
+bool tryAsciiPrevGrapheme(std::string_view utf8, size_t byte_offset, size_t& out) noexcept {
+    if (!isAsciiByte(utf8[byte_offset - 1])) return false;
+    if (byte_offset == 1) {
+        out = 0;
+        return true;
+    }
+    if (!isAsciiByte(utf8[byte_offset - 2])) return false;
+    out = (utf8[byte_offset - 2] == '\r' && utf8[byte_offset - 1] == '\n')
+              ? byte_offset - 2
+              : byte_offset - 1;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -497,17 +587,40 @@ std::vector<GraphemeCluster> segmentGraphemes(std::string_view utf8) {
 
 size_t nextGraphemeCluster(std::string_view utf8, size_t byte_offset) {
     if (byte_offset >= utf8.size()) return utf8.size();
-    const auto offsets = graphemeBreakOffsets(utf8);
-    auto it = std::upper_bound(offsets.begin(), offsets.end(), byte_offset);
-    return it != offsets.end() ? *it : utf8.size();
+    size_t fast = 0;
+    if (tryAsciiNextGrapheme(utf8, byte_offset, fast)) return fast;
+    const size_t pos = utf8BoundaryBefore(utf8, byte_offset + 1);
+    size_t at = findGraphemeSync(utf8, pos);
+    GraphemeState st;
+    while (at < utf8.size()) {
+        const auto sc = decodeUtf8(utf8, at);
+        const auto p = graphemeProps(sc.codepoint);
+        if (at > byte_offset && st.started && shouldBreakGrapheme(st, p.gb, p.incb, p.ext_pict)) {
+            return at;
+        }
+        advanceGraphemeState(st, p.gb, p.incb, p.ext_pict);
+        at = sc.next_byte;
+    }
+    return utf8.size();
 }
 
 size_t prevGraphemeCluster(std::string_view utf8, size_t byte_offset) {
     byte_offset = std::min(byte_offset, utf8.size());
     if (byte_offset == 0) return 0;
-    const auto offsets = graphemeBreakOffsets(utf8);
-    auto it = std::lower_bound(offsets.begin(), offsets.end(), byte_offset);
-    return (it != offsets.begin()) ? *std::prev(it) : 0;
+    size_t fast = 0;
+    if (tryAsciiPrevGrapheme(utf8, byte_offset, fast)) return fast;
+    const size_t pos = utf8BoundaryBefore(utf8, byte_offset);
+    size_t at = findGraphemeSync(utf8, pos);
+    GraphemeState st;
+    size_t lastBreak = at;
+    while (at < byte_offset) {
+        const auto sc = decodeUtf8(utf8, at);
+        const auto p = graphemeProps(sc.codepoint);
+        if (st.started && shouldBreakGrapheme(st, p.gb, p.incb, p.ext_pict)) lastBreak = at;
+        advanceGraphemeState(st, p.gb, p.incb, p.ext_pict);
+        at = sc.next_byte;
+    }
+    return lastBreak;
 }
 
 std::vector<LineBreakOpportunity> findLineBreaks(std::span<const char32_t> codepoints) {

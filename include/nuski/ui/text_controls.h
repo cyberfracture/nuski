@@ -4,6 +4,7 @@
 #include <nuski/ui/ui_context.h>
 #include <nuski/ui/text_input.h>
 
+#include <deque>
 #include <memory>
 #include <span>
 #include <utility>
@@ -100,7 +101,8 @@ private:
     bool hidePreviewCursor_{};
     struct VisualLayout;
     mutable std::unique_ptr<VisualLayout> layout_;
-    std::vector<Edit> undo_, redo_;
+    std::deque<Edit> undo_, redo_;
+    std::size_t undoBytes_{0};
     size_t anchor_{}, cursor_{}, preeditCursor_{};
     gfx::CaretAffinity affinity_{gfx::CaretAffinity::Downstream};
     std::string preedit_;
@@ -114,9 +116,13 @@ private:
     RectF textBounds() const;
     void paintChrome(Painter&, UiContext&);
     void paintIcons(Painter&, UiContext&);
-    void selectWithAffinity(size_t anchor, size_t cursor, gfx::CaretAffinity affinity);
+    void selectWithAffinity(size_t anchor, size_t cursor, gfx::CaretAffinity affinity,
+                            UiContext* c = nullptr);
+    void clearHistory() noexcept;
     void reconcileValue();
     void apply(size_t, size_t, std::string_view, size_t, size_t, UiContext* = nullptr);
+    void undoWithContext(UiContext* c);
+    void redoWithContext(UiContext* c);
     void pushUndo(Edit);
     void breakCoalesce();
     bool canCoalesce(size_t start, std::string_view input, UiContext*) const;
@@ -126,11 +132,12 @@ private:
     void eraseWord(bool previous, UiContext*);
     bool command(const KeyEvent&, UiContext&);
     bool ctrlClipboard(const KeyEvent&, UiContext&);
-    bool ctrlHistory(const KeyEvent&);
-    bool ctrlNavigate(const KeyEvent&);
+    bool ctrlHistory(const KeyEvent&, UiContext&);
+    bool ctrlNavigate(const KeyEvent&, UiContext&);
     bool ctrlEdit(const KeyEvent&, UiContext&);
     bool editKey(const KeyEvent&, UiContext&);
     bool navigate(const KeyEvent&, UiContext&);
+    std::pair<size_t, size_t> activeSlice(UiContext&) const;
     size_t lineBoundary(bool home, UiContext&) const;
     bool verticalKey(const KeyEvent&, UiContext&);
     size_t stepVisualHorizontal(int visualDelta, UiContext&, gfx::CaretAffinity&) const;
@@ -142,12 +149,13 @@ private:
     bool useWrap() const noexcept;
     const gfx::FontCollection& textFonts(UiContext&) const;
     std::span<const VisualLine> visualLines(UiContext&) const;
+    std::span<const VisualLine> visualLinesReconciled(UiContext&) const;
     size_t visualLineIndex(std::span<const VisualLine>, size_t pos) const;
     void clearPreview(bool beforeCommit = false);
     std::string_view displayText() const;
     size_t displayCursor() const;
     size_t documentOffset(size_t displayOffset) const;
-    gfx::ShapedRun shapeLine(std::string_view, UiContext&, size_t& glyphBytes) const;
+    const gfx::ShapedRun& shapeLineCached(std::string_view, UiContext&, size_t& glyphBytes) const;
     float lineAlignOffset(const gfx::ShapedRun&, float availWidth, float scale) const noexcept;
     std::pair<size_t, gfx::CaretAffinity> hitRangeStop(size_t start, size_t end, float x,
                                                         UiContext&) const;

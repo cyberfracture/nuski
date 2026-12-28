@@ -29,7 +29,11 @@ struct EditorWindow : window::detail::WindowBase {
     using WindowBase::WindowBase;
     window::detail::WaylandTextInput input;
 
-    void textInputChanged() override { input.changed(*this); }
+    unsigned changeCount{};
+    void textInputChanged() override {
+        ++changeCount;
+        input.changed(*this);
+    }
 
     void publish(std::vector<unsigned> expected, float x = 1) {
         std::vector<unsigned> sent;
@@ -737,6 +741,109 @@ void replacement(const gfx::FontFace& font) {
     s.first.undo();
     check(s.first.selectedText() == "é");
 }
+
+void localGraphemeSteps() {
+    // Compare both local scans with the full UAX #29 state machine at every
+    // byte, including interior UTF-8 offsets, malformed input and RI parity.
+    const std::string text = "a\r\nb\xcc\x81\u0600z🇮🇳🇨🇦🇺👩🏽‍🚀क्‍ष각\xff\x80\xe1\x80";
+    const auto offsets = gfx::graphemeBreakOffsets(text);
+    for (size_t i = 1; i < offsets.size(); ++i) {
+        for (size_t byte = offsets[i - 1]; byte < offsets[i]; ++byte) {
+            check(gfx::nextGraphemeCluster(text, byte) == offsets[i]);
+            check(gfx::prevGraphemeCluster(text, byte + 1) == offsets[i - 1]);
+        }
+    }
+    check(gfx::nextGraphemeCluster({}, 0) == 0);
+    check(gfx::prevGraphemeCluster(text, 0) == 0);
+    check(gfx::nextGraphemeCluster(text, std::string::npos) == text.size());
+    check(gfx::prevGraphemeCluster(text, std::string::npos) == offsets[offsets.size() - 2]);
+}
+
+void keyNotifications(const gfx::FontFace& font) {
+    Scene s(font);
+    s.first.setText("abc");
+    s.window.changeCount = 0;
+    s.first.onKey(pressed(Key::Left), s.ctx);
+    check(s.window.changeCount == 1 && s.first.cursor() == 2);
+    s.first.onKey(pressed(Key::Backspace), s.ctx);
+    check(s.window.changeCount == 2 && s.first.text() == "ac");
+    auto undo = pressed(Key::Z);
+    undo.mods = ModCtrl;
+    s.first.onKey(undo, s.ctx);
+    check(s.window.changeCount == 3 && s.first.text() == "abc");
+}
+
+void sameLengthOverwrite(const gfx::FontFace& font) {
+    Scene s(font);
+    s.first.setText("abcdef");
+    s.first.insert("g");
+    check(s.first.canUndo() && s.first.text() == "abcdefg");
+    s.first.value[2] = 'Z';
+    check(!s.first.canUndo() && !s.first.canRedo());
+    s.render();
+    check(s.first.text() == "abZdefg" && !s.first.canUndo());
+
+    s.first.value[1] = 'Y';
+    s.first.select(1, 3);
+    check(s.first.selectedText() == "YZ");
+    check(s.state().surrounding->text == "aYZdefg");
+
+    s.first.select(7, 7);
+    s.first.insert("x");
+    const auto revBeforeMove = s.state().token.revision;
+    s.first.value[0] = 'Q';
+    s.first.onMove({10.f, 10.f, 0}, s.ctx);
+    check(s.state().token.revision != revBeforeMove);
+    check(s.state().surrounding->text == "QYZdefgx");
+    s.first.select(1, 3);
+    s.first.insert("!");
+    check(s.first.text() == "Q!defgx");
+    s.first.undo();
+    check(s.first.text() == "QYZdefgx");
+
+    s.first.value = "0123456789";
+    s.first.setText("ok");
+    check(s.first.text() == "ok");
+    s.first.select(1, 1);
+    s.first.insert(s.first.text());
+    check(s.first.text() == "ookk");
+    s.first.value.back() = 'Z';
+    s.first.undo();
+    check(s.first.text() == "ookZ" && !s.first.canRedo());
+}
+
+void undoByteBudgetEviction(const gfx::FontFace& font) {
+    Scene s(font);
+    s.ctx.focus(nullptr);
+    s.first.setText("");
+    const std::string chunkA(1536u * 1024u, 'a');
+    const std::string chunkB(1536u * 1024u, 'b');
+    const std::string chunkC(1536u * 1024u, 'c');
+    s.first.insert(chunkA);
+    s.first.insert(chunkB);
+    s.first.insert(chunkC);
+    s.first.undo();
+    check(s.first.text() == chunkA + chunkB);
+    s.first.undo();
+    check(s.first.text() == chunkA && !s.first.canUndo());
+    s.first.redo();
+    s.first.redo();
+    check(s.first.text() == chunkA + chunkB + chunkC);
+
+    s.first.setText("");
+    for (int i = 0; i < 270; ++i) s.first.insert("xy");
+    int undone = 0;
+    while (s.first.canUndo()) {
+        s.first.undo();
+        ++undone;
+    }
+    check(undone == 256 && s.first.text().size() == 28);
+    for (int i = 0; i < 256; ++i) s.first.redo();
+    check(s.first.text().size() == 540);
+    s.first.setText("");
+    s.first.insert(std::string(5u * 1024u * 1024u, 'z'));
+    check(!s.first.canUndo());
+}
 } // namespace
 
 int main() {
@@ -773,4 +880,8 @@ int main() {
     richPreviewHitTest(*font);
     deleteAroundSelection(*font);
     richDeleteAroundSelection(*font);
+    localGraphemeSteps();
+    keyNotifications(*font);
+    sameLengthOverwrite(*font);
+    undoByteBudgetEviction(*font);
 }

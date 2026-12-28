@@ -8,7 +8,11 @@
 #include "vertical_bar.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstring>
+#include <functional>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -18,12 +22,107 @@ namespace {
 constexpr float lineHeight = 21;
 constexpr Clock::Time kUndoCoalesceWindow{500};
 constexpr std::size_t kMaxUndoBytes = 4u * 1024u * 1024u;
+constexpr std::size_t kMaxPendingChanges = 16;
+constexpr std::size_t kDirtyRow = std::numeric_limits<std::size_t>::max();
 
-template <class EditVec>
-std::size_t undoBufferBytes(const EditVec& edits) noexcept {
-    std::size_t total = 0;
-    for (const auto& e : edits) total += e.removed.size() + e.added.size();
-    return total;
+uint64_t hashBytes64(std::string_view s) noexcept {
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char ch : s) {
+        h ^= ch;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+bool aliasesString(const std::string& target, std::string_view input) noexcept {
+    if (input.empty() || target.empty()) return false;
+    const char* tBegin = target.data();
+    const char* tEnd = tBegin + target.size();
+    const char* iBegin = input.data();
+    const char* iEnd = iBegin + input.size();
+    const std::less<const char*> lt;
+    return lt(iBegin, tEnd) && lt(tBegin, iEnd);
+}
+
+void patchValue(std::string& value, size_t start, size_t count, std::string_view input,
+                bool fullReplace) {
+    if (aliasesString(value, input)) {
+        std::string copy(input);
+        if (fullReplace) value.assign(copy);
+        else value.replace(start, count, copy);
+        return;
+    }
+    if (fullReplace) value.assign(input);
+    else value.replace(start, count, input);
+}
+
+void shiftRow(LineEdit::VisualLine& row, size_t removed, size_t added) noexcept {
+    row.logicalStart = row.logicalStart - removed + added;
+    if (row.start != kDirtyRow) row.start = row.start - removed + added;
+    row.end = row.end - removed + added;
+}
+
+bool validChange(const std::vector<LineEdit::VisualLine>& rows,
+                 size_t start, size_t removed) noexcept {
+    return !rows.empty() && start <= rows.back().end && removed <= rows.back().end - start;
+}
+
+std::pair<size_t, size_t> dirtyRowRange(const std::vector<LineEdit::VisualLine>& rows,
+                                        size_t start, size_t removed) {
+    const auto firstIt = std::ranges::lower_bound(rows, start, {}, &LineEdit::VisualLine::end);
+    size_t first = size_t(firstIt - rows.begin());
+    if (first >= rows.size()) return {first, first};
+    while (first > 0 && rows[first - 1].logicalStart == rows[first].logicalStart) --first;
+    const auto lastIt = std::ranges::upper_bound(rows, start + removed, {},
+                                                 &LineEdit::VisualLine::logicalStart);
+    return {first, size_t(lastIt - rows.begin())};
+}
+
+bool markDirty(std::vector<LineEdit::VisualLine>& rows,
+               size_t start, size_t removed, size_t added) {
+    if (!validChange(rows, start, removed)) return false;
+    const auto [first, last] = dirtyRowRange(rows, start, removed);
+    if (first >= rows.size() || last <= first) return false;
+    const size_t spanStart = rows[first].logicalStart;
+    const size_t spanEnd = rows[last - 1].end - removed + added;
+    rows[first] = {spanStart, kDirtyRow, spanEnd, true};
+    if (last > first + 1) {
+        rows.erase(rows.begin() + std::ptrdiff_t(first + 1), rows.begin() + std::ptrdiff_t(last));
+    }
+    for (size_t i = first + 1; i < rows.size(); ++i) shiftRow(rows[i], removed, added);
+    return true;
+}
+
+const LineEdit::VisualLine* adjacentRow(std::span<const LineEdit::VisualLine> rows,
+                                        size_t index, bool back) {
+    if (back) return index ? &rows[index - 1] : nullptr;
+    return index + 1 < rows.size() ? &rows[index + 1] : nullptr;
+}
+
+size_t enterRow(const LineEdit::VisualLine& row, const gfx::ShapedRun& run, size_t cursor,
+                bool back, gfx::CaretAffinity& affinity) {
+    affinity = back ? gfx::CaretAffinity::Upstream : gfx::CaretAffinity::Downstream;
+    if (run.stops.empty()) return back ? row.end : row.start;
+    const bool fromRight = back != run.isRtl();
+    const auto& edge = fromRight ? run.stops.back() : run.stops.front();
+    affinity = edge.affinity;
+    // A soft wrap normally shares one byte offset. Skip that duplicate stop,
+    // but keep a distinct visual edge when the adjacent run reverses direction.
+    if (row.start + edge.byte != cursor) return row.start + edge.byte;
+    return row.start + run.visualStepCaret(edge.byte, fromRight ? -1 : 1, &affinity);
+}
+
+size_t crossNewline(std::string_view value, size_t start, size_t end, size_t cursor,
+                    bool back, gfx::CaretAffinity& affinity) {
+    if (back && start > 0) {
+        affinity = gfx::CaretAffinity::Upstream;
+        return start - 1;
+    }
+    if (!back && end < value.size()) {
+        affinity = gfx::CaretAffinity::Downstream;
+        return end + 1;
+    }
+    return cursor;
 }
 
 bool hasClock(const UiContext* c) noexcept {
@@ -280,14 +379,22 @@ std::string GapBuffer::str() const {
 }
 
 bool GapBuffer::matches(std::string_view text) const noexcept {
-    return text.size() == size() &&
-           std::equal(bytes_.begin(), bytes_.begin() + start_, text.begin()) &&
-           std::equal(bytes_.begin() + end_, bytes_.end(), text.begin() + start_);
+    if (text.size() != size()) return false;
+    const size_t prefix = start_;
+    if (prefix > 0 && std::memcmp(bytes_.data(), text.data(), prefix) != 0) return false;
+    const size_t suffix = bytes_.size() - end_;
+    if (suffix > 0 && std::memcmp(bytes_.data() + end_, text.data() + prefix, suffix) != 0) {
+        return false;
+    }
+    return true;
 }
 
-// The layout normally caches only offsets. During composition it also owns a
-// temporary view of the replacement. The gap buffer and Widget::value stay committed.
+// Rows reference byte offsets. The bounded shape cache owns its keys, and a
+// composition preview leaves the gap buffer and Widget::value committed.
 struct LineEdit::VisualLayout {
+    static constexpr size_t kShapeCacheCap = 128;
+    static constexpr size_t kMaxCachedLineBytes = 16384;
+
     struct Key {
         float width, scale, fontSize;
         std::uint64_t fontRevision;
@@ -298,18 +405,52 @@ struct LineEdit::VisualLayout {
     struct Change {
         size_t start, removed, added;
     };
+    struct ShapeKey {
+        uint64_t hash{};
+        size_t len{};
+        uint64_t fontRevision{};
+        uint32_t fontSizeBits{};
+        uint32_t scaleBits{};
+        gfx::BidiDirection direction{gfx::BidiDirection::Auto};
+        bool monospace{};
+        bool passwordMode{};
+        bool operator==(const ShapeKey&) const = default;
+    };
+    struct ShapeEntry {
+        ShapeKey key{};
+        std::string text;
+        gfx::ShapedRun run;
+        bool valid{};
+        bool used{};
+    };
     Key key{};
-    std::optional<Change> pending;
+    std::vector<Change> pending_;
     std::optional<std::string> preview;
     bool isolateCommit{};
     std::vector<VisualLine> rows;
+    std::vector<ShapeEntry> shapeCache;
+    size_t shapeClock{};
+    gfx::ShapedRun scratchRun;
     float height{};
     bool valid{}, reflowed{}, userScrolled{};
 
+    void queue(Change change) {
+        if (!valid) return;
+        if (pending_.size() == kMaxPendingChanges) {
+            pending_.clear();
+            valid = false;
+            return;
+        }
+        pending_.push_back(change);
+    }
+
     void append(std::vector<VisualLine>& out, std::string_view text, size_t first,
                 size_t last, const gfx::FontCollection& fonts) const;
-    void rewrap(std::string_view text, const gfx::FontCollection& fonts, Change change);
+    bool materializeDirty(std::string_view text, const gfx::FontCollection& fonts);
+    bool rewrap(std::string_view text, const gfx::FontCollection& fonts);
     void update(Key next, std::string_view text, const gfx::FontCollection& fonts, bool matches);
+    const gfx::ShapedRun* findShape(const ShapeKey& shapeKey, std::string_view line) noexcept;
+    ShapeEntry& evictShapeSlot();
 };
 
 LineEdit::~LineEdit() = default;
@@ -329,9 +470,14 @@ SizeF LineEdit::measure(float, float) {
     return sized({200, multiline_ ? 122.f : dense() ? 25.f : 34.f});
 }
 
-void LineEdit::setText(std::string text) {
+void LineEdit::clearHistory() noexcept {
     undo_.clear();
     redo_.clear();
+    undoBytes_ = 0;
+}
+
+void LineEdit::setText(std::string text) {
+    clearHistory();
     const auto input = normalize(text, multiline_);
     WeakRef<LineEdit> self(*this);
     apply(0, buffer_.size(), input, input.size(), input.size(), contextPtr());
@@ -348,8 +494,7 @@ void LineEdit::reconcileValue() {
     if (buffer_.matches(value)) return;
     buffer_.replace(0, buffer_.size(), value);
     ++textRevision_;
-    undo_.clear();
-    redo_.clear();
+    clearHistory();
     clearPreview();
     layout_.reset();
     anchor_ = boundary(value, anchor_);
@@ -358,19 +503,20 @@ void LineEdit::reconcileValue() {
     reveal_ = true;
 }
 
-void LineEdit::selectWithAffinity(size_t anchor, size_t cursor, gfx::CaretAffinity affinity) {
-    reconcileValue();
+void LineEdit::selectWithAffinity(size_t anchor, size_t cursor, gfx::CaretAffinity affinity,
+                                  UiContext* c) {
     ++textRevision_;
     cursor_ = boundary(value, cursor);
     anchor_ = boundary(value, anchor);
     affinity_ = affinity;
     clearPreview();
     reveal_ = true;
-    syncIme(contextPtr());
+    syncIme(c ? c : contextPtr());
 }
 
 void LineEdit::select(size_t anchor, size_t cursor) {
-    selectWithAffinity(anchor, cursor, gfx::CaretAffinity::Downstream);
+    reconcileValue();
+    selectWithAffinity(anchor, cursor, gfx::CaretAffinity::Downstream, contextPtr());
 }
 
 std::string LineEdit::selectedText() const {
@@ -380,22 +526,22 @@ std::string LineEdit::selectedText() const {
 
 void LineEdit::pushUndo(Edit edit) {
     if (passwordMode) {
-        undo_.clear();
-        redo_.clear();
+        clearHistory();
         return;
     }
     redo_.clear();
     const std::size_t entryBytes = edit.removed.size() + edit.added.size();
     if (entryBytes > kMaxUndoBytes) {
         undo_.clear();
+        undoBytes_ = 0;
         return;
     }
-    std::size_t totalBytes = undoBufferBytes(undo_) + entryBytes;
-    while (!undo_.empty() && (undo_.size() >= 256 || totalBytes > kMaxUndoBytes)) {
-        totalBytes -= undo_.front().removed.size() + undo_.front().added.size();
-        undo_.erase(undo_.begin());
+    while (undo_.size() >= 256 || undoBytes_ > kMaxUndoBytes - entryBytes) {
+        undoBytes_ -= undo_.front().removed.size() + undo_.front().added.size();
+        undo_.pop_front();
     }
     undo_.push_back(std::move(edit));
+    undoBytes_ += entryBytes;
 }
 
 void LineEdit::breakCoalesce() {
@@ -408,24 +554,19 @@ bool LineEdit::canCoalesce(size_t start, std::string_view input, UiContext* c) c
     if (!canUseCoalesceInput(passwordMode, undo_.empty(), hasClock(c), collapsed, token)) return false;
     const auto& last = undo_.back();
     if (!coalesceEditReusable(last.coalesceable, last.hasTime)) return false;
-    if (!coalesceWithinCapacity(undoBufferBytes(undo_), input.size(), kMaxUndoBytes)) return false;
+    if (!coalesceWithinCapacity(undoBytes_, input.size(), kMaxUndoBytes)) return false;
     return last.start + last.added.size() == start && withinCoalesceWindow(last.time, c->loop->now());
 }
 
 void LineEdit::apply(size_t start, size_t count, std::string_view input, size_t anchor, size_t cursor,
                      UiContext* c) {
     ++textRevision_;
-    if (passwordMode) {
-        undo_.clear();
-        redo_.clear();
-    }
+    if (passwordMode) clearHistory();
+    const size_t oldSize = buffer_.size();
+    const bool fullReplace = (start == 0 && count == oldSize);
     buffer_.replace(start, count, input);
-    if (layout_) {
-        // Multiple edits between layouts may overlap. Rebuild once on demand.
-        if (layout_->pending) layout_->valid = false;
-        layout_->pending = VisualLayout::Change{start, count, input.size()};
-    }
-    value = buffer_.str();
+    if (layout_) layout_->queue({start, count, input.size()});
+    patchValue(value, start, count, input, fullReplace);
     cursor_ = boundary(value, cursor);
     anchor_ = boundary(value, anchor);
     affinity_ = gfx::CaretAffinity::Downstream;
@@ -434,16 +575,18 @@ void LineEdit::apply(size_t start, size_t count, std::string_view input, size_t 
     WeakRef<LineEdit> self(*this);
     changed.emit(value);
     if (!self.alive()) return;
-    syncIme(c ? c : contextPtr());
+    // A change listener can replace value directly before the IME reads it.
+    if (states.focused && c && c->window) reconcileValue();
+    syncIme(c);
 }
 
 void LineEdit::insert(std::string_view text) {
+    reconcileValue();
     insertText(text, contextPtr());
 }
 
 void LineEdit::insertText(std::string_view text, UiContext* c) {
     if (readOnly) return;
-    reconcileValue();
     const auto input = normalize(text, multiline_);
     const size_t start = std::min(cursor_, anchor_);
     if (input.empty() && anchor_ == cursor_) return;
@@ -451,6 +594,7 @@ void LineEdit::insertText(std::string_view text, UiContext* c) {
     if (!isolated && canCoalesce(start, input, c)) {
         auto& last = undo_.back();
         last.added.append(input);
+        undoBytes_ += input.size();
         last.time = c->loop->now();
         redo_.clear();
         const size_t end = start + input.size();
@@ -476,44 +620,54 @@ bool LineEdit::canRedo() const noexcept {
     return !readOnly && !passwordMode && !redo_.empty() && buffer_.matches(value);
 }
 
-void LineEdit::undo() {
-    reconcileValue();
+void LineEdit::undoWithContext(UiContext* c) {
     if (passwordMode) {
-        undo_.clear();
-        redo_.clear();
+        clearHistory();
         return;
     }
     if (readOnly || undo_.empty()) return;
+    undoBytes_ -= undo_.back().removed.size() + undo_.back().added.size();
     redo_.push_back(std::move(undo_.back()));
     undo_.pop_back();
     auto& e = redo_.back();
-    apply(e.start, e.added.size(), e.removed, e.anchor, e.cursor, contextPtr());
+    apply(e.start, e.added.size(), e.removed, e.anchor, e.cursor, c ? c : contextPtr());
 }
 
-void LineEdit::redo() {
-    reconcileValue();
+void LineEdit::redoWithContext(UiContext* c) {
     if (passwordMode) {
-        undo_.clear();
-        redo_.clear();
+        clearHistory();
         return;
     }
     if (readOnly || redo_.empty()) return;
+    const std::size_t entryBytes = redo_.back().removed.size() + redo_.back().added.size();
     undo_.push_back(std::move(redo_.back()));
     redo_.pop_back();
+    undoBytes_ += entryBytes;
     auto& e = undo_.back();
     e.coalesceable = false;
     const auto end = e.start + e.added.size();
     auto first = std::min(e.anchor, e.cursor);
     auto anchor = e.keepSelection ? e.start + (e.anchor - first) : end;
     auto cursor = e.keepSelection ? e.start + (e.cursor - first) : end;
-    apply(e.start, e.removed.size(), e.added, anchor, cursor, contextPtr());
+    apply(e.start, e.removed.size(), e.added, anchor, cursor, c ? c : contextPtr());
+}
+
+void LineEdit::undo() {
+    reconcileValue();
+    undoWithContext(contextPtr());
+}
+
+void LineEdit::redo() {
+    reconcileValue();
+    redoWithContext(contextPtr());
 }
 
 void LineEdit::eraseRange(size_t start, size_t end, size_t oldAnchor, size_t oldCursor, UiContext* c) {
     if (readOnly || start >= end) return;
     std::string removed = value.substr(start, end - start);
-    pushUndo({start, oldAnchor, oldCursor, removed, {}, {}, false, false});
-    apply(start, removed.size(), {}, start, start, c);
+    const size_t removedLen = removed.size();
+    pushUndo({start, oldAnchor, oldCursor, std::move(removed), {}, {}, false, false});
+    apply(start, removedLen, {}, start, start, c);
 }
 
 void LineEdit::erase(bool previous, UiContext* c) {
@@ -533,7 +687,7 @@ void LineEdit::eraseWord(bool previous, UiContext* c) {
     eraseRange(start, end, anchor_, cursor_, c);
 }
 
-bool LineEdit::ctrlNavigate(const KeyEvent& e) {
+bool LineEdit::ctrlNavigate(const KeyEvent& e, UiContext& c) {
     const bool extend = e.mods & window::ModShift;
     size_t next = cursor_;
     switch (e.key) {
@@ -553,7 +707,7 @@ bool LineEdit::ctrlNavigate(const KeyEvent& e) {
         return false;
     }
     breakCoalesce();
-    select(extend ? anchor_ : next, next);
+    selectWithAffinity(extend ? anchor_ : next, next, gfx::CaretAffinity::Downstream, &c);
     return true;
 }
 
@@ -592,27 +746,27 @@ bool LineEdit::ctrlClipboard(const KeyEvent& e, UiContext& c) {
     return false;
 }
 
-bool LineEdit::ctrlHistory(const KeyEvent& e) {
+bool LineEdit::ctrlHistory(const KeyEvent& e, UiContext& c) {
     if (readOnly && !passwordMode) return false;
     if (e.key == Key::Z) {
         if (e.mods & window::ModShift)
-            redo();
+            redoWithContext(&c);
         else
-            undo();
+            undoWithContext(&c);
         return true;
     }
     if (e.key == Key::Y) {
-        redo();
+        redoWithContext(&c);
         return true;
     }
     return false;
 }
 
 bool LineEdit::command(const KeyEvent& e, UiContext& c) {
-    if (ctrlNavigate(e) || ctrlEdit(e, c) || ctrlClipboard(e, c) || ctrlHistory(e)) return true;
+    if (ctrlNavigate(e, c) || ctrlEdit(e, c) || ctrlClipboard(e, c) || ctrlHistory(e, c)) return true;
     if (e.key == Key::A && !(e.mods & window::ModShift)) {
         breakCoalesce();
-        select(0, value.size());
+        selectWithAffinity(0, value.size(), gfx::CaretAffinity::Downstream, &c);
         return true;
     }
     return false;
@@ -653,43 +807,81 @@ void LineEdit::VisualLayout::append(std::vector<VisualLine>& out, std::string_vi
     }
 }
 
-void LineEdit::VisualLayout::rewrap(std::string_view text, const gfx::FontCollection& fonts,
-                                    Change change) {
-    // An edit can split or join paragraphs. Only the logical lines touching
-    // the edit need shaping. The unchanged suffix needs a byte offset shift.
-    const size_t first = lineStart(text, change.start);
-    const size_t last = lineEnd(text, change.start + change.added);
-    const size_t oldLast = last - change.added + change.removed;
-    const auto begin = std::ranges::lower_bound(rows, first, {}, &VisualLine::logicalStart);
-    const auto end = std::ranges::upper_bound(rows, oldLast, {}, &VisualLine::logicalStart);
+bool LineEdit::VisualLayout::materializeDirty(std::string_view text,
+                                              const gfx::FontCollection& fonts) {
     std::vector<VisualLine> replacement;
-    append(replacement, text, first, last, fonts);
-    if (change.added != change.removed) {
-        for (auto it = end; it != rows.end(); ++it) {
-            it->logicalStart = it->logicalStart - change.removed + change.added;
-            it->start = it->start - change.removed + change.added;
-            it->end = it->end - change.removed + change.added;
+    for (size_t i = 0; i < rows.size();) {
+        if (rows[i].start != kDirtyRow) {
+            ++i;
+            continue;
         }
+        const size_t first = rows[i].logicalStart;
+        const size_t last = rows[i].end;
+        if (first > last || last > text.size()) return false;
+        replacement.clear();
+        append(replacement, text, first, last, fonts);
+        auto at = rows.erase(rows.begin() + std::ptrdiff_t(i));
+        rows.insert(at, replacement.begin(), replacement.end());
+        i += replacement.size();
     }
-    auto at = rows.erase(begin, end);
-    rows.insert(at, replacement.begin(), replacement.end());
+    return true;
+}
+
+bool LineEdit::VisualLayout::rewrap(std::string_view text, const gfx::FontCollection& fonts) {
+    // Changes use successive document coordinates. Shift and merge dirty
+    // paragraphs first, then wrap just those ranges against the final text.
+    for (const auto& change : pending_) {
+        if (!markDirty(rows, change.start, change.removed, change.added)) return false;
+    }
+    return materializeDirty(text, fonts);
 }
 
 void LineEdit::VisualLayout::update(Key next, std::string_view text,
                                     const gfx::FontCollection& fonts, bool matches) {
     const bool reuse = valid && matches && key == next;
-    if (reuse && !pending) return;
+    if (reuse && pending_.empty()) return;
     valid = false;
-    if (reuse) {
-        rewrap(text, fonts, *pending);
-    } else {
+    const bool incremental = reuse && rewrap(text, fonts);
+    if (!incremental) {
         key = next;
         rows.clear();
         append(rows, text, 0, text.size(), fonts);
         reflowed = true;
     }
-    pending.reset();
+    pending_.clear();
     valid = matches;
+}
+
+const gfx::ShapedRun* LineEdit::VisualLayout::findShape(const ShapeKey& shapeKey,
+                                                        std::string_view line) noexcept {
+    for (auto& entry : shapeCache) {
+        if (!entry.valid || entry.key != shapeKey) continue;
+        if (entry.text == line) {
+            entry.used = true;
+            return &entry.run;
+        }
+    }
+    return nullptr;
+}
+
+LineEdit::VisualLayout::ShapeEntry& LineEdit::VisualLayout::evictShapeSlot() {
+    if (shapeCache.size() < kShapeCacheCap) return shapeCache.emplace_back();
+    while (shapeCache[shapeClock].used) {
+        shapeCache[shapeClock].used = false;
+        shapeClock = (shapeClock + 1) % kShapeCacheCap;
+    }
+    ShapeEntry& slot = shapeCache[shapeClock];
+    shapeClock = (shapeClock + 1) % kShapeCacheCap;
+    return slot;
+}
+
+std::span<const LineEdit::VisualLine> LineEdit::visualLinesReconciled(UiContext& c) const {
+    if (!layout_) layout_ = std::make_unique<VisualLayout>();
+    const auto& fonts = textFonts(c);
+    const VisualLayout::Key key{std::max(1.f, textBounds().width), c.scale, typeSize(),
+                                fonts.revision(), baseDirection, useWrap()};
+    layout_->update(key, displayText(), fonts, true);
+    return layout_->rows;
 }
 
 std::span<const LineEdit::VisualLine> LineEdit::visualLines(UiContext& c) const {
@@ -710,7 +902,7 @@ size_t LineEdit::visualLineIndex(std::span<const VisualLine> rows, size_t pos) c
 }
 
 std::pair<size_t, gfx::CaretAffinity> LineEdit::moveVisualVertical(int lineDelta, UiContext& c) const {
-    const auto rows = visualLines(c);
+    const auto rows = visualLinesReconciled(c);
     const auto rowIndex = visualLineIndex(rows, cursor_);
     const auto target = static_cast<long long>(rowIndex) + lineDelta;
     if (target < 0) return {0, gfx::CaretAffinity::Downstream};
@@ -743,56 +935,59 @@ bool LineEdit::verticalKey(const KeyEvent& e, UiContext& c) {
     else return false;
     breakCoalesce();
     const auto [next, affinity] = moveVertical(delta, c);
-    selectWithAffinity((e.mods & window::ModShift) ? anchor_ : next, next, affinity);
+    selectWithAffinity((e.mods & window::ModShift) ? anchor_ : next, next, affinity, &c);
     return true;
+}
+
+std::pair<size_t, size_t> LineEdit::activeSlice(UiContext& c) const {
+    if (!useWrap()) return {lineStart(value, cursor_), lineEnd(value, cursor_)};
+    const auto rows = visualLinesReconciled(c);
+    const auto& row = rows[visualLineIndex(rows, cursor_)];
+    return {row.start, row.end};
 }
 
 size_t LineEdit::stepVisualHorizontal(int visualDelta, UiContext& c,
                                       gfx::CaretAffinity& outAffinity) const {
-    const size_t ls = lineStart(value, cursor_);
-    const size_t le = lineEnd(value, cursor_);
-    const auto line = std::string_view(value).substr(ls, le - ls);
+    const auto [sliceStart, sliceEnd] = activeSlice(c);
+    const auto line = std::string_view(value).substr(sliceStart, sliceEnd - sliceStart);
     size_t glyphBytes = 1;
-    const auto run = shapeLine(line, c, glyphBytes);
-    const size_t disp = toDisplayOffset(line, cursor_ - ls, glyphBytes);
+    const auto& run = shapeLineCached(line, c, glyphBytes);
     outAffinity = affinity_;
-    const size_t nextDisp = run.visualStepCaret(disp, visualDelta, &outAffinity);
-    const size_t next = ls + fromDisplayOffset(line, nextDisp, glyphBytes);
+    const size_t nextDisp = run.visualStepCaret(
+        toDisplayOffset(line, cursor_ - sliceStart, glyphBytes), visualDelta, &outAffinity);
+    const size_t next = sliceStart + fromDisplayOffset(line, nextDisp, glyphBytes);
     if (next != cursor_ || outAffinity != affinity_ || !multiline_) return next;
-    const bool stepBackLine = run.isRtl() ? (visualDelta > 0) : (visualDelta < 0);
-    if (stepBackLine && ls > 0) {
-        outAffinity = gfx::CaretAffinity::Upstream;
-        return ls - 1;
-    }
-    if (!stepBackLine && le < value.size()) {
-        outAffinity = gfx::CaretAffinity::Downstream;
-        return le + 1;
-    }
-    return cursor_;
+    const bool back = run.isRtl() == (visualDelta > 0);
+    if (!useWrap()) return crossNewline(value, sliceStart, sliceEnd, cursor_, back, outAffinity);
+    const auto& rows = layout_->rows;
+    const auto* row = adjacentRow(rows, visualLineIndex(rows, cursor_), back);
+    if (!row) return cursor_;
+    const auto adjacent = std::string_view(value).substr(row->start, row->end - row->start);
+    const auto& target = shapeLineCached(adjacent, c, glyphBytes);
+    return enterRow(*row, target, cursor_, back, outAffinity);
 }
 
 size_t LineEdit::collapseVisualSelection(int visualDelta, UiContext& c,
                                          gfx::CaretAffinity& outAffinity) const {
-    outAffinity = visualDelta < 0 ? gfx::CaretAffinity::Downstream : gfx::CaretAffinity::Upstream;
-    const size_t ls = lineStart(value, cursor_);
-    if (ls != lineStart(value, anchor_)) {
-        return visualDelta < 0 ? std::min(anchor_, cursor_) : std::max(anchor_, cursor_);
-    }
-    const size_t le = lineEnd(value, ls);
-    const auto line = std::string_view(value).substr(ls, le - ls);
+    const auto [sliceStart, sliceEnd] = activeSlice(c);
+    const auto line = std::string_view(value).substr(sliceStart, sliceEnd - sliceStart);
     size_t glyphBytes = 1;
-    const auto run = shapeLine(line, c, glyphBytes);
-    const int64_t xA = run.caretX26_6(toDisplayOffset(line, anchor_ - ls, glyphBytes));
-    const int64_t xC = run.caretX26_6(toDisplayOffset(line, cursor_ - ls, glyphBytes), affinity_);
-    if (xA == xC) return visualDelta < 0 ? std::min(anchor_, cursor_) : std::max(anchor_, cursor_);
+    const auto& run = shapeLineCached(line, c, glyphBytes);
+    const bool back = run.isRtl() == (visualDelta > 0);
+    outAffinity = back ? gfx::CaretAffinity::Downstream : gfx::CaretAffinity::Upstream;
+    if (anchor_ < sliceStart || anchor_ > sliceEnd) {
+        return back ? std::min(anchor_, cursor_) : std::max(anchor_, cursor_);
+    }
+    const int64_t xA = run.caretX26_6(toDisplayOffset(line, anchor_ - sliceStart, glyphBytes));
+    const int64_t xC = run.caretX26_6(toDisplayOffset(line, cursor_ - sliceStart, glyphBytes),
+                                      affinity_);
+    if (xA == xC) return back ? std::min(anchor_, cursor_) : std::max(anchor_, cursor_);
     return (visualDelta < 0) == (xA < xC) ? anchor_ : cursor_;
 }
 
 size_t LineEdit::lineBoundary(bool home, UiContext& c) const {
-    if (!useWrap()) return home ? lineStart(value, cursor_) : lineEnd(value, cursor_);
-    const auto rows = visualLines(c);
-    const auto& row = rows[visualLineIndex(rows, cursor_)];
-    return home ? row.start : row.end;
+    const auto [start, end] = activeSlice(c);
+    return home ? start : end;
 }
 
 bool LineEdit::navigate(const KeyEvent& e, UiContext& c) {
@@ -811,7 +1006,7 @@ bool LineEdit::navigate(const KeyEvent& e, UiContext& c) {
         return false;
     }
     breakCoalesce();
-    selectWithAffinity(extend ? anchor_ : next, next, nextAff);
+    selectWithAffinity(extend ? anchor_ : next, next, nextAff, &c);
     return true;
 }
 
@@ -828,14 +1023,8 @@ bool LineEdit::onKey(const KeyEvent& e, UiContext& c) {
         return true;
     }
     const bool altGr = (e.mods & window::ModCtrl) && (e.mods & window::ModAlt);
-    WeakRef<LineEdit> self(*this);
-    bool handled = false;
-    if (!altGr && (e.mods & (window::ModCtrl | window::ModSuper)))
-        handled = command(e, c);
-    else
-        handled = navigate(e, c) || verticalKey(e, c) || editKey(e, c);
-    if (handled && self.alive()) syncIme(&c);
-    return handled;
+    if (!altGr && (e.mods & (window::ModCtrl | window::ModSuper))) return command(e, c);
+    return navigate(e, c) || verticalKey(e, c) || editKey(e, c);
 }
 
 bool LineEdit::editKey(const KeyEvent& e, UiContext& c) {
@@ -867,6 +1056,7 @@ void LineEdit::clearPreview(bool beforeCommit) {
         if (!beforeCommit) layout_->isolateCommit = false;
         if (layout_->preview) {
             layout_->preview.reset();
+            layout_->pending_.clear();
             layout_->valid = false;
             reveal_ = true;
         }
@@ -927,7 +1117,6 @@ bool LineEdit::applyTextInput(const window::TextInputEdit& edit, UiContext& ctx)
 }
 
 bool LineEdit::applyNativeEdit(const window::TextInputEdit& edit, UiContext& ctx) {
-    reconcileValue();
     if (!detail::EditorInput::current(*this, edit.target, textInputDocument(), ctx)) return false;
     const window::TextInputRange selected{std::min(anchor_, cursor_), std::max(anchor_, cursor_)};
     auto range = edit.replacement.value_or(preedit_.empty() ? selected : previewRange_);
@@ -944,6 +1133,7 @@ bool LineEdit::applyNativeEdit(const window::TextInputEdit& edit, UiContext& ctx
 }
 
 bool LineEdit::onText(const window::TextInputEvent& e, UiContext& c) {
+    reconcileValue();
     if (auto edit = detail::EditorInput::take(*this, e, c)) return applyNativeEdit(*edit, c);
     // An empty platform result isn't the explicit "delete selection" command.
     if (readOnly || e.text.empty()) {
@@ -956,14 +1146,11 @@ bool LineEdit::onText(const window::TextInputEvent& e, UiContext& c) {
 }
 
 bool LineEdit::onPreedit(const window::ImePreeditEvent& e, UiContext& c) {
-    if (auto edit = detail::EditorInput::take(*this, e, c)) return applyNativeEdit(*edit, c);
     reconcileValue();
+    if (auto edit = detail::EditorInput::take(*this, e, c)) return applyNativeEdit(*edit, c);
     if (readOnly || passwordMode) {
         clearPreview();
-        if (passwordMode) {
-            undo_.clear();
-            redo_.clear();
-        }
+        if (passwordMode) clearHistory();
         return false;
     }
     updatePreview(e, {std::min(anchor_, cursor_), std::max(anchor_, cursor_)}, false);
@@ -985,6 +1172,7 @@ void LineEdit::updatePreview(const window::ImePreeditEvent& e, window::TextInput
         preeditCursor_ = normalize(std::string_view(e.text).substr(0, end), multiline_).size();
         layout_->preview.emplace(value).replace(first, last - first, preedit_);
         layout_->isolateCommit = true;
+        layout_->pending_.clear();
         layout_->valid = false;
         reveal_ = true;
     }
@@ -1044,15 +1232,40 @@ size_t LineEdit::fromDisplayOffset(std::string_view line, size_t dispByte, size_
     return byteAtGrapheme(line, glyphBytes ? dispByte / glyphBytes : 0);
 }
 
-gfx::ShapedRun LineEdit::shapeLine(std::string_view line, UiContext& c, size_t& glyphBytes) const {
+const gfx::ShapedRun& LineEdit::shapeLineCached(std::string_view line, UiContext& c,
+                                                size_t& glyphBytes) const {
+    if (!layout_) layout_ = std::make_unique<VisualLayout>();
     const auto& fonts = textFonts(c);
+    const float fontSize = typeSize();
     gfx::TextShapeParams params;
     params.direction = baseDirection;
+    if (passwordMode) {
+        layout_->shapeCache.clear();
+        layout_->shapeClock = 0;
+        const auto glyph = maskGlyph(fonts);
+        glyphBytes = glyph.size();
+        layout_->scratchRun = gfx::TextLayout::shape(maskString(line, glyph), fonts,
+                                                     fontSize, params, c.scale);
+        return layout_->scratchRun;
+    }
     glyphBytes = 1;
-    if (!passwordMode) return gfx::TextLayout::shape(line, fonts, typeSize(), params, c.scale);
-    const auto glyph = maskGlyph(fonts);
-    glyphBytes = glyph.size();
-    return gfx::TextLayout::shape(maskString(line, glyph), fonts, typeSize(), params, c.scale);
+    if (line.size() > VisualLayout::kMaxCachedLineBytes) {
+        layout_->scratchRun = gfx::TextLayout::shape(line, fonts, fontSize, params, c.scale);
+        return layout_->scratchRun;
+    }
+    const VisualLayout::ShapeKey key{
+        hashBytes64(line), line.size(), fonts.revision(),
+        std::bit_cast<uint32_t>(fontSize), std::bit_cast<uint32_t>(c.scale),
+        baseDirection, monospace, false};
+    if (const auto* hit = layout_->findShape(key, line)) return *hit;
+    auto run = gfx::TextLayout::shape(line, fonts, fontSize, params, c.scale);
+    auto& slot = layout_->evictShapeSlot();
+    slot.key = key;
+    slot.text.assign(line);
+    slot.run = std::move(run);
+    slot.valid = true;
+    slot.used = true;
+    return slot.run;
 }
 
 float LineEdit::lineAlignOffset(const gfx::ShapedRun& run, float availWidth,
@@ -1066,7 +1279,7 @@ std::pair<size_t, gfx::CaretAffinity> LineEdit::hitRangeStop(size_t start, size_
                                                                UiContext& c) const {
     const auto line = displayText().substr(start, end - start);
     size_t glyphBytes = 1;
-    const auto run = shapeLine(line, c, glyphBytes);
+    const auto& run = shapeLineCached(line, c, glyphBytes);
     const float align = lineAlignOffset(run, textBounds().width, c.scale);
     const auto stop = run.hitTestStop(double(x - align) * c.scale);
     return {documentOffset(start + fromDisplayOffset(line, stop.byte, glyphBytes)), stop.affinity};
@@ -1081,7 +1294,7 @@ LineEdit::CaretMetrics LineEdit::caretMetrics(size_t start, size_t end, UiContex
     const auto line = displayText().substr(start, end - start);
     const size_t rel = std::clamp(displayCursor(), start, end) - start;
     size_t glyphBytes = 1;
-    const auto run = shapeLine(line, c, glyphBytes);
+    const auto& run = shapeLineCached(line, c, glyphBytes);
     const size_t disp = toDisplayOffset(line, rel, glyphBytes);
     const float align = lineAlignOffset(run, textBounds().width, c.scale);
     return {align + caretX(run, disp, c.scale, affinity_), float(run.width() / c.scale)};
@@ -1089,7 +1302,7 @@ LineEdit::CaretMetrics LineEdit::caretMetrics(size_t start, size_t end, UiContex
 
 std::pair<size_t, gfx::CaretAffinity> LineEdit::hitStop(float x, float y, UiContext& c) const {
     const auto b = textBounds();
-    const auto rows = visualLines(c);
+    const auto rows = visualLinesReconciled(c);
     const double dy = std::max(0.f, y - b.y + scrollY_);
     const auto index = size_t(std::min(dy / lineHeight, double(rows.size() - 1)));
     const auto& row = rows[index];
@@ -1101,26 +1314,26 @@ void LineEdit::selectAtPointer(const PointerButtonEvent& e, UiContext& c) {
     const auto [at, aff] = hitStop(e.x, e.y, c);
     dragSelect_ = e.clickCount <= 1;
     if (e.clickCount >= 3) {
-        select(lineStart(value, at), lineEnd(value, at));
+        selectWithAffinity(lineStart(value, at), lineEnd(value, at),
+                           gfx::CaretAffinity::Downstream, &c);
     } else if (e.clickCount == 2) {
         auto [a, b] = wordRange(value, at);
-        select(a, b);
+        selectWithAffinity(a, b, gfx::CaretAffinity::Downstream, &c);
     } else {
-        selectWithAffinity((e.mods & window::ModShift) ? anchor_ : at, at, aff);
+        selectWithAffinity((e.mods & window::ModShift) ? anchor_ : at, at, aff, &c);
     }
-    syncIme(&c);
 }
 
 bool LineEdit::onPointer(const PointerButtonEvent& e, UiContext& c) {
-    if (e.button != MouseButton::Left) return false;
     reconcileValue();
+    if (e.button != MouseButton::Left) return false;
     states.pressed = e.pressed;
     if (scrollPointer(e)) return true;
     overClear_ = hovered && contains(clearBounds(), e.x, e.y);
     if (!e.pressed) {
         dragSelect_ = false;
         if (std::exchange(clearPressed_, false) && overClear_ && hasClear()) {
-            select(0, value.size());
+            selectWithAffinity(0, value.size(), gfx::CaretAffinity::Downstream, &c);
             insertText({}, &c);
         }
         return true;
@@ -1131,6 +1344,7 @@ bool LineEdit::onPointer(const PointerButtonEvent& e, UiContext& c) {
 }
 
 bool LineEdit::onMove(const PointerMoveEvent& e, UiContext& c) {
+    reconcileValue();
     if (scrollGrab_ >= 0) {
         scrollFromPointer(e.y);
         return true;
@@ -1139,8 +1353,7 @@ bool LineEdit::onMove(const PointerMoveEvent& e, UiContext& c) {
     const bool changedHover = std::exchange(overClear_, over) != over;
     if (!states.pressed || clearPressed_ || !dragSelect_) return changedHover && hasClear();
     const auto [at, aff] = hitStop(e.x, e.y, c);
-    selectWithAffinity(anchor_, at, aff);
-    syncIme(&c);
+    selectWithAffinity(anchor_, at, aff, &c);
     return true;
 }
 
@@ -1198,9 +1411,10 @@ bool LineEdit::onScroll(const ScrollEvent& e, UiContext&) {
 
 void LineEdit::syncIme(UiContext* c) {
     if (!states.focused || !c || !c->window) return;
+    WeakRef<LineEdit> self(*this);
     c->window->textInputChanged();
-    if (bounds.empty()) return;
-    updateViewport(*c, textBounds(), visualLines(*c), true);
+    if (!self.alive() || !states.focused || bounds.empty()) return;
+    updateViewport(*c, textBounds(), visualLinesReconciled(*c), true);
 }
 
 GlyphSelection LineEdit::paintSelection(Painter& p, UiContext& c, RectF box, float lineOriginX,
@@ -1258,7 +1472,7 @@ void LineEdit::paintLine(Painter& p, UiContext& c, RectF box, const VisualLine& 
     const auto line = displayText().substr(start, row.end - start);
     const size_t relCursor = hasCaret ? std::clamp(displayCursor(), start, row.end) - start : 0;
     size_t glyphBytes = 1;
-    const auto run = shapeLine(line, c, glyphBytes);
+    const auto& run = shapeLineCached(line, c, glyphBytes);
     const float align = lineAlignOffset(run, textBounds().width, c.scale);
     const float lineOriginX = box.x + align;
     auto selection = paintSelection(p, c, box, lineOriginX, run, start, line, glyphBytes);
@@ -1321,7 +1535,7 @@ void LineEdit::paint(Painter& p, UiContext& c) {
     paintChrome(p, c);
     paintIcons(p, c);
     const auto b = textBounds();
-    const auto rows = visualLines(c);
+    const auto rows = visualLinesReconciled(c);
     const size_t caretRow = updateViewport(c, b, rows, false);
     p.pushClip(c.physical(b));
     if (value.empty() && preedit_.empty()) paintPlaceholder(p, c, {b.x, b.y, b.width, lineHeight});

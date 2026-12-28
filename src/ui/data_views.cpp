@@ -49,10 +49,26 @@ bool sameBounds(RectF a, RectF b) noexcept {
     return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
 }
 
-bool axisRoom(float delta, float offset, float maxOffset) noexcept {
+bool axisRoom(float delta, double offset, double maxOffset) noexcept {
     if (delta > 0.f) return offset < maxOffset;
     if (delta < 0.f) return offset > 0.f;
     return false;
+}
+
+std::size_t boundedRow(double row, std::size_t count) noexcept {
+    if (!(row > 0)) return 0;
+    return row >= double(count) ? count : std::size_t(row);
+}
+
+std::pair<std::size_t, std::size_t> visibleRowsIn(RectF vis, float origin, double offset,
+                                                  float stride, std::size_t count) noexcept {
+    const double top = double(vis.y) - origin + offset;
+    const double bottom = double(vis.bottom()) - origin + offset;
+    if (!std::isfinite(top) || !std::isfinite(bottom)) return {0, 0};
+    auto first = boundedRow(top / stride, count);
+    auto last = boundedRow(std::ceil(bottom / stride), count);
+    if (first >= last) return {0, 0};
+    return {first, last};
 }
 
 bool isContextMenuKey(const KeyEvent& e) noexcept {
@@ -336,14 +352,20 @@ void TableView::setTreeColumn(std::size_t col) {
 }
 
 void TableView::setVirtualModel(std::size_t rowCount, CellProvider provider) {
+    filteredUniverse_.reset();
+    replaceVirtualModel(rowCount, std::move(provider), false);
+}
+
+void TableView::replaceVirtualModel(std::size_t rowCount, CellProvider provider, bool deferSelection) {
     ownedRows_.clear();
     paintedRowHashes_.clear();
     rowCount_ = rowCount;
     provider_ = std::move(provider);
-    modelChanged();
+    modelChanged(deferSelection);
 }
 
 void TableView::setRows(std::vector<std::vector<std::string>> rows) {
+    filteredUniverse_.reset();
     ownedRows_ = std::move(rows);
     paintedRowHashes_.clear();
     rowCount_ = ownedRows_.size();
@@ -356,6 +378,8 @@ void TableView::setRows(std::vector<std::vector<std::string>> rows) {
 
 void TableView::setRowKeyProvider(RowKeyProvider provider) {
     rowIndexProvider_ = {};
+    filteredUniverse_.reset();
+    paintedRowHashes_.clear();
     rowKeyProvider_ = std::move(provider);
     modelChanged();
 }
@@ -366,8 +390,13 @@ void TableView::setRowIndexProvider(std::function<std::size_t(std::string_view)>
 }
 
 void TableView::rowUpdated(std::size_t row) {
-    if (row >= rowCount_) return;
-    paintedRowHashes_.erase(row);
+    rowsUpdated(row, row);
+}
+
+void TableView::rowsUpdated(std::size_t first, std::size_t last) {
+    if (first > last || first >= rowCount_) return;
+    if (last >= paintedRowLo_ && first < paintedRowLo_ + paintedRowHashes_.size())
+        paintedRowHashes_.clear();
     ++modelRevision_;
     requestFrame();
 }
@@ -395,9 +424,8 @@ std::string TableView::keyCellText(std::size_t row, std::size_t col) const {
 
 std::string TableView::contentRowKey(std::size_t row) const {
     if (row >= ownedRows_.size()) {
-        if (auto it = paintedRowHashes_.find(row); it != paintedRowHashes_.end()) {
-            return formatRowKey(it->second);
-        }
+        if (row >= paintedRowLo_ && row - paintedRowLo_ < paintedRowHashes_.size())
+            return formatRowKey(paintedRowHashes_[row - paintedRowLo_]);
     }
     std::uint64_t hash = 14695981039346656037ull;
     const auto count = std::min<std::size_t>(columns_.size(), 16);
@@ -471,17 +499,18 @@ void TableView::reconcileIndices() {
     });
 }
 
-void TableView::modelChanged() {
+void TableView::modelChanged(bool deferSelection) {
     dragPress_.reset();
     hoveredRow_ = kNone;
     updateRegionHover({});
     selectionHint_ = kNone;
     ++modelRevision_;
     clampScroll();
+    if (deferSelection) return;
     // Pages cannot invalidate off-page server keys or frozen exceptions.
     if (selection_.selectAllActive()) return syncSelection();
     if (selection_.focusKey().empty() && selection_.anchorKey().empty() &&
-        selection_.selectedKeys().empty()) return;
+        !selection_.effectiveSelectedCount()) return;
     if (!rowKeyProvider_) return reconcileIndices();
     if (ownedRows_.empty() && rowCount_) return syncSelection();
     reconcileOwnedKeys();
@@ -543,7 +572,7 @@ void TableView::selectRow(std::size_t row) {
     if (modelRevision_ != revision || key.empty()) return;
     revealRow(row);
     ScopedSelectionHint hint(*this, selectionHint_, row);
-    if (key == selection_.focusKey() && selection_.selectedKeys().size() == 1 &&
+    if (key == selection_.focusKey() && selection_.effectiveSelectedCount() == 1 && !selection_.selectAllActive() &&
         selection_.isSelected(key) && selection_.anchorKey() == key) return syncSelection();
     selection_.selectOnly(key);
 }
@@ -561,6 +590,10 @@ void TableView::selectSpan(std::size_t row) {
     if (target.empty()) return;
     revealRow(row);
     ScopedSelectionHint hint(*this, selectionHint_, row);
+    if (keys.size() > kMaxExplicitSelectAll) {
+        if ((row < anchor ? keys.back() : keys.front()) != selection_.anchorKey()) return;
+        return selection_.selectCompactRange(std::move(keys), row < anchor);
+    }
     selection_.selectRange(selection_.anchorKey(), target, keys);
 }
 
@@ -602,7 +635,7 @@ float TableView::totalWidth() const noexcept {
 }
 
 float TableView::totalHeight() const noexcept {
-    return float(rowCount_) * rowHeight_;
+    return float(double(rowCount_) * rowHeight_);
 }
 
 float TableView::maxScrollX() const noexcept {
@@ -610,21 +643,28 @@ float TableView::maxScrollX() const noexcept {
 }
 
 float TableView::maxScrollY() const noexcept {
-    const float bodyH = bodyBounds().height;
-    return std::max(0.f, totalHeight() - bodyH);
+    return float(maxYExact());
+}
+
+double TableView::maxYExact() const noexcept {
+    return std::max(0., double(rowCount_) * rowHeight_ - bodyBounds().height);
 }
 
 void TableView::clampScroll() {
-    scrollX_ = std::clamp(scrollX_, 0.f, maxScrollX());
-    scrollY_ = std::clamp(scrollY_, 0.f, maxScrollY());
+    scrollXExact_ = std::clamp(scrollXExact_, 0., double(maxScrollX()));
+    scrollYExact_ = std::clamp(scrollYExact_, 0., maxYExact());
 }
 
 void TableView::scrollTo(float x, float y) {
-    const float nextX = std::isfinite(x) ? std::clamp(x, 0.f, maxScrollX()) : scrollX_;
-    const float nextY = std::isfinite(y) ? std::clamp(y, 0.f, maxScrollY()) : scrollY_;
-    if (nextX == scrollX_ && nextY == scrollY_) return;
-    scrollX_ = nextX;
-    scrollY_ = nextY;
+    scrollExact(x, y == maxScrollY() ? maxYExact() : double(y));
+}
+
+void TableView::scrollExact(double x, double y) {
+    const double nextX = std::isfinite(x) ? std::clamp(x, 0., double(maxScrollX())) : scrollXExact_;
+    const double nextY = std::isfinite(y) ? std::clamp(y, 0., maxYExact()) : scrollYExact_;
+    if (nextX == scrollXExact_ && nextY == scrollYExact_) return;
+    scrollXExact_ = nextX;
+    scrollYExact_ = nextY;
     updateRegionHover({});
     hoveredRow_ = kNone;
 }
@@ -634,22 +674,15 @@ std::pair<std::size_t, std::size_t> TableView::visibleRowRange() const noexcept 
     if (rowCount_ == 0 || body.empty()) return {0, 0};
     RectF vis = clippedBounds.empty() ? body : body.intersected(clippedBounds);
     if (vis.empty()) return {0, 0};
-    const float bodyTop = body.y;
-    float top = std::max(0.f, (vis.y - bodyTop) + scrollY_);
-    float bottom = std::max(0.f, (vis.bottom() - bodyTop) + scrollY_);
-    auto first = static_cast<std::size_t>(std::floor(top / rowHeight_));
-    auto last = static_cast<std::size_t>(std::ceil(bottom / rowHeight_));
-    first = std::min(first, rowCount_);
-    last = std::min(last, rowCount_);
-    return first < last ? std::pair{first, last} : std::pair<std::size_t, std::size_t>{0, 0};
+    return visibleRowsIn(vis, body.y, scrollYExact_, rowHeight_, rowCount_);
 }
 
 std::pair<std::size_t, std::size_t> TableView::visibleColumnRange() const noexcept {
     if (columns_.empty() || bounds.width <= 0.f) return {0, 0};
     RectF vis = clippedBounds.empty() ? bounds : bounds.intersected(clippedBounds);
     if (vis.empty()) return {0, 0};
-    float left = std::max(0.f, (vis.x - bounds.x) + scrollX_);
-    float right = std::max(left, (vis.right() - bounds.x) + scrollX_);
+    double left = std::max(0., (vis.x - bounds.x) + scrollXExact_);
+    double right = std::max(left, (vis.right() - bounds.x) + scrollXExact_);
     auto itLo = std::upper_bound(colOffsets_.begin() + 1, colOffsets_.end(), left);
     std::size_t first = static_cast<std::size_t>(itLo - (colOffsets_.begin() + 1));
     auto itHi = std::lower_bound(colOffsets_.begin(), colOffsets_.end() - 1, right);
@@ -661,14 +694,14 @@ std::pair<std::size_t, std::size_t> TableView::visibleColumnRange() const noexce
 
 RectF TableView::headerCellBounds(std::size_t col) const noexcept {
     if (col >= columns_.size() || !columns_[col].visible) return {};
-    return {bounds.x + colOffsets_[col] - scrollX_, bounds.y, columns_[col].width, headerHeight_};
+    return {float(bounds.x + (colOffsets_[col] - scrollXExact_)), bounds.y, columns_[col].width, headerHeight_};
 }
 
 RectF TableView::resizeHandleBounds(std::size_t col) const noexcept {
     if (col >= columns_.size() || !columns_[col].visible || !columns_[col].resizable) return {};
     float hdrH = std::min(headerHeight_, bounds.height);
     if (hdrH <= 0.f) return {};
-    float colRight = bounds.x + colOffsets_[col + 1] - scrollX_;
+    float colRight = float(bounds.x + (colOffsets_[col + 1] - scrollXExact_));
     const float width = columns_[col].width < 48.f
         ? std::min(kResizeHandleWidth, std::max(8.f, columns_[col].width * 0.35f))
         : kResizeHandleWidth;
@@ -683,23 +716,22 @@ RectF TableView::bodyBounds() const noexcept {
 
 RectF TableView::rowBounds(std::size_t row) const noexcept {
     if (row >= rowCount_) return {};
-    return {bounds.x, bodyBounds().y + float(row) * rowHeight_ - scrollY_, bounds.width, rowHeight_};
+    return {bounds.x, float(bodyBounds().y + (double(row) * rowHeight_ - scrollYExact_)), bounds.width, rowHeight_};
 }
 
 void TableView::revealRow(std::size_t row) {
     const float bodyH = bodyBounds().height;
     if (row >= rowCount_ || bodyH <= 0.f) return;
-    float rowTop = float(row) * rowHeight_;
-    float rowBot = rowTop + rowHeight_;
-    if (rowTop < scrollY_)
-        scrollTo(scrollX_, rowTop);
-    else if (rowBot > scrollY_ + bodyH)
-        scrollTo(scrollX_, rowBot - bodyH);
+    double rowTop = double(row) * rowHeight_;
+    double rowBot = rowTop + rowHeight_;
+    if (rowTop < scrollYExact_)
+        scrollExact(scrollXExact_, rowTop);
+    else if (rowBot > scrollYExact_ + bodyH)
+        scrollExact(scrollXExact_, rowBot - bodyH);
 }
 
 std::size_t TableView::pageRowCount() const noexcept {
-    float bodyH = std::max(rowHeight_, bodyBounds().height);
-    return std::max<std::size_t>(1, static_cast<std::size_t>(std::floor(bodyH / rowHeight_)));
+    return std::max<std::size_t>(1, boundedRow(double(bodyBounds().height) / rowHeight_, rowCount_));
 }
 
 std::size_t TableView::resizeHandleAt(float x, float y) const noexcept {
@@ -724,8 +756,9 @@ std::size_t TableView::rowAt(float x, float y) const noexcept {
     if (!contains(clippedBounds, x, y)) return kNone;
     const auto body = bodyBounds();
     if (!contains(body, x, y) || contains(tableVerticalBar(*this).track, x, y)) return kNone;
-    const float relY = y - body.y + scrollY_;
-    auto row = static_cast<std::size_t>(std::floor(relY / rowHeight_));
+    const double relY = double(y) - body.y + scrollYExact_;
+    if (!std::isfinite(relY) || relY < 0) return kNone;
+    auto row = boundedRow(relY / rowHeight_, rowCount_);
     return row < rowCount_ ? row : kNone;
 }
 
@@ -903,6 +936,14 @@ bool TableView::paintCell(CellPaintContext cell) {
     return revision == modelRevision_;
 }
 
+bool TableView::cacheRowHash() const noexcept {
+    return ownedRows_.empty() && !rowKeyProvider_;
+}
+
+void TableView::saveRowHash(std::size_t row, std::uint64_t hash) {
+    if (cacheRowHash() && row - paintedRowLo_ == paintedRowHashes_.size()) paintedRowHashes_.push_back(hash);
+}
+
 bool TableView::paintRow(Painter& p, UiContext& c, std::size_t row, std::size_t colLo,
                          std::size_t colHi) {
     const auto& t = c.theme;
@@ -913,17 +954,20 @@ bool TableView::paintRow(Painter& p, UiContext& c, std::size_t row, std::size_t 
     bool hot = hovered && row == hoveredRow_;
     c.fill(p, rbox, tableRowBg(t, selected, hot, row));
     const bool focused = states.focused && row == focusRow_;
+    const bool hash = cacheRowHash();
     std::uint64_t rowHash = 14695981039346656037ull;
     for (std::size_t col = colLo; col < colHi; ++col) {
         if (!columns_[col].visible) continue;
         RectF cell = cellBounds(row, col);
         std::string txt;
         if (!fetchCellText(row, col, txt)) return false;
-        if (col != colLo) fnv1aByte(rowHash, 0x1fu);
-        fnv1aText(rowHash, txt);
+        if (hash) {
+            if (col != colLo) fnv1aByte(rowHash, 0x1fu);
+            fnv1aText(rowHash, txt);
+        }
         if (!paintCell({p, c, row, col, cell, selected, hot, focused, txt})) return false;
     }
-    if (ownedRows_.empty()) paintedRowHashes_[row] = rowHash;
+    saveRowHash(row, rowHash);
     c.fill(p, {rbox.x, rbox.bottom() - 1.f, rbox.width, 1.f}, t.divider);
     return true;
 }
@@ -934,6 +978,7 @@ void TableView::paintBody(Painter& p, UiContext& c) {
     if (body.empty()) return;
     p.pushClip(c.physical(body));
     auto [rowLo, rowHi] = visibleRowRange();
+    paintedRowLo_ = rowLo;
     auto [colLo, colHi] = visibleColumnRange();
     for (std::size_t row = rowLo; row < rowHi; ++row) {
         if (!paintRow(p, c, row, colLo, colHi)) break;
@@ -942,14 +987,15 @@ void TableView::paintBody(Painter& p, UiContext& c) {
 }
 
 void TableView::paintScrollbars(Painter& p, UiContext& c) const {
-    float maxY = maxScrollY();
+    const double maxY = maxYExact();
     const float bodyH = bodyBounds().height;
     if (maxY > 0.f && bodyH > 20.f) {
         if (c.compactDesktop()) {
             tableVerticalBar(*this).paint(p, c, scrollGrab_ >= 0.f);
         } else {
             float thumbH = std::min(bodyH, std::max(20.f, bodyH * bodyH / totalHeight()));
-            float thumbY = bounds.y + headerHeight_ + (bodyH - thumbH) * (scrollY_ / maxY);
+            const double ratio = std::clamp(scrollYExact_ / maxY, 0., 1.);
+            float thumbY = float(bounds.y + headerHeight_ + (bodyH - thumbH) * ratio);
             c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
                    c.theme.scrollbar, c.itemRadius(3.f));
         }
@@ -957,7 +1003,7 @@ void TableView::paintScrollbars(Painter& p, UiContext& c) const {
     float maxX = maxScrollX();
     if (maxX > 0.f && bounds.width > 20.f) {
         float thumbW = std::min(bounds.width, std::max(20.f, bounds.width * bounds.width / totalWidth()));
-        float thumbX = bounds.x + (bounds.width - thumbW) * (scrollX_ / maxX);
+        float thumbX = float(bounds.x + (bounds.width - thumbW) * (scrollXExact_ / maxX));
         c.fill(p, {thumbX, bounds.bottom() - kScrollbarThickness - 2.f, thumbW, kScrollbarThickness},
                c.theme.scrollbar, c.itemRadius(3.f));
     }
@@ -1088,7 +1134,8 @@ bool TableView::handleBodyClick(const PointerButtonEvent& e) {
 
 void TableView::scrollFromVerticalBar(float y) {
     const auto bar = tableVerticalBar(*this);
-    scrollTo(scrollX_, bar.offsetAt(y, scrollGrab_));
+    const float offset = bar.offsetAt(y, scrollGrab_);
+    scrollExact(scrollXExact_, offset == maxScrollY() ? maxYExact() : double(offset));
 }
 
 bool TableView::handleVerticalScrollPointer(const PointerButtonEvent& e) {
@@ -1173,7 +1220,7 @@ bool TableView::updateHover(const PointerMoveEvent& e) {
 }
 
 bool TableView::canConsumeScroll(float dx, float dy) const {
-    return axisRoom(dx, scrollX_, maxScrollX()) || axisRoom(dy, scrollY_, maxScrollY());
+    return axisRoom(dx, scrollXExact_, maxScrollX()) || axisRoom(dy, scrollYExact_, maxYExact());
 }
 
 bool TableView::onScroll(const ScrollEvent& e, UiContext&) {
@@ -1183,10 +1230,10 @@ bool TableView::onScroll(const ScrollEvent& e, UiContext&) {
         dx = dy;
         dy = 0.f;
     }
-    float oldX = scrollX_;
-    float oldY = scrollY_;
-    scrollTo(scrollX_ + dx, scrollY_ + dy);
-    return scrollX_ != oldX || scrollY_ != oldY;
+    double oldX = scrollXExact_;
+    double oldY = scrollYExact_;
+    scrollExact(scrollXExact_ + dx, scrollYExact_ + dy);
+    return scrollXExact_ != oldX || scrollYExact_ != oldY;
 }
 
 bool TableView::navigateKey(const KeyEvent& e) {
@@ -1211,6 +1258,13 @@ bool TableView::handleTreeKey(Key key) {
 }
 
 void TableView::selectAllRows() {
+    if (filteredUniverse_) {
+        auto total = selection_.frozenTotalCount();
+        if (!total) total = *filteredUniverse_;
+        auto keys = orderedKeys(0, rowCount_);
+        if (!keys.empty() || !rowCount_) selection_.selectCompactRange(std::move(keys), false, total);
+        return;
+    }
     if (selection_.selectAllActive()) {
         selection_.setSelectAllMode(true, selection_.frozenTotalCount());
         return;
@@ -1291,13 +1345,17 @@ void TreeView::rebuildFlat() {
     clampScroll();
 }
 
-void TreeView::reconcileRoots(std::vector<Node> roots) {
+void TreeView::replaceRoots(std::vector<Node> roots) {
     ExpansionMap expanded;
     collectExpansion(roots_, expanded);
     restoreExpansion(roots, expanded);
     roots_ = std::move(roots);
     ++modelRevision_;
     rebuildFlat();
+}
+
+void TreeView::reconcileRoots(std::vector<Node> roots) {
+    replaceRoots(std::move(roots));
     if (selectedId_.empty()) return;
     auto* selected = findNodeById(roots_, selectedId_);
     if (selected && !selected->separator) return;
@@ -1353,12 +1411,12 @@ std::size_t TreeView::findFlatIndex(std::string_view id) const noexcept {
     return kNone;
 }
 
-void TreeView::selectFlatIndex(std::size_t index) {
+void TreeView::selectFlatIndex(std::size_t index, bool reveal) {
     if (index >= flat_.size() || flat_[index].separator) return;
     bool changed = selectedId_ != flat_[index].id;
     selectedId_ = flat_[index].id;
     Widget::value = selectedId_;
-    revealIndex(index);
+    if (reveal) revealIndex(index);
     if (changed) selectionChanged.emit(selectedId_);
 }
 
@@ -1384,43 +1442,45 @@ void TreeView::setRowHeight(float height) {
 }
 
 float TreeView::maxScrollY() const noexcept {
-    return std::max(0.f, float(flat_.size()) * rowHeight_ - bounds.height);
+    return float(maxYExact());
+}
+
+double TreeView::maxYExact() const noexcept {
+    return std::max(0., double(flat_.size()) * rowHeight_ - bounds.height);
 }
 
 void TreeView::clampScroll() {
-    scrollY_ = std::clamp(scrollY_, 0.f, maxScrollY());
+    scrollYExact_ = std::clamp(scrollYExact_, 0., maxYExact());
 }
 
 void TreeView::scrollTo(float y) {
-    if (std::isfinite(y)) scrollY_ = std::clamp(y, 0.f, maxScrollY());
+    scrollExact(y == maxScrollY() ? maxYExact() : double(y));
+}
+
+void TreeView::scrollExact(double y) {
+    if (std::isfinite(y)) scrollYExact_ = std::clamp(y, 0., maxYExact());
 }
 
 void TreeView::revealIndex(std::size_t index) {
     if (index >= flat_.size() || bounds.height <= 0.f) return;
-    float top = float(index) * rowHeight_;
-    float bot = top + rowHeight_;
-    if (top < scrollY_)
-        scrollTo(top);
-    else if (bot > scrollY_ + bounds.height)
-        scrollTo(bot - bounds.height);
+    double top = double(index) * rowHeight_;
+    double bot = top + rowHeight_;
+    if (top < scrollYExact_)
+        scrollExact(top);
+    else if (bot > scrollYExact_ + bounds.height)
+        scrollExact(bot - bounds.height);
 }
 
 std::pair<std::size_t, std::size_t> TreeView::visibleRange() const noexcept {
     if (flat_.empty() || bounds.height <= 0.f) return {0, 0};
     RectF vis = clippedBounds.empty() ? bounds : bounds.intersected(clippedBounds);
     if (vis.empty()) return {0, 0};
-    float top = std::max(0.f, (vis.y - bounds.y) + scrollY_);
-    float bottom = std::max(0.f, (vis.bottom() - bounds.y) + scrollY_);
-    auto first = static_cast<std::size_t>(std::floor(top / rowHeight_));
-    auto last = static_cast<std::size_t>(std::ceil(bottom / rowHeight_));
-    first = std::min(first, flat_.size());
-    last = std::min(last, flat_.size());
-    return first < last ? std::pair{first, last} : std::pair<std::size_t, std::size_t>{0, 0};
+    return visibleRowsIn(vis, bounds.y, scrollYExact_, rowHeight_, flat_.size());
 }
 
 RectF TreeView::rowBounds(std::size_t flatIndex) const noexcept {
     if (flatIndex >= flat_.size()) return {};
-    return {bounds.x, bounds.y + float(flatIndex) * rowHeight_ - scrollY_, bounds.width, rowHeight_};
+    return {bounds.x, float(bounds.y + (double(flatIndex) * rowHeight_ - scrollYExact_)), bounds.width, rowHeight_};
 }
 
 RectF TreeView::chevronBounds(std::size_t flatIndex) const noexcept {
@@ -1433,9 +1493,9 @@ RectF TreeView::chevronBounds(std::size_t flatIndex) const noexcept {
 
 std::size_t TreeView::rowAt(float x, float y) const noexcept {
     if (!contains(clippedBounds, x, y)) return kNone;
-    float relY = y - bounds.y + scrollY_;
-    if (relY < 0.f) return kNone;
-    auto idx = static_cast<std::size_t>(std::floor(relY / rowHeight_));
+    double relY = double(y) - bounds.y + scrollYExact_;
+    if (!std::isfinite(relY) || relY < 0) return kNone;
+    auto idx = boundedRow(relY / rowHeight_, flat_.size());
     return idx < flat_.size() && !flat_[idx].separator ? idx : kNone;
 }
 
@@ -1519,14 +1579,15 @@ void TreeView::paint(Painter& p, UiContext& c) {
         paintRow(p, c, i);
         if (revision != modelRevision_) return;
     }
-    float maxY = maxScrollY();
+    const double maxY = maxYExact();
     if (maxY > 0.f && bounds.height > 20.f) {
         if (c.compactDesktop()) {
             treeVerticalBar(*this).paint(p, c, scrollGrab_ >= 0.f);
         } else {
             float thumbH = std::min(bounds.height, std::max(20.f, bounds.height * bounds.height /
                                                                       (float(flat_.size()) * rowHeight_)));
-            float thumbY = bounds.y + (bounds.height - thumbH) * (scrollY_ / maxY);
+            const double ratio = std::clamp(scrollYExact_ / maxY, 0., 1.);
+            float thumbY = float(bounds.y + (bounds.height - thumbH) * ratio);
             c.fill(p, {bounds.right() - kScrollbarThickness - 2.f, thumbY, kScrollbarThickness, thumbH},
                    c.theme.scrollbar, c.itemRadius(3.f));
         }
@@ -1621,13 +1682,13 @@ bool TreeView::onMove(const PointerMoveEvent& e, UiContext& ctx) {
 }
 
 bool TreeView::canConsumeScroll(float, float dy) const {
-    return axisRoom(dy, scrollY_, maxScrollY());
+    return axisRoom(dy, scrollYExact_, maxYExact());
 }
 
 bool TreeView::onScroll(const ScrollEvent& e, UiContext& ctx) {
-    float prev = scrollY_;
-    scrollTo(scrollY_ + e.deltaY);
-    if (scrollY_ == prev) return false;
+    double prev = scrollYExact_;
+    scrollExact(scrollYExact_ + e.deltaY);
+    if (scrollYExact_ == prev) return false;
     ctx.drag_.refresh(*this);
     return true;
 }
@@ -1775,7 +1836,7 @@ void TreeView::timerTick(UiContext& ctx, bool scroll) {
     if (!ctx.isDragging()) ctx.cancelDrag();
     if (!ctx.drag_.hovering(*this) || ctx.loop != dragLoop_) return clearDrop();
     if (scroll) {
-        scrollTo(scrollY_ + scrollDirection() * rowHeight_ * 0.5f);
+        scrollExact(scrollYExact_ + scrollDirection() * rowHeight_ * 0.5f);
     } else {
         springTimer_ = 0;
         const auto row = rowAt(dragX_, dragY_);

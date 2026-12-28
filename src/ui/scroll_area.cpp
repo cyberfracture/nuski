@@ -4,13 +4,13 @@
 
 namespace nuski::ui {
 namespace {
-bool policyShowsBar(ScrollArea::ScrollPolicy policy, float extent, float viewport) {
+bool policyShowsBar(ScrollArea::ScrollPolicy policy, double extent, float viewport) {
     if (policy == ScrollArea::ScrollPolicy::Never) return false;
     if (policy == ScrollArea::ScrollPolicy::Always) return true;
     return extent > viewport;
 }
 
-bool axisHasRoom(float delta, float offset, float maxOffset) {
+bool axisHasRoom(float delta, double offset, double maxOffset) {
     if (delta > 0.f) return offset < maxOffset;
     if (delta < 0.f) return offset > 0.f;
     return false;
@@ -73,14 +73,17 @@ float ScrollArea::viewportHeight() const {
     return std::max(0.f, bounds.height - reserveH_);
 }
 
-float ScrollArea::maximum() const {
+float ScrollArea::maximum() const { return float(maximumExact()); }
+float ScrollArea::maximumX() const { return float(maximumXExact()); }
+
+double ScrollArea::maximumExact() const {
     if (verticalPolicy == ScrollPolicy::Never) return 0.f;
-    return std::max(0.f, extent_ - viewportHeight());
+    return std::max(0., extent_ - viewportHeight());
 }
 
-float ScrollArea::maximumX() const {
+double ScrollArea::maximumXExact() const {
     if (horizontalPolicy == ScrollPolicy::Never) return 0.f;
-    return std::max(0.f, extentX_ - viewportWidth());
+    return std::max(0., double(extentX_) - viewportWidth());
 }
 
 float ScrollArea::trackHeight() const {
@@ -99,7 +102,9 @@ SizeF ScrollArea::measure(float w, float h) {
 }
 
 void ScrollArea::measureExtents(float width, float height) {
+    measuredHeight_ = 0;
     extent_ = verticalPolicy == ScrollPolicy::Never ? 0.f : finiteNonNeg(contentHeight(width, height));
+    if (measuredHeight_ > 0 && std::isfinite(measuredHeight_)) extent_ = measuredHeight_;
     extentX_ = horizontalPolicy == ScrollPolicy::Never ? 0.f : finiteNonNeg(contentWidth(width, height));
 }
 
@@ -120,32 +125,40 @@ void ScrollArea::arrange(RectF b) {
             measureExtents(viewportWidth(), viewportHeight());
         }
     }
-    offset_ = std::clamp(offset_, 0.f, maximum());
-    offsetX_ = std::clamp(offsetX_, 0.f, maximumX());
+    offsetExact_ = std::clamp(offsetExact_, 0., maximumExact());
+    offsetXExact_ = std::clamp(offsetXExact_, 0., maximumXExact());
     placeContent();
 }
 
 void ScrollArea::placeContent() {
     if (children().empty()) return;
     float w = horizontalPolicy == ScrollPolicy::Never ? viewportWidth() : std::max(viewportWidth(), extentX_);
-    float h = verticalPolicy == ScrollPolicy::Never ? viewportHeight() : extent_;
-    children().front()->arrange({bounds.x - offsetX_, bounds.y - offset_, w, h});
+    float h = verticalPolicy == ScrollPolicy::Never ? viewportHeight() : float(extent_);
+    children().front()->arrange({float(bounds.x - offsetXExact_), float(bounds.y - offsetExact_), w, h});
 }
 
 bool ScrollArea::scrollTo(float target) {
+    return scrollExact(target == maximum() ? maximumExact() : double(target));
+}
+
+bool ScrollArea::scrollExact(double target) {
     if (!std::isfinite(target)) return false;
-    float next = std::clamp(target, 0.f, maximum());
-    if (next == offset_) return false;
-    offset_ = next;
+    double next = std::clamp(target, 0., maximumExact());
+    if (next == offsetExact_) return false;
+    offsetExact_ = next;
     placeContent();
     return true;
 }
 
 bool ScrollArea::scrollToX(float target) {
+    return scrollXExact(target == maximumX() ? maximumXExact() : double(target));
+}
+
+bool ScrollArea::scrollXExact(double target) {
     if (!std::isfinite(target)) return false;
-    float next = std::clamp(target, 0.f, maximumX());
-    if (next == offsetX_) return false;
-    offsetX_ = next;
+    double next = std::clamp(target, 0., maximumXExact());
+    if (next == offsetXExact_) return false;
+    offsetXExact_ = next;
     placeContent();
     return true;
 }
@@ -153,8 +166,8 @@ bool ScrollArea::scrollToX(float target) {
 RectF ScrollArea::handle() const {
     if (maximum() <= 0) return {};
     float h = trackHeight();
-    float length = std::min(h, std::max(20.f, h * h / extent_));
-    float top = bounds.y + (h - length) * offset_ / maximum();
+    float length = std::min(h, std::max(20.f, float(h * h / extent_)));
+    float top = float(bounds.y + (h - length) * offsetExact_ / maximumExact());
     return {bounds.right() - gutter + 2, top, gutter - 4, length};
 }
 
@@ -162,7 +175,7 @@ RectF ScrollArea::handleX() const {
     if (maximumX() <= 0) return {};
     float w = trackWidth();
     float length = std::min(w, std::max(20.f, w * w / extentX_));
-    float left = bounds.x + (w - length) * offsetX_ / maximumX();
+    float left = float(bounds.x + (w - length) * offsetXExact_ / maximumXExact());
     return {left, bounds.bottom() - gutter + 2, length, gutter - 4};
 }
 
@@ -173,14 +186,14 @@ Widget* ScrollArea::hitTest(float x, float y) {
 }
 
 bool ScrollArea::canConsumeScroll(float dx, float dy) const {
-    return axisHasRoom(dx, offsetX_, maximumX()) || axisHasRoom(dy, offset_, maximum());
+    return axisHasRoom(dx, offsetXExact_, maximumXExact()) || axisHasRoom(dy, offsetExact_, maximumExact());
 }
 
 bool ScrollArea::onScroll(const ScrollEvent& e, UiContext& c) {
     float dx = 0.f, dy = 0.f;
     if (!resolveScrollDeltas(e, maximumX(), dx, dy)) return false;
-    const bool movedX = dx != 0.f && scrollToX(offsetX_ + dx);
-    const bool movedY = dy != 0.f && scrollTo(offset_ + dy);
+    const bool movedX = dx != 0.f && scrollXExact(offsetXExact_ + dx);
+    const bool movedY = dy != 0.f && scrollExact(offsetExact_ + dy);
     if (!movedX && !movedY) return false;
     chainUnconsumedAxis(parent(), e, movedX ? 0.f : dx, movedY ? 0.f : dy, c);
     return true;
@@ -190,9 +203,9 @@ bool ScrollArea::onKey(const KeyEvent& e, UiContext&) {
     float page = std::max(1.f, viewportHeight());
     switch (e.key) {
     case Key::PageUp:
-        return scrollTo(offset_ - page);
+        return scrollExact(offsetExact_ - page);
     case Key::PageDown:
-        return scrollTo(offset_ + page);
+        return scrollExact(offsetExact_ + page);
     case Key::Home:
         return scrollTo(0.f);
     case Key::End:
@@ -221,12 +234,12 @@ bool ScrollArea::onPointer(const PointerButtonEvent& e, UiContext&) {
 bool ScrollArea::onMove(const PointerMoveEvent& e, UiContext&) {
     if (tracking_) {
         float travel = trackHeight() - handle().height;
-        if (travel > 0) scrollTo((e.y - bounds.y - grab_) * maximum() / travel);
+        if (travel > 0) scrollExact((e.y - bounds.y - grab_) * maximumExact() / travel);
         return true;
     }
     if (trackingX_) {
         float travel = trackWidth() - handleX().width;
-        if (travel > 0) scrollToX((e.x - bounds.x - grabX_) * maximumX() / travel);
+        if (travel > 0) scrollXExact((e.x - bounds.x - grabX_) * maximumXExact() / travel);
         return true;
     }
     return false;

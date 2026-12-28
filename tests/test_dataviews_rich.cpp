@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/data_views.h>
 #include <nuski/ui/dsl.h>
+#include <nuski/ui/item_model.h>
 
 #include <algorithm>
 #include <cmath>
@@ -87,6 +88,109 @@ void key(Widget& widget, UiContext& ctx, Key code, std::uint8_t mods = window::M
     event.pressed = true;
     event.mods = mods;
     check(widget.onKey(event, ctx));
+}
+
+void sparseRange() {
+    std::vector<std::string> keys;
+    for (int i = 0; i < 4096; ++i) keys.push_back(std::to_string(i));
+    keys.insert(keys.begin() + 1, "");
+    KeyedSelectionModel selection;
+    selection.selectRange(keys.back(), keys.front(), keys);
+    check(selection.selectedKeys().size() == 4096);
+    check(selection.anchorKey() == "4095" && selection.focusKey() == "0");
+    check(!selection.selectedKeys().contains(""));
+}
+
+void filteredUniverseEdits(ItemModel& model, TableView& table) {
+    auto& selection = model.selection();
+    const auto revision = selection.revision();
+    int changes = 0;
+    auto watch = selection.selectionChanged.connect([&] { ++changes; });
+    check(model.insert({"new", {}}));
+    check(selection.frozenTotalCount() == 6001);
+    check(table.selectionModel().frozenTotalCount() == 6001);
+    check(model.erase("new"));
+    check(selection.frozenTotalCount() == 6000);
+    check(table.selectionModel().frozenTotalCount() == 6000);
+    check(changes == 0 && selection.revision() == revision);
+}
+
+void reverseSpan(TableView& table, UiContext& ctx) {
+    table.selectRow(5000);
+    key(table, ctx, Key::Home, window::ModShift);
+    auto& selection = table.selectionModel();
+    check(selection.anchorKey() == "5000" && selection.focusKey() == "0");
+    check(selection.selectedKeys().empty() && selection.effectiveSelectedCount() == 5001);
+    selection.toggleKey("2500");
+    check(!selection.isSelected("2500") && selection.effectiveSelectedCount() == 5000);
+    check(table.selectedRow() == TableView::kNone);
+    selection.toggleKey("2500");
+    check(selection.isSelected("2500") && selection.effectiveSelectedCount() == 5001);
+    check(table.selectedRow() == 2500);
+    selection.toggleKey("5999");
+    check(selection.selectedKeys().contains("5999") && selection.effectiveSelectedCount() == 5002);
+}
+
+void largeSelections(UiContext& ctx) {
+    auto model = std::make_shared<ItemModel>();
+    for (int i = 0; i < 6000; ++i) check(model->insert({std::to_string(i), {}}));
+    TableView table, other;
+    table.setSelectionMode(SelectionMode::Extended);
+    table.arrange({0, 0, 300, 180});
+    ItemBinding binding(model, table), shared(model, other);
+    auto& selection = model->selection();
+    key(table, ctx, Key::A, window::ModCtrl);
+    check(selection.selectAllActive() && selection.frozenTotalCount() == 6000);
+    binding.setFilter([](const ItemRow& row) { return row.key.size() == 4; });
+    key(table, ctx, Key::A, window::ModCtrl);
+    check(selection.frozenTotalCount() == 6000);
+    check(selection.effectiveSelectedCount() == 5000);
+    check(!other.isRowSelected(999) && other.isRowSelected(1000));
+    check(selection.selectedKeys().size() <= 4096);
+    filteredUniverseEdits(*model, table);
+    binding.setFilter({});
+    reverseSpan(table, ctx);
+    table.selectRow(500);
+    key(table, ctx, Key::End, window::ModShift);
+    check(selection.effectiveSelectedCount() == 5500 && selection.selectedKeys().size() <= 4096);
+    binding.setSort([](const ItemRow& a, const ItemRow& b) { return a.key > b.key; });
+    binding.setFilter([](const ItemRow& row) { return row.key != "505"; });
+    check(model->insert({"added", {}}, 10));
+    check(!selection.isSelected("added") && selection.isSelected("505"));
+    check(model->erase("505"));
+    check(model->erase("4"));
+    check(model->insert({"505", {}}));
+    check(!selection.isSelected("505") && selection.effectiveSelectedCount() == 5499);
+    binding.setFilter({});
+    check(!selection.isSelected("499") && selection.isSelected("500"));
+    check(selection.selectedKeys().size() <= 4096);
+    check(selection.isSelected("5999"));
+    check(table.rowKey(table.selectedRow()) == "5999");
+}
+
+void largeScrollPrecision(UiContext& ctx) {
+    constexpr std::size_t count = 100000;
+    VirtualList cards{std::vector<VirtualList::Item>(count)};
+    cards.cardStride = 105.375f;
+    cards.setMode(VirtualList::Mode::Cards);
+    cards.arrange({0, 0.25f, 150, 201.5f});
+    cards.scrollTo(cards.maximum());
+    TableView table;
+    table.setRowHeight(cards.cardStride);
+    table.setVirtualModel(count, {});
+    // This maximum rounds down by a quarter pixel in the float scrollbar.
+    table.arrange({0, 0.25f, 220, 245.75f});
+    check(table.onPointer({214, 245, MouseButton::Left, true}, ctx));
+    check(table.onPointer({214, 245, MouseButton::Left, false}, ctx));
+    check(table.rowBounds(count - 1).bottom() == table.bounds.bottom());
+    check(!table.canConsumeScroll(0, 1));
+    for (int i = 0; i < 5; ++i) {
+        check(cards.onScroll({0, 0, 0, -0.25f}, ctx));
+        check(table.onScroll({0, 0, 0, -0.25f}, ctx));
+    }
+    check(std::abs(cards.itemBounds(count - 1).bottom() - cards.bounds.bottom() - 1.25f) < 0.5f);
+    check(std::abs(table.rowBounds(count - 1).bottom() - table.bounds.bottom() - 1.25f) < 0.5f);
+    check(cards.visibleRange().second == count && table.visibleRowRange().second == count);
 }
 
 void tableSelection(UiContext& ctx) {
@@ -852,6 +956,9 @@ int main() {
         selection();
         allKeys();
         frozenSelection();
+        sparseRange();
+        largeSelections(ctx);
+        largeScrollPrecision(ctx);
         tableSelection(ctx);
         extendedRowDrag(*font);
         replacedRowDuringPress(*font);

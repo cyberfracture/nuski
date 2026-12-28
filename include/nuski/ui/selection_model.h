@@ -5,7 +5,9 @@
 #include <nuski/core/signal.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -30,7 +32,9 @@ public:
 
     const std::string& anchorKey() const noexcept { return anchor_; }
     const std::string& focusKey() const noexcept { return focus_; }
+    std::uint64_t revision() const noexcept { return revision_; }
     bool isSelected(std::string_view key) const;
+    // Explicit keys only. For compact spans use isSelected() and effectiveSelectedCount().
     const KeySet& selectedKeys() const noexcept { return selected_; }
     void selectOnly(std::string_view key);
     void toggleKey(std::string_view key);
@@ -52,8 +56,21 @@ public:
 
 private:
     friend class TableView;
+    friend class ItemModel;
+    struct CompactKeys;
+    void selectCompactRange(std::vector<std::string> keys, bool reverse, std::size_t universe = 0);
+    bool toggleCompact(const std::string& id);
+    void onUniverseInserted(std::string_view key);
+    void onUniverseErased(const KeySet& removed);
+    void changed();
+    bool discard(std::string_view key);
+    std::uint64_t revision_{}, identity_{};
+    std::shared_ptr<const CompactKeys> compact_;
+    std::vector<bool> included_;
+    std::size_t includedCount_{};
     void removeInvalid(const std::function<bool(std::string_view)>& gone);
-    void replace(KeySet keys, std::string anchor, std::string focus);
+    void replace(KeySet keys, std::string anchor, std::string focus, std::size_t universe = 0);
+    bool matchesCompact(const CompactKeys&, std::size_t count) const;
     KeySet selected_, excluded_;
     std::string anchor_, focus_;
     std::size_t total_{};

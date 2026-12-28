@@ -42,16 +42,30 @@ public:
     // Load cells for existing keys. Newer requests, edits and removal win.
     [[nodiscard]] TaskHandle load(std::size_t first, std::size_t count, ThreadPool& pool,
                                   EventLoop& loop, Loader loader, TaskScope::Failure failed);
+    [[nodiscard]] TaskHandle load(std::size_t first, std::size_t count, ThreadPool& pool,
+                                  EventLoop& loop, Loader loader, TaskScope::Failure failed,
+                                  std::string_view supersedeKey);
     KeyedSelectionModel& selection() noexcept { return selection_; }
     Signal<ItemChange> changed;
 
 private:
-    struct Record { ItemRow row; std::uint64_t version{}; std::size_t index{}; };
+    friend class ItemBinding;
+    struct Record {
+        ItemRow row;
+        std::uint64_t version{};
+        std::size_t index{};
+        std::uint32_t rowId{}, childCount{};
+    };
     using Records = std::unordered_map<std::string, Record, KeyedSelectionModel::StringHash,
                                        KeyedSelectionModel::StringEq>;
     Keys order_;
     Records rows_;
-    std::uint64_t version_{};
+    std::unordered_map<std::string, KeyedSelectionModel::KeySet> childrenByParent_;
+    std::uint32_t nextRowId_{};
+    std::uint64_t version_{}, changeEpoch_{}, eraseEpoch_{};
+    void linkChild(const ItemRow&);
+    void unlinkChild(const ItemRow&);
+    void collect(const Record&, KeyedSelectionModel::KeySet&, std::size_t&) const;
     KeyedSelectionModel selection_;
     TaskScope loads_;
     void reindex(std::size_t first, std::size_t end);
@@ -77,17 +91,35 @@ private:
     explicit ItemBinding(std::shared_ptr<ItemModel>);
     void refresh(const ItemChange* change = nullptr);
     void filterKeys();
-    void project(const ItemChange*);
+    void rebuildProjection();
+    bool project(const ItemChange*);
+    bool projectDirect(const ItemChange&);
+    bool projectPage(const ItemChange&);
+    bool precedes(const ItemRow&, const ItemRow&) const;
+    bool fits(std::size_t) const;
+    void mergePage(const ItemChange&, std::vector<const ItemRow*>&);
+    void rebuildIndex() const;
+    void patchList(VirtualList&, const ItemChange&);
+    void reorderList(VirtualList&);
+    void updateListPage(VirtualList&, const ItemChange&);
+    void updateTablePage(TableView&, const ItemChange&);
     void refreshTable(TableView&, const ItemChange*);
     void refreshList(VirtualList&, const ItemChange*);
     void refreshTree(TreeView&, const ItemChange*);
-    void syncSelection();
+    void syncSelection(bool remap = false);
+    void syncListSelection(VirtualList&, const std::string&);
     void select(const std::string&);
     void sortColumn(std::size_t, SortOrder);
     std::size_t index(std::string_view) const;
     const ItemRow& at(std::size_t) const;
     std::shared_ptr<ItemModel> model_;
     ItemModel::Keys keys_;
+    mutable std::unordered_map<std::string_view, std::size_t, KeyedSelectionModel::StringHash,
+                               KeyedSelectionModel::StringEq> positions_;
+    mutable std::uint64_t indexedEraseEpoch_{};
+    mutable bool indexValid_{};
+    std::uint64_t projectedEpoch_{};
+    std::uint64_t syncedRevision_{std::uint64_t(-1)};
     WeakRef<TableView> table_;
     WeakRef<TreeView> tree_;
     WeakRef<VirtualList> list_;

@@ -137,8 +137,8 @@ public:
     SortOrder sortOrder() const noexcept { return sortOrder_; }
     void setSort(std::size_t col, SortOrder order);
 
-    float scrollX() const noexcept { return scrollX_; }
-    float scrollY() const noexcept { return scrollY_; }
+    float scrollX() const noexcept { return float(scrollXExact_); }
+    float scrollY() const noexcept { return float(scrollYExact_); }
     float maxScrollX() const noexcept;
     float maxScrollY() const noexcept;
     void scrollTo(float x, float y);
@@ -155,6 +155,7 @@ public:
     RectF cellBounds(std::size_t row, std::size_t col) const;
     std::string semanticCellText(std::size_t row, std::size_t col, bool observed) const;
     void rowUpdated(std::size_t row);
+    void rowsUpdated(std::size_t first, std::size_t last);
     void revealRow(std::size_t row);
 
     Signal<std::size_t, SortOrder> sortChanged;
@@ -180,6 +181,10 @@ protected:
     void paintBody(Painter& p, UiContext& c);
 
 private:
+    friend class ItemBinding;
+    std::optional<std::size_t> filteredUniverse_;
+    double maxYExact() const noexcept;
+    void scrollExact(double x, double y);
     void startRowDrag(UiContext& ctx);
     bool updateHover(const PointerMoveEvent& e);
     void rebuildOffsets();
@@ -215,7 +220,10 @@ private:
     std::string selectionKey(std::size_t row) const;
     std::size_t findKey(std::string key, std::size_t hint) const;
     std::vector<std::string> orderedKeys(std::size_t first, std::size_t last) const;
-    void modelChanged();
+    void replaceVirtualModel(std::size_t count, CellProvider provider, bool deferSelection);
+    void modelChanged(bool deferSelection = false);
+    bool cacheRowHash() const noexcept;
+    void saveRowHash(std::size_t row, std::uint64_t hash);
     void reconcileIndices();
     void reconcileOwnedKeys();
     void setSelectionRows(std::size_t anchor, std::size_t focus);
@@ -236,7 +244,8 @@ private:
     std::vector<Column> columns_;
     std::vector<float> colOffsets_{0.f};
     std::vector<std::vector<std::string>> ownedRows_;
-    std::unordered_map<std::size_t, std::uint64_t> paintedRowHashes_;
+    std::vector<std::uint64_t> paintedRowHashes_;
+    std::size_t paintedRowLo_{};
     SelectionMode mode_{SelectionMode::Single};
     KeyedSelectionModel selection_;
     std::size_t selectionHint_{kNone};
@@ -266,8 +275,8 @@ private:
     std::size_t hoverResizeCol_{kNone};
     float resizeStartX_{0.f};
     float resizeStartWidth_{0.f};
-    float scrollX_{0.f};
-    float scrollY_{0.f};
+    double scrollXExact_{};
+    double scrollYExact_{};
     IconMask sortAscMask_;
     IconMask sortDescMask_;
     HeaderIconProvider headerIconProvider_;
@@ -352,7 +361,7 @@ public:
 
     void setRowHeight(float height);
     float rowHeight() const noexcept { return rowHeight_; }
-    float scrollY() const noexcept { return scrollY_; }
+    float scrollY() const noexcept { return float(scrollYExact_); }
     float maxScrollY() const noexcept;
     void scrollTo(float y);
     RectF rowBounds(std::size_t flatIndex) const noexcept;
@@ -380,8 +389,12 @@ public:
     window::DragAction onDragDrop(const window::DragDropEvent&, UiContext&) override;
 
 private:
+    friend class ItemBinding;
+    double maxYExact() const noexcept;
+    void scrollExact(double y);
     void startNodeDrag(UiContext& ctx);
     void rebuildFlat();
+    void replaceRoots(std::vector<Node> roots);
     bool pressNode(std::size_t idx, const PointerButtonEvent& e);
     void paintDropIndicator(Painter& p, UiContext& c) const;
     window::DragAction validateDrop(TreeDropTarget target, const window::DragMoveEvent& e);
@@ -396,7 +409,7 @@ private:
     void clampScroll();
     std::size_t findFlatIndex(std::string_view id) const noexcept;
     std::size_t rowAt(float x, float y) const noexcept;
-    void selectFlatIndex(std::size_t index);
+    void selectFlatIndex(std::size_t index, bool reveal = true);
     void activateRow(const std::string& id, bool hasChildren);
     void paintRow(Painter& p, UiContext& c, std::size_t index);
     void paintIndentGuides(Painter& p, UiContext& c, const FlatRow& row, RectF box) const;
@@ -426,7 +439,7 @@ private:
     std::uint64_t modelRevision_{0};
     std::string selectedId_;
     std::size_t hoveredRow_{kNone};
-    float scrollY_{0.f};
+    double scrollYExact_{};
     float rowHeight_{kRowHeight};
     float scrollGrab_{-1.f};
     IconMask chevronRightMask_;

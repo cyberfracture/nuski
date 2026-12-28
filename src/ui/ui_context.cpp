@@ -293,10 +293,87 @@ std::optional<ColorGlyphImage> compositeColorLayers(std::span<const TintedLayer>
     return ColorGlyphImage{finishComposite(premul, width, height), bounds.x0, -bounds.y0};
 }
 
+struct PremulSample {
+    double r{}, g{}, b{}, a{};
+};
+
+PremulSample premulAt(const gfx::Image& image, int x, int y) {
+    x = std::clamp(x, 0, int(image.width) - 1);
+    y = std::clamp(y, 0, int(image.height) - 1);
+    const size_t at = (size_t(y) * image.width + size_t(x)) * 4;
+    const double alpha = image.pixels[at + 3] / 255.0;
+    return {image.pixels[at] * alpha, image.pixels[at + 1] * alpha,
+            image.pixels[at + 2] * alpha, alpha};
+}
+
+PremulSample mixSamples(PremulSample a, PremulSample b, double t) {
+    return {std::lerp(a.r, b.r, t), std::lerp(a.g, b.g, t),
+            std::lerp(a.b, b.b, t), std::lerp(a.a, b.a, t)};
+}
+
+PremulSample bilinearSample(const gfx::Image& image, double x, double y) {
+    x = std::clamp(x, 0.0, double(image.width) - 1);
+    y = std::clamp(y, 0.0, double(image.height) - 1);
+    const int x0 = int(std::floor(x));
+    const int y0 = int(std::floor(y));
+    const int x1 = std::min(x0 + 1, int(image.width) - 1);
+    const int y1 = std::min(y0 + 1, int(image.height) - 1);
+    const auto top = mixSamples(premulAt(image, x0, y0), premulAt(image, x1, y0), x - x0);
+    const auto bottom = mixSamples(premulAt(image, x0, y1), premulAt(image, x1, y1), x - x0);
+    return mixSamples(top, bottom, y - y0);
+}
+
+uint8_t sampleByte(double value) {
+    return static_cast<uint8_t>(std::clamp(std::lround(value), 0l, 255l));
+}
+
+void writeSample(std::vector<uint8_t>& pixels, size_t at, PremulSample sample) {
+    const double alpha = std::clamp(sample.a, 0.0, 1.0);
+    const double divisor = std::max(alpha, 1e-9);
+    pixels[at] = sampleByte(sample.r / divisor);
+    pixels[at + 1] = sampleByte(sample.g / divisor);
+    pixels[at + 2] = sampleByte(sample.b / divisor);
+    pixels[at + 3] = sampleByte(alpha * 255.0);
+}
+
+gfx::Image resampleBitmapImage(const gfx::Image& source, unsigned width, unsigned height) {
+    gfx::Image result{width, height, std::vector<uint8_t>(size_t(width) * height * 4)};
+    for (unsigned y = 0; y < height; ++y) {
+        const double sy = (double(y) + 0.5) * source.height / height - 0.5;
+        for (unsigned x = 0; x < width; ++x) {
+            const double sx = (double(x) + 0.5) * source.width / width - 0.5;
+            writeSample(result.pixels, (size_t(y) * width + x) * 4, bilinearSample(source, sx, sy));
+        }
+    }
+    return result;
+}
+
+bool validScaledDim(double value) noexcept {
+    return std::isfinite(value) && value <= 4096.0;
+}
+
+std::optional<ColorGlyphImage> scaleBitmapStrike(gfx::BitmapStrike strike, double target) {
+    if (!strike.ppem || !std::isfinite(target) || target <= 0.0) {
+        return ColorGlyphImage{std::move(strike.image), strike.bearing_x, strike.bearing_y};
+    }
+    const double factor = target / strike.ppem;
+    const double scaledW = std::round(strike.image.width * factor);
+    const double scaledH = std::round(strike.image.height * factor);
+    if (!validScaledDim(scaledW) || !validScaledDim(scaledH)) return std::nullopt;
+    const unsigned width = unsigned(std::max(1.0, scaledW));
+    const unsigned height = unsigned(std::max(1.0, scaledH));
+    const int bearingX = int(std::clamp(std::round(strike.bearing_x * factor), -1e6, 1e6));
+    const int bearingY = int(std::clamp(std::round(strike.bearing_y * factor), -1e6, 1e6));
+    if (width != strike.image.width || height != strike.image.height) {
+        strike.image = resampleBitmapImage(strike.image, width, height);
+    }
+    return ColorGlyphImage{std::move(strike.image), bearingX, bearingY};
+}
+
 std::optional<ColorGlyphImage> rasterizeColorGlyph(const gfx::FontFace& face, std::uint16_t glyph,
                                                    float px, gfx::Rgba8 foreground) {
     if (auto strike = face.bitmapStrike(glyph, px); strike && validPixels(strike->image, 4)) {
-        return ColorGlyphImage{std::move(strike->image), strike->bearing_x, strike->bearing_y};
+        return scaleBitmapStrike(std::move(*strike), px);
     }
     const auto layers = rasterizeColorLayers(face, glyph, px, foreground);
     return compositeColorLayers(layers);

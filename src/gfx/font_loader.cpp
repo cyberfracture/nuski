@@ -1583,82 +1583,12 @@ void findCbdt(Bytes t, Bytes data, uint16_t glyph, double size, Strike& best) {
 } // namespace
 
 namespace {
-struct PremulSample {
-    double r{}, g{}, b{}, a{};
-};
-
-PremulSample premulAt(const Image& image, int x, int y) {
-    x = std::clamp(x, 0, int(image.width) - 1);
-    y = std::clamp(y, 0, int(image.height) - 1);
-    const size_t at = (size_t(y) * image.width + size_t(x)) * 4;
-    const double alpha = image.pixels[at + 3] / 255.0;
-    return {image.pixels[at] * alpha, image.pixels[at + 1] * alpha,
-            image.pixels[at + 2] * alpha, alpha};
-}
-
-PremulSample mixSamples(PremulSample a, PremulSample b, double t) {
-    return {std::lerp(a.r, b.r, t), std::lerp(a.g, b.g, t),
-            std::lerp(a.b, b.b, t), std::lerp(a.a, b.a, t)};
-}
-
-PremulSample bilinearSample(const Image& image, double x, double y) {
-    x = std::clamp(x, 0.0, double(image.width) - 1);
-    y = std::clamp(y, 0.0, double(image.height) - 1);
-    const int x0 = int(std::floor(x));
-    const int y0 = int(std::floor(y));
-    const int x1 = std::min(x0 + 1, int(image.width) - 1);
-    const int y1 = std::min(y0 + 1, int(image.height) - 1);
-    const auto top = mixSamples(premulAt(image, x0, y0), premulAt(image, x1, y0), x - x0);
-    const auto bottom = mixSamples(premulAt(image, x0, y1), premulAt(image, x1, y1), x - x0);
-    return mixSamples(top, bottom, y - y0);
-}
-
-uint8_t sampleByte(double value) {
-    return static_cast<uint8_t>(std::clamp(std::lround(value), 0l, 255l));
-}
-
-void writeSample(std::vector<uint8_t>& pixels, size_t at, PremulSample sample) {
-    const double alpha = std::clamp(sample.a, 0.0, 1.0);
-    const double divisor = std::max(alpha, 1e-9);
-    pixels[at] = sampleByte(sample.r / divisor);
-    pixels[at + 1] = sampleByte(sample.g / divisor);
-    pixels[at + 2] = sampleByte(sample.b / divisor);
-    pixels[at + 3] = sampleByte(alpha * 255.0);
-}
-
-Image resampleImage(const Image& source, unsigned width, unsigned height) {
-    Image result{width, height, std::vector<uint8_t>(size_t(width) * height * 4)};
-    for (unsigned y = 0; y < height; ++y) {
-        const double sy = (double(y) + 0.5) * source.height / height - 0.5;
-        for (unsigned x = 0; x < width; ++x) {
-            const double sx = (double(x) + 0.5) * source.width / width - 0.5;
-            writeSample(result.pixels, (size_t(y) * width + x) * 4, bilinearSample(source, sx, sy));
-        }
-    }
-    return result;
-}
-
-std::optional<BitmapStrike> scaleStrike(BitmapStrike strike, double target) {
-    if (!strike.ppem || !std::isfinite(target) || target <= 0) return strike;
-    const double factor = target / strike.ppem;
-    const auto width = unsigned(std::max(1, int(std::lround(strike.image.width * factor))));
-    const auto height = unsigned(std::max(1, int(std::lround(strike.image.height * factor))));
-    if (width > 4096 || height > 4096) return {};
-    strike.ppem = static_cast<uint16_t>(std::clamp(std::lround(target), 1l, 65535l));
-    strike.bearing_x = int(std::lround(strike.bearing_x * factor));
-    strike.bearing_y = int(std::lround(strike.bearing_y * factor));
-    if (width != strike.image.width || height != strike.image.height) {
-        strike.image = resampleImage(strike.image, width, height);
-    }
-    return strike;
-}
-
-std::optional<BitmapStrike> decodeBitmapStrike(Strike best, double target) {
+std::optional<BitmapStrike> decodeBitmapStrike(Strike best) {
     if (!best.png.has(0, 24) || best.png.u32(16) > 4096 || best.png.u32(20) > 4096) return {};
     auto image = decodePng(best.png.span());
     if (!image) return {};
     if (best.bottom) best.y += int(image->height);
-    return scaleStrike(BitmapStrike{best.ppem, best.x, best.y, std::move(*image)}, target);
+    return BitmapStrike{best.ppem, best.x, best.y, std::move(*image)};
 }
 } // namespace
 
@@ -1670,7 +1600,7 @@ std::optional<BitmapStrike> FontFace::bitmapStrike(uint16_t glyph, double size) 
     catch (const InvalidFont&) {}
     try { findCbdt(t[Cblc], t[Cbdt], glyph, size, best); }
     catch (const InvalidFont&) {}
-    return decodeBitmapStrike(best, size);
+    return decodeBitmapStrike(best);
 }
 
 bool FontFace::hasColorGlyph(uint16_t glyph) const {

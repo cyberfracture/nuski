@@ -282,8 +282,12 @@ void checkBitmapRouting() {
     check(face.has_value());
     const auto strike = face->bitmapStrike(1, 8);
     check(strike.has_value());
-    check(strike->image.width == 4 && strike->image.height == 4);
+    check(strike->ppem == 16 && strike->image.width == 8 && strike->image.height == 8);
     check(face->hasColorGlyph(1));
+    ui::UiContext ctx(*face);
+    DrawList list;
+    const auto* prim = firstSpritePrim(8, ctx, list);
+    check(prim != nullptr && (prim->x1 - prim->x0) == 4.f && (prim->y1 - prim->y0) == 4.f);
     check(spritePrimCount(*face, 8) == 1);
 }
 

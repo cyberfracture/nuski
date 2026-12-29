@@ -9,8 +9,11 @@
 #define NUSKI_SDF_CPP
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 namespace nuski::gfx::sdf {
 #define NUSKI_SDF_INLINE inline
+#define NUSKI_SDF_UINT std::uint32_t
+#define NUSKI_SDF_INT std::int32_t
 #define NUSKI_SDF_ABS std::abs
 #define NUSKI_SDF_MIN std::min
 #define NUSKI_SDF_MAX std::max
@@ -27,6 +30,12 @@ namespace nuski::gfx::sdf {
 #else
 #define NUSKI_SDF_INLINE
 #endif
+#endif
+#ifndef NUSKI_SDF_UINT
+#define NUSKI_SDF_UINT uint
+#endif
+#ifndef NUSKI_SDF_INT
+#define NUSKI_SDF_INT int
 #endif
 #ifndef NUSKI_SDF_ABS
 #define NUSKI_SDF_ABS NUSKI_SDF_INTRINSIC(abs)
@@ -124,10 +133,42 @@ NUSKI_SDF_INLINE float roundedBoxShadow(float x, float y, float halfWidth, float
     return result;
 }
 
+NUSKI_SDF_INLINE float unpackRotCos(NUSKI_SDF_UINT packed) {
+    NUSKI_SDF_INT q = NUSKI_SDF_INT((packed & 0xFFFFu) ^ 0x8000u) - 32768;
+    return float(q) * 0.00006103515625f;
+}
+
+NUSKI_SDF_INLINE float unpackRotSin(NUSKI_SDF_UINT packed) {
+    NUSKI_SDF_INT q = NUSKI_SDF_INT(((packed >> 16u) & 0xFFFFu) ^ 0x8000u) - 32768;
+    return float(q) * 0.00006103515625f;
+}
+
+NUSKI_SDF_INLINE float invRotateX(float dx, float dy, float c, float s) {
+    return dx * c + dy * s;
+}
+
+NUSKI_SDF_INLINE float invRotateY(float dx, float dy, float c, float s) {
+    return dy * c - dx * s;
+}
+
+NUSKI_SDF_INLINE float rotatedHalfExtentX(float hw, float hh, float c, float s) {
+    return NUSKI_SDF_ABS(c) * hw + NUSKI_SDF_ABS(s) * hh;
+}
+
+NUSKI_SDF_INLINE float rotatedHalfExtentY(float hw, float hh, float c, float s) {
+    return NUSKI_SDF_ABS(s) * hw + NUSKI_SDF_ABS(c) * hh;
+}
+
+NUSKI_SDF_INLINE NUSKI_SDF_INT sdfWrapTexel(NUSKI_SDF_INT idx, NUSKI_SDF_INT span) {
+    return NUSKI_SDF_INT(NUSKI_SDF_UINT(idx + span) % NUSKI_SDF_UINT(span));
+}
+
 #ifdef NUSKI_SDF_CPP
 } // namespace nuski::gfx::sdf
 #undef NUSKI_SDF_CPP
 #undef NUSKI_SDF_INLINE
+#undef NUSKI_SDF_UINT
+#undef NUSKI_SDF_INT
 #undef NUSKI_SDF_ABS
 #undef NUSKI_SDF_MIN
 #undef NUSKI_SDF_MAX

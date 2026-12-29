@@ -17,6 +17,52 @@ std::uint16_t fixedPixels(float pixels) {
     return static_cast<std::uint16_t>(std::min(pixels * 256 + 0.5f, 65535.0f));
 }
 
+constexpr std::uint32_t kIdentityRotQ14 = 16384u;
+
+std::uint32_t packRotation(float radians) noexcept {
+    if (!std::isfinite(radians)) return kIdentityRotQ14;
+    const auto qc = static_cast<std::int16_t>(
+        std::clamp(std::lround(std::cos(radians) * 16384.0f), -16384L, 16384L));
+    const auto qs = static_cast<std::int16_t>(
+        std::clamp(std::lround(std::sin(radians) * 16384.0f), -16384L, 16384L));
+    return static_cast<std::uint32_t>(static_cast<std::uint16_t>(qc)) |
+           (static_cast<std::uint32_t>(static_cast<std::uint16_t>(qs)) << 16u);
+}
+
+bool validTileDimensions(float tileWidth, float tileHeight) noexcept {
+    return std::isfinite(tileWidth) && std::isfinite(tileHeight) &&
+           tileWidth > 0.0f && tileHeight > 0.0f;
+}
+
+std::uint16_t fittedSpriteRadius(RectF box, float radius) noexcept {
+    if (!std::isfinite(radius) || !(radius > 0.0f)) return 0;
+    const float limit = std::min(box.width, box.height) * 0.5f;
+    return fixedPixels(std::min(radius, std::max(0.0f, limit)));
+}
+
+RectF snapUnrotatedBox(RectF box, std::uint16_t flags) noexcept {
+    if ((flags & PixelSnap) == 0 || (flags & Rotated) != 0) return box;
+    const float x = std::round(box.x), y = std::round(box.y);
+    return {x, y, std::round(box.right()) - x, std::round(box.bottom()) - y};
+}
+
+void applySpriteExOptions(DrawPrim& prim, RectF box, const SpriteOptions& options,
+                          std::uint32_t rot) noexcept {
+    std::uint16_t flags = prim.flags;
+    const std::uint16_t radius = fittedSpriteRadius(box, options.cornerRadius);
+    if (radius > 0) flags = static_cast<std::uint16_t>(flags | RoundedSprite);
+    if (validTileDimensions(options.tileWidth, options.tileHeight)) {
+        flags = static_cast<std::uint16_t>(flags | TileRepeat);
+        prim.aux0 = options.tileWidth;
+        prim.aux1 = options.tileHeight;
+    } else {
+        flags = static_cast<std::uint16_t>(flags & ~TileRepeat);
+    }
+    prim.flags = flags;
+    prim.param_8_8 = radius;
+    if ((flags & Rotated) != 0) prim.reserved = rot;
+}
+
 RectF expanded(RectF box, float padding) {
     return {box.x - padding, box.y - padding, box.width + 2 * padding, box.height + 2 * padding};
 }
@@ -500,6 +546,75 @@ void Painter::drawGlyph(RectF box, AtlasRegion region, Rgba8 color, std::uint16_
 
 void Painter::drawSprite(RectF box, AtlasRegion region, Rgba8 tint, std::uint16_t flags) {
     drawImage(PrimKind::SpriteRgba, box, region, tint, flags);
+}
+
+void Painter::drawSpriteEx(RectF box, AtlasRegion region, const SpriteOptions& options) {
+    const auto r = region.rect;
+    if (box.empty() || r.empty() || options.tint.a == 0) return;
+    const std::uint32_t rot = packRotation(options.rotationRadians);
+    std::uint16_t flags = options.flags;
+    if (rot != kIdentityRotQ14) flags = static_cast<std::uint16_t>(flags | Rotated);
+    box = snapUnrotatedBox(box, flags);
+    if (box.empty()) return;
+
+    auto prim = makePrim(PrimKind::SpriteRgba, box, options.tint);
+    prim.p0 = float(r.x) / SkylineAtlas::maxSize;
+    prim.p1 = float(r.y) / SkylineAtlas::maxSize;
+    prim.p2 = float(r.x + r.width) / SkylineAtlas::maxSize;
+    prim.p3 = float(r.y + r.height) / SkylineAtlas::maxSize;
+    prim.atlas_page = region.page;
+    prim.flags = flags;
+    applySpriteExOptions(prim, box, options, rot);
+    if (sink_) recordSprite(*sink_, sprites_, box, region, options.tint);
+    list_.append(prim);
+}
+
+void Painter::drawShadowRotated(RectF box, CornerRadii radii, Vec2 offset, float sigma,
+                                Rgba8 color, float rotationRadians) {
+    const auto fixed = fixedPixels(sigma);
+    if (box.empty() || color.a == 0) return;
+    box.x += offset.x;
+    box.y += offset.y;
+    auto prim = makePrim(PrimKind::Shadow, expanded(box, 3 * (fixed / 256.0f)), color);
+    setRadii(prim, box, radii);
+    prim.param_8_8 = fixed;
+    prim.aux0 = box.width * 0.5f;
+    prim.aux1 = box.height * 0.5f;
+    prim.flags = Rotated;
+    prim.reserved = packRotation(rotationRadians);
+    list_.append(prim);
+}
+
+void Painter::fillRoundedRectRotated(RectF box, CornerRadii radii, Rgba8 color,
+                                     float rotationRadians) {
+    if (box.empty() || color.a == 0) return;
+    auto prim = makePrim(PrimKind::RoundedRect, box, color);
+    setRadii(prim, box, radii);
+    prim.flags = Rotated;
+    prim.reserved = packRotation(rotationRadians);
+    if (sink_) recordFill(*sink_, box, radii, color);
+    list_.append(prim);
+}
+
+void Painter::drawRoundedRectRotated(RectF box, CornerRadii radii, Rgba8 fillColor,
+                                     float borderWidth, Rgba8 borderColor,
+                                     float rotationRadians) {
+    if (box.empty()) return;
+    const auto fixed = fixedPixels(borderWidth);
+    if (fillColor.a == 0 && (fixed == 0 || borderColor.a == 0)) return;
+    auto prim = makePrim(PrimKind::RoundedRect, box, fillColor);
+    setRadii(prim, box, radii);
+    if (fixed != 0) {
+        prim.aux_rgba = borderColor.premultiply().pack();
+        prim.param_8_8 = fixed;
+    }
+    prim.flags = Rotated;
+    prim.reserved = packRotation(rotationRadians);
+    if (sink_) {
+        if (fillColor.a) recordFill(*sink_, box, radii, fillColor);
+        if (fixed && borderColor.a) recordStroke(*sink_, box, radii, fixed / 256.f, borderColor);
+    }
+    list_.append(prim);
 }
 
 std::optional<MaskImage> Painter::rasterizePathToMask(std::span<const PathContour> path,

@@ -46,6 +46,23 @@ bool overlapsWithGutters(AtlasRect a, AtlasRect b) {
            a.y < b.y + b.height + 2 && b.y < a.y + a.height + 2;
 }
 
+bool containsRect(AtlasRect outer, AtlasRect inner) noexcept {
+    if (inner.x < outer.x || inner.y < outer.y) return false;
+    return outer.x + outer.width >= inner.x + inner.width &&
+           outer.y + outer.height >= inner.y + inner.height;
+}
+
+bool validAllocSize(unsigned width, unsigned height) noexcept {
+    constexpr unsigned limit = SkylineAtlas::maxSize - 2u;
+    return width > 0 && height > 0 && width <= limit && height <= limit;
+}
+
+void recordFreshSlot(std::vector<AtlasRect>& slots, AtlasRect rect) {
+    // A delayed first write beyond this bound is conservatively an overwrite.
+    if (slots.size() == 256) slots.erase(slots.begin());
+    slots.push_back(rect);
+}
+
 } // namespace
 
 SkylineAtlas::SkylineAtlas(AtlasFormat format, unsigned maxPages)
@@ -118,13 +135,15 @@ void SkylineAtlas::Page::markDirty(AtlasRect rect, bool fullPage) {
     dirty = unionRect(dirty, rect);
 }
 
-SkylineAtlas::Page SkylineAtlas::makePage(unsigned size, std::uint64_t previousSerial) {
+SkylineAtlas::Page SkylineAtlas::makePage(unsigned size, std::uint64_t previousSerial,
+                                          bool streaming) {
     Page page;
     page.pixels.resize(size * size * channels());
     page.size = size;
     page.epoch = nextPageEpoch();
     page.mutationSerial = previousSerial;
     page.lastUsedTick = ++useTick_;
+    page.streaming = streaming;
     page.markDirty(rectAt(0, 0, size, size), true);
     return page;
 }
@@ -144,63 +163,98 @@ void SkylineAtlas::grow(Page& page) {
 }
 
 bool SkylineAtlas::consumeFreshSlot(Page& page, AtlasRect rect) {
-    const auto it = std::find(page.freshSlots.begin(), page.freshSlots.end(), rect);
+    const auto it = std::find_if(page.freshSlots.begin(), page.freshSlots.end(),
+                                 [rect](AtlasRect slot) { return containsRect(slot, rect); });
     if (it == page.freshSlots.end()) return false;
     page.freshSlots.erase(it);
     return true;
 }
 
-std::optional<unsigned> SkylineAtlas::findEvictablePage() const {
+std::optional<unsigned> SkylineAtlas::findEvictablePage(
+    bool streaming, std::optional<unsigned> excludePage) const {
     std::optional<unsigned> victim;
     for (unsigned i = 0; i < pageCount(); ++i) {
-        if (!pages_[i].unlocked()) continue;
+        if (pages_[i].streaming != streaming || !pages_[i].unlocked()) continue;
+        if (excludePage == i) continue;
         if (!victim || pages_[i].lastUsedTick < pages_[*victim].lastUsedTick) victim = i;
     }
     return victim;
 }
 
-std::optional<AtlasRegion> SkylineAtlas::placeExisting(unsigned width, unsigned height, bool growPages) {
+std::optional<AtlasRegion> SkylineAtlas::placeOnPage(
+    unsigned index, unsigned width, unsigned height, bool growPage) {
+    auto& page = pages_[index];
+    if (!page.fences.empty()) return {};
+    if (growPage) {
+        if (!page.readFences.empty() || page.size == maxSize) return {};
+        if (!canFitAtSize(page, width, height, maxSize)) return {};
+        grow(page);
+    }
+    auto rect = page.place(width, height);
+    if (!rect) return {};
+    page.lastUsedTick = ++useTick_;
+    return AtlasRegion{*rect, std::uint8_t(index), page.epoch};
+}
+
+std::optional<AtlasRegion> SkylineAtlas::placeExisting(
+    unsigned width, unsigned height, bool growPages, bool streaming,
+    std::optional<unsigned> excludePage) {
     for (unsigned i = 0; i < pageCount(); ++i) {
-        auto& page = pages_[i];
-        if (!page.fences.empty()) continue;
-        if (growPages) {
-            if (!page.readFences.empty() || page.size == maxSize) continue;
-            if (!canFitAtSize(page, width, height, maxSize)) continue;
-            grow(page);
-        }
-        if (auto rect = page.place(width, height)) {
-            page.lastUsedTick = ++useTick_;
-            return AtlasRegion{*rect, std::uint8_t(i), page.epoch};
-        }
+        if (pages_[i].streaming != streaming || excludePage == i) continue;
+        if (auto region = placeOnPage(i, width, height, growPages)) return region;
     }
     return {};
 }
 
-std::optional<AtlasRegion> SkylineAtlas::replacePage(unsigned width, unsigned height) {
-    const unsigned size = std::max(width, height) <= initialSize - 2 ? initialSize : maxSize;
+std::optional<AtlasRegion> SkylineAtlas::replacePage(
+    unsigned width, unsigned height, bool streaming, std::optional<unsigned> excludePage) {
+    const unsigned size =
+        (!streaming && std::max(width, height) <= initialSize - 2) ? initialSize : maxSize;
     if (pageCount() < maxPages_) {
         const auto i = std::uint8_t(pageCount());
-        pages_.push_back(makePage(size));
+        pages_.push_back(makePage(size, 0, streaming));
         auto& page = pages_.back();
         return AtlasRegion{*page.place(width, height), i, page.epoch};
     }
-    const auto victim = findEvictablePage();
+    const auto victim = findEvictablePage(streaming, excludePage);
     if (!victim) return {};
     auto& page = pages_[*victim];
-    page = makePage(std::max(page.size, size), page.mutationSerial);
+    if (streaming && page.size >= size) {
+        resetStreamingPageIfUnpinned(*victim);
+    } else {
+        page = makePage(std::max(page.size, size), page.mutationSerial, streaming);
+    }
     return AtlasRegion{*page.place(width, height), std::uint8_t(*victim), page.epoch};
 }
 
+std::optional<AtlasRegion> SkylineAtlas::fallbackExcludedStreaming(
+    unsigned page, unsigned width, unsigned height) {
+    if (page >= pageCount() || !pages_[page].streaming) return {};
+    if (auto region = placeOnPage(page, width, height, false)) return region;
+    if (auto region = placeOnPage(page, width, height, true)) return region;
+    if (!resetStreamingPageIfUnpinned(page)) return {};
+    return placeOnPage(page, width, height, false);
+}
+
 std::optional<AtlasRegion> SkylineAtlas::allocate(unsigned width, unsigned height) {
-    if (width == 0 || height == 0 || width > maxSize - 2 || height > maxSize - 2) return {};
-    auto region = placeExisting(width, height, false);
-    if (!region) region = placeExisting(width, height, true);
-    if (!region) region = replacePage(width, height);
+    if (!validAllocSize(width, height)) return {};
+    auto region = placeExisting(width, height, false, false);
+    if (!region) region = placeExisting(width, height, true, false);
+    if (!region) region = replacePage(width, height, false);
     if (!region) return {};
-    auto& slots = pages_[region->page].freshSlots;
-    // A delayed first write beyond this bound is conservatively an overwrite.
-    if (slots.size() == 256) slots.erase(slots.begin());
-    slots.push_back(region->rect);
+    recordFreshSlot(pages_[region->page].freshSlots, region->rect);
+    return region;
+}
+
+std::optional<AtlasRegion> SkylineAtlas::allocateStreaming(
+    unsigned width, unsigned height, std::optional<unsigned> excludePage) {
+    if (!validAllocSize(width, height)) return {};
+    auto region = placeExisting(width, height, false, true, excludePage);
+    if (!region) region = placeExisting(width, height, true, true, excludePage);
+    if (!region) region = replacePage(width, height, true, excludePage);
+    if (!region && excludePage) region = fallbackExcludedStreaming(*excludePage, width, height);
+    if (!region) return {};
+    recordFreshSlot(pages_[region->page].freshSlots, region->rect);
     return region;
 }
 
@@ -253,6 +307,32 @@ bool SkylineAtlas::pinPageForRead(unsigned page, std::uint64_t frameFence) {
     auto& fences = pages_[page].readFences;
     if (std::find(fences.begin(), fences.end(), frameFence) == fences.end()) fences.push_back(frameFence);
     pages_[page].lastUsedTick = ++useTick_;
+    return true;
+}
+
+bool SkylineAtlas::pageReadPinned(unsigned page) const noexcept {
+    return page < pages_.size() && !pages_[page].readFences.empty();
+}
+
+bool SkylineAtlas::pageStreaming(unsigned page) const noexcept {
+    return page < pages_.size() && pages_[page].streaming;
+}
+
+void SkylineAtlas::setMaxPages(unsigned maxPages) {
+    maxPages_ = std::clamp(maxPages, 4u, 8u);
+}
+
+bool SkylineAtlas::resetStreamingPageIfUnpinned(unsigned page) {
+    if (page >= pageCount()) return false;
+    auto& p = pages_[page];
+    if (!p.streaming || !p.unlocked()) return false;
+    p.nextY = 0;
+    p.shelves.clear();
+    p.freshSlots.clear();
+    p.epoch = nextPageEpoch();
+    ++p.contentEpoch;
+    p.lastUsedTick = ++useTick_;
+    p.markDirty(rectAt(0, 0, p.size, p.size), true);
     return true;
 }
 

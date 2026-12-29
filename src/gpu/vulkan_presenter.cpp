@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gpu/gpu_presenter.h"
 #include "nuski/core/fs.h"
+#include "nuski/gfx/sdf_common.h"
 #include "vk_abi.h"
 #include "../shaders/ui_sdf_vert.spv.h"
 #include "../shaders/ui_sdf_frag.spv.h"
@@ -496,11 +497,35 @@ struct Damage {
         return I(std::clamp(double(v), 0.0, maxVal));
     }
 
+    static void primDamageBounds(const gfx::DrawPrim& p, float& x0, float& y0,
+                                 float& x1, float& y1) noexcept {
+        if ((p.flags & gfx::Rotated) == 0 ||
+            p.kind == static_cast<std::uint8_t>(gfx::PrimKind::Capsule)) {
+            x0 = p.x0;
+            y0 = p.y0;
+            x1 = p.x1;
+            y1 = p.y1;
+            return;
+        }
+        const float c = gfx::sdf::unpackRotCos(p.reserved);
+        const float s = gfx::sdf::unpackRotSin(p.reserved);
+        const float rx = gfx::sdf::rotatedHalfExtentX((p.x1 - p.x0) * 0.5f, (p.y1 - p.y0) * 0.5f, c, s);
+        const float ry = gfx::sdf::rotatedHalfExtentY((p.x1 - p.x0) * 0.5f, (p.y1 - p.y0) * 0.5f, c, s);
+        const float cx = (p.x0 + p.x1) * 0.5f;
+        const float cy = (p.y0 + p.y1) * 0.5f;
+        x0 = cx - rx;
+        y0 = cy - ry;
+        x1 = cx + rx;
+        y1 = cy + ry;
+    }
+
     void add(const gfx::DrawPrim& p, Extent size) {
         // Include the one-pixel AA expansion from the vertex shader.
         if (!(p.x0 < p.x1 && p.y0 < p.y1)) return;
-        Box b{bound(std::floor(p.x0 - 1), size.width), bound(std::floor(p.y0 - 1), size.height),
-              bound(std::ceil(p.x1 + 1), size.width), bound(std::ceil(p.y1 + 1), size.height)};
+        float bx0{}, by0{}, bx1{}, by1{};
+        primDamageBounds(p, bx0, by0, bx1, by1);
+        Box b{bound(std::floor(bx0 - 1), size.width), bound(std::floor(by0 - 1), size.height),
+              bound(std::ceil(bx1 + 1), size.width), bound(std::ceil(by1 + 1), size.height)};
         if (b.left >= b.right || b.top >= b.bottom) return;
         for (std::size_t i = 0; i < boxes.size();) {
             const auto other = boxes[i];

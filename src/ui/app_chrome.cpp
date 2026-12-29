@@ -3,6 +3,7 @@
 #include <nuski/ui/app_chrome.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <stdexcept>
@@ -118,7 +119,95 @@ public:
     }
 };
 
+enum BevelTone : std::uint8_t {
+    ToneHiBright = 0,
+    ToneHiSoft = 1,
+    ToneShMid = 2,
+    ToneShDark = 3
+};
+
+struct BevelPalette {
+    std::array<gfx::Rgba8, 4> colors;
+};
+
+struct BevelLayers {
+    std::uint8_t outerTL;
+    std::uint8_t outerBR;
+    std::uint8_t innerTL;
+    std::uint8_t innerBR;
+    bool twoRings;
+};
+
+BevelPalette makeBevelPalette(const ThemeTokens& t) noexcept {
+    if (relativeLuminance(t.window) >= 0.32) {
+        return {{{
+            UiContext::rgba({0xFF, 0xFF, 0xFF, 255}),
+            UiContext::rgba({0xE4, 0xE1, 0xDA, 255}),
+            UiContext::rgba({0x80, 0x80, 0x80, 255}),
+            UiContext::rgba({0x40, 0x40, 0x40, 255}),
+        }}};
+    }
+    return {{{
+        UiContext::rgba(blend({255, 255, 255, 90}, t.surfaceRaised)),
+        UiContext::rgba(blend({255, 255, 255, 42}, t.surfaceRaised)),
+        UiContext::rgba(blend({0, 0, 0, 110}, t.surface)),
+        UiContext::rgba(blend({0, 0, 0, 185}, t.surface)),
+    }}};
+}
+
+BevelLayers bevelLayersFor(BevelStyle style) noexcept {
+    static constexpr std::array<BevelLayers, 6> kTable{{
+        {ToneHiBright, ToneShDark, ToneHiSoft, ToneShMid, true},    // Raised
+        {ToneShMid, ToneHiBright, ToneShDark, ToneHiSoft, true},    // Sunken
+        {ToneHiBright, ToneShMid, 0, 0, false},                     // ThinRaised
+        {ToneShMid, ToneHiBright, 0, 0, false},                     // ThinSunken
+        {ToneShMid, ToneHiBright, ToneHiBright, ToneShMid, true},   // Etched
+        {ToneHiSoft, ToneShDark, ToneHiBright, ToneShMid, true},    // WindowFrame
+    }};
+    const auto idx = static_cast<std::size_t>(style);
+    return idx < kTable.size() ? kTable[idx] : kTable[0];
+}
+
+bool finiteBevelBox(gfx::RectF b) noexcept {
+    return std::isfinite(b.x) && std::isfinite(b.y) &&
+           std::isfinite(b.width) && std::isfinite(b.height);
+}
+
+bool snapPhysicalBevelBox(const UiContext& c, gfx::RectF box, gfx::RectF& out,
+                          float& step) noexcept {
+    if (!finiteBevelBox(box) || box.empty()) return false;
+    const auto phys = c.physical(box);
+    const float x0 = std::round(phys.x);
+    const float y0 = std::round(phys.y);
+    const float x1 = std::round(phys.right());
+    const float y1 = std::round(phys.bottom());
+    step = std::max(1.f, std::round(c.scale));
+    out = {x0, y0, x1 - x0, y1 - y0};
+    return out.width >= step * 2.f && out.height >= step * 2.f;
+}
+
+void paintBevelRing(gfx::Painter& p, gfx::RectF r, float t, gfx::Rgba8 tl, gfx::Rgba8 br) {
+    if (r.width < t * 2.f || r.height < t * 2.f) return;
+    p.fillRoundedRect({r.x, r.y, r.width - t, t}, {}, tl);
+    if (r.height > t * 2.f) p.fillRoundedRect({r.x, r.y + t, t, r.height - t * 2.f}, {}, tl);
+    p.fillRoundedRect({r.right() - t, r.y, t, r.height - t}, {}, br);
+    p.fillRoundedRect({r.x, r.bottom() - t, r.width, t}, {}, br);
+}
+
 } // namespace
+
+void paintBevel(gfx::Painter& p, const UiContext& c, gfx::RectF box, BevelStyle style) {
+    gfx::RectF phys{};
+    float step = 1.f;
+    if (!snapPhysicalBevelBox(c, box, phys, step)) return;
+    const auto pal = makeBevelPalette(c.theme);
+    const auto layers = bevelLayersFor(style);
+    paintBevelRing(p, phys, step, pal.colors[layers.outerTL], pal.colors[layers.outerBR]);
+    if (!layers.twoRings) return;
+    const gfx::RectF inner{phys.x + step, phys.y + step,
+                           phys.width - step * 2.f, phys.height - step * 2.f};
+    paintBevelRing(p, inner, step, pal.colors[layers.innerTL], pal.colors[layers.innerBR]);
+}
 
 // --- ActionRegistry ---
 
@@ -832,7 +921,9 @@ const StatusBar::Segment* StatusBar::findSegment(std::string_view key) const noe
 }
 
 void StatusBar::setSegment(std::string key, std::string text, bool trailing) {
+    bool sunken = false;
     if (auto* existing = findSegment(key)) {
+        sunken = existing->sunken;
         if (existing->trailing == trailing) {
             bool updated = existing->label.invoke([&text](Label& lbl) {
                 lbl.accessibleName = text;
@@ -848,8 +939,15 @@ void StatusBar::setSegment(std::string key, std::string text, bool trailing) {
         lbl.semanticId = (semanticId.empty() ? std::string("statusbar") : semanticId) + "/" + key;
         lbl.value = std::move(text);
         lbl.flexShrink = 0;
-        segments_.push_back(Segment{std::move(key), trailing, WeakRef<Label>(lbl)});
+        segments_.push_back(Segment{std::move(key), trailing, sunken, WeakRef<Label>(lbl)});
     });
+}
+
+void StatusBar::setSegmentWell(std::string_view key, bool sunken) {
+    auto* seg = findSegment(key);
+    if (!seg || seg->sunken == sunken) return;
+    seg->sunken = sunken;
+    requestFrame();
 }
 
 bool StatusBar::removeSegment(std::string_view key) {
@@ -887,6 +985,19 @@ SizeF StatusBar::measure(float availW, float availH) {
 void StatusBar::paint(Painter& p, UiContext& c) {
     c.fill(p, bounds, c.theme.surfaceRaised);
     c.fill(p, {bounds.x, bounds.y, bounds.width, 1.f}, c.theme.divider);
+    const RectF limit = inset(bounds, 1.f, 2.f);
+    for (const auto& seg : segments_) {
+        if (!seg.sunken) continue;
+        RectF labelBox{};
+        seg.label.invoke([&labelBox](const Label& lbl) {
+            if (lbl.visible) labelBox = lbl.bounds;
+        });
+        if (labelBox.empty()) continue;
+        const RectF well = RectF{labelBox.x - 4.f, labelBox.y - 1.f,
+                                 labelBox.width + 8.f, labelBox.height + 2.f}
+                               .intersected(limit);
+        if (!well.empty()) paintBevel(p, c, well, BevelStyle::ThinSunken);
+    }
 }
 
 // --- fuzzyScore ---

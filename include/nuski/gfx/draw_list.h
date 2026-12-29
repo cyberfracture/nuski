@@ -22,6 +22,9 @@ enum PrimFlag : std::uint16_t {
     StemDarkening = 1u << 2,
     PixelSnap = 1u << 3,
     PathMask = 1u << 4,
+    Rotated = 1u << 5,
+    TileRepeat = 1u << 6,
+    RoundedSprite = 1u << 7,
 };
 
 struct alignas(16) DrawPrim {

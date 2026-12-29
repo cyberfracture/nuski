@@ -16,7 +16,7 @@ Nuski is a zero-dependency, GPU-first, pure standard C++20 native desktop applic
 - **Zero third-party C++ libraries**: Pure standard C++20 only — zero `moc`, zero QML/JS VM, zero custom app codegen, zero external C/C++ deps (`HarfBuzz`, `FreeType`, `ICU`, `Skia`, `OpenSSL`, `SQLite`, `libdbus`, etc.).
 - **Strict Linux runtime contract**:
   - `DT_NEEDED` allowlist (`readelf -d`): `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`.
-  - Runtime `dlopen` allowlist: `libwayland-client.so.0`, `libxcb.so.1`, `libxkbcommon.so.0`, `libvulkan.so.1`.
+  - Runtime `dlopen` allowlist: `libwayland-client.so.0`, `libxcb.so.1`, `libxkbcommon.so.0`, `libvulkan.so.1`, `libpulse-simple.so.0`, `libasound.so.2`.
 - **Cyclomatic complexity <= 10**: Every function across `include/`, `src/`, `tests/`, `scripts/`, and `examples/settings/` (C++, ObjC++, and Python) must have cyclomatic complexity `<= 10` under `lizard==1.24.1` (`scripts/lint_complexity.py`, zero exemptions).
 - **Zero compiler warnings & sanitizer clean**: Clean under `-Wall -Wextra -Wpedantic` (GCC/Clang) and `/W4 /utf-8 /permissive-` (MSVC); 100% ASan + UBSan + LSan clean under the `sanitize` preset.
 - **Minimal binary size budget**: `nuski_minimal` stripped Release LTO binary must stay `<= 1.5 MiB` (see the Linux Release `binary-sizes.json` report). Do not add unnecessary virtuals or heavy includes to `include/nuski/ui/widget.h`.
@@ -49,6 +49,8 @@ All targets are acyclic static libraries (`Nuski::window` falls back to `INTERFA
 | `Nuski::html` | `nuski/html/` | `Nuski::richtext`, `Nuski::core` | HTML parsing and document views |
 | `Nuski::dialogs` | `nuski/dialogs/` | `Nuski::ui` | Color and font pickers |
 | `Nuski::net` | `nuski/net/` | `Nuski::core` | `Client`, `Transport`, `Request`, `Response`, `Limits`, non-blocking HTTP/1.1 & WebSocket |
+| `Nuski::audio` | `nuski/audio/` | `Nuski::core` | `AudioClip`, `decodeWav`, `loadWavFile`, `AudioMixer` (32-voice 4-bus lock-free SPSC mixer), `AudioEngine` (Pulse/ALSA/Win32/CoreAudio/Null) |
+| `Nuski::holo` | `nuski/holo/` | `Nuski::ui`, `Nuski::gfx` | `HoloFb` (SIMD AVX2/NEON/SWAR RGBA8 + half-res Z-buf, SDF/AA lines/rings/arcs/micro-font), `BackdropCache`, `HoloPostFx` (afterglow, scanlines, 2.5× loupe), `HoloMesh3D`, `Stage25D`, `renderHeightfield3D`, `HoloGeo` (6 projections), `HoloViewport` |
 
 ## Key API Conventions (vs. Qt / HTML)
 

@@ -20,6 +20,17 @@
 
 namespace nuski::ui {
 
+enum class BevelStyle : std::uint8_t {
+    Raised,
+    Sunken,
+    ThinRaised,
+    ThinSunken,
+    Etched,
+    WindowFrame
+};
+
+void paintBevel(gfx::Painter& p, const UiContext& c, gfx::RectF box, BevelStyle style);
+
 struct Action {
     std::string id;
     std::string label;
@@ -211,6 +222,7 @@ public:
     StatusBar();
 
     void setSegment(std::string key, std::string text, bool trailing = false);
+    void setSegmentWell(std::string_view key, bool sunken);
     bool removeSegment(std::string_view key);
     std::string_view segmentText(std::string_view key) const noexcept;
 
@@ -221,6 +233,7 @@ private:
     struct Segment {
         std::string key;
         bool trailing{false};
+        bool sunken{false};
         WeakRef<Label> label;
     };
 

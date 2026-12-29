@@ -137,9 +137,41 @@ vec4 sampleAtlas(sampler2D tex, vec2 uv, float scale, uint page, uint flags) {
     return byteLerp(a, b, f.y);
 }
 
+vec4 sampleAtlasTiled(sampler2D tex, vec4 uvRect, vec2 tilePhase, float scale, uint page, uint flags) {
+    int side = textureSize(tex, 0).x;
+    float atlasScale = scale * float(side);
+    ivec2 subOrigin = clamp(ivec2(floor(uvRect.xy * atlasScale + 0.5f)), ivec2(0), ivec2(side - 1));
+    ivec2 subEnd = clamp(ivec2(floor(uvRect.zw * atlasScale + 0.5f)), subOrigin + ivec2(1), ivec2(side));
+    ivec2 subSize = subEnd - subOrigin;
+    ivec2 base = ivec2(subOrigin.x, int(page) * side + subOrigin.y);
+    vec2 localTex = tilePhase * vec2(subSize);
+    if ((flags & 2u) == 0u) {
+        ivec2 nearest = ivec2(floor(localTex));
+        ivec2 wrapped = ivec2(sdfWrapTexel(nearest.x, subSize.x), sdfWrapTexel(nearest.y, subSize.y));
+        return atlasTexel(tex, base + wrapped);
+    }
+    vec2 xy = localTex - 0.5f;
+    vec2 fl = floor(xy);
+    ivec2 loRaw = ivec2(fl);
+    ivec2 lo = ivec2(sdfWrapTexel(loRaw.x, subSize.x), sdfWrapTexel(loRaw.y, subSize.y));
+    ivec2 hi = ivec2(sdfWrapTexel(loRaw.x + 1, subSize.x), sdfWrapTexel(loRaw.y + 1, subSize.y));
+    vec2 f = xy - fl;
+    vec4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + ivec2(hi.x, lo.y)), f.x);
+    vec4 b = byteLerp(atlasTexel(tex, base + ivec2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+    return byteLerp(a, b, f.y);
+}
+
 vec4 rectangle(DrawPrim p, vec2 pos, float param, uint flags) {
     vec2 halfExt = (p.bounds.zw - p.bounds.xy) * 0.5;
-    vec2 rel = pos - (p.bounds.xy + halfExt);
+    vec2 rel;
+    if ((flags & 32u) != 0u) {
+        vec2 delta = pos - (p.bounds.xy + p.bounds.zw) * 0.5;
+        float c = unpackRotCos(p.reserved);
+        float s = unpackRotSin(p.reserved);
+        rel = vec2(invRotateX(delta.x, delta.y, c, s), invRotateY(delta.x, delta.y, c, s));
+    } else {
+        rel = pos - (p.bounds.xy + halfExt);
+    }
     float d = sdRoundedBox(rel.x, rel.y, halfExt.x, halfExt.y,
                            p.params.x, p.params.y, p.params.z, p.params.w);
     vec4 fill = unpackRgba(p.fill_rgba), aux = unpackRgba(p.aux_rgba);
@@ -148,21 +180,63 @@ vec4 rectangle(DrawPrim p, vec2 pos, float param, uint flags) {
         float border = coverage(insetBorderCoverage(d, param));
         return quantize(fill * max(0.0, outer - border)) + quantize(aux * border);
     }
-    if ((flags & 1u) != 0u)
-        fill = byteLerp(fill, aux, (pos.y - p.bounds.y) / (p.bounds.w - p.bounds.y));
+    if ((flags & 1u) != 0u) {
+        float gy = ((flags & 32u) != 0u) ? (rel.y + halfExt.y) : (pos.y - p.bounds.y);
+        fill = byteLerp(fill, aux, gy / (p.bounds.w - p.bounds.y));
+    }
     return fill * outer;
 }
 
-vec4 atlasColor(DrawPrim p, vec2 pos, uint kind, uint page, uint flags) {
-    if (any(lessThan(pos, p.bounds.xy)) || any(greaterThanEqual(pos, p.bounds.zw))) discard;
-    vec2 local = (pos - p.bounds.xy) / (p.bounds.zw - p.bounds.xy);
-    vec2 uv = p.params.xy + local * (p.params.zw - p.params.xy);
+vec4 atlasColor(DrawPrim p, vec2 pos, uint kind, uint page, uint flags, float param) {
+    vec2 size = p.bounds.zw - p.bounds.xy;
+    if (!(size.x > 0.0 && size.y > 0.0)) discard;
+    vec2 halfExt = size * 0.5;
+    vec2 localPx;
+    vec2 rel;
+    if ((flags & 32u) != 0u) {
+        vec2 d = pos - (p.bounds.xy + p.bounds.zw) * 0.5;
+        float c = unpackRotCos(p.reserved);
+        float s = unpackRotSin(p.reserved);
+        rel = vec2(invRotateX(d.x, d.y, c, s), invRotateY(d.x, d.y, c, s));
+        localPx = rel + halfExt;
+    } else {
+        localPx = pos - p.bounds.xy;
+        rel = localPx - halfExt;
+    }
+
+    bool roundedSprite = (kind == 3u) && ((flags & 128u) != 0u);
+    float roundCov = 1.0;
+    if (roundedSprite) {
+        float r = sdfClamp(param, 0.0, min(halfExt.x, halfExt.y));
+        roundCov = coverage(sdfCoverage(sdRoundedBox(rel.x, rel.y, halfExt.x, halfExt.y, r, r, r, r)));
+        if (roundCov <= 0.0) discard;
+    } else if ((flags & 32u) != 0u) {
+        if (any(lessThan(localPx, vec2(0.0))) || any(greaterThanEqual(localPx, size))) discard;
+    } else {
+        if (any(lessThan(pos, p.bounds.xy)) || any(greaterThanEqual(pos, p.bounds.zw))) discard;
+    }
+
     vec4 fill = unpackRgba(p.fill_rgba);
     if (kind == 2u) {
+        vec2 uv = p.params.xy + (localPx / size) * (p.params.zw - p.params.xy);
         float a = sampleAtlas(uMaskAtlas, uv, pc.maskScale, page, flags).r;
         return fill * (((flags & 4u) != 0u) ? darken(a) : a);
     }
-    return fill * sampleAtlas(uSpriteAtlas, uv, pc.spriteScale, page, flags);
+
+    vec4 texSample;
+    if ((flags & 64u) != 0u && p.aux0 > 0.0 && p.aux1 > 0.0) {
+        vec2 rawTile = localPx / vec2(p.aux0, p.aux1);
+        vec2 tilePhase = rawTile - floor(rawTile);
+        if (any(isnan(tilePhase))) return vec4(0.0);
+        texSample = sampleAtlasTiled(uSpriteAtlas, p.params, tilePhase, pc.spriteScale, page, flags);
+    } else {
+        vec2 unit = localPx / size;
+        if (roundedSprite) unit = clamp(unit, vec2(0.0), vec2(1.0));
+        vec2 uv = p.params.xy + unit * (p.params.zw - p.params.xy);
+        texSample = sampleAtlas(uSpriteAtlas, uv, pc.spriteScale, page, flags);
+    }
+    vec4 tinted = fill * texSample;
+    return roundedSprite ? quantize(tinted) * roundCov : tinted;
 }
 
 void main() {
@@ -186,11 +260,16 @@ void main() {
     } else if (kind == 1u) { // Shadow
         vec2 center = (p.bounds.xy + p.bounds.zw) * 0.5;
         vec2 rel = pos - center;
+        if ((flags & 32u) != 0u) {
+            float c = unpackRotCos(p.reserved);
+            float s = unpackRotSin(p.reserved);
+            rel = vec2(invRotateX(rel.x, rel.y, c, s), invRotateY(rel.x, rel.y, c, s));
+        }
         float cov = roundedBoxShadow(rel.x, rel.y, p.aux0, p.aux1,
                                      p.params.x, p.params.y, p.params.z, p.params.w, param);
         col = fill * coverage(cov);
     } else if (kind == 2u || kind == 3u) { // GlyphMask | SpriteRgba
-        col = atlasColor(p, pos, kind, page, flags);
+        col = atlasColor(p, pos, kind, page, flags, param);
     } else if (kind == 4u) { // Capsule
         float d = sdCapsule(pos.x, pos.y, p.params.x, p.params.y, p.params.z, p.params.w, param);
         col = fill * coverage(sdfCoverage(d));

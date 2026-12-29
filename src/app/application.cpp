@@ -13,7 +13,10 @@
 namespace nuski::app {
 namespace {
 using namespace window;
-using Clock = std::chrono::steady_clock;
+using SteadyClock = std::chrono::steady_clock;
+constexpr int kDefaultTickIntervalMs = 16;
+constexpr int kMinLiveTickIntervalMs = 8;
+constexpr double kMaxTickDtSeconds = 0.05;
 
 std::shared_ptr<ui::TextResources> systemFont() {
     if (auto font = gfx::defaultSystemFont()) {
@@ -52,7 +55,8 @@ WindowSession::WindowSession(Window& window, std::unique_ptr<ui::Widget> root,
                              std::shared_ptr<ui::TextResources> resources, EventLoop& loop,
                              RendererPolicy renderer, bool headless)
     : context_(std::move(resources), headless ? themeTokens() : systemTheme(), &loop),
-      root_(std::move(root)), presenter_(gpu::createPresenter(window.surfaceHandle(), renderer, &window)) {
+      root_(std::move(root)), presenter_(gpu::createPresenter(window.surfaceHandle(), renderer, &window)),
+      loop_(loop), headless_(headless) {
     // A failed presenter never acquires callback slots or dispatches a close to the root.
     if (!presenter_) return;
     context_.followSystemTheme = !headless;
@@ -77,6 +81,9 @@ void WindowSession::attachAccessibility(EventLoop& loop, const std::weak_ptr<Win
 WindowSession::~WindowSession() { detach(); }
 
 void WindowSession::detach() {
+    cancelTickTimer();
+    tickAwake_ = false;
+    hasLastTick_ = false;
     auto* win = context_.window;
     if (!win) return;
     win->setCloseInterceptor({});
@@ -92,33 +99,129 @@ void WindowSession::detach() {
     presenter_.reset();
 }
 
-void WindowSession::show() { context_.window->show(); }
-void WindowSession::hide() { context_.window->hide(); }
+void WindowSession::show() {
+    if (context_.window) context_.window->show();
+}
+
+void WindowSession::hide() {
+    cancelTickTimer();
+    hasLastTick_ = false;
+    if (context_.window) context_.window->hide();
+}
+
 void WindowSession::requestFrame() {
     if (context_.window) context_.window->requestFrame();
+}
+
+void WindowSession::wakeTick() {
+    if (!context_.window || context_.window->isClosed()) return;
+    const bool wasAwake = tickAwake_;
+    tickAwake_ = true;
+    if (!wasAwake) hasLastTick_ = false;
+    requestFrame();
+}
+
+bool WindowSession::isExposedWindow() const noexcept {
+    auto* w = context_.window;
+    return w && !w->isClosed() && w->isExposed();
+}
+
+bool WindowSession::canPaint() const noexcept {
+    auto* w = context_.window;
+    return isExposedWindow() && w->physicalWidth() && w->physicalHeight();
+}
+
+int WindowSession::tickIntervalMs() const noexcept {
+    if (headless_ || !context_.window) return kDefaultTickIntervalMs;
+    const auto refreshNs = context_.window->presentationRefreshNs();
+    if (refreshNs == 0) return kDefaultTickIntervalMs;
+    return std::clamp(int(refreshNs / 1000000u), kMinLiveTickIntervalMs, kDefaultTickIntervalMs);
+}
+
+double WindowSession::computeTickDt() noexcept {
+    if (headless_) {
+        const auto now = loop_.now();
+        if (!hasLastTick_) {
+            hasLastTick_ = true;
+            lastHeadlessTick_ = now;
+            return 0.0;
+        }
+        const auto diffMs = (now - lastHeadlessTick_).count();
+        lastHeadlessTick_ = now;
+        const double raw = diffMs > 0 ? double(diffMs) * 0.001 : 0.0;
+        return std::clamp(raw, 0.0, kMaxTickDtSeconds);
+    }
+    const auto now = SteadyClock::now();
+    if (!hasLastTick_) {
+        hasLastTick_ = true;
+        lastLiveTick_ = now;
+        return 0.0;
+    }
+    const double raw = std::chrono::duration<double>(now - lastLiveTick_).count();
+    lastLiveTick_ = now;
+    return std::clamp(raw, 0.0, kMaxTickDtSeconds);
+}
+
+void WindowSession::cancelTickTimer() noexcept {
+    if (!tickTimerId_) return;
+    loop_.cancelTimer(tickTimerId_);
+    tickTimerId_ = 0;
+}
+
+void WindowSession::scheduleTick() {
+    if (tickTimerId_ || !isExposedWindow()) return;
+    const std::weak_ptr<WindowSession> weak = self_;
+    tickTimerId_ = loop_.addTimer(tickIntervalMs(), false, [weak] {
+        if (auto s = weak.lock()) s->onTickTimer();
+    });
+}
+
+void WindowSession::onTickTimer() {
+    tickTimerId_ = 0;
+    if (!tickAwake_ || !onTick || !isExposedWindow()) return;
+    requestFrame();
+}
+
+void WindowSession::runTick() {
+    if (!tickAwake_ || !onTick) return;
+    auto tick = onTick;
+    const double dt = computeTickDt();
+    const bool keepTicking = tick(dt);
+    if (!isExposedWindow()) {
+        cancelTickTimer();
+        return;
+    }
+    if (keepTicking) {
+        scheduleTick();
+        return;
+    }
+    tickAwake_ = false;
+    hasLastTick_ = false;
+    cancelTickTimer();
 }
 
 FrameReport WindowSession::render() {
     auto& w = *context_.window;
     if (!presenter_->resize(w.physicalWidth(), w.physicalHeight(), w.scale())) return {};
-    const auto begin = Clock::now();
+    const auto begin = SteadyClock::now();
     context_.RenderFrame(*root_, frame_, float(w.logicalWidth()), float(w.logicalHeight()), w.scale());
-    const auto rendered = Clock::now();
+    const auto rendered = SteadyClock::now();
     const auto result = presenter_->present(frame_, context_.glyphs.atlas, context_.sprites.atlas,
                                             ui::UiContext::rgba(context_.theme.window));
     using Micros = std::chrono::duration<double, std::micro>;
-    return {result, Micros(rendered - begin).count(), Micros(Clock::now() - rendered).count(),
+    return {result, Micros(rendered - begin).count(), Micros(SteadyClock::now() - rendered).count(),
             frame_.prims().size()};
 }
 
 void WindowSession::paint() {
-    auto& w = *context_.window;
-    if (painting_ || !w.isExposed() || !w.physicalWidth() || !w.physicalHeight()) return;
+    if (painting_ || !canPaint()) return;
     struct Reset {
         bool& flag;
         ~Reset() { flag = false; }
     } reset{painting_};
     painting_ = true;
+    runTick();
+    if (!canPaint()) return;
     const auto report = render();
     if (auto notify = onFrame) notify(report);
 }
@@ -223,6 +326,7 @@ WindowHandle Application::create(std::unique_ptr<ui::Widget> root, WindowConfig 
 
 void Application::connect(WindowHandle h, const std::shared_ptr<WindowSession>& s) {
     if (h.index >= sessions_.size()) sessions_.resize(std::size_t(h.index) + 1);
+    s->self_ = s;
     s->context_.windowGeneration = nextGeneration_++;
     sessions_[h.index] = s;
     auto* win = windows_.get(h);

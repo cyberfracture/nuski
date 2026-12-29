@@ -39,12 +39,19 @@ public:
     SkylineAtlas& operator=(SkylineAtlas&& other) noexcept;
     ~SkylineAtlas() = default;
     std::optional<AtlasRegion> allocate(unsigned width, unsigned height);
+    std::optional<AtlasRegion> allocateStreaming(unsigned width, unsigned height,
+                                                 std::optional<unsigned> excludePage = std::nullopt);
     bool write(AtlasRegion region, std::span<const std::uint8_t> pixels, std::size_t stride = 0);
     bool valid(AtlasRegion region) const;
 
     // A fence token pins a page until that exact token is released.
     bool pinPage(unsigned page, std::uint64_t frameFence);
     bool pinPageForRead(unsigned page, std::uint64_t frameFence);
+    bool pageReadPinned(unsigned page) const noexcept;
+    bool pageStreaming(unsigned page) const noexcept;
+    unsigned maxPages() const noexcept { return maxPages_; }
+    void setMaxPages(unsigned maxPages);
+    bool resetStreamingPageIfUnpinned(unsigned page);
     void releaseFrameFence(std::uint64_t frameFence);
     void touchPage(unsigned page);
     void touchPage(unsigned page) const;
@@ -71,6 +78,7 @@ private:
         std::uint64_t mutationSerial{};
         std::uint64_t contentEpoch{1};
         mutable std::uint64_t lastUsedTick{};
+        bool streaming{false};
         struct Mutation {
             std::uint64_t serial{};
             AtlasRect rect;
@@ -91,11 +99,19 @@ private:
 
     void grow(Page& page);
     bool consumeFreshSlot(Page& page, AtlasRect rect);
-    std::optional<unsigned> findEvictablePage() const;
-    std::optional<AtlasRegion> placeExisting(unsigned width, unsigned height, bool growPages);
-    std::optional<AtlasRegion> replacePage(unsigned width, unsigned height);
+    std::optional<unsigned> findEvictablePage(bool streaming,
+                                              std::optional<unsigned> excludePage = std::nullopt) const;
+    std::optional<AtlasRegion> placeOnPage(unsigned index, unsigned width, unsigned height,
+                                           bool growPage);
+    std::optional<AtlasRegion> placeExisting(unsigned width, unsigned height, bool growPages,
+                                             bool streaming = false,
+                                             std::optional<unsigned> excludePage = std::nullopt);
+    std::optional<AtlasRegion> replacePage(unsigned width, unsigned height, bool streaming = false,
+                                           std::optional<unsigned> excludePage = std::nullopt);
+    std::optional<AtlasRegion> fallbackExcludedStreaming(unsigned page, unsigned width,
+                                                         unsigned height);
     unsigned channels() const { return static_cast<unsigned>(format_); }
-    Page makePage(unsigned size, std::uint64_t previousSerial = 0);
+    Page makePage(unsigned size, std::uint64_t previousSerial = 0, bool streaming = false);
 
     AtlasFormat format_;
     unsigned maxPages_;

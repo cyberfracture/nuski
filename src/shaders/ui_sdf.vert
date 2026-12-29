@@ -1,6 +1,8 @@
 #version 450
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#define NUSKI_SDF_SHADER 1
+#include "../../include/nuski/gfx/sdf_common.h"
 
 struct DrawPrim {
     vec4 bounds;      // x0, y0, x1, y1 (physical px)
@@ -50,11 +52,24 @@ void main() {
     DrawPrim p = prims[idx];
     vPrimIdx = idx;
     uint kind = p.kind_page_p & 0xFFu;
+    uint flags = (p.clip_flags >> 16u) & 0xFFFFu;
     bool atlas = kind == 2u || kind == 3u;
     // min/max can select the finite operand when the other is NaN.
     bool invalid = any(isnan(p.bounds));
-    vec2 qMin = atlas ? floor(p.bounds.xy) : p.bounds.xy - vec2(1.0);
-    vec2 qMax = atlas ? ceil(p.bounds.zw) : p.bounds.zw + vec2(1.0);
+    vec4 b = p.bounds;
+    if ((flags & 32u) != 0u && kind != 4u) {
+        invalid = invalid || !(b.x < b.z && b.y < b.w);
+        float c = unpackRotCos(p.reserved);
+        float s = unpackRotSin(p.reserved);
+        vec2 hw = (b.zw - b.xy) * 0.5;
+        vec2 center = (b.xy + b.zw) * 0.5;
+        vec2 rExt = vec2(rotatedHalfExtentX(hw.x, hw.y, c, s),
+                         rotatedHalfExtentY(hw.x, hw.y, c, s));
+        b = vec4(center - rExt, center + rExt);
+    }
+    bool exactAtlas = atlas && (flags & 160u) == 0u;
+    vec2 qMin = exactAtlas ? floor(b.xy) : b.xy - vec2(1.0);
+    vec2 qMax = exactAtlas ? ceil(b.zw) : b.zw + vec2(1.0);
     uint id = p.clip_flags & 0xFFFFu;
     for (int i = 0; i < 16 && id != 0u; ++i) {
         ClipGpu c = clips[id];

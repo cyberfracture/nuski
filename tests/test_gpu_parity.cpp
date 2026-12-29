@@ -1105,6 +1105,252 @@ void testButtonChrome(window::Presenter& presenter) {
     }
 }
 
+Rgba8 npotCheckerColor(unsigned x, unsigned y) {
+    constexpr Rgba8 palette[3]{{44, 88, 68, 255}, {214, 224, 194, 255}, {92, 132, 176, 255}};
+    return palette[(x * 3u + y * 5u + ((x + y) & 1u)) % 3u];
+}
+
+AtlasRegion writePoisonSprite(SkylineAtlas& atlas, unsigned w, unsigned h) {
+    const auto reg = atlas.allocate(w, h).value();
+    std::vector<std::uint8_t> poison(std::size_t(w) * h * 4);
+    for (std::size_t i = 0; i < poison.size(); i += 4) {
+        poison[i] = 255;
+        poison[i + 1] = 0;
+        poison[i + 2] = 255;
+        poison[i + 3] = 255;
+    }
+    require(atlas.write(reg, poison), "poison sprite write failed");
+    return reg;
+}
+
+AtlasRegion writeNpotTiledSprite(SkylineAtlas& atlas, unsigned tileW, unsigned tileH,
+                                 unsigned repsX = 1, unsigned repsY = 1) {
+    const unsigned w = tileW * repsX, h = tileH * repsY;
+    const auto reg = atlas.allocate(w, h).value();
+    std::vector<std::uint8_t> pixels;
+    pixels.reserve(std::size_t(w) * h * 4);
+    for (unsigned y = 0; y < h; ++y) {
+        for (unsigned x = 0; x < w; ++x) {
+            const auto c = npotCheckerColor(x % tileW, y % tileH);
+            pixels.insert(pixels.end(), {c.r, c.g, c.b, c.a});
+        }
+    }
+    require(atlas.write(reg, pixels), "NPOT tiled sprite write failed");
+    return reg;
+}
+
+AtlasRegion writeSplitCardSprite(SkylineAtlas& atlas) {
+    constexpr unsigned w = 40, h = 56;
+    const auto reg = atlas.allocate(w, h).value();
+    std::vector<std::uint8_t> pixels;
+    pixels.reserve(std::size_t(w) * h * 4);
+    for (unsigned y = 0; y < h; ++y) {
+        const Rgba8 c = y < h / 2 ? Rgba8{228, 172, 44, 255} : Rgba8{36, 76, 168, 255};
+        for (unsigned x = 0; x < w; ++x) {
+            pixels.insert(pixels.end(), {c.r, c.g, c.b, c.a});
+        }
+    }
+    require(atlas.write(reg, pixels), "split card sprite write failed");
+    return reg;
+}
+
+Rgba8 readRgbaAt(std::span<const std::uint8_t> pixels, unsigned x, unsigned y) {
+    const std::size_t i = (std::size_t(y) * width + x) * 4;
+    return {pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]};
+}
+
+void verifyNoMagentaBleed(std::span<const std::uint8_t> pixels) {
+    for (std::size_t i = 0; i < pixels.size(); i += 4) {
+        const bool magenta = pixels[i] > 235 && pixels[i + 1] < 20 && pixels[i + 2] > 235;
+        require(!magenta, "atlas neighbor magenta bled into tiled or rounded sprite");
+    }
+}
+
+void verifyExactNearestNpot(std::span<const std::uint8_t> pixels,
+                            unsigned bx, unsigned by, unsigned bw, unsigned bh) {
+    for (unsigned y = 0; y < bh; ++y) {
+        for (unsigned x = 0; x < bw; ++x) {
+            require(readRgbaAt(pixels, bx + x, by + y) == npotCheckerColor(x % 13u, y % 17u),
+                    "NPOT nearest tile repeat pixel mismatch");
+        }
+    }
+}
+
+void verifyToroidalBilinearSeam(SkylineAtlas& masks, SkylineAtlas& sprites,
+                                AtlasRegion tile1x1, AtlasRegion tile2x2) {
+    DrawList tiledList, predupList;
+    Painter(tiledList).drawSpriteEx({16, 16, 52, 68}, tile1x1,
+                                    {.flags = Bilinear, .tileWidth = 26.0f, .tileHeight = 34.0f});
+    Painter(predupList).drawSprite({16, 16, 52, 68}, tile2x2, {255, 255, 255, 255}, Bilinear);
+    SoftwareBackend swTiled, swPredup;
+    require(swTiled.resize(width, height, FramebufferFormat::RGBA8), "seam swTiled resize failed");
+    require(swPredup.resize(width, height, FramebufferFormat::RGBA8), "seam swPredup resize failed");
+    swTiled.render(tiledList, masks, sprites, clear);
+    swPredup.render(predupList, masks, sprites, clear);
+    for (unsigned y = 20; y < 80; ++y) {
+        for (unsigned x = 20; x < 64; ++x) {
+            const auto a = readRgbaAt(swTiled.pixels(), x, y);
+            const auto b = readRgbaAt(swPredup.pixels(), x, y);
+            const bool close = std::abs(int(a.r) - b.r) <= 1 && std::abs(int(a.g) - b.g) <= 1 &&
+                               std::abs(int(a.b) - b.b) <= 1 && std::abs(int(a.a) - b.a) <= 1;
+            require(close, "toroidal bilinear tile seam diverged from seamless reference");
+        }
+    }
+}
+
+void testNpotTiledParity(window::Presenter* presenter) {
+    AtlasScene s;
+    (void)writePoisonSprite(s.sprites, 13, 17);
+    const auto tile1x1 = writeNpotTiledSprite(s.sprites, 13, 17, 1, 1);
+    (void)writePoisonSprite(s.sprites, 13, 17);
+    const auto tile2x2 = writeNpotTiledSprite(s.sprites, 13, 17, 2, 2);
+    verifyToroidalBilinearSeam(s.masks, s.sprites, tile1x1, tile2x2);
+
+    Painter painter(s.list);
+    painter.drawSpriteEx({8, 8, 91, 85}, tile1x1,
+                         {.flags = 0, .tileWidth = 13.0f, .tileHeight = 17.0f});
+    painter.drawSpriteEx({112, 10, 132, 82}, tile1x1,
+                         {.flags = Bilinear, .tileWidth = 21.5f, .tileHeight = 25.25f});
+    painter.drawSpriteEx({96, 114, 116, 68}, tile1x1,
+                         {.tint = {245, 250, 255, 240}, .flags = Bilinear,
+                          .rotationRadians = 0.37f, .cornerRadius = 14.0f,
+                          .tileWidth = 19.0f, .tileHeight = 23.0f});
+
+    std::vector<std::uint8_t> pixels;
+    if (presenter) {
+        require(presenter->resize(width, height, 1.0f), "NPOT parity resize failed");
+        pixels = parityAt(*presenter, s.list, s.masks, s.sprites, width, height);
+    } else {
+        SoftwareBackend sw;
+        require(sw.resize(width, height, FramebufferFormat::RGBA8), "NPOT sw resize failed");
+        sw.render(s.list, s.masks, s.sprites, clear);
+        pixels.assign(sw.pixels().begin(), sw.pixels().end());
+    }
+    verifyNoMagentaBleed(pixels);
+    verifyExactNearestNpot(pixels, 8, 8, 91, 85);
+}
+
+void checkRotatedCardPixels(std::span<const std::uint8_t> pixels) {
+    constexpr Rgba8 amber{228, 172, 44, 255};
+    constexpr Rgba8 navy{36, 76, 168, 255};
+    constexpr Rgba8 green{56, 168, 116, 255};
+    constexpr Rgba8 coral{230, 90, 50, 255};
+    require(readRgbaAt(pixels, 210, 60) == amber, "clockwise +90 deg top half must move right");
+    require(readRgbaAt(pixels, 182, 60) == navy, "clockwise +90 deg bottom half must move left");
+    require(readRgbaAt(pixels, 74, 98) == clear, "rotated opaque rect leaked unrotated interior");
+    require(readRgbaAt(pixels, 108, 86) == green, "rotated opaque rect clipped top apex");
+    require(readRgbaAt(pixels, 42, 44) == coral, "DrawList::append culled rotated corner in clip");
+}
+
+void testRotatedPrimsParity(window::Presenter* presenter, Scene& scene) {
+    AtlasScene s;
+    (void)writePoisonSprite(s.sprites, 16, 16);
+    const auto splitCard = writeSplitCardSprite(s.sprites);
+    (void)writePoisonSprite(s.sprites, 16, 16);
+    const auto glyph = s.masks.allocate(24, 24).value();
+    writeMask(s.masks, glyph, 2);
+
+    Painter painter(s.list);
+    // Unrotated box [10, 26] x [12, 76] is disjoint from clip [34, 58] x [30, 58],
+    // while +90 deg rotated box [-14, 50] x [36, 52] pokes into the clip.
+    painter.pushClip({34, 30, 24, 28});
+    painter.fillRoundedRectRotated({10, 12, 16, 64}, CornerRadii::uniform(3),
+                                   {230, 90, 50, 255}, 1.5707963f);
+    painter.popClip();
+
+    painter.drawSpriteEx({176, 32, 40, 56}, splitCard,
+                         {.flags = Bilinear, .rotationRadians = 1.5707963f, .cornerRadius = 8.0f});
+    painter.fillRoundedRectRotated({72, 96, 72, 72}, CornerRadii::uniform(6),
+                                   {56, 168, 116, 255}, 0.7853982f);
+    painter.drawShadowRotated({12, 86, 48, 68}, CornerRadii::uniform(9),
+                              {3.0f, 5.0f}, 5.5f, {0, 0, 0, 170}, -0.34f);
+    painter.drawSpriteEx({12, 86, 48, 68}, splitCard,
+                         {.tint = {245, 240, 255, 240}, .flags = Bilinear,
+                          .rotationRadians = -0.34f, .cornerRadius = 9.0f});
+    painter.drawRoundedRectRotated({166, 114, 68, 52}, {10, 6, 10, 6},
+                                   {80, 110, 190, 210}, 2.5f, {250, 210, 90, 255}, 0.48f);
+    painter.drawGlyph({120, 16, 28, 28}, glyph, {240, 220, 150, 255}, Bilinear | StemDarkening);
+    auto& rotGlyph = const_cast<DrawPrim&>(s.list.prims().back());
+    rotGlyph.flags = static_cast<std::uint16_t>(rotGlyph.flags | Rotated);
+    rotGlyph.reserved = (std::uint32_t(6270u) << 16u) | 15137u; // ~22.5 deg in Q1.14
+
+    std::vector<std::uint8_t> pixels;
+    if (presenter) {
+        require(presenter->resize(width, height, 1.0f), "rotated prims parity resize failed");
+        pixels = parityAt(*presenter, s.list, s.masks, s.sprites, width, height);
+    } else {
+        SoftwareBackend sw;
+        require(sw.resize(width, height, FramebufferFormat::RGBA8), "rotated sw resize failed");
+        sw.render(s.list, s.masks, s.sprites, clear);
+        pixels.assign(sw.pixels().begin(), sw.pixels().end());
+    }
+    (void)scene;
+    verifyNoMagentaBleed(pixels);
+    checkRotatedCardPixels(pixels);
+}
+
+DrawList buildRotatedSweepFrame(AtlasRegion card, AtlasRegion felt, unsigned step) {
+    DrawList list;
+    Painter painter(list);
+    painter.drawSpriteEx({0, 0, float(width), 28.0f}, felt,
+                         {.flags = Bilinear, .tileWidth = 17.0f, .tileHeight = 19.0f});
+    painter.fillRoundedRectRotated({12, 136, 36, 36}, CornerRadii::uniform(6),
+                                   {70, 120, 180, 220}, 0.25f);
+    if (step >= 8) return list;
+    const unsigned pose = step >= 4 ? step - 1 : step;
+    const float x = 18.0f + float(pose) * 26.5f;
+    const float y = 20.0f + float(pose) * 13.25f;
+    const float angle = -0.75f + float(pose) * 0.31f;
+    const RectF box{x, y, 44.0f, 62.0f};
+    painter.drawShadowRotated(box, CornerRadii::uniform(8), {3.0f, 4.0f}, 5.0f,
+                              {0, 0, 0, 165}, angle);
+    painter.drawSpriteEx(box, card,
+                         {.flags = Bilinear, .rotationRadians = angle, .cornerRadius = 8.0f});
+    painter.drawRoundedRectRotated(box, CornerRadii::uniform(8), {0, 0, 0, 0},
+                                   1.5f, {245, 235, 210, 240}, angle);
+    return list;
+}
+
+void testRotatedDamageSweepSoftware() {
+    AtlasScene s;
+    const auto felt = writeNpotTiledSprite(s.sprites, 13, 17);
+    const auto card = writeSplitCardSprite(s.sprites);
+    SoftwareBackend inc, full;
+    require(inc.resize(width, height, FramebufferFormat::RGBA8), "sweep inc resize failed");
+    require(full.resize(width, height, FramebufferFormat::RGBA8), "sweep full resize failed");
+    for (unsigned step = 0; step <= 8; ++step) {
+        const auto list = buildRotatedSweepFrame(card, felt, step);
+        inc.renderIncremental(list, s.masks, s.sprites, clear);
+        if (step == 4) {
+            require(inc.damagedRects().empty(), "unchanged rotated frame emitted damage");
+        }
+        full.render(list, s.masks, s.sprites, clear);
+        require(std::ranges::equal(inc.pixels(), full.pixels()),
+                "software incremental rotated sweep left damage ghost across 64x64 tiles");
+    }
+}
+
+void testRotatedDamageSweepGpu(window::Presenter& incremental) {
+    require(incremental.resize(width, height, 1.0f), "sweep GPU resize failed");
+    AtlasScene s;
+    const auto felt = writeNpotTiledSprite(s.sprites, 13, 17);
+    const auto card = writeSplitCardSprite(s.sprites);
+    auto fresh = gpu::createGpuPresenter(headless(), true);
+    require(bool(fresh), "fresh GPU presenter for rotated sweep failed");
+    for (unsigned step = 0; step <= 8; ++step) {
+        const auto list = buildRotatedSweepFrame(card, felt, step);
+        const auto actual = renderGpu(incremental, list, s, clear);
+        require(fresh->resize(width + 1, height, 1.0f) && fresh->resize(width, height, 1.0f),
+                "fresh GPU presenter reset resize failed");
+        const auto expected = renderGpu(*fresh, list, s, clear);
+        require(actual == expected, "GPU incremental rotated sweep left damage ghost");
+        SoftwareBackend sw;
+        require(sw.resize(width, height, FramebufferFormat::RGBA8), "sweep parity sw resize");
+        sw.render(list, s.masks, s.sprites, clear);
+        compareSize(sw.pixels(), actual, width, height);
+    }
+}
+
 int hardware(Scene& scene) {
     auto info = gpu::queryGpuInfo();
     if (!info.available) {
@@ -1141,6 +1387,9 @@ int hardware(Scene& scene) {
 
     auto combined = buildCombinedRectAndGradientScene();
     parityAt(*presenter, combined.list, combined.masks, combined.sprites, width, height);
+    testNpotTiledParity(presenter.get());
+    testRotatedPrimsParity(presenter.get(), scene);
+    testRotatedDamageSweepGpu(*presenter);
     testClipFallbackRecovery(scene);
     testRapidResize(*presenter, scene);
     testButtonChrome(*presenter);
@@ -1163,6 +1412,9 @@ int main(int argc, char** argv) {
         hybridFallbackAndMixed(scene);
         hybridRapidResize(scene);
         testHybridSoftwareIncrementalDamage();
+        testNpotTiledParity(nullptr);
+        testRotatedPrimsParity(nullptr, scene);
+        testRotatedDamageSweepSoftware();
         return 0;
     }
     return hardware(scene);

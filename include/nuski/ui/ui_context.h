@@ -11,8 +11,14 @@
 #include <nuski/gfx/text_layout.h>
 #include <nuski/window/window.h>
 #include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
+#include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -187,6 +193,11 @@ public:
     // Keys identify immutable image content.
     std::optional<gfx::AtlasRegion> find(const std::string& key) const;
     std::optional<gfx::AtlasRegion> get(std::string key, const gfx::Image&);
+    void setMaxPages(unsigned maxPages);
+    std::optional<gfx::AtlasRegion> updateStreaming(
+        std::string_view key, unsigned width, unsigned height,
+        std::span<const std::uint8_t> premulRgba, std::size_t stride = 0);
+    void releaseStreaming(std::string_view key);
 
 private:
     friend class GlyphAtlasCache;
@@ -194,10 +205,26 @@ private:
         int left{}, top{};
         float width{}, height{};
     };
+    struct StreamingEntry {
+        std::array<gfx::AtlasRegion, 2> slots{};
+        gfx::AtlasRegion published{};
+        unsigned bucketW{};
+        unsigned bucketH{};
+        std::uint8_t active{0};
+        bool hasPublished{false};
+    };
     void prune();
+    void syncStreamingAtlas();
+    std::optional<gfx::AtlasRegion> writeStreamingSlot(
+        StreamingEntry& entry, std::uint8_t slotIndex, unsigned width, unsigned height,
+        std::span<const std::uint8_t> premulRgba, std::size_t stride);
+    bool pageUsedByStreaming(unsigned page) const noexcept;
+    unsigned maxPages_{4};
+    std::uint64_t streamingIdentity_{0};
     std::vector<std::uint64_t> prevPageEpochs_;
     std::map<std::string, gfx::AtlasRegion> entries_;
     std::map<std::string, ColorGlyphMetrics> colorGlyphs_;
+    std::map<std::string, StreamingEntry, std::less<>> streaming_;
 };
 
 // Share the font collection, glyph atlas and bounded caches on the same UI thread.
@@ -401,6 +428,8 @@ public:
     void requestA11yResync(AccessibilityObserver* observer = nullptr);
     AccessibilityObserver* accessibilityObserver() const;
     void announce(std::string_view title, std::string_view detail = {}, bool polite = true);
+    void setCursorOverride(std::optional<window::CursorShape> shape);
+    std::optional<window::CursorShape> cursorOverride() const noexcept { return cursorOverride_; }
 
     RectF physical(RectF) const;
     void fill(Painter&, RectF, Color, float radius = 0) const;
@@ -542,6 +571,7 @@ private:
     std::unique_ptr<Animator> animator_;
     EventLoop* animatorLoop_{};
     window::CursorShape lastCursor_{window::CursorShape::Default};
+    std::optional<window::CursorShape> cursorOverride_;
     struct TransientOverlay {
         WeakRef<Widget> stack;
         WeakRef<Widget> layer;

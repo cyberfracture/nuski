@@ -5,6 +5,7 @@
 #include <nuski/ui/ui_context.h>
 #include <nuski/window/window_manager.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -37,10 +38,12 @@ public:
     void show();
     void hide();
     void requestFrame();
+    void wakeTick();
     std::function<bool()> onCloseRequested;
     std::function<void()> onClosing;
     std::function<void(const FrameReport&)> onFrame;
     std::function<void(const ThemeTokens&)> onThemeChanged;
+    std::function<bool(double dtSeconds)> onTick;
 
 private:
     friend class Application;
@@ -52,6 +55,14 @@ private:
     void paint();
     FrameReport render();
     void detach();
+    bool canPaint() const noexcept;
+    bool isExposedWindow() const noexcept;
+    int tickIntervalMs() const noexcept;
+    double computeTickDt() noexcept;
+    void runTick();
+    void scheduleTick();
+    void cancelTickTimer() noexcept;
+    void onTickTimer();
 
     ui::UiContext context_;
     std::unique_ptr<ui::Widget> root_;
@@ -60,6 +71,14 @@ private:
     gfx::DrawList frame_;
     bool painting_{};
     WeakRef<ui::Widget> resumeFocus_;
+    EventLoop& loop_;
+    bool headless_{};
+    std::weak_ptr<WindowSession> self_;
+    EventLoop::TimerId tickTimerId_{};
+    bool tickAwake_{true};
+    bool hasLastTick_{};
+    Clock::Time lastHeadlessTick_{};
+    std::chrono::steady_clock::time_point lastLiveTick_{};
 };
 
 // Passing an explicit WindowConfig always respects its renderer, including HybridAuto.

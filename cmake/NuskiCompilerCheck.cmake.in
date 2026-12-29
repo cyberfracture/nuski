@@ -103,7 +103,7 @@ if(MSVC AND (_nuski_sdk_compiler_id STREQUAL "MSVC" OR _nuski_sdk_msvc_crt))
 
   foreach(_nuski_mod IN ITEMS
       core gfx window desktop gpu ui agent i18n a11y dock
-      canvas pdf devtools store app richtext html dialogs net editing)
+      canvas pdf devtools store app richtext html dialogs net editing audio)
     if(TARGET Nuski::${_nuski_mod})
       get_target_property(_nuski_tgt_imported Nuski::${_nuski_mod} IMPORTED)
       if(_nuski_tgt_imported)

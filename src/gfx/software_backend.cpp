@@ -43,6 +43,7 @@ namespace {
 
 using detail::PixelBox;
 constexpr unsigned kTileSize = DamageTracker::kTileSize;
+constexpr std::uint16_t kExtendedPrimFlags = Rotated | TileRepeat | RoundedSprite;
 
 struct FrameTarget {
     std::uint8_t* pixels{};
@@ -357,6 +358,8 @@ struct Texture {
     }
 
     Rgba8 sample(float x, float y, bool bilinear) const;
+    Rgba8 sampleTiled(float p0, float p1, float p2, float p3,
+                      float tu, float tv, bool bilinear) const;
 };
 
 Rgba8 Texture::sample(float x, float y, bool bilinear) const {
@@ -368,6 +371,35 @@ Rgba8 Texture::sample(float x, float y, bool bilinear) const {
     if (!bilinear) return texel(x0, y0);
     const auto x1 = std::min(x0 + 1, size - 1), y1 = std::min(y0 + 1, size - 1);
     const auto u = unsigned((x - x0) * 256 + 0.5f), v = unsigned((y - y0) * 256 + 0.5f);
+    return lerp(lerp(texel(x0, y0), texel(x1, y0), u), lerp(texel(x0, y1), texel(x1, y1), u), v);
+}
+
+Rgba8 Texture::sampleTiled(float p0, float p1, float p2, float p3,
+                           float tu, float tv, bool bilinear) const {
+    if (size == 0 || !std::isfinite(tu) || !std::isfinite(tv)) return {};
+    const int side = static_cast<int>(size);
+    const int subX0 = std::clamp(static_cast<int>(std::floor(p0 * SkylineAtlas::maxSize + 0.5f)), 0, side - 1);
+    const int subY0 = std::clamp(static_cast<int>(std::floor(p1 * SkylineAtlas::maxSize + 0.5f)), 0, side - 1);
+    const int subX1 = std::clamp(static_cast<int>(std::floor(p2 * SkylineAtlas::maxSize + 0.5f)), subX0 + 1, side);
+    const int subY1 = std::clamp(static_cast<int>(std::floor(p3 * SkylineAtlas::maxSize + 0.5f)), subY0 + 1, side);
+    const int subW = subX1 - subX0;
+    const int subH = subY1 - subY0;
+    const float lx = tu * float(subW);
+    const float ly = tv * float(subH);
+    if (!bilinear) {
+        const int wx = sdf::sdfWrapTexel(static_cast<int>(std::floor(lx)), subW);
+        const int wy = sdf::sdfWrapTexel(static_cast<int>(std::floor(ly)), subH);
+        return texel(unsigned(subX0 + wx), unsigned(subY0 + wy));
+    }
+    const float xyX = lx - 0.5f, xyY = ly - 0.5f;
+    const float flX = std::floor(xyX), flY = std::floor(xyY);
+    const int loRawX = static_cast<int>(flX), loRawY = static_cast<int>(flY);
+    const auto x0 = unsigned(subX0 + sdf::sdfWrapTexel(loRawX, subW));
+    const auto y0 = unsigned(subY0 + sdf::sdfWrapTexel(loRawY, subH));
+    const auto x1 = unsigned(subX0 + sdf::sdfWrapTexel(loRawX + 1, subW));
+    const auto y1 = unsigned(subY0 + sdf::sdfWrapTexel(loRawY + 1, subH));
+    const auto u = unsigned(std::clamp(xyX - flX, 0.0f, 1.0f) * 256.0f + 0.5f);
+    const auto v = unsigned(std::clamp(xyY - flY, 0.0f, 1.0f) * 256.0f + 0.5f);
     return lerp(lerp(texel(x0, y0), texel(x1, y0), u), lerp(texel(x0, y1), texel(x1, y1), u), v);
 }
 
@@ -387,8 +419,26 @@ unsigned gradientStep(float y, float y0, float y1) noexcept {
     return static_cast<unsigned>(std::clamp(ratio, 0.0f, 1.0f) * 256.0f + 0.5f);
 }
 
+void primRelCoords(const DrawPrim& p, float x, float y, float hw, float hh,
+                   float& lx, float& ly) noexcept {
+    if ((p.flags & Rotated) == 0) {
+        lx = x - p.x0 - hw;
+        ly = y - p.y0 - hh;
+        return;
+    }
+    const float dx = x - (p.x0 + p.x1) * 0.5f;
+    const float dy = y - (p.y0 + p.y1) * 0.5f;
+    const float c = sdf::unpackRotCos(p.reserved);
+    const float s = sdf::unpackRotSin(p.reserved);
+    lx = sdf::invRotateX(dx, dy, c, s);
+    ly = sdf::invRotateY(dx, dy, c, s);
+}
+
 Rgba8 rectColor(const DrawPrim& p, float x, float y) {
-    const float distance = boxDistance(x, y, primBox(p));
+    const float hw = (p.x1 - p.x0) * 0.5f, hh = (p.y1 - p.y0) * 0.5f;
+    float lx{}, ly{};
+    primRelCoords(p, x, y, hw, hh, lx, ly);
+    const float distance = sdf::sdRoundedBox(lx, ly, hw, hh, p.p0, p.p1, p.p2, p.p3);
     const auto fill = Rgba8::unpack(p.fill_rgba);
     const auto aux = Rgba8::unpack(p.aux_rgba);
     const auto outer = coverageByte(sdf::sdfCoverage(distance));
@@ -397,30 +447,91 @@ Rgba8 rectColor(const DrawPrim& p, float x, float y) {
         return add(scale(fill, std::uint8_t(outer - std::min(outer, border))), scale(aux, border));
     }
     if (p.flags & VerticalGradient) {
-        return scale(lerp(fill, aux, gradientStep(y, p.y0, p.y1)), outer);
+        const float gy = (p.flags & Rotated) != 0 ? (p.y0 + ly + hh) : y;
+        return scale(lerp(fill, aux, gradientStep(gy, p.y0, p.y1)), outer);
     }
     return scale(fill, outer);
 }
 
 Rgba8 shadowColor(const DrawPrim& p, float x, float y) {
-    const float cx = p.x0 + (p.x1 - p.x0) * 0.5f, cy = p.y0 + (p.y1 - p.y0) * 0.5f;
-    const float coverage = sdf::roundedBoxShadow(x - cx, y - cy, p.aux0, p.aux1,
+    float rx = x - (p.x0 + (p.x1 - p.x0) * 0.5f);
+    float ry = y - (p.y0 + (p.y1 - p.y0) * 0.5f);
+    if ((p.flags & Rotated) != 0) {
+        const float dx = x - (p.x0 + p.x1) * 0.5f;
+        const float dy = y - (p.y0 + p.y1) * 0.5f;
+        const float c = sdf::unpackRotCos(p.reserved);
+        const float s = sdf::unpackRotSin(p.reserved);
+        rx = sdf::invRotateX(dx, dy, c, s);
+        ry = sdf::invRotateY(dx, dy, c, s);
+    }
+    const float coverage = sdf::roundedBoxShadow(rx, ry, p.aux0, p.aux1,
                                                  p.p0, p.p1, p.p2, p.p3, p.param_8_8 / 256.0f);
     return scale(Rgba8::unpack(p.fill_rgba), coverageByte(coverage));
 }
 
+Rgba8 sampleSpriteTexel(const DrawPrim& p, const Texture& texture,
+                        float localX, float localY, float w, float h, bool rounded) {
+    const bool bilinear = (p.flags & Bilinear) != 0;
+    if ((p.flags & TileRepeat) != 0 && p.aux0 > 0.0f && p.aux1 > 0.0f) {
+        const float rawU = localX / p.aux0, rawV = localY / p.aux1;
+        return texture.sampleTiled(p.p0, p.p1, p.p2, p.p3,
+                                   rawU - std::floor(rawU), rawV - std::floor(rawV), bilinear);
+    }
+    float u = localX / w, v = localY / h;
+    if (rounded) {
+        u = std::clamp(u, 0.0f, 1.0f);
+        v = std::clamp(v, 0.0f, 1.0f);
+    }
+    return texture.sample((p.p0 + u * (p.p2 - p.p0)) * SkylineAtlas::maxSize,
+                          (p.p1 + v * (p.p3 - p.p1)) * SkylineAtlas::maxSize, bilinear);
+}
+
+bool imageLocalCoords(const DrawPrim& p, float x, float y,
+                      float& localX, float& localY, std::uint8_t& roundCov) {
+    const float w = p.x1 - p.x0, h = p.y1 - p.y0;
+    if (!(w > 0.0f && h > 0.0f)) return false;
+    const float hw = w * 0.5f, hh = h * 0.5f;
+    float lx{}, ly{};
+    if ((p.flags & Rotated) != 0) {
+        primRelCoords(p, x, y, hw, hh, lx, ly);
+        localX = lx + hw;
+        localY = ly + hh;
+    } else {
+        localX = x - p.x0;
+        localY = y - p.y0;
+        lx = localX - hw;
+        ly = localY - hh;
+    }
+    if (p.kind == std::uint8_t(PrimKind::SpriteRgba) && (p.flags & RoundedSprite) != 0) {
+        const float r = sdf::sdfClamp(p.param_8_8 / 256.0f, 0.0f, std::min(hw, hh));
+        roundCov = coverageByte(sdf::sdfCoverage(sdf::sdRoundedBox(lx, ly, hw, hh, r, r, r, r)));
+        return roundCov != 0;
+    }
+    roundCov = 255;
+    if ((p.flags & Rotated) != 0) {
+        return localX >= 0.0f && localX < w && localY >= 0.0f && localY < h;
+    }
+    return contains(primBox(p), x, y);
+}
+
 Rgba8 imageColor(const DrawPrim& p, float x, float y, const Texture& texture) {
-    if (!contains(primBox(p), x, y)) return {};
-    const float u = (x - p.x0) / (p.x1 - p.x0), v = (y - p.y0) / (p.y1 - p.y0);
-    const auto sample = texture.sample((p.p0 + u * (p.p2 - p.p0)) * SkylineAtlas::maxSize,
-                                       (p.p1 + v * (p.p3 - p.p1)) * SkylineAtlas::maxSize,
-                                       (p.flags & Bilinear) != 0);
+    float localX{}, localY{};
+    std::uint8_t roundCov = 255;
+    if (!imageLocalCoords(p, x, y, localX, localY, roundCov)) return {};
+    const float w = p.x1 - p.x0, h = p.y1 - p.y0;
     const auto tint = Rgba8::unpack(p.fill_rgba);
     if (p.kind == std::uint8_t(PrimKind::GlyphMask)) {
+        const float u = localX / w, v = localY / h;
+        const auto sample = texture.sample((p.p0 + u * (p.p2 - p.p0)) * SkylineAtlas::maxSize,
+                                           (p.p1 + v * (p.p3 - p.p1)) * SkylineAtlas::maxSize,
+                                           (p.flags & Bilinear) != 0);
         return scale(tint, p.flags & StemDarkening ? glyphStemDarkening[sample.a] : sample.a);
     }
-    return {mul255Fast(sample.r, tint.r), mul255Fast(sample.g, tint.g),
-            mul255Fast(sample.b, tint.b), mul255Fast(sample.a, tint.a)};
+    const bool rounded = (p.flags & RoundedSprite) != 0;
+    const auto sample = sampleSpriteTexel(p, texture, localX, localY, w, h, rounded);
+    const Rgba8 tinted{mul255Fast(sample.r, tint.r), mul255Fast(sample.g, tint.g),
+                       mul255Fast(sample.b, tint.b), mul255Fast(sample.a, tint.a)};
+    return rounded ? scale(tinted, roundCov) : tinted;
 }
 
 Rgba8 shade(const DrawPrim& p, float x, float y, const Texture& texture) {
@@ -482,6 +593,7 @@ struct ExactGlyphInfo {
 };
 
 ExactGlyphInfo matchExact1to1Glyph(const DrawPrim& p, const Texture& tex) {
+    if ((p.flags & kExtendedPrimFlags) != 0) return {};
     if (!isUnfilteredR8Glyph(p, tex) || !allInteger(p.x0, p.y0, p.x1, p.y1)) return {};
     const float uvX0 = p.p0 * SkylineAtlas::maxSize, uvY0 = p.p1 * SkylineAtlas::maxSize;
     const float uvX1 = p.p2 * SkylineAtlas::maxSize, uvY1 = p.p3 * SkylineAtlas::maxSize;
@@ -501,6 +613,7 @@ RectInteriorKind classifyRectInterior(const DrawPrim& p) noexcept {
 }
 
 bool isOpaqueSolidInterior(const DrawPrim& p, bool fastClip) noexcept {
+    if ((p.flags & kExtendedPrimFlags) != 0) return false;
     if (!fastClip || p.kind != std::uint8_t(PrimKind::RoundedRect)) return false;
     if ((p.fill_rgba >> 24) != 255) return false;
     return p.param_8_8 != 0 || (p.flags & VerticalGradient) == 0;
@@ -649,7 +762,8 @@ void drawRoundedRectInteriorBand(FrameTarget target, const DrawPrim& p, PixelBox
 }
 
 void drawRoundedRectFast(FrameTarget target, const DrawPrim& p, PixelBox box) {
-    if (!safeRoundedInterior(p) || p.x1 <= p.x0 || p.y1 <= p.y0) {
+    if ((p.flags & kExtendedPrimFlags) != 0 || !safeRoundedInterior(p) ||
+        p.x1 <= p.x0 || p.y1 <= p.y0) {
         for (int y = box.top; y < box.bottom; ++y) {
             drawRoundedRectEdgeSpan(target, p, y, box.left, box.right);
         }
@@ -1034,7 +1148,8 @@ void SoftwareBackend::draw(const DrawList& list, const DrawPrim& p,
     const auto box = bounds.intersected(clip);
     if (box.empty()) return;
     const FrameTarget target{pixels_.data(), width_, height_, format_};
-    if (fastClip && p.kind == std::uint8_t(PrimKind::RoundedRect)) {
+    if (fastClip && p.kind == std::uint8_t(PrimKind::RoundedRect) &&
+        (p.flags & kExtendedPrimFlags) == 0) {
         drawRoundedRectFast(target, p, box);
         return;
     }

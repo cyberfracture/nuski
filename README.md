@@ -259,12 +259,14 @@ flowchart TB
 | **`Nuski::devtools`** | Live F12 `DevToolsInspector` overlay HUD (Semantic Tree, Contrast Audits, Live Perf Counters) ignored by host layout/hit-testing |
 | **`Nuski::store`** | Durable CRC32C write-ahead log (WAL), copy-on-write MVCC snapshots, prefix scans, reactive cross-loop `watchPrefix` live queries |
 | **`Nuski::net`** | Non-blocking `EventLoop`-integrated HTTP/1.1 client, full-duplex RFC 6455 WebSocket client, pluggable TLS stream transport |
+| **`Nuski::audio`** | Pure C++20 WAV decoder, 32-voice 4-bus lock-free SPSC software mixer with pitch/pan/anti-click ramps/soft limiter, deterministic headless `renderFrames()`, and runtime-loaded Linux Pulse/ALSA, Win32, and macOS CoreAudio backends |
+| **`Nuski::holo`** | Pure C++20 SIMD-accelerated (AVX2/NEON/SWAR) scientific & 3D/2.5D/geospatial instrument engine (`HoloFb` + half-res Z-buffer, analytical SDF/AA primitives, 3D parametric meshes, geological cutaway heightfields, planetary spheres & translucent rings, 6-projection `HoloGeo`, 12 MiB LRU `BackdropCache`, P31 afterglow + 2.5× optical loupe, and read-fence-safe streaming `HoloViewport`) |
 
 ### Strict Runtime Dependency Contract (Linux)
 
 ```text
 DT_NEEDED (readelf -d):   libstdc++.so.6 · libm.so.6 · libgcc_s.so.1 · libc.so.6
-Runtime dlopen allowlist: libwayland-client.so.0 · libxcb.so.1 · libxkbcommon.so.0 · libvulkan.so.1
+Runtime dlopen allowlist: libwayland-client.so.0 · libxcb.so.1 · libxkbcommon.so.0 · libvulkan.so.1 · libpulse-simple.so.0 · libasound.so.2
 ```
 
 Zero `libdbus`, zero `libxkbcommon-x11`, zero `HarfBuzz`, zero `FreeType`, zero `ICU`, zero `Skia`, zero `SQLite`, zero `OpenSSL`.

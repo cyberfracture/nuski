@@ -1225,6 +1225,126 @@ std::optional<gfx::AtlasRegion> SpriteAtlasCache::get(std::string key, const gfx
     return entries_[std::move(key)] = *region;
 }
 
+namespace {
+unsigned quantizeStreamingBucket(unsigned dim) noexcept {
+    return std::min((dim + 63u) & ~63u, gfx::SkylineAtlas::maxSize - 2u);
+}
+
+bool validStreamingDims(unsigned width, unsigned height) noexcept {
+    constexpr unsigned limit = gfx::SkylineAtlas::maxSize - 2u;
+    return width > 0 && height > 0 && width <= limit && height <= limit;
+}
+
+bool validStreamingSpan(unsigned width, unsigned height, std::size_t bytes,
+                        std::size_t stride) noexcept {
+    if (!validStreamingDims(width, height)) return false;
+    const std::size_t rowBytes = std::size_t(width) * 4u;
+    const std::size_t step = stride ? stride : rowBytes;
+    return step >= rowBytes && bytes >= rowBytes && (bytes - rowBytes) / step >= height - 1u;
+}
+
+gfx::AtlasRegion streamingSubRegion(gfx::AtlasRegion slot, unsigned width,
+                                    unsigned height) noexcept {
+    return {{slot.rect.x, slot.rect.y, std::uint16_t(width), std::uint16_t(height)},
+            slot.page, slot.epoch};
+}
+
+bool canReuseStreamingSlot(const gfx::SkylineAtlas& atlas, gfx::AtlasRegion slot,
+                           std::optional<unsigned> excludePage) noexcept {
+    return atlas.valid(slot) && !atlas.pageReadPinned(slot.page) && excludePage != slot.page;
+}
+
+std::optional<gfx::AtlasRegion> commitStreamingWrite(
+    gfx::SkylineAtlas& atlas, gfx::AtlasRegion slot, unsigned width, unsigned height,
+    std::span<const std::uint8_t> premulRgba, std::size_t stride) {
+    const auto sub = streamingSubRegion(slot, width, height);
+    if (!atlas.write(sub, premulRgba, stride)) return {};
+    atlas.touchPage(slot.page);
+    return sub;
+}
+} // namespace
+
+void SpriteAtlasCache::setMaxPages(unsigned maxPages) {
+    maxPages_ = std::clamp(maxPages, 4u, 8u);
+    atlas.setMaxPages(maxPages_);
+}
+
+void SpriteAtlasCache::syncStreamingAtlas() {
+    if (streamingIdentity_ != atlas.identity()) {
+        streaming_.clear();
+        streamingIdentity_ = atlas.identity();
+    }
+    if (atlas.maxPages() < maxPages_) atlas.setMaxPages(maxPages_);
+}
+
+std::optional<gfx::AtlasRegion> SpriteAtlasCache::writeStreamingSlot(
+    StreamingEntry& entry, std::uint8_t slotIndex, unsigned width, unsigned height,
+    std::span<const std::uint8_t> premulRgba, std::size_t stride) {
+    std::optional<unsigned> excludePage;
+    if (entry.hasPublished && atlas.valid(entry.published)) excludePage = entry.published.page;
+    auto& slot = entry.slots[slotIndex];
+    std::optional<gfx::AtlasRegion> written;
+    if (canReuseStreamingSlot(atlas, slot, excludePage))
+        written = commitStreamingWrite(atlas, slot, width, height, premulRgba, stride);
+    if (!written) {
+        auto fresh = atlas.allocateStreaming(entry.bucketW, entry.bucketH, excludePage);
+        if (fresh) written = commitStreamingWrite(atlas, *fresh, width, height, premulRgba, stride);
+        if (written) slot = *fresh;
+    }
+    if (!written) return {};
+    entry.active = slotIndex;
+    entry.published = *written;
+    entry.hasPublished = true;
+    return written;
+}
+
+std::optional<gfx::AtlasRegion> SpriteAtlasCache::updateStreaming(
+    std::string_view key, unsigned width, unsigned height,
+    std::span<const std::uint8_t> premulRgba, std::size_t stride) {
+    syncStreamingAtlas();
+    if (!validStreamingSpan(width, height, premulRgba.size(), stride)) return {};
+    auto it = streaming_.find(key);
+    if (it == streaming_.end())
+        it = streaming_.emplace(std::string(key), StreamingEntry{}).first;
+    auto& entry = it->second;
+    const unsigned bw = quantizeStreamingBucket(width);
+    const unsigned bh = quantizeStreamingBucket(height);
+    if (entry.bucketW != bw || entry.bucketH != bh) {
+        entry.slots = {};
+        entry.bucketW = bw;
+        entry.bucketH = bh;
+    }
+    const std::uint8_t next = entry.hasPublished ? std::uint8_t(entry.active ^ 1u) : 0u;
+    if (auto region = writeStreamingSlot(entry, next, width, height, premulRgba, stride))
+        return region;
+    if (entry.hasPublished && atlas.valid(entry.published)) {
+        atlas.touchPage(entry.published.page);
+        return entry.published;
+    }
+    return {};
+}
+
+bool SpriteAtlasCache::pageUsedByStreaming(unsigned page) const noexcept {
+    for (const auto& [name, entry] : streaming_) {
+        if (entry.hasPublished && entry.published.page == page && atlas.valid(entry.published))
+            return true;
+        if (entry.slots[0].page == page && atlas.valid(entry.slots[0])) return true;
+        if (entry.slots[1].page == page && atlas.valid(entry.slots[1])) return true;
+    }
+    return false;
+}
+
+void SpriteAtlasCache::releaseStreaming(std::string_view key) {
+    syncStreamingAtlas();
+    const auto it = streaming_.find(key);
+    if (it == streaming_.end()) return;
+    streaming_.erase(it);
+    for (unsigned i = 0; i < atlas.pageCount(); ++i) {
+        if (atlas.pageStreaming(i) && !pageUsedByStreaming(i))
+            atlas.resetStreamingPageIfUnpinned(i);
+    }
+}
+
 UiContext::UiContext(gfx::FontFace face, ThemeTokens tokens, EventLoop* loop)
     : UiContext(std::make_shared<TextResources>(std::move(face)), tokens, loop) {}
 
@@ -2261,13 +2381,24 @@ void UiContext::cancelCapture() {
     if (old.alive()) syncCursor();
 }
 
+void UiContext::setCursorOverride(std::optional<window::CursorShape> shape) {
+    if (cursorOverride_ == shape) return;
+    cursorOverride_ = shape;
+    syncCursor();
+}
+
 void UiContext::syncCursor() {
     if (!window) return;
-    auto* target = hovered();
-    auto* grab = captured();
-    if (grab && grab->cursorShape() == window::CursorShape::Grabbing) target = grab;
-    auto shape = target && target->interactive() ? target->cursorShape() : window::CursorShape::Default;
-    if (drag_.local()) shape = drag_.cursor();
+    window::CursorShape shape = window::CursorShape::Default;
+    if (cursorOverride_.has_value()) {
+        shape = *cursorOverride_;
+    } else {
+        auto* target = hovered();
+        auto* grab = captured();
+        if (grab && grab->cursorShape() == window::CursorShape::Grabbing) target = grab;
+        shape = target && target->interactive() ? target->cursorShape() : window::CursorShape::Default;
+        if (drag_.local()) shape = drag_.cursor();
+    }
     if (shape == lastCursor_) return;
     lastCursor_ = shape;
     window->setCursor(shape);

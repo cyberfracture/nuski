@@ -112,6 +112,8 @@ set(NUSKI_DEVTOOLS_SOURCES "")
 set(NUSKI_STORE_SOURCES "")
 set(NUSKI_DIALOGS_SOURCES "")
 set(NUSKI_NET_SOURCES "")
+set(NUSKI_AUDIO_SOURCES "")
+set(NUSKI_HOLO_SOURCES "")
 
 foreach(frag
   src/core/runtime.cmake
@@ -135,7 +137,9 @@ foreach(frag
   src/devtools/devtools.cmake
   src/store/store.cmake
   src/dialogs/dialogs.cmake
-  src/net/net.cmake)
+  src/net/net.cmake
+  src/audio/audio.cmake
+  src/holo/holo.cmake)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${frag}")
     include("${CMAKE_CURRENT_SOURCE_DIR}/${frag}")
   endif()
@@ -274,6 +278,15 @@ nuski_add_optional_module(nuski_editing editing NUSKI_EDITING_SOURCES nuski_core
 nuski_add_optional_module(nuski_store store NUSKI_STORE_SOURCES nuski_core)
 nuski_add_optional_module(nuski_dialogs dialogs NUSKI_DIALOGS_SOURCES nuski_ui)
 nuski_add_optional_module(nuski_net net NUSKI_NET_SOURCES nuski_core)
+nuski_add_optional_module(nuski_audio audio NUSKI_AUDIO_SOURCES nuski_core)
+if(TARGET nuski_audio)
+  if(APPLE)
+    target_link_libraries(nuski_audio PRIVATE "-framework AudioToolbox")
+  elseif(WIN32)
+    target_link_libraries(nuski_audio PRIVATE winmm)
+  endif()
+endif()
+nuski_add_optional_module(nuski_holo holo NUSKI_HOLO_SOURCES nuski_ui nuski_gfx)
 set(NUSKI_APP_SOURCES src/app/application.cpp)
 nuski_add_optional_module(nuski_app app NUSKI_APP_SOURCES nuski_ui nuski_gpu nuski_a11y)
 

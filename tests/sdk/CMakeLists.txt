@@ -5,7 +5,7 @@ project(NuskiInstalledHeaders LANGUAGES CXX)
 
 set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Nuski CONFIG REQUIRED COMPONENTS
-  core gfx window gpu ui agent i18n a11y desktop dock canvas pdf devtools store net richtext html dialogs app editing
+  core gfx window gpu ui agent i18n a11y desktop dock canvas pdf devtools store net richtext html dialogs app editing audio holo
   NO_DEFAULT_PATH)
 add_subdirectory("${STARTER}" app)
 configure_file(../fixtures/starter-v0.3.0.cpp.in starter-v0.3.0.cpp COPYONLY)

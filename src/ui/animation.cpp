@@ -3,6 +3,7 @@
 #include <nuski/ui/animation.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <utility>
@@ -24,32 +25,112 @@ std::uint64_t allocateFlipTrackKey() noexcept {
     return counter.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-float evalEase(Easing easing, float t) {
-    switch (easing) {
-    case Easing::Linear:
-        return t;
-    case Easing::Smoothstep:
-        return t * t * (3.0f - 2.0f * t);
-    case Easing::CubicOut: {
-        float u = 1.0f - t;
-        return 1.0f - u * u * u;
-    }
-    }
-    return t;
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kLn2 = 0.69314718055994530942f;
+constexpr float kBackC1 = 1.70158f;
+constexpr float kBackC3 = kBackC1 + 1.0f;
+constexpr float kBounceN1 = 7.5625f;
+constexpr float kBounceD1 = 2.75f;
+
+float easeLinear(float t) noexcept { return t; }
+float easeLinearDeriv(float) noexcept { return 1.0f; }
+
+float easeSmoothstep(float t) noexcept { return t * t * (3.0f - 2.0f * t); }
+float easeSmoothstepDeriv(float t) noexcept { return 6.0f * t * (1.0f - t); }
+
+float easeCubicOut(float t) noexcept {
+    const float u = 1.0f - t;
+    return 1.0f - u * u * u;
+}
+float easeCubicOutDeriv(float t) noexcept {
+    const float u = 1.0f - t;
+    return 3.0f * u * u;
 }
 
-float evalEaseDeriv(Easing easing, float t) {
-    switch (easing) {
-    case Easing::Linear:
-        return 1.0f;
-    case Easing::Smoothstep:
-        return 6.0f * t * (1.0f - t);
-    case Easing::CubicOut: {
-        float u = 1.0f - t;
-        return 3.0f * u * u;
+float easeCubicIn(float t) noexcept { return t * t * t; }
+float easeCubicInDeriv(float t) noexcept { return 3.0f * t * t; }
+
+float easeCubicInOut(float t) noexcept {
+    if (t < 0.5f) return 4.0f * t * t * t;
+    const float u = 1.0f - t;
+    return 1.0f - 4.0f * u * u * u;
+}
+float easeCubicInOutDeriv(float t) noexcept {
+    if (t < 0.5f) return 12.0f * t * t;
+    const float u = 1.0f - t;
+    return 12.0f * u * u;
+}
+
+float easeQuadOut(float t) noexcept {
+    const float u = 1.0f - t;
+    return 1.0f - u * u;
+}
+float easeQuadOutDeriv(float t) noexcept { return 2.0f * (1.0f - t); }
+
+float easeBackOut(float t) noexcept {
+    const float u = t - 1.0f;
+    return 1.0f + kBackC3 * u * u * u + kBackC1 * u * u;
+}
+float easeBackOutDeriv(float t) noexcept {
+    const float u = t - 1.0f;
+    return 3.0f * kBackC3 * u * u + 2.0f * kBackC1 * u;
+}
+
+float easeElasticOut(float t) noexcept {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    constexpr float c4 = (2.0f * kPi) / 3.0f;
+    return std::pow(2.0f, -10.0f * t) * std::sin((t * 10.0f - 0.75f) * c4) + 1.0f;
+}
+float easeElasticOutDeriv(float t) noexcept {
+    if (t < 0.0f || t >= 1.0f) return 0.0f;
+    constexpr float c4 = (2.0f * kPi) / 3.0f;
+    const float decay = std::pow(2.0f, -10.0f * t);
+    const float angle = (t * 10.0f - 0.75f) * c4;
+    return decay * (-10.0f * kLn2 * std::sin(angle) + 10.0f * c4 * std::cos(angle));
+}
+
+float easeBounceOut(float t) noexcept {
+    if (t < 1.0f / kBounceD1) return kBounceN1 * t * t;
+    if (t < 2.0f / kBounceD1) {
+        const float u = t - 1.5f / kBounceD1;
+        return kBounceN1 * u * u + 0.75f;
     }
+    if (t < 2.5f / kBounceD1) {
+        const float u = t - 2.25f / kBounceD1;
+        return kBounceN1 * u * u + 0.9375f;
     }
-    return 1.0f;
+    const float u = t - 2.625f / kBounceD1;
+    return kBounceN1 * u * u + 0.984375f;
+}
+float easeBounceOutDeriv(float t) noexcept {
+    if (t < 1.0f / kBounceD1) return 2.0f * kBounceN1 * t;
+    if (t < 2.0f / kBounceD1) return 2.0f * kBounceN1 * (t - 1.5f / kBounceD1);
+    if (t < 2.5f / kBounceD1) return 2.0f * kBounceN1 * (t - 2.25f / kBounceD1);
+    return 2.0f * kBounceN1 * (t - 2.625f / kBounceD1);
+}
+
+using EaseFn = float (*)(float) noexcept;
+
+constexpr std::array<EaseFn, 9> kEaseTable = {
+    easeLinear,  easeSmoothstep, easeCubicOut,   easeCubicIn,   easeCubicInOut,
+    easeQuadOut, easeBackOut,    easeElasticOut, easeBounceOut,
+};
+
+constexpr std::array<EaseFn, 9> kEaseDerivTable = {
+    easeLinearDeriv,  easeSmoothstepDeriv, easeCubicOutDeriv,
+    easeCubicInDeriv, easeCubicInOutDeriv, easeQuadOutDeriv,
+    easeBackOutDeriv, easeElasticOutDeriv, easeBounceOutDeriv,
+};
+
+float evalEase(Easing easing, float t) noexcept {
+    const auto index = static_cast<std::size_t>(easing);
+    return index < kEaseTable.size() ? kEaseTable[index](t) : t;
+}
+
+float evalEaseDeriv(Easing easing, float t) noexcept {
+    const auto index = static_cast<std::size_t>(easing);
+    return index < kEaseDerivTable.size() ? kEaseDerivTable[index](t) : 1.0f;
 }
 
 double elapsedSeconds(Clock::Time start, Clock::Time now) {
@@ -204,6 +285,52 @@ void SpringSolver::retarget(double elapsedSeconds, float newTarget, float newOme
     retarget(elapsedSeconds, newTarget);
     omega_ = sanitizeOmega(newOmega);
     dampingRatio_ = sanitizeDamping(newDampingRatio);
+}
+
+Spring2D::Spring2D(gfx::Vec2 pos, gfx::Vec2 target, gfx::Vec2 vel, float omega, float dampingRatio)
+    : x_(pos.x, target.x, vel.x, omega, dampingRatio),
+      y_(pos.y, target.y, vel.y, omega, dampingRatio) {
+}
+
+Spring2D::State Spring2D::evaluate(double elapsedSeconds) const noexcept {
+    const auto sx = x_.evaluate(elapsedSeconds);
+    const auto sy = y_.evaluate(elapsedSeconds);
+    return {{sx.position, sy.position}, {sx.velocity, sy.velocity}, sx.settled && sy.settled};
+}
+
+bool Spring2D::isSettled(double elapsedSeconds) const noexcept {
+    return x_.isSettled(elapsedSeconds) && y_.isSettled(elapsedSeconds);
+}
+
+double Spring2D::maxSettleSeconds() const noexcept {
+    return std::max(x_.maxSettleSeconds(), y_.maxSettleSeconds());
+}
+
+void Spring2D::retarget(double elapsedSeconds, gfx::Vec2 newTarget) {
+    x_.retarget(elapsedSeconds, newTarget.x);
+    y_.retarget(elapsedSeconds, newTarget.y);
+}
+
+void Spring2D::retarget(double elapsedSeconds, gfx::Vec2 newTarget, float newOmega,
+                        float newDampingRatio) {
+    x_.retarget(elapsedSeconds, newTarget.x, newOmega, newDampingRatio);
+    y_.retarget(elapsedSeconds, newTarget.y, newOmega, newDampingRatio);
+}
+
+void Spring2D::impulse(double elapsedSeconds, gfx::Vec2 deltaVelocity) {
+    const auto st = evaluate(elapsedSeconds);
+    const float px = x_.posEpsilon;
+    const float vx = x_.velEpsilon;
+    const float py = y_.posEpsilon;
+    const float vy = y_.velEpsilon;
+    x_ = SpringSolver(st.position.x, x_.target(), st.velocity.x + deltaVelocity.x, x_.omega(),
+                      x_.dampingRatio());
+    y_ = SpringSolver(st.position.y, y_.target(), st.velocity.y + deltaVelocity.y, y_.omega(),
+                      y_.dampingRatio());
+    x_.posEpsilon = px;
+    x_.velEpsilon = vx;
+    y_.posEpsilon = py;
+    y_.velEpsilon = vy;
 }
 
 Animator::Animator(EventLoop& loop) : loop_(loop) {

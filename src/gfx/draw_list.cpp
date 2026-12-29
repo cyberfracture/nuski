@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gfx/draw_list.h"
+#include "nuski/gfx/sdf_common.h"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +59,19 @@ std::size_t nextTableSize(std::size_t minEntries) {
     const std::size_t target = std::max<std::size_t>(minEntries, 1) * 2;
     while (size < target) size <<= 1;
     return size;
+}
+
+RectF primCullBox(const DrawPrim& prim, RectF raw) noexcept {
+    if ((prim.flags & Rotated) == 0 || prim.kind == static_cast<std::uint8_t>(PrimKind::Capsule)) {
+        return raw;
+    }
+    const float c = sdf::unpackRotCos(prim.reserved);
+    const float s = sdf::unpackRotSin(prim.reserved);
+    const float rx = sdf::rotatedHalfExtentX(raw.width * 0.5f, raw.height * 0.5f, c, s);
+    const float ry = sdf::rotatedHalfExtentY(raw.width * 0.5f, raw.height * 0.5f, c, s);
+    const float cx = (prim.x0 + prim.x1) * 0.5f;
+    const float cy = (prim.y0 + prim.y1) * 0.5f;
+    return {cx - rx, cy - ry, 2.0f * rx, 2.0f * ry};
 }
 
 } // namespace
@@ -159,7 +173,9 @@ void DrawList::popClip() {
 void DrawList::append(DrawPrim prim) {
     const auto clip = stack_.back();
     if (clip == emptyClip) return;
-    const RectF box{prim.x0, prim.y0, prim.x1 - prim.x0, prim.y1 - prim.y0};
+    const RectF raw{prim.x0, prim.y0, prim.x1 - prim.x0, prim.y1 - prim.y0};
+    if (!finiteBox(raw) || raw.empty()) return;
+    const RectF box = primCullBox(prim, raw);
     if (!finiteBox(box) || box.intersected(clipBounds(clip)).empty()) return;
     sanitizePrimParams(prim);
     prim.clip_id = clip;

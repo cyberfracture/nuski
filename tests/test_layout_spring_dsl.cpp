@@ -1339,6 +1339,166 @@ void testDslDuplicateKeyReconciliationAndTypeSafety(gfx::FontFace face) {
     check(listBox->children()[1]->accessibleName == "X3");
 }
 
+float sampleEaseAtMs(Easing easing, int ms) {
+    HeadlessEventLoop loop;
+    Animator anim(loop);
+    float value = 0.0f;
+    anim.tween(1, 0.0f, 1000.0f, 1000, easing, [&](float v) { value = v; });
+    loop.advance(Clock::Time(ms));
+    anim.tick();
+    return value * 0.001f;
+}
+
+float sampleEaseDerivViaHandoff(Easing easing, int ms) {
+    HeadlessEventLoop loop;
+    Animator anim(loop);
+    float atHandoff = 0.0f;
+    anim.tween(1, 0.0f, 1000.0f, 1000, easing, [&](float v) { atHandoff = v; });
+    loop.advance(Clock::Time(ms));
+    anim.tick();
+    float afterStep = atHandoff;
+    constexpr float omega = 20.0f;
+    anim.spring(1, 0.0f, atHandoff, [&](float v) { afterStep = v; }, {}, omega, 1.0f);
+    constexpr int stepMs = 2;
+    loop.advance(Clock::Time(stepMs));
+    anim.tick();
+    const double dt = double(stepMs) * 0.001;
+    const double vel = double(afterStep - atHandoff) / (dt * std::exp(-double(omega) * dt));
+    return float(vel * 0.001);
+}
+
+void checkEaseDerivativeMatch(Easing easing, int ms) {
+    const float vMinus = sampleEaseAtMs(easing, ms - 1);
+    const float vPlus = sampleEaseAtMs(easing, ms + 1);
+    const float numericDeriv = (vPlus - vMinus) / 0.002f;
+    const float handoffDeriv = sampleEaseDerivViaHandoff(easing, ms);
+    const float tol = std::max(0.05f, std::abs(numericDeriv) * 0.04f);
+    check(near(handoffDeriv, numericDeriv, tol));
+}
+
+void testAllNineEasingCurvesAndDerivatives(gfx::FontFace) {
+    static_assert(static_cast<int>(Easing::Linear) == 0);
+    static_assert(static_cast<int>(Easing::Smoothstep) == 1);
+    static_assert(static_cast<int>(Easing::CubicOut) == 2);
+    static_assert(static_cast<int>(Easing::CubicIn) == 3);
+    static_assert(static_cast<int>(Easing::CubicInOut) == 4);
+    static_assert(static_cast<int>(Easing::QuadOut) == 5);
+    static_assert(static_cast<int>(Easing::BackOut) == 6);
+    static_assert(static_cast<int>(Easing::ElasticOut) == 7);
+    static_assert(static_cast<int>(Easing::BounceOut) == 8);
+
+    check(near(sampleEaseAtMs(Easing::Linear, 500), 0.5f, 0.001f));
+    check(near(sampleEaseAtMs(Easing::Smoothstep, 500), 0.5f, 0.001f));
+    check(near(sampleEaseAtMs(Easing::CubicOut, 500), 0.875f, 0.001f));
+    check(near(sampleEaseAtMs(Easing::CubicIn, 500), 0.125f, 0.001f));
+    check(near(sampleEaseAtMs(Easing::CubicInOut, 250), 0.0625f, 0.001f));
+    check(near(sampleEaseAtMs(Easing::CubicInOut, 500), 0.5f, 0.001f));
+    check(near(sampleEaseAtMs(Easing::CubicInOut, 750), 0.9375f, 0.001f));
+    check(near(sampleEaseAtMs(Easing::QuadOut, 500), 0.75f, 0.001f));
+    check(sampleEaseAtMs(Easing::BackOut, 700) > 1.05f);
+    check(sampleEaseAtMs(Easing::ElasticOut, 150) > 1.05f);
+    check(near(sampleEaseAtMs(Easing::BounceOut, 545), 0.75f, 0.01f));
+    check(near(sampleEaseAtMs(Easing::BounceOut, 818), 0.9375f, 0.01f));
+
+    for (Easing easing : {Easing::Linear, Easing::Smoothstep, Easing::CubicOut, Easing::CubicIn,
+                          Easing::CubicInOut, Easing::QuadOut, Easing::BackOut, Easing::ElasticOut,
+                          Easing::BounceOut}) {
+        check(near(sampleEaseAtMs(easing, 0), 0.0f, 0.002f));
+        check(near(sampleEaseAtMs(easing, 1000), 1.0f, 0.002f));
+        checkEaseDerivativeMatch(easing, 150);
+        checkEaseDerivativeMatch(easing, 500);
+        checkEaseDerivativeMatch(easing, 800);
+    }
+    checkEaseDerivativeMatch(Easing::BounceOut, 950);
+}
+
+void testSpring2DClosedFormAndRetargeting(gfx::FontFace) {
+    Spring2D def;
+    check(def.isSettled(0.0));
+    check(near(def.target().x, 0.0f, 1e-4f));
+    check(near(def.target().y, 0.0f, 1e-4f));
+
+    Spring2D sp({10.f, -20.f}, {110.f, 180.f}, {30.f, -10.f}, 24.f, 0.6f);
+    SpringSolver refX(10.f, 110.f, 30.f, 24.f, 0.6f);
+    SpringSolver refY(-20.f, 180.f, -10.f, 24.f, 0.6f);
+    check(near(sp.initialPosition().x, 10.f, 1e-4f));
+    check(near(sp.initialPosition().y, -20.f, 1e-4f));
+    check(near(sp.target().x, 110.f, 1e-4f));
+    check(near(sp.target().y, 180.f, 1e-4f));
+    check(near(sp.initialVelocity().x, 30.f, 1e-4f));
+    check(near(sp.initialVelocity().y, -10.f, 1e-4f));
+    check(near(float(sp.maxSettleSeconds()), float(refX.maxSettleSeconds()), 1e-4f));
+
+    // Closed-form evaluation must match independent axes and be completely drift-free.
+    const auto a = sp.evaluate(0.12);
+    const auto b = sp.evaluate(0.12);
+    check(a.position.x == b.position.x && a.position.y == b.position.y);
+    check(a.velocity.x == b.velocity.x && a.velocity.y == b.velocity.y);
+    check(near(a.position.x, refX.evaluate(0.12).position, 1e-4f));
+    check(near(a.position.y, refY.evaluate(0.12).position, 1e-4f));
+    check(!sp.isSettled(0.05));
+    check(sp.isSettled(2.5));
+
+    // Both axes must settle before Spring2D reports settled.
+    Spring2D asym({100.f, 0.f}, {100.f, 200.f}, {}, 20.f, 1.0f);
+    check(!asym.isSettled(0.05));
+    check(asym.isSettled(2.0));
+
+    // Velocity-preserving retargeting in 2D.
+    const auto before = sp.evaluate(0.06);
+    check(before.velocity.x > 100.f && before.velocity.y > 100.f);
+    sp.retarget(0.06, {0.f, 0.f});
+    const auto atZero = sp.evaluate(0.0);
+    check(near(atZero.position.x, before.position.x, 0.01f));
+    check(near(atZero.position.y, before.position.y, 0.01f));
+    check(near(atZero.velocity.x, before.velocity.x, 0.05f));
+    check(near(atZero.velocity.y, before.velocity.y, 0.05f));
+    const auto afterTiny = sp.evaluate(0.005);
+    check(afterTiny.position.x > before.position.x);
+    check(afterTiny.position.y > before.position.y);
+
+    sp.retarget(0.10, {50.f, -40.f}, 32.f, 1.0f);
+    check(near(sp.omega(), 32.f, 1e-4f));
+    check(near(sp.dampingRatio(), 1.0f, 1e-4f));
+    check(sp.isSettled(1.5));
+    const auto done = sp.evaluate(1.5);
+    check(near(done.position.x, 50.f, 0.01f));
+    check(near(done.position.y, -40.f, 0.01f));
+}
+
+void testSpring2DImpulse(gfx::FontFace) {
+    // Impulse from rest produces a clean kick and settles back to origin.
+    Spring2D wiggle({100.f, 200.f}, {100.f, 200.f}, {}, 24.f, 0.45f);
+    check(wiggle.isSettled(0.0));
+    wiggle.impulse(0.25, {450.f, -300.f});
+    const auto atZero = wiggle.evaluate(0.0);
+    check(!atZero.settled);
+    check(near(atZero.position.x, 100.f, 0.01f));
+    check(near(atZero.position.y, 200.f, 0.01f));
+    check(near(atZero.velocity.x, 450.f, 0.05f));
+    check(near(atZero.velocity.y, -300.f, 0.05f));
+    const auto kicked = wiggle.evaluate(0.03);
+    check(kicked.position.x > 105.f);
+    check(kicked.position.y < 195.f);
+    check(wiggle.isSettled(2.5));
+    const auto settled = wiggle.evaluate(2.5);
+    check(near(settled.position.x, 100.f, 0.01f));
+    check(near(settled.position.y, 200.f, 0.01f));
+
+    // Mid-flight impulse adds deltaVelocity while preserving position and target.
+    Spring2D flight({0.f, 0.f}, {200.f, 50.f}, {}, 20.f, 0.8f);
+    const auto mid = flight.evaluate(0.05);
+    flight.impulse(0.05, {100.f, 200.f});
+    const auto post = flight.evaluate(0.0);
+    check(near(post.position.x, mid.position.x, 0.01f));
+    check(near(post.position.y, mid.position.y, 0.01f));
+    check(near(post.velocity.x, mid.velocity.x + 100.f, 0.05f));
+    check(near(post.velocity.y, mid.velocity.y + 200.f, 0.05f));
+    check(near(flight.target().x, 200.f, 1e-4f));
+    check(near(flight.target().y, 50.f, 1e-4f));
+    check(flight.isSettled(2.5));
+}
+
 } // namespace
 
 int main() {
@@ -1352,6 +1512,8 @@ int main() {
                           testContainerQueryClearBreakpointsRestoresVisibility,
                           testContainerQueryHeightBreakpointWithUnboundedHeight,
                           testSpringSolverThreeRegimes, testSpringRetargetAndAnimator,
+                          testAllNineEasingCurvesAndDerivatives,
+                          testSpring2DClosedFormAndRetargeting, testSpring2DImpulse,
                           testFlipAnimatorNormalAndReducedMotion, testFlipAnimatorCancelAndReplay,
                           testFlipAnimatorWidgetDestruction, testFlipAnimatorReentrantOnDoneReset,
                           testFlipAnimatorReducedMotionOnStepReset,

@@ -28,11 +28,24 @@ vertex Varying vsMain(uint vid [[vertex_id]], uint iid [[instance_id]],
                                  float2(0,0), float2(1,1), float2(0,1)};
     DrawPrim p = prims[iid];
     uint kind = p.kindPageParam & 0xFFu;
+    uint flags = (p.clipFlags >> 16u) & 0xFFFFu;
     bool atlas = kind == 2u || kind == 3u;
     // min/max can select the finite operand when the other is NaN.
     bool invalid = any(isnan(p.bounds));
-    float2 qMin = atlas ? floor(p.bounds.xy) : p.bounds.xy - 1.0f;
-    float2 qMax = atlas ? ceil(p.bounds.zw) : p.bounds.zw + 1.0f;
+    float4 b = p.bounds;
+    if ((flags & 32u) != 0u && kind != 4u) {
+        invalid = invalid || !(b.x < b.z && b.y < b.w);
+        float c = unpackRotCos(p.reserved);
+        float s = unpackRotSin(p.reserved);
+        float2 hw = (b.zw - b.xy) * 0.5f;
+        float2 center = (b.xy + b.zw) * 0.5f;
+        float2 rExt = float2(rotatedHalfExtentX(hw.x, hw.y, c, s),
+                             rotatedHalfExtentY(hw.x, hw.y, c, s));
+        b = float4(center - rExt, center + rExt);
+    }
+    bool exactAtlas = atlas && (flags & 160u) == 0u;
+    float2 qMin = exactAtlas ? floor(b.xy) : b.xy - 1.0f;
+    float2 qMax = exactAtlas ? ceil(b.zw) : b.zw + 1.0f;
     uint id = p.clipFlags & 0xFFFFu;
     for (int i = 0; i < 16 && id != 0u; ++i) {
         ClipGpu c = clips[id];
@@ -111,14 +124,27 @@ float clipCoverage(uint id, float2 pos, device const ClipGpu* clips) {
 }
 
 float4 rectangle(DrawPrim p, float2 pos, float param, uint flags) {
-    float d = boxDistance(pos, p.bounds, p.params);
+    float2 h = (p.bounds.zw - p.bounds.xy) * 0.5f;
+    float2 rel;
+    if ((flags & 32u) != 0u) {
+        float2 delta = pos - (p.bounds.xy + p.bounds.zw) * 0.5f;
+        float c = unpackRotCos(p.reserved);
+        float s = unpackRotSin(p.reserved);
+        rel = float2(invRotateX(delta.x, delta.y, c, s), invRotateY(delta.x, delta.y, c, s));
+    } else {
+        rel = pos - p.bounds.xy - h;
+    }
+    float d = sdRoundedBox(rel.x, rel.y, h.x, h.y, p.params.x, p.params.y, p.params.z, p.params.w);
     float4 fill = unpackColor(p.fill), aux = unpackColor(p.aux);
     float outer = coverage(sdfCoverage(d));
     if (param > 0) {
         float border = coverage(insetBorderCoverage(d, param));
         return quantize(fill * max(0.0f, outer - border)) + quantize(aux * border);
     }
-    if (flags & 1) fill = byteLerp(fill, aux, (pos.y - p.bounds.y) / (p.bounds.w - p.bounds.y));
+    if (flags & 1) {
+        float gy = ((flags & 32u) != 0u) ? (rel.y + h.y) : (pos.y - p.bounds.y);
+        fill = byteLerp(fill, aux, gy / (p.bounds.w - p.bounds.y));
+    }
     return fill * outer;
 }
 
@@ -144,6 +170,30 @@ float4 sampleAtlas(texture2d<float> tex, float2 uv, float scale, uint page, uint
     return byteLerp(a, b, f.y);
 }
 
+float4 sampleAtlasTiled(texture2d<float> tex, float4 uvRect, float2 tilePhase, float scale, uint page, uint flags) {
+    int side = int(tex.get_width());
+    float atlasScale = scale * float(side);
+    int2 subOrigin = clamp(int2(floor(uvRect.xy * atlasScale + 0.5f)), int2(0), int2(side - 1));
+    int2 subEnd = clamp(int2(floor(uvRect.zw * atlasScale + 0.5f)), subOrigin + int2(1), int2(side));
+    int2 subSize = subEnd - subOrigin;
+    int2 base = int2(subOrigin.x, int(page) * side + subOrigin.y);
+    float2 localTex = tilePhase * float2(subSize);
+    if ((flags & 2u) == 0u) {
+        int2 nearest = int2(floor(localTex));
+        int2 wrapped = int2(sdfWrapTexel(nearest.x, subSize.x), sdfWrapTexel(nearest.y, subSize.y));
+        return atlasTexel(tex, base + wrapped);
+    }
+    float2 xy = localTex - 0.5f;
+    float2 fl = floor(xy);
+    int2 loRaw = int2(fl);
+    int2 lo = int2(sdfWrapTexel(loRaw.x, subSize.x), sdfWrapTexel(loRaw.y, subSize.y));
+    int2 hi = int2(sdfWrapTexel(loRaw.x + 1, subSize.x), sdfWrapTexel(loRaw.y + 1, subSize.y));
+    float2 f = xy - fl;
+    float4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + int2(hi.x, lo.y)), f.x);
+    float4 b = byteLerp(atlasTexel(tex, base + int2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+    return byteLerp(a, b, f.y);
+}
+
 fragment float4 psMain(Varying input [[stage_in]], device const DrawPrim* prims [[buffer(0)]],
                        device const ClipGpu* clips [[buffer(1)]], texture2d<float> masks [[texture(2)]],
                        texture2d<float> sprites [[texture(3)]], constant Push& pc [[buffer(4)]]) {
@@ -158,17 +208,60 @@ fragment float4 psMain(Varying input [[stage_in]], device const DrawPrim* prims 
     if (kind == 0) color = rectangle(p, pos, param, flags);
     else if (kind == 1) {
         float2 d = pos - (p.bounds.xy + p.bounds.zw) * 0.5f;
+        if ((flags & 32u) != 0u) {
+            float c = unpackRotCos(p.reserved);
+            float s = unpackRotSin(p.reserved);
+            d = float2(invRotateX(d.x, d.y, c, s), invRotateY(d.x, d.y, c, s));
+        }
         color *= coverage(roundedBoxShadow(d.x, d.y, p.aux0, p.aux1, r.x, r.y, r.z, r.w, param));
     } else if (kind == 4) {
         color *= coverage(sdfCoverage(sdCapsule(pos.x, pos.y, r.x, r.y, r.z, r.w, param)));
     } else {
-        if (any(pos < p.bounds.xy) || any(pos >= p.bounds.zw)) discard_fragment();
-        float2 uv = r.xy + ((pos - p.bounds.xy) / (p.bounds.zw - p.bounds.xy)) * (r.zw - r.xy);
+        float2 size = p.bounds.zw - p.bounds.xy;
+        if (!(size.x > 0.0f && size.y > 0.0f)) discard_fragment();
+        float2 halfExt = size * 0.5f;
+        float2 localPx;
+        float2 rel;
+        if ((flags & 32u) != 0u) {
+            float2 d = pos - (p.bounds.xy + p.bounds.zw) * 0.5f;
+            float c = unpackRotCos(p.reserved);
+            float s = unpackRotSin(p.reserved);
+            rel = float2(invRotateX(d.x, d.y, c, s), invRotateY(d.x, d.y, c, s));
+            localPx = rel + halfExt;
+        } else {
+            localPx = pos - p.bounds.xy;
+            rel = localPx - halfExt;
+        }
+        bool roundedSprite = (kind == 3u) && ((flags & 128u) != 0u);
+        float roundCov = 1.0f;
+        if (roundedSprite) {
+            float rad = sdfClamp(param, 0.0f, min(halfExt.x, halfExt.y));
+            roundCov = coverage(sdfCoverage(sdRoundedBox(rel.x, rel.y, halfExt.x, halfExt.y, rad, rad, rad, rad)));
+            if (roundCov <= 0.0f) discard_fragment();
+        } else if ((flags & 32u) != 0u) {
+            if (any(localPx < 0.0f) || any(localPx >= size)) discard_fragment();
+        } else {
+            if (any(pos < p.bounds.xy) || any(pos >= p.bounds.zw)) discard_fragment();
+        }
         if (kind == 2) {
+            float2 uv = r.xy + (localPx / size) * (r.zw - r.xy);
             float a = sampleAtlas(masks, uv, pc.maskScale, page, flags).r;
             color *= (flags & 4u) ? darken(a) : a;
         } else {
-            color *= sampleAtlas(sprites, uv, pc.spriteScale, page, flags);
+            float4 texSample;
+            if ((flags & 64u) != 0u && p.aux0 > 0.0f && p.aux1 > 0.0f) {
+                float2 rawTile = localPx / float2(p.aux0, p.aux1);
+                float2 tilePhase = rawTile - floor(rawTile);
+                texSample = any(isnan(tilePhase)) ? float4(0.0f)
+                    : sampleAtlasTiled(sprites, r, tilePhase, pc.spriteScale, page, flags);
+            } else {
+                float2 unit = localPx / size;
+                if (roundedSprite) unit = clamp(unit, float2(0.0f), float2(1.0f));
+                float2 uv = r.xy + unit * (r.zw - r.xy);
+                texSample = sampleAtlas(sprites, uv, pc.spriteScale, page, flags);
+            }
+            float4 tinted = color * texSample;
+            color = roundedSprite ? quantize(tinted) * roundCov : tinted;
         }
     }
     return quantize(quantize(color) * coverage(cov));

@@ -18,6 +18,12 @@ enum class Easing {
     Linear,
     Smoothstep,
     CubicOut,
+    CubicIn,
+    CubicInOut,
+    QuadOut,
+    BackOut,
+    ElasticOut,
+    BounceOut,
 };
 
 // Analytical solver for x'' + 2*zeta*omega*x' + omega^2*(x - target) = 0
@@ -67,6 +73,44 @@ private:
     float initialVelocity_{0.0f};
     float omega_{28.0f};
     float dampingRatio_{1.0f};
+};
+
+// Analytical 2D spring wrapping two independent SpringSolver axes with
+// velocity-preserving retargeting and impulse injection.
+class Spring2D {
+public:
+    struct State {
+        gfx::Vec2 position{};
+        gfx::Vec2 velocity{};
+        bool settled{};
+    };
+
+    Spring2D() = default;
+    Spring2D(gfx::Vec2 pos, gfx::Vec2 target, gfx::Vec2 vel = {}, float omega = 28.0f,
+             float dampingRatio = 1.0f);
+
+    [[nodiscard]] float omega() const noexcept { return x_.omega(); }
+    [[nodiscard]] float dampingRatio() const noexcept { return x_.dampingRatio(); }
+    [[nodiscard]] gfx::Vec2 target() const noexcept { return {x_.target(), y_.target()}; }
+    [[nodiscard]] gfx::Vec2 initialPosition() const noexcept {
+        return {x_.initialPosition(), y_.initialPosition()};
+    }
+    [[nodiscard]] gfx::Vec2 initialVelocity() const noexcept {
+        return {x_.initialVelocity(), y_.initialVelocity()};
+    }
+
+    [[nodiscard]] State evaluate(double elapsedSeconds) const noexcept;
+    [[nodiscard]] bool isSettled(double elapsedSeconds) const noexcept;
+    [[nodiscard]] double maxSettleSeconds() const noexcept;
+
+    void retarget(double elapsedSeconds, gfx::Vec2 newTarget);
+    void retarget(double elapsedSeconds, gfx::Vec2 newTarget, float newOmega,
+                  float newDampingRatio);
+    void impulse(double elapsedSeconds, gfx::Vec2 deltaVelocity);
+
+private:
+    SpringSolver x_;
+    SpringSolver y_;
 };
 
 class Animator : public WeakAnchor {

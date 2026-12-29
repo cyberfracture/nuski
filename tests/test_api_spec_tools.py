@@ -375,6 +375,7 @@ class TestRealHeadersAndCli(unittest.TestCase):
             ],
             "nuski::gfx::PrimFlag": [
                 "VerticalGradient", "Bilinear", "StemDarkening", "PixelSnap", "PathMask",
+                "Rotated", "TileRepeat", "RoundedSprite",
             ],
         }
         for name, values in expected.items():

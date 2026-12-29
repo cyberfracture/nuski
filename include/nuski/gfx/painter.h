@@ -20,6 +20,15 @@ bool vectorTile(const VectorCommand&, std::span<const VectorCommand> clips, Rect
                 std::vector<std::uint8_t>& pixels);
 } // namespace detail
 
+struct SpriteOptions {
+    Rgba8 tint{255, 255, 255, 255};
+    std::uint16_t flags{Bilinear};
+    float rotationRadians{0.0f};
+    float cornerRadius{0.0f};
+    float tileWidth{0.0f};
+    float tileHeight{0.0f};
+};
+
 class Painter {
 public:
     explicit Painter(DrawList& list) : list_(list) {}
@@ -57,6 +66,12 @@ public:
     void drawGlyph(RectF box, AtlasRegion region, Rgba8 color, std::uint16_t flags = Bilinear);
     void drawSprite(RectF box, AtlasRegion region, Rgba8 tint = {255, 255, 255, 255},
                     std::uint16_t flags = Bilinear);
+    void drawSpriteEx(RectF box, AtlasRegion region, const SpriteOptions& options = {});
+    void drawShadowRotated(RectF box, CornerRadii radii, Vec2 offset, float sigma, Rgba8 color,
+                           float rotationRadians);
+    void fillRoundedRectRotated(RectF box, CornerRadii radii, Rgba8 color, float rotationRadians);
+    void drawRoundedRectRotated(RectF box, CornerRadii radii, Rgba8 fillColor,
+                                float borderWidth, Rgba8 borderColor, float rotationRadians);
 
     static std::optional<MaskImage> rasterizePathToMask(std::span<const PathContour> path,
                                                        unsigned width, unsigned height, PathStroke stroke = {});

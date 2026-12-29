@@ -970,7 +970,12 @@ struct ImeSpyWindow final : public window::Window {
     std::uint32_t physicalHeight() const noexcept override { return 120; }
     float scale() const noexcept override { return 1.0f; }
     void setTitle(std::string_view) override {}
-    void setCursor(window::CursorShape) override {}
+    window::CursorShape lastCursor{window::CursorShape::Default};
+    int cursorCalls{};
+    void setCursor(window::CursorShape s) override {
+        lastCursor = s;
+        ++cursorCalls;
+    }
     void setImeCursorRect(RectF logicalRect) override {
         ++imeCalls;
         lastIme = logicalRect;
@@ -5990,6 +5995,25 @@ void lineEditAndTextEditCanUndoRedo(gfx::FontFace face) {
     verifyEditUndoRedoQueries<LineEdit>(face);
     verifyEditUndoRedoQueries<TextEdit>(face);
 }
+
+void cursorOverrideHonorsHideAndRestore(gfx::FontFace face) {
+    Scene s(face);
+    ImeSpyWindow win;
+    s.c.window = &win;
+    auto& btn = s.root.emplace<Button>("OK");
+    s.frame(200, 80);
+    s.send(PointerMoveEvent{btn.bounds.x + 4.f, btn.bounds.y + 4.f});
+    check(win.lastCursor == window::CursorShape::Pointer);
+    s.c.setCursorOverride(window::CursorShape::Hidden);
+    check(s.c.cursorOverride() == window::CursorShape::Hidden);
+    check(win.lastCursor == window::CursorShape::Hidden);
+    s.send(PointerMoveEvent{btn.bounds.x + 8.f, btn.bounds.y + 4.f});
+    check(win.lastCursor == window::CursorShape::Hidden);
+    s.c.setCursorOverride(std::nullopt);
+    check(!s.c.cursorOverride().has_value());
+    check(win.lastCursor == window::CursorShape::Pointer);
+    s.c.window = nullptr;
+}
 } // namespace
 
 int main() {
@@ -6063,7 +6087,8 @@ int main() {
                           undoStackBindAndSyncPairAreAtomic,
                           undoStackSupersededRedoSkipsStaleNotification,
                           lineEditReadOnlyAndPasswordHistory,
-                          lineEditAndTextEditCanUndoRedo})
+                          lineEditAndTextEditCanUndoRedo,
+                          cursorOverrideHonorsHideAndRestore})
             test(*face);
     } catch (const std::exception& e) {
         std::cerr << "test_ui failed at " << e.what() << '\n';

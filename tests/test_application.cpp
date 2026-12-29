@@ -5,8 +5,11 @@
 #include <nuski/ui/overlays.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <string>
+#include <vector>
 
 namespace {
 using namespace nuski;
@@ -262,6 +265,151 @@ void queuedTextBeforeCloseVetoDrainAndTwoWindowSurvival() {
           "reopened session received fresh windowGeneration");
     check(app.session(other) != nullptr, "sibling still alive after reopen");
 }
+
+bool nearDouble(double a, double b, double eps = 1e-4) {
+    return std::abs(a - b) <= eps;
+}
+
+void windowSessionOnTickPacingAndIdle() {
+    Fixture f;
+    auto& s = *f.application.session(f.open());
+    f.loop.run();
+    check(f.loop.activeTimerCount() == 0, "no idle tick timer before onTick");
+
+    std::vector<double> dts;
+    std::vector<std::string> order;
+    int remaining = 3;
+    s.onTick = [&](double dt) {
+        dts.push_back(dt);
+        order.push_back("tick");
+        return remaining-- > 0;
+    };
+    s.onFrame = [&](const app::FrameReport& report) {
+        check(report.result.ok, "frame rendered after tick");
+        order.push_back("frame");
+    };
+
+    s.wakeTick();
+    f.loop.run();
+    check(dts.size() == 1, "first tick count");
+    check(nearDouble(dts[0], 0.0), "first tick starts at dt=0");
+    check(order.size() == 2, "first tick+frame count");
+    check(order[0] == "tick", "tick runs first");
+    check(order[1] == "frame", "frame runs after tick");
+    check(f.loop.activeTimerCount() == 1, "single coalesced tick timer active");
+
+    f.loop.advance(Clock::Time(16));
+    f.loop.run();
+    check(dts.size() == 2, "second tick count");
+    check(nearDouble(dts[1], 0.016), "deterministic 16ms virtual clock step");
+    check(f.loop.activeTimerCount() == 1, "timer rescheduled while returning true");
+
+    f.loop.advance(Clock::Time(200));
+    f.loop.run();
+    check(dts.size() == 3, "third tick count");
+    check(nearDouble(dts[2], 0.05), "dt clamped to 0.05s");
+    check(f.loop.activeTimerCount() == 1, "timer still active");
+
+    f.loop.advance(Clock::Time(16));
+    f.loop.run();
+    check(dts.size() == 4, "fourth tick count");
+    check(nearDouble(dts[3], 0.016), "final tick before stop");
+    check(f.loop.activeTimerCount() == 0, "timer cancelled on false return");
+
+    // 0% idle CPU after returning false: advancing time or painting does not run onTick.
+    f.loop.advance(Clock::Time(5000));
+    f.loop.run();
+    check(dts.size() == 4, "idle loop emits zero ticks");
+    check(order.size() == 8, "idle loop emits zero frames");
+    s.requestFrame();
+    f.loop.run();
+    check(dts.size() == 4, "passive repaint does not wake sleeping tick");
+    check(order.size() == 9, "passive repaint still renders frame");
+
+    // wakeTick re-enables with fresh dt=0 baseline (no 5s jump).
+    remaining = 2;
+    s.wakeTick();
+    f.loop.run();
+    check(dts.size() == 5, "wakeTick runs tick");
+    check(nearDouble(dts[4], 0.0), "wakeTick resets baseline to dt=0");
+    check(f.loop.activeTimerCount() == 1, "wakeTick reschedules timer");
+
+    // hide cancels tick timer cleanly; show resumes without stale dt jump.
+    s.hide();
+    check(f.loop.activeTimerCount() == 0, "hide cancels tick timer");
+    f.loop.advance(Clock::Time(200));
+    f.loop.run();
+    check(dts.size() == 5, "no ticks while hidden");
+    s.show();
+    f.loop.run();
+    check(dts.size() == 6, "show resumes ticking");
+    check(nearDouble(dts[5], 0.0), "show resumes ticking cleanly");
+}
+
+void windowSessionOnTickTeardown() {
+    // 1. Explicit close while actively ticking leaves zero timers.
+    {
+        Fixture f;
+        const auto h = f.open();
+        auto& s = *f.application.session(h);
+        int ticks = 0;
+        s.onTick = [&](double) {
+            ++ticks;
+            return true;
+        };
+        s.wakeTick();
+        f.loop.run();
+        check(ticks == 1 && f.loop.activeTimerCount() == 1, "active before close");
+        check(f.application.close(h), "close active ticking window");
+        f.loop.run();
+        check(f.loop.activeTimerCount() == 0, "close cancels tick timer");
+        f.loop.advance(Clock::Time(100));
+        f.loop.run();
+        check(ticks == 1, "closed window never ticks again");
+    }
+
+    // 2. Application destruction while actively ticking cancels timer cleanly.
+    {
+        HeadlessEventLoop loop;
+        int ticks = 0;
+        {
+            app::Application app(loop);
+            auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+            check(bool(font), "teardown font");
+            app.setFont(std::move(*font));
+            const auto h = app.createHeadless(std::make_unique<ui::Widget>());
+            auto* s = app.session(h);
+            check(s != nullptr, "teardown session");
+            s->onTick = [&](double) {
+                ++ticks;
+                return true;
+            };
+            s->wakeTick();
+            loop.run();
+            check(ticks == 1 && loop.activeTimerCount() == 1, "ticking before teardown");
+        }
+        check(loop.activeTimerCount() == 0, "destructor cancels tick timer");
+        loop.advance(Clock::Time(100));
+        loop.run();
+        check(ticks == 1, "destroyed app never ticks");
+    }
+
+    // 3. Reentrant close inside onTick skips render and cancels timers safely.
+    {
+        Fixture f;
+        const auto h = f.open();
+        auto& s = *f.application.session(h);
+        int frames = 0;
+        s.onFrame = [&](const app::FrameReport&) { ++frames; };
+        s.onTick = [&](double) {
+            f.application.close(h);
+            return true;
+        };
+        s.wakeTick();
+        f.loop.run();
+        check(frames == 0 && f.loop.activeTimerCount() == 0, "reentrant close safe");
+    }
+}
 } // namespace
 
 int main() {
@@ -273,4 +421,6 @@ int main() {
     sharedSoftwareWindows();
     teardown();
     queuedTextBeforeCloseVetoDrainAndTwoWindowSurvival();
+    windowSessionOnTickPacingAndIdle();
+    windowSessionOnTickTeardown();
 }

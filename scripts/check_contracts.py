@@ -17,7 +17,14 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SIZE_LIMIT = 3 * 1024 * 1024 // 2
 LINKED = {"libstdc++.so.6", "libm.so.6", "libgcc_s.so.1", "libc.so.6"}
-LOADED = {"libwayland-client.so.0", "libxcb.so.1", "libxkbcommon.so.0", "libvulkan.so.1"}
+LOADED = {
+    "libwayland-client.so.0",
+    "libxcb.so.1",
+    "libxkbcommon.so.0",
+    "libvulkan.so.1",
+    "libpulse-simple.so.0",
+    "libasound.so.2",
+}
 # Skip comments and quoted C++ literals while looking for direct calls and includes.
 TOKENS = re.compile(
     r'//[^\n]*|/\*.*?\*/|R"(?P<delimiter>[^()\\\s]{0,16})\(.*?\)(?P=delimiter)"'

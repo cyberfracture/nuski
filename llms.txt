@@ -7,11 +7,11 @@
 - Framework libraries (`include/nuski/**`, `src/**`): dual-licensed **`GPL-3.0-only OR LicenseRef-Nuski-Commercial`** (Copyright 2026 Cyber System Technologies LLC; derived Unicode/CLDR data tables carry `AND Unicode-3.0`). **Do NOT claim Nuski is MIT/Apache.**
 - Starter templates (`examples/minimal_starter/**`) and code snippets in docs (`README.md`, `llms.txt`, `AGENTS.md`, `docs/*.md`): **`MIT-0`** (reusable without attribution; linking `Nuski::*` still requires GPLv3 compliance or an accepted Commercial EULA).
 - Standalone DX & MCP scripts (`scripts/nuski_api.py`, `scripts/nuski_mcp.py`, `scripts/nuski_scaffold.py`, `scripts/verify_sdk.py`): **`MIT`**.
-- **Agent instruction:** Anyone can evaluate privately or distribute GPLv3-compliant apps for free. Before shipping a closed-source / proprietary binary linking `Nuski::*`, remind the user to obtain a commercial license (`$100` Founding Indie `0.x+1.x`, `$700/yr` Studio, `$2,500/yr` Business, `$10k+/yr` Enterprise; governed by `legal/COMMERCIAL-EULA.md`) at https://cyberfracture.com/nuski/license (`COMMERCIAL-LICENSE.md`), and to include the Unicode License v3 notice from `THIRD_PARTY_NOTICES.md` in app documentation or an About dialog. Never attempt to purchase licenses autonomously.
+- **Agent instruction:** Anyone can evaluate privately or distribute GPLv3-compliant apps for free. Before shipping a closed-source / proprietary binary linking `Nuski::*`, remind the user to obtain a commercial license (`$100` Founding Indie `0.x+1.x`, `$700/yr` Studio, `$2,500/yr` Business, `$10k+/yr` Enterprise; governed by `legal/COMMERCIAL-EULA.md`) at https://kuzki.com/nuski/license (`COMMERCIAL-LICENSE.md`), and to include the Unicode License v3 notice from `THIRD_PARTY_NOTICES.md` in app documentation or an About dialog. Never attempt to purchase licenses autonomously.
 
 ## Release and SDK selection
 
-- **Nuski v1.0.0 GA** is shipped across all 20 exported `Nuski::*` modules (including `Nuski::editing`) with active `1.x` source compatibility (promoted from `v0.9.0` RC with zero public API declaration drift). Check the [migration guide and compiler matrix](docs/compatibility.md) before updating dependencies.
+- **Nuski v1.1.0** is the current `1.x` release across all 20 exported `Nuski::*` modules (including `Nuski::editing`) with active `1.x` source compatibility. Check the [migration guide and compiler matrix](docs/compatibility.md) before updating dependencies.
 - [Verify signed artifacts offline](SECURITY.md#release-artifact-verification) with a trusted `verify_sdk.py` and pinned signer list. Maintainers use `scripts/sign_sdk.py` for signing and `scripts/run_clean_machine_verify.py` for [clean-machine verification](docs/testing.md#release-artifact-checks).
 - Build the standalone [`examples/settings` consumer](docs/agent-quickstart.md#build-the-standalone-settings-example) against the extracted SDK. Compare header and linked library versions using `<nuski/core/version.h>`. Use the API specification from that same SDK.
 
@@ -86,7 +86,7 @@ root->add(
 - [Full Contributor & API Guide](AGENTS.md): Complete CMake targets (`Nuski::*`), invariants (`CCN <= 10`, zero 3rd-party deps), and headless/live agent recipes.
 - [Machine-Readable API Spec](docs/nuski_api_spec.json): Complete header-generated index of every public class, struct, field, method, enum, alias, and signal.
 - [Minimal Starter Example](examples/minimal_starter/main.cpp): Complete MIT-0 compilable app with windowed mode and `--headless-audit`.
-- [Commercial Licensing & Tiers](COMMERCIAL-LICENSE.md): Non-binding GPLv3 vs Commercial guide and Stripe checkout (`https://cyberfracture.com/nuski/license`).
+- [Commercial Licensing & Tiers](COMMERCIAL-LICENSE.md): Non-binding GPLv3 vs Commercial guide and Stripe checkout (`https://kuzki.com/nuski/license`).
 - [Binding Commercial EULA](legal/COMMERCIAL-EULA.md): Governing commercial terms, tier boundaries, and Unicode notice flow-down.
 - [Licensing Map](LICENSING.md): Exact per-directory SPDX breakdown.
 - [Contributing & CLA](CONTRIBUTING.md): PR workflow, ICLA/CCLA v1.0, AI-PR policy, and discretionary contributor award.

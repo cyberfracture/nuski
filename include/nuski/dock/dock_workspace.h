@@ -131,7 +131,7 @@ public:
     // Hide or show the tab strip when this panel is the sole occupant of a leaf.
     // Multi-panel tabbed leaves always show their tab strip so tabs stay switchable.
     // This belongs to the panel, not layout JSON. Returns false for unknown ids.
-    bool setPanelTabStripVisible(std::string_view id, bool visible = true);
+    bool setPanelTabStripVisible(std::string_view id, bool showTabStrip = true);
     bool closePanel(std::string_view id, bool force = false);
     bool movePanel(std::string_view panelId, std::string_view targetPanelId, DockZone zone);
 

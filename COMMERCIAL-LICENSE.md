@@ -1,8 +1,8 @@
 # Nuski Commercial License (Summary)
 
 **Licensor:** Cyber System Technologies LLC  
-**Self-Serve Checkout & Billing (Stripe):** [https://cyberfracture.com/nuski/license](https://cyberfracture.com/nuski/license)  
-**Enterprise Sales, Purchase Orders & Invoicing:** `licensing@cyberfracture.com`
+**Self-Serve Checkout & Billing (Stripe):** [https://kuzki.com/nuski/license](https://kuzki.com/nuski/license)  
+**Enterprise Sales, Purchase Orders & Invoicing:** `licensing@kuzki.com`
 
 > *Non-Binding Summary:* This page is an informational overview. All commercial purchases are governed strictly by the binding [Nuski Commercial EULA](legal/COMMERCIAL-EULA.md) accepted at checkout (and any mutually signed Enterprise MSA/Order Form). In any conflict, the Commercial EULA controls.
 
@@ -30,7 +30,7 @@ All self-serve tiers are billed in USD via **Stripe** (Cyber System Technologies
 
 | Tier | Price (USD) | Eligibility Boundary | Covered Versions & Deliverables |
 | --- | ---: | --- | --- |
-| **Community** | **$0** | GPLv3-compliant use & distribution | All 14 modules under `GPL-3.0-only`. |
+| **Community** | **$0** | GPLv3-compliant use & distribution | All 20 modules under `GPL-3.0-only`. |
 | **Founding Indie** | **$100** one-time | 1 natural person (or their wholly owned 1-person LLC); `< $200,000` business Annual Gross Revenue (unrelated W-2 wages excluded); not for multi-person companies or client-owned agency work | Perpetual license for **all generally available `0.x` and `1.x` releases** (non-assignable; `2.0+` excluded). |
 | **Studio** | **$700 / year** | 1 named legal entity (no Affiliates); up to **5** Developers; `< $2,000,000` Annual Gross Revenue | All releases published **on or before purchase date** plus all releases during the paid term, with **perpetual fallback**. |
 | **Business** | **$2,500 / year** | 1 named legal entity (no Affiliates); up to **20** Developers; `< $10,000,000` Annual Gross Revenue | Everything in Studio + formal B2B invoice + **Commercial License Entitlement Certificate** (documenting active tier, Covered Versions, and EULA §3 patent license for compliance records — not a warranty or indemnity). |
@@ -54,6 +54,6 @@ At Cyber System Technologies LLC's sole discretion, an eligible natural person w
 
 Community and all self-serve Commercial licenses (**Founding Indie**, **Studio**, **Business**) are provided **"AS IS"**, WITHOUT WARRANTY OF ANY KIND AND WITH **NO GUARANTEED SUPPORT, RESPONSE TIME, OR SLA** (subject to non-waivable statutory consumer rights where applicable). See [SUPPORT.md](SUPPORT.md) and [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md) §§6–8.
 
-- **Checkout & Billing:** [https://cyberfracture.com/nuski/license](https://cyberfracture.com/nuski/license)
+- **Checkout & Billing:** [https://kuzki.com/nuski/license](https://kuzki.com/nuski/license)
 - **Binding Legal Agreement:** [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md)
-- **Enterprise & Licensing Contact:** `licensing@cyberfracture.com`
+- **Enterprise & Licensing Contact:** `licensing@kuzki.com`

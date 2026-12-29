@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         "license": {
             "template": "MIT-0",
             "framework": "GPL-3.0-only OR LicenseRef-Nuski-Commercial",
-            "commercialUrl": "https://cyberfracture.com/nuski/license",
+            "commercialUrl": "https://kuzki.com/nuski/license",
         },
     }
     print(json.dumps(payload, indent=2))

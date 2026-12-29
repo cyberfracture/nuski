@@ -59,7 +59,7 @@ RFC8032_VECTORS = (
 )
 
 RELEASE_SIGNER_LINE = (
-    'release@cyberfracture.com namespaces="nuski-release" ssh-ed25519 '
+    'release@kuzki.com namespaces="nuski-release" ssh-ed25519 '
     "AAAAC3NzaC1lZDI1NTE5AAAAIAnX6i9prbNxlWWsPr8saiOI3DeGfscQwUR3ZhTG4Hyo"
 )
 RELEASE_SIGNER_FINGERPRINT = "SHA256:1dNT0RAjkCrc+lZjvXlfRU5h43y/uO8wxYe2g58Td6I"
@@ -371,7 +371,7 @@ class TestSshsigSignAndVerify(unittest.TestCase):
     def test_allowed_signers_trust_anchor_and_options(self) -> None:
         parsed = verify_sdk.parse_allowed_signers(f"# comment\n\n{RELEASE_SIGNER_LINE}\n")
         self.assertEqual(len(parsed), 1)
-        self.assertEqual(parsed[0]["principals"], ["release@cyberfracture.com"])
+        self.assertEqual(parsed[0]["principals"], ["release@kuzki.com"])
         self.assertEqual(parsed[0]["fingerprint"], RELEASE_SIGNER_FINGERPRINT)
         self.assertTrue(verify_sdk.namespace_allowed(parsed[0]["options"]["namespaces"], "nuski-release"))
         self.assertFalse(verify_sdk.namespace_allowed(parsed[0]["options"]["namespaces"], "other"))

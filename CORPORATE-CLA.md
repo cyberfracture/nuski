@@ -3,7 +3,7 @@
 **Recipient:** Cyber System Technologies LLC ("Company")  
 **Project:** Nuski  
 **Version:** CCLA v1.0 (2026)  
-**Contact:** licensing@cyberfracture.com
+**Contact:** licensing@kuzki.com
 
 This Corporate Contributor License Agreement ("Agreement") is required whenever a Contribution to Nuski is created within the scope of employment, commissioned under contract, or otherwise owned by a corporation, partnership, university, or other legal entity ("Corporation"). **Both** this executed CCLA **and** the individual author's executed [ICLA v1.0](CLA.md) are required before any Corporation-owned Contribution may be merged.
 
@@ -53,7 +53,7 @@ To the maximum extent permitted by applicable law, Corporation waives and agrees
 
 Corporation represents and warrants that:
 1. It is legally entitled to grant the licenses herein, and where a Contribution was created by an independent contractor, Corporation holds a valid written IP assignment covering the Contribution;
-2. Authorized Contributors listed on Schedule A are authorized to submit Contributions on Corporation's behalf; Corporation will promptly notify `licensing@cyberfracture.com` in writing to add or prospectively remove Authorized Contributors (removals do not revoke grants for previously submitted Contributions);
+2. Authorized Contributors listed on Schedule A are authorized to submit Contributions on Corporation's behalf; Corporation will promptly notify `licensing@kuzki.com` in writing to add or prospectively remove Authorized Contributors (removals do not revoke grants for previously submitted Contributions);
 3. Contributions comply with Nuski's AI-assisted contribution disclosure and provenance policy in `CONTRIBUTING.md`, are reviewed by a human Authorized Contributor, and do not knowingly incorporate unauthorized third-party or copyleft snippets;
 4. Corporation will promptly notify Company upon discovering any fact rendering these representations inaccurate; and
 5. Contributions are provided **"AS IS"** regarding software quality and performance, without warranties or support obligations (without disclaiming express representations of authority, ownership, and provenance in clauses 1–4).
@@ -62,7 +62,7 @@ Corporation represents and warrants that:
 
 ## 7. Execution & Schedule A
 
-To execute this CCLA, complete the block below and email a signed PDF to **`licensing@cyberfracture.com`**. This Agreement takes effect upon countersignature by Cyber System Technologies LLC and manual addition of Schedule A usernames to the CCLA registry.
+To execute this CCLA, complete the block below and email a signed PDF to **`licensing@kuzki.com`**. This Agreement takes effect upon countersignature by Cyber System Technologies LLC and manual addition of Schedule A usernames to the CCLA registry.
 
 ```text
 Corporation Legal Name:    _____________________________________________

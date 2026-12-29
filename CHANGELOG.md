@@ -1,5 +1,11 @@
 # Nuski changelog
 
+## [1.1.0] — 2026-12-29
+
+- Added `dock::DockWorkspace::setPanelTabStripVisible` to show or hide the tab strip on single-panel dock leaves while preserving tab strips on multi-panel leaves.
+- Added cross-platform `window::Window::setAlwaysOnTop` and `window::Window::setIdleInhibit` controls (best-effort, returning `false` where unsupported: Win32, Cocoa, and Headless implement both; Wayland implements `setIdleInhibit`; XCB implements `setAlwaysOnTop`), plus `window::CursorShape::Hidden`, `window::MouseButton::X1`/`X2` side mouse buttons, and media/volume `window::Key` codes (`MediaPlayPause`, `MediaStop`, `MediaNext`, `MediaPrev`, `VolumeUp`, `VolumeDown`, `VolumeMute`).
+- Aligned repository links to `github.com/kuzkicom/nuski`, commercial licensing and security contact endpoints to `kuzki.com` (`https://kuzki.com/nuski/license`, `licensing@kuzki.com`, `security@kuzki.com`), and the OpenSSH `SSHSIG` release-signer principal label to `release@kuzki.com` (retaining the pinned Ed25519 release key `SHA256:1dNT0RAjkCrc+lZjvXlfRU5h43y/uO8wxYe2g58Td6I` and Cyber System Technologies LLC legal entity).
+
 ## [1.0.0] — 2026-12-28
 
 **Nuski 1.0.0 General Availability (GA)**

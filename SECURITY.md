@@ -9,7 +9,7 @@
 Please **do not** disclose suspected security vulnerabilities or crash proof-of-concepts with security impact in public GitHub issues, pull requests, or discussions.
 
 Report suspected security issues privately to:
-- **Email:** `security@cyberfracture.com`
+- **Email:** `security@kuzki.com`
 
 Please include:
 1. Affected Nuski version / git commit and target platform (Linux / Windows / macOS).
@@ -25,12 +25,12 @@ Please include:
 
 ## Release Artifact Verification
 
-Nuski signs release archives and `SHA256SUMS` offline with OpenSSH SSHSIG v1 and Ed25519. The signer is `release@cyberfracture.com` in the `nuski-release` namespace. The pinned key has SHA-256 fingerprint `SHA256:1dNT0RAjkCrc+lZjvXlfRU5h43y/uO8wxYe2g58Td6I`.
+Nuski signs release archives and `SHA256SUMS` offline with OpenSSH SSHSIG v1 and Ed25519. The signer is `release@kuzki.com` in the `nuski-release` namespace. The pinned key has SHA-256 fingerprint `SHA256:1dNT0RAjkCrc+lZjvXlfRU5h43y/uO8wxYe2g58Td6I`.
 
 Obtain [verify_sdk.py](scripts/verify_sdk.py) and [allowed_signers](release/allowed_signers) from a trusted copy of the project independently of the archive under test. Check that the entire `allowed_signers` file contains only this entry.
 
 ```text
-release@cyberfracture.com namespaces="nuski-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnX6i9prbNxlWWsPr8saiOI3DeGfscQwUR3ZhTG4Hyo
+release@kuzki.com namespaces="nuski-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnX6i9prbNxlWWsPr8saiOI3DeGfscQwUR3ZhTG4Hyo
 ```
 
 Keep the archive, its detached `.sig`, `SHA256SUMS` and `SHA256SUMS.sig` together with those two trusted files. Preserve the published filenames. Stop if any check fails.
@@ -53,8 +53,8 @@ Set `zip` to the published filename. Verify both signatures over the original by
 
 ```sh
 zip='nuski-1.0.0-linux-x86_64-gnu-13.2.0-release.zip'
-ssh-keygen -Y verify -f allowed_signers -I release@cyberfracture.com -n nuski-release -s "$zip.sig" < "$zip" &&
-ssh-keygen -Y verify -f allowed_signers -I release@cyberfracture.com -n nuski-release -s SHA256SUMS.sig < SHA256SUMS &&
+ssh-keygen -Y verify -f allowed_signers -I release@kuzki.com -n nuski-release -s "$zip.sig" < "$zip" &&
+ssh-keygen -Y verify -f allowed_signers -I release@kuzki.com -n nuski-release -s SHA256SUMS.sig < SHA256SUMS &&
 shasum -a 256 "$zip"
 ```
 
@@ -64,6 +64,6 @@ On systems with GNU coreutils, `sha256sum "$zip"` also prints the digest. These 
 
 | Release Line | Security Triage Status |
 | --- | --- |
-| **`1.x` (`1.0.0`, Current GA)** | Best-effort triage |
+| **`1.x` (`1.1.0`, Current GA)** | Best-effort triage |
 | `0.x` (including `0.9.0` RC) | Superseded by `1.0.0` (upgrade to latest `1.x`) |
 | Enterprise LTS branches (`1.x+`) | Per separately signed Enterprise Maintenance Schedule |

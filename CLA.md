@@ -3,7 +3,7 @@
 **Recipient:** Cyber System Technologies LLC ("Company")  
 **Project:** Nuski  
 **Version:** ICLA v1.0 (2026)  
-**Contact:** licensing@cyberfracture.com
+**Contact:** licensing@kuzki.com
 
 Thank you for contributing to Nuski. By affirmatively executing this Agreement (via the repository CLA check comment `I have read Nuski ICLA v1.0 and I hereby sign the CLA` or another recorded electronic execution referencing `ICLA v1.0`), you ("Contributor") agree to the following terms for all past, present, and future Contributions intentionally submitted by you to Company for inclusion in Nuski.
 
@@ -56,7 +56,7 @@ Contributor represents and warrants that:
 2. **Ownership & Employer Clearance:** No employer, client, university, or third party owns or claims conflicting rights in the Contribution—**or**, if an employer or other entity owns rights in the Contribution, Contributor will not request merge until **both** Contributor has signed this ICLA **and** the owning entity has executed the Corporate CLA ([CORPORATE-CLA.md](CORPORATE-CLA.md));
 3. **Originality & Third-Party Material:** Excluding disclosed AI-generated material covered by clause (4), each Contribution is Contributor's original creation (or properly disclosed third-party work compatible with both `GPL-3.0-only` and commercial relicensing, with complete attribution);
 4. **AI-Assisted Provenance:** Where substantial generative-AI assistance was used, Contributor has disclosed the assistance in the pull request, personally reviewed and tested the code, confirmed compliance with the AI tool's terms for both open-source and commercial distribution, and verified to the best of Contributor's knowledge that no unauthorized third-party or copyleft snippets (e.g., from Qt, GTK, or other projects) were copied. Contributor grants all copyrightable rights Contributor holds and makes no claim of ownership over uncopyrightable portions;
-5. **Continuing Duty to Notify:** Contributor will promptly notify `licensing@cyberfracture.com` if Contributor later discovers any fact rendering these representations inaccurate; and
+5. **Continuing Duty to Notify:** Contributor will promptly notify `licensing@kuzki.com` if Contributor later discovers any fact rendering these representations inaccurate; and
 6. **Quality Disclaimer:** Contributions are provided **"AS IS"** regarding software quality and performance, without warranties or support obligations. This quality disclaimer does **not** disclaim Contributor's express representations of authority, ownership, and provenance in clauses (1)–(5).
 
 ---

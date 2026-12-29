@@ -4,7 +4,7 @@ This guide covers **consuming Nuski** to build, test, and ship standalone C++20 
 
 ---
 
-**Nuski v1.0.0 GA** is shipped across all 20 exported modules (including `Nuski::editing`) with active `1.x` source compatibility. The `FetchContent` and `find_package` examples below target `v1.0.0`; see the [migration guide](compatibility.md#migration-from-07-to-10) when upgrading from `0.x`.
+**Nuski v1.1.0** is shipped across all 20 exported modules (including `Nuski::editing`) with active `1.x` source compatibility. The `FetchContent` and `find_package` examples below target `v1.1.0`; see the [migration guide](compatibility.md#migration-from-07-to-10) when upgrading from `0.x`.
 
 ## 1. Prerequisites
 
@@ -29,7 +29,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
-  GIT_TAG        v1.0.0
+  GIT_TAG        v1.1.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
@@ -155,6 +155,6 @@ Before distributing compiled binaries of your application:
    - Provide complete **Corresponding Source** (including application source, Nuski source, editable shader sources, and build/install scripts) via a valid GPLv3 §6 mechanism (plus Installation Information where §6 requires it).
    - Include `THIRD_PARTY_NOTICES.md` and `LICENSES/Unicode-3.0.txt`.
 2. **Closed-Source / Proprietary (`LicenseRef-Nuski-Commercial`) track:**
-   - Obtain the matching commercial license tier (`$100` Founding Indie `0.x+1.x`, `$700/yr` Studio, `$2,500/yr` Business, `$10k+/yr` Enterprise) governed by [legal/COMMERCIAL-EULA.md](../legal/COMMERCIAL-EULA.md) at [https://cyberfracture.com/nuski/license](https://cyberfracture.com/nuski/license).
+   - Obtain the matching commercial license tier (`$100` Founding Indie `0.x+1.x`, `$700/yr` Studio, `$2,500/yr` Business, `$10k+/yr` Enterprise) governed by [legal/COMMERCIAL-EULA.md](../legal/COMMERCIAL-EULA.md) at [https://kuzki.com/nuski/license](https://kuzki.com/nuski/license).
    - Preserve the **Unicode License v3** copyright and permission notice (`LICENSES/Unicode-3.0.txt` / `THIRD_PARTY_NOTICES.md`) in your app documentation or "About" / legal-notices screen.
 3. **Test font exclusion (both tracks):** Never bundle `tests/fixtures/test_sans.ttf` in your production distribution unless you independently comply with SIL Open Font License 1.1 (`tests/fixtures/OFL-1.1.txt`).

@@ -711,12 +711,12 @@ bool DockWorkspace::setPanelTransparent(std::string_view id, bool transparent) {
     return true;
 }
 
-bool DockWorkspace::setPanelTabStripVisible(std::string_view id, bool visible) {
+bool DockWorkspace::setPanelTabStripVisible(std::string_view id, bool showTabStrip) {
     const auto it = panels_.find(id);
     if (it == panels_.end()) return false;
-    if (std::exchange(it->second.tabStripVisible, visible) == visible) return true;
+    if (std::exchange(it->second.tabStripVisible, showTabStrip) == showTabStrip) return true;
     if (!bounds.empty()) arrange(bounds);
-    if (!visible && tabBoundsForPanel(it->second.id).empty()) {
+    if (!showTabStrip && tabBoundsForPanel(it->second.id).empty()) {
         const std::string_view panelId = it->second.id;
         clearMatching(hoveredTabId_, panelId);
         clearMatching(hoveredCloseId_, panelId);

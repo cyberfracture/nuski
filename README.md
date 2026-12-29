@@ -35,7 +35,7 @@
 
 ---
 
-**[Release status](CHANGELOG.md)** · **Nuski v1.0.0 GA** is shipped across all 20 exported CMake modules with active 1.x source compatibility (promoted from v0.9.0 RC with zero public API declaration drift). See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for upgrading from 0.x.
+**[Release status](CHANGELOG.md)** · **Nuski v1.1.0** is the current `1.x` release across all 20 exported CMake modules with active `1.x` source compatibility. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for upgrading from `0.x`.
 
 ## Why Nuski?
 
@@ -62,7 +62,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
-  GIT_TAG        v1.0.0
+  GIT_TAG        v1.1.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
@@ -380,8 +380,8 @@ Nuski is **dual-licensed** under **GNU GPLv3 (`GPL-3.0-only`)** and the **Nuski 
 | **Business** | **$2,500 / year** | 1 named legal entity, up to 20 Developers, `< $10M` revenue | Studio + formal B2B invoice & **Commercial License Entitlement Certificate** |
 | **Enterprise** | **From $10,000 / year** | Larger orgs, Affiliates, or OEM/SDK scope | Custom MSA, PO/wire, W-9/notice packet, optional capped indemnity & LTS/SLA |
 
-- **Self-serve checkout (Stripe):** [https://cyberfracture.com/nuski/license](https://cyberfracture.com/nuski/license)
-- **Commercial summary & binding EULA:** [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) · [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md) · Enterprise inquiries: `licensing@cyberfracture.com`
+- **Self-serve checkout (Stripe):** [https://kuzki.com/nuski/license](https://kuzki.com/nuski/license)
+- **Commercial summary & binding EULA:** [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) · [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md) · Enterprise inquiries: `licensing@kuzki.com`
 - **Starter & DX carve-outs:** `examples/minimal_starter/**` and README/doc code snippets are `MIT-0`, and standalone DX tooling (`scripts/nuski_api.py`, `scripts/nuski_mcp.py`, `scripts/nuski_scaffold.py`, `scripts/verify_sdk.py`) is `MIT`. See [LICENSING.md](LICENSING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 > **As-Is & No Active Support Commitment:** Community and self-serve Commercial licenses (Founding Indie, Studio, Business) are provided **"AS IS"**, without warranty of any kind and with no guaranteed support, response time, or SLA (subject to mandatory consumer law where applicable). Optional paid maintenance and SLAs are contracted separately for Enterprise customers — see [SUPPORT.md](SUPPORT.md).

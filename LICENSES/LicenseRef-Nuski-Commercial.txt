@@ -16,9 +16,9 @@ WITHOUT WARRANTY OF ANY KIND AND SUBJECT TO GPLv3 SECTIONS 15-16 UNLESS A
 VALID ACCEPTED NUSKI COMMERCIAL EULA APPLIES.
 
 Commercial licensing overview & checkout:
-  https://cyberfracture.com/nuski/license
+  https://kuzki.com/nuski/license
   COMMERCIAL-LICENSE.md
   legal/COMMERCIAL-EULA.md
 
 Enterprise & licensing contact:
-  licensing@cyberfracture.com
+  licensing@kuzki.com

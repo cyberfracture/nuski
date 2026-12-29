@@ -566,6 +566,11 @@ def cross_check_ssh_keygen(
     ssh_keygen = shutil.which("ssh-keygen")
     if ssh_keygen is None:
         return False
+    # Win32-OpenSSH ssh-keygen -Y verify hangs reading >64 KiB from stdin;
+    # keep full pure-Python RFC 8032 verification and cross-check small files
+    # (such as SHA256SUMS) on Windows while cross-checking all sizes on POSIX.
+    if sys.platform == "win32" and file_path.stat().st_size > 32768:
+        return False
     identity = principal.replace("*", "nuski").replace("?", "x")
     cmd = [
         ssh_keygen, "-Y", "verify",
@@ -574,8 +579,11 @@ def cross_check_ssh_keygen(
         "-n", namespace,
         "-s", str(sig_path),
     ]
-    with file_path.open("rb") as stream:
-        proc = subprocess.run(cmd, stdin=stream, capture_output=True, text=True)
+    try:
+        with file_path.open("rb") as stream:
+            proc = subprocess.run(cmd, stdin=stream, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise VerificationError(f"ssh-keygen -Y verify timed out for {file_path.name}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         raise VerificationError(f"ssh-keygen -Y verify failed: {detail}")

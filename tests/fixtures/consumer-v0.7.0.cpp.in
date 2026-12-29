@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone source-compatibility probe for Nuski v0.7.0. Only use installed public headers.
+#include <nuski/core/event_loop.h>
+#include <nuski/core/thread_pool.h>
+#include <nuski/gfx/atlas.h>
+#include <nuski/gfx/document_image_cache.h>
+#include <nuski/gfx/draw_list.h>
+#include <nuski/gfx/font.h>
+#include <nuski/gfx/image.h>
+#include <nuski/gpu/gpu_presenter.h>
+#include <nuski/richtext/document.h>
+#include <nuski/richtext/document_view.h>
+#include <nuski/richtext/editor.h>
+#include <nuski/richtext/layout.h>
+#include <nuski/ui/data_views.h>
+#include <nuski/ui/item_model.h>
+#include <nuski/ui/selection_model.h>
+#include <nuski/ui/ui_context.h>
+#include <nuski/ui/virtual_list.h>
+#include <nuski/window/window.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace nuski_sdk_v070 {
+namespace ui = nuski::ui;
+namespace win = nuski::window;
+namespace gfx = nuski::gfx;
+namespace gpu = nuski::gpu;
+namespace rt = nuski::richtext;
+
+bool checkVirtualList() {
+    ui::VirtualList list({{"a", "A", ""}, {"b", "B", ""}});
+    list.spliceItems(1, 0, {{"c", "C", ""}});
+    list.moveItem(2, 0);
+    list.updateRange(0, {{"b", "B2", "sub"}});
+    list.select(1, true);
+    return list.items().size() == 3 && list.currentIndex() == 1 && list.itemId(0) == "b";
+}
+
+bool checkTableModel(nuski::EventLoop& loop) {
+    ui::ItemModel model;
+    if (!model.insert({"k1", {"one"}, {}})) return false;
+    const std::uint64_t revBefore = model.selection().revision();
+    model.selection().selectOnly("k1");
+    if (model.selection().revision() <= revBefore) return false;
+
+    nuski::ThreadPool pool(1);
+    auto task = model.load(
+        0, 1, pool, loop,
+        [](nuski::TaskStopToken, const ui::ItemModel::Keys& keys) -> ui::ItemModel::Page {
+            return ui::ItemModel::Page(keys.size(), {"loaded"});
+        },
+        [](std::exception_ptr) {},
+        "v070-page");
+    task.cancel();
+
+    ui::TableView table;
+    table.setColumns({{"name", "Name", 120.f}});
+    table.setRows({{"a"}, {"b"}, {"c"}});
+    table.rowsUpdated(0, 2);
+    const std::uint64_t tableRev = table.selectionModel().revision();
+    table.selectRow(1);
+    return table.selectionModel().revision() > tableRev;
+}
+
+rt::RichDocument makeSampleDocument() {
+    rt::Block first;
+    first.kind = rt::BlockKind::Paragraph;
+    first.text = "First block";
+    rt::Block second;
+    second.kind = rt::BlockKind::Paragraph;
+    second.text = "Second block";
+    rt::RichDocument doc;
+    doc.blocks = {std::move(first), std::move(second)};
+    doc.generation = 1;
+    return doc;
+}
+
+bool checkImageCache(gfx::DocumentImageCache& cache) {
+    const std::uint64_t rev0 = cache.revision();
+    const gfx::Image pixel{1, 1, {255, 0, 0, 255}};
+    if (!cache.insert(1, "dot", pixel)) return false;
+    return cache.revision() > rev0 && cache.entryRevision(1, "dot") > 0;
+}
+
+bool checkRichText(ui::UiContext& ctx) {
+    gfx::DocumentImageCache cache;
+    if (!checkImageCache(cache)) return false;
+
+    const rt::RichDocument doc = makeSampleDocument();
+    rt::DocumentView view(doc, &cache);
+    view.setScrollOffset({0.f, 0.f});
+    if (!view.scrollToBlock(1) || view.scrollToBlock(99)) return false;
+    gfx::DrawList drawList;
+    ctx.RenderFrame(view, drawList, 320.f, 240.f, 1.f);
+    if (view.layout().blockBounds().size() != 2) return false;
+
+    rt::RichTextEditor editor(doc, &cache);
+    editor.setPlainText("seed");
+    const std::size_t beforeBytes = editor.historyBytes();
+    editor.setCaret({0, 4});
+    if (!editor.pastePlain(" edit")) return false;
+    return editor.historyBytes() > beforeBytes && editor.canUndo();
+}
+
+bool checkAtlasAndPresenter(win::Window& window) {
+    gfx::SkylineAtlas atlas(gfx::AtlasFormat::RGBA8, 2);
+    const auto region = atlas.allocate(4, 4);
+    if (!region) return false;
+    std::array<std::uint8_t, 64> pixels{};
+    pixels.fill(255);
+    if (!atlas.write(*region, pixels)) return false;
+    const std::uint64_t serial = atlas.pageMutationSerial(region->page);
+    const std::uint64_t epoch = atlas.pageContentEpoch(region->page);
+    const auto dirty = atlas.dirtyRectSince(region->page, serial > 0 ? serial - 1 : 0);
+    const auto& constAtlas = atlas;
+    constAtlas.touchPage(region->page);
+    if (epoch == 0 || dirty.empty()) return false;
+
+    nuski::ThreadPool pool(1);
+    auto presenter = gpu::createPresenter(window.surfaceHandle(), win::RendererPolicy::Software);
+    if (!presenter) return false;
+    presenter->setSoftwareThreadPool(&pool);
+    presenter->setSoftwareThreadPool(nullptr);
+    return true;
+}
+
+} // namespace nuski_sdk_v070
+
+int main() {
+    auto font = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    if (!font) return 2;
+    nuski::HeadlessEventLoop loop;
+    auto window = nuski::window::Window::createHeadless({}, loop);
+    if (!window) return 2;
+    nuski::ui::UiContext ctx(std::move(*font), nuski::themeTokens(), &loop);
+    if (!nuski_sdk_v070::checkVirtualList()) return 1;
+    if (!nuski_sdk_v070::checkTableModel(loop)) return 1;
+    if (!nuski_sdk_v070::checkRichText(ctx)) return 1;
+    if (!nuski_sdk_v070::checkAtlasAndPresenter(*window)) return 1;
+    return 0;
+}

@@ -250,6 +250,23 @@ class TestRfc8032Ed25519(unittest.TestCase):
             verify_sdk.ED25519_IDENTITY,
         ))
 
+    def test_small_order_public_keys_rejected(self) -> None:
+        small_order_keys = (
+            b"\x00" * 32,
+            b"\x01" + b"\x00" * 31,
+            (verify_sdk.ED25519_P - 1).to_bytes(32, "little"),
+        )
+        zero_sig = b"\x00" * 64
+        for raw_pk in small_order_keys:
+            with self.subTest(pubkey=raw_pk.hex()):
+                self.assertFalse(verify_sdk.ed25519_verify(raw_pk, b"any message", zero_sig))
+                ssh_blob = (
+                    verify_sdk.ssh_pack_string(b"ssh-ed25519")
+                    + verify_sdk.ssh_pack_string(raw_pk)
+                )
+                with self.assertRaisesRegex(verify_sdk.VerificationError, "small-order"):
+                    verify_sdk.parse_ssh_ed25519_pubkey(ssh_blob)
+
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is required for live SSHSIG tests")
 class TestSshsigSignAndVerify(unittest.TestCase):
@@ -530,8 +547,19 @@ class TestArchiveVerificationAndTampering(unittest.TestCase):
 
     def test_binary_import_audits_pe_elf_and_macos(self) -> None:
         good_pe = self.work / "good.exe"
-        good_pe.write_bytes(build_minimal_pe64(["KERNEL32.dll", "vcruntime140.dll", "api-ms-win-core-heap-l1-1-0.dll"]))
-        self.assertIn("kernel32.dll", verify_sdk.audit_pe_binary(good_pe))
+        good_pe.write_bytes(build_minimal_pe64([
+            "KERNEL32.dll",
+            "combase.dll",
+            "vcruntime140.dll",
+            "vcruntime140_threads.dll",
+            "msvcp140_codecvt_ids.dll",
+            "api-ms-win-core-heap-l1-1-0.dll",
+        ]))
+        imports = verify_sdk.audit_pe_binary(good_pe)
+        self.assertIn("kernel32.dll", imports)
+        self.assertIn("combase.dll", imports)
+        self.assertIn("vcruntime140_threads.dll", imports)
+        self.assertIn("msvcp140_codecvt_ids.dll", imports)
 
         bad_pe = self.work / "bad_dep.exe"
         bad_pe.write_bytes(build_minimal_pe64(["KERNEL32.dll", "libfreetype-6.dll"]))

@@ -102,16 +102,17 @@ MACHO_MAGICS = frozenset({
     b"\xbe\xba\xfe\xca",
 })
 WINDOWS_ALLOWED_DLLS = frozenset({
-    "advapi32.dll", "bcrypt.dll", "cfgmgr32.dll", "comctl32.dll", "comdlg32.dll",
-    "concrt140.dll", "crypt32.dll", "d2d1.dll", "d3d12.dll", "d3dcompiler_47.dll",
-    "dbghelp.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll", "gdi32.dll", "imm32.dll",
-    "iphlpapi.dll", "kernel32.dll", "msimg32.dll", "msvcp140.dll", "msvcp140_1.dll",
-    "msvcp140_2.dll", "msvcp140_atomic_wait.dll", "msvcrt.dll", "ntdll.dll",
-    "ole32.dll", "oleaut32.dll", "opengl32.dll", "powrprof.dll", "propsys.dll",
-    "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll",
-    "shlwapi.dll", "ucrtbase.dll", "uiautomationcore.dll", "user32.dll", "uxtheme.dll",
-    "vcruntime140.dll", "vcruntime140_1.dll", "version.dll", "windowscodecs.dll",
-    "winhttp.dll", "winmm.dll", "ws2_32.dll",
+    "advapi32.dll", "bcrypt.dll", "cfgmgr32.dll", "combase.dll", "comctl32.dll",
+    "comdlg32.dll", "concrt140.dll", "crypt32.dll", "d2d1.dll", "d3d12.dll",
+    "d3dcompiler_47.dll", "dbghelp.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll",
+    "gdi32.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll", "msimg32.dll",
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll", "msvcrt.dll", "ntdll.dll", "ole32.dll",
+    "oleaut32.dll", "opengl32.dll", "powrprof.dll", "propsys.dll", "rpcrt4.dll",
+    "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll",
+    "ucrtbase.dll", "uiautomationcore.dll", "user32.dll", "uxtheme.dll",
+    "vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
+    "version.dll", "windowscodecs.dll", "winhttp.dll", "winmm.dll", "ws2_32.dll",
 })
 WINDOWS_ALLOWED_PREFIXES = (
     "api-ms-win-crt-",
@@ -206,6 +207,11 @@ def ed_decode_point(raw: bytes) -> tuple[int, int, int, int] | None:
     return (x, y, 1, (x * y) % ED25519_P)
 
 
+def ed_is_small_order(point: tuple[int, int, int, int]) -> bool:
+    """Return True if point lies in the small-order torsion subgroup (8*P == O)."""
+    return ed_equal(ed_mul8(point), ED25519_IDENTITY)
+
+
 def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
     """Verify an RFC 8032 Ed25519 signature with canonical checks and cofactor 8."""
     if len(public_key) != 32 or len(signature) != 64:
@@ -216,7 +222,7 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
         return False
     point_a = ed_decode_point(public_key)
     point_r = ed_decode_point(r_bytes)
-    if point_a is None or point_r is None:
+    if point_a is None or point_r is None or ed_is_small_order(point_a):
         return False
     k_digest = hashlib.sha512(r_bytes + public_key + message).digest()
     k_int = int.from_bytes(k_digest, "little") % ED25519_L
@@ -254,8 +260,9 @@ def parse_ssh_ed25519_pubkey(blob: bytes) -> bytes:
         raise VerificationError("Trailing bytes in SSH public key blob")
     if key_type != ED25519_KEYTYPE.encode("ascii"):
         raise VerificationError(f"Unsupported SSH public key type: {key_type!r}")
-    if len(raw_key) != 32 or ed_decode_point(raw_key) is None:
-        raise VerificationError("Invalid Ed25519 public key bytes")
+    point = ed_decode_point(raw_key)
+    if point is None or ed_is_small_order(point):
+        raise VerificationError("Invalid or small-order Ed25519 public key bytes")
     return raw_key
 
 
@@ -1060,9 +1067,10 @@ def parse_pe_sections(data: bytes, table_off: int, count: int) -> list[tuple[int
     return sections
 
 
-def parse_pe_import_rva(data: bytes, opt_off: int) -> int:
+def parse_pe_import_rva(data: bytes, opt_off: int, opt_size: int) -> int:
     """Extract the Import Directory RVA from a PE32 or PE32+ optional header."""
-    if opt_off + 2 > len(data):
+    opt_end = opt_off + opt_size
+    if opt_size < 2 or opt_end > len(data):
         raise VerificationError("Truncated PE optional header")
     magic = struct.unpack_from("<H", data, opt_off)[0]
     if magic == 0x10B:
@@ -1071,7 +1079,7 @@ def parse_pe_import_rva(data: bytes, opt_off: int) -> int:
         rva_count_off, import_dir_off = opt_off + 108, opt_off + 120
     else:
         raise VerificationError(f"Unknown PE optional header magic: 0x{magic:x}")
-    if import_dir_off + 8 > len(data):
+    if import_dir_off + 8 > opt_end:
         raise VerificationError("Truncated PE data directories")
     if struct.unpack_from("<I", data, rva_count_off)[0] < 2:
         return 0
@@ -1108,7 +1116,7 @@ def read_pe_imports(path: Path) -> list[str]:
     num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
     opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
     opt_off = pe_off + 24
-    import_rva = parse_pe_import_rva(data, opt_off)
+    import_rva = parse_pe_import_rva(data, opt_off, opt_size)
     if import_rva == 0:
         return []
     sections = parse_pe_sections(data, opt_off + opt_size, num_sections)

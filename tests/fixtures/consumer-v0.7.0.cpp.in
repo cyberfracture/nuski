@@ -42,7 +42,9 @@ bool checkVirtualList() {
     list.moveItem(2, 0);
     list.updateRange(0, {{"b", "B2", "sub"}});
     list.select(1, true);
-    return list.items().size() == 3 && list.currentIndex() == 1 && list.itemId(0) == "b";
+    return list.items().size() == 3 && list.currentIndex() == 1 &&
+           list.items()[0].key == "b" && list.items()[0].title == "B2" &&
+           list.itemId(0) == "/b";
 }
 
 bool checkTableModel(nuski::EventLoop& loop) {

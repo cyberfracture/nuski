@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone source-compatibility probe for Nuski v1.0.0 GA. Only use installed public headers.
+#include <nuski/agent/audits.h>
+#include <nuski/core/event_loop.h>
+#include <nuski/core/fs.h>
+#include <nuski/core/version.h>
+#include <nuski/editing/checkpoint.h>
+#include <nuski/editing/pages.h>
+#include <nuski/editing/text.h>
+#include <nuski/gfx/editor_row.h>
+#include <nuski/gfx/font.h>
+#include <nuski/gfx/software_backend.h>
+#include <nuski/richtext/block_viewport.h>
+#include <nuski/ui/dsl.h>
+#include <nuski/ui/layout.h>
+#include <nuski/ui/ui_context.h>
+#include <nuski/window/window.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace nuski_sdk_v100 {
+namespace agent = nuski::agent;
+namespace editing = nuski::editing;
+namespace gfx = nuski::gfx;
+namespace rt = nuski::richtext;
+namespace ui = nuski::ui;
+namespace win = nuski::window;
+
+static_assert(NUSKI_VERSION_MAJOR >= 1);
+static_assert(NUSKI_VERSION_AT_LEAST(1, 0, 0));
+static_assert(NUSKI_VERSION_ENCODE(1, 0, 0) <= NUSKI_VERSION);
+
+constexpr nuski::core::Version baseline{1, 0, 0};
+static_assert((nuski::core::version() <=> baseline) >= 0);
+static_assert(!nuski::core::versionString().empty());
+
+bool checkVersion() {
+    const auto header = nuski::core::version();
+    const auto runtime = nuski::core::runtimeVersion();
+    return header == runtime && header >= baseline &&
+           nuski::core::versionString() == nuski::core::runtimeVersionString();
+}
+
+bool checkEditingPlan() {
+    const std::vector<editing::Change> changes{{{4, 7}, "1.0"}, {{0, 3}, "Nuski"}};
+    const editing::Splice splice = editing::plan("old 0.9", changes);
+    if (splice.start != 0 || splice.end != 7 || splice.text != "Nuski 1.0") return false;
+    editing::Lines lines;
+    lines.reset("alpha\nbeta\n");
+    lines.replace(6, 10, "gamma\ndelta");
+    return lines.count() == 4 && lines.lineAt(12) == 2;
+}
+
+bool checkEditingBufferAndPage() {
+    editing::PieceBuffer buffer(10);
+    buffer.replace(5, 10, " v1.0");
+    if (buffer.size() != 10 || buffer.spans().size() != 2) return false;
+    constexpr std::string_view text = "one\ntwo\n";
+    if (editing::TextPage::boundary(text) != 4) return false;
+    const auto page = editing::TextPage::load(
+        static_cast<std::uint64_t>(text.size()), 0,
+        [text](std::uint64_t offset, std::uint64_t count) {
+            return std::string(text.substr(static_cast<std::size_t>(offset),
+                                           static_cast<std::size_t>(count)));
+        });
+    return page.start == 0 && page.end == static_cast<std::uint64_t>(text.size());
+}
+
+struct CheckpointCleanup {
+    std::filesystem::path primary;
+    std::filesystem::path backup;
+    ~CheckpointCleanup() noexcept {
+        std::error_code ec;
+        std::filesystem::remove(backup, ec);
+        std::filesystem::remove(primary, ec);
+    }
+};
+
+bool checkCheckpoint() {
+    const auto primary = std::filesystem::temp_directory_path() /
+                         ("nuski-v100-" + nuski::core::uuidV4() + ".ckpt");
+    auto backup = primary;
+    backup += ".bak";
+    const CheckpointCleanup cleanup{primary, backup};
+    const editing::Checkpoint checkpoint(primary, 1024);
+    checkpoint.write("ga", "payload");
+    const std::optional<editing::Checkpoint::Record> record = checkpoint.read();
+    if (!record.has_value() || record->metadata != "ga" || record->text != "payload") return false;
+    checkpoint.clear();
+    return !checkpoint.exists();
+}
+
+bool checkEditorRowAndViewport(const gfx::FontCollection& fonts) {
+    constexpr std::string_view sample = "Nuski\xe2\x80\x94" "1.0";
+    const auto row = gfx::EditorRow::shape(sample, fonts, 14.0, 2.0);
+    if (!row.has_value() || row->run.glyphs.empty()) return false;
+    if (!(row->caret(sample.size()) > row->caret(0))) return false;
+    rt::BlockViewport viewport;
+    constexpr std::array<double, 3> estimates{20.0, 30.0, 40.0};
+    viewport.reset(estimates);
+    viewport.measure(1, 50.0);
+    return viewport.height() == 110.0 && viewport.blockAt(25.0) == 1;
+}
+
+bool checkHeadlessUi(gfx::FontFace font) {
+    ui::UiContext ctx(std::move(font));
+    auto root = std::make_unique<ui::OverlayStack>();
+    root->add(ui::dsl::col(
+        ui::dsl::label("Nuski 1.0.0", 18.0f).id("v100/title"),
+        ui::dsl::button("Continue", ui::ButtonVariant::Primary).id("v100/action")
+    ).id("v100/body").padding(16.0f).gap(8.0f).build());
+
+    gfx::DrawList drawList;
+    ctx.RenderFrame(*root, drawList, 640.0f, 360.0f, 1.0f);
+    gfx::SoftwareBackend sw;
+    sw.resize(640, 360, gfx::FramebufferFormat::RGBA8);
+    sw.render(drawList, ctx.glyphs.atlas, ctx.sprites.atlas);
+    const auto report = agent::auditPassive(
+        drawList, *ctx.semanticSnapshot(), sw.pixels(), sw.width(), sw.height(), &ctx);
+    return report.passed && report.violations.empty();
+}
+
+bool checkWindow(const win::Window& window) {
+    return !window.presentationClockIsMonotonic() && window.presentationRefreshNs() == 0;
+}
+
+} // namespace nuski_sdk_v100
+
+int main() {
+    auto font = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    auto uiFont = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    if (!font || !uiFont) return 2;
+    const nuski::gfx::FontCollection fonts(std::move(*font));
+    nuski::HeadlessEventLoop loop;
+    auto window = nuski::window::Window::createHeadless({}, loop);
+    if (!window) return 2;
+    if (!nuski_sdk_v100::checkVersion()) return 1;
+    if (!nuski_sdk_v100::checkEditingPlan()) return 1;
+    if (!nuski_sdk_v100::checkEditingBufferAndPage()) return 1;
+    if (!nuski_sdk_v100::checkCheckpoint()) return 1;
+    if (!nuski_sdk_v100::checkEditorRowAndViewport(fonts)) return 1;
+    if (!nuski_sdk_v100::checkHeadlessUi(std::move(*uiFont))) return 1;
+    if (!nuski_sdk_v100::checkWindow(*window)) return 1;
+    return 0;
+}

@@ -703,7 +703,7 @@ class NuskiMcpServer:
                 "tools": {"listChanged": False},
                 "resources": {"listChanged": False, "subscribe": False},
             },
-            "serverInfo": {"name": "nuski-mcp", "version": "0.9.0"},
+            "serverInfo": {"name": "nuski-mcp", "version": "1.0.0"},
         }
 
     @staticmethod

@@ -6,4 +6,5 @@ list(APPEND NUSKI_CORE_SOURCES
   src/core/thread_pool.cpp
   src/core/cli.cpp
   src/core/theme.cpp
+  src/core/version.cpp
 )

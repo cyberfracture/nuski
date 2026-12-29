@@ -4,6 +4,7 @@
 #include "gallery_font.h"
 #include <nuski/core/cli.h>
 #include <nuski/core/reactive.h>
+#include <nuski/core/version.h>
 #include <nuski/app/application.h>
 #include <nuski/ui/app_chrome.h>
 #include <nuski/ui/data_views.h>

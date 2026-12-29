@@ -1,3 +1,12 @@
 add_executable(test_core_runtime tests/test_core_runtime.cpp)
 target_link_libraries(test_core_runtime PRIVATE nuski_core nuski_warnings)
 add_test(NAME test_core_runtime COMMAND test_core_runtime)
+
+add_executable(test_version tests/test_version.cpp)
+target_link_libraries(test_version PRIVATE nuski_core nuski_warnings)
+add_test(NAME test_version COMMAND test_version)
+
+add_executable(test_version_no_deprecated tests/test_version.cpp)
+target_compile_definitions(test_version_no_deprecated PRIVATE NUSKI_NO_DEPRECATED_WARNINGS)
+target_link_libraries(test_version_no_deprecated PRIVATE nuski_core nuski_warnings)
+add_test(NAME test_version_no_deprecated COMMAND test_version_no_deprecated)

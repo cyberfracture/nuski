@@ -15,7 +15,6 @@ target_link_libraries(nuski_gallery_apex PRIVATE
   Nuski::net
   nuski_warnings)
 foreach(gallery IN ITEMS nuski_gallery nuski_gallery_apex)
-  target_compile_definitions(${gallery} PRIVATE NUSKI_VERSION_STRING="${PROJECT_VERSION}")
   if(NUSKI_BUILD_TESTS)
     target_compile_definitions(${gallery} PRIVATE
       NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")

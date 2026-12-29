@@ -3,6 +3,7 @@
 #include "document_window.h"
 
 #include <nuski/core/cli.h>
+#include <nuski/core/version.h>
 
 #include <filesystem>
 #include <iostream>
@@ -52,10 +53,13 @@ CliConfig parseCli(int argc, char** argv) {
         config.exitCode = 2;
         return config;
     }
-    if (result.helpRequested() || result.versionRequested()) {
-        std::cout << (result.versionRequested()
-                          ? "nuski_settings\n"
-                          : "Usage: nuski_settings [--headless-audit] [--profile-dir <abs-dir>]\n");
+    if (result.versionRequested()) {
+        std::cout << "nuski_settings " << nuski::core::versionString() << '\n';
+        config.exitEarly = true;
+        return config;
+    }
+    if (result.helpRequested()) {
+        std::cout << "Usage: nuski_settings [--headless-audit] [--profile-dir <abs-dir>]\n";
         config.exitEarly = true;
         return config;
     }

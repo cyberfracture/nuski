@@ -10,6 +10,7 @@
 #include <nuski/core/cli.h>
 #include <nuski/core/fs.h>
 #include <nuski/core/reactive.h>
+#include <nuski/core/version.h>
 #include <nuski/devtools/inspector.h>
 #include <nuski/dock/dock_workspace.h>
 #include <nuski/app/application.h>

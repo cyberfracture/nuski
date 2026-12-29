@@ -51,6 +51,20 @@ The `v0.6.0` public API snapshot (`tests/fixtures/nuski-v0.6.0.json.gz`), empty 
 
 See the [desktop roadmap](roadmap.md) for subsequent milestones.
 
+## Updating older applications to 0.8
+
+Rebuild all consumers using the same checkout or installed SDK. A subclass of `ui::Widget` inherits `void requestFrame() const`. This member can hide an application helper of the same name. If the helper only requests a frame on the current window, replace `requestFrame(self.contextPtr())` with `self.requestFrame()`. This is safe before attachment and after detachment. Qualify any application helper that also performs other work.
+
+When migrating a tray from 0.1 or 0.2, set the `title`, `iconName`, `icon` and `menu` members of `desktop::TrayOptions` by name. The fourth field is now `icons`, the optional list of icon sizes. A positional initializer with the menu in that slot fails to compile.
+
+For an installed SDK, match the compiler, target architecture and runtime to the package. On MSVC this includes the static or dynamic runtime and the Debug or Release iterator mode. Reconfigure with a fresh build directory when switching between a source checkout and a packaged SDK.
+
+### Changes in the development tree since v0.8.0
+
+- Applications using the new text model can request the `editing` CMake component or check `if(TARGET Nuski::editing)` in a source build. The target depends only on `Nuski::core`. Its selections and lines use UTF-8 byte offsets. For visual caret motion in a shaped row, use `gfx::EditorRow` from `Nuski::gfx`. For variable-height blocks, use `richtext::BlockViewport` from `Nuski::richtext`.
+- `WindowSession` restores an eligible focused control on reactivation. A native close request follows queued input. Recheck editor focus after switching windows and the last character saved on close.
+- `window::Window::presentationClockIsMonotonic()` defaults to false. Compare presentation timestamps with a monotonic clock only when the backend confirms compatibility. Treat zero from `presentationRefreshNs()` as an unknown refresh period. Both queries have defaults for custom backends.
+
 ## Candidate checklist
 
 1. Verify the version, migration guide, tagged source, exact API spec, license notices and release notes. Run `python3 scripts/quality.py all` and collect the CI reports on Linux, Windows and macOS.

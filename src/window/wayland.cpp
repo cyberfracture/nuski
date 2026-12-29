@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace nuski::window {
@@ -133,6 +134,13 @@ constexpr Message topOps[] = {destroy, {"set_parent","?o",emptyTypes},
 constexpr Message topEvents[] = {{"configure","iia",emptyTypes}, {"close","",emptyTypes},
     {"configure_bounds","4ii",emptyTypes}, {"wm_capabilities","5a",emptyTypes}};
 constexpr Interface toplevel{"xdg_toplevel",6,14,topOps,4,topEvents};
+
+constexpr Message iconManagerOps[] = {destroy, {"create_icon","n",emptyTypes},
+    {"set_icon","o?o",emptyTypes}};
+constexpr Message iconManagerEvents[] = {{"icon_size","i",emptyTypes}, {"done","",emptyTypes}};
+constexpr Interface iconManagerType{"xdg_toplevel_icon_manager_v1",1,3,iconManagerOps,2,iconManagerEvents};
+constexpr Message iconOps[] = {destroy, {"set_name","s",emptyTypes}, {"add_buffer","oi",emptyTypes}};
+constexpr Interface iconType{"xdg_toplevel_icon_v1",1,3,iconOps,0,nullptr};
 
 // Inline zwlr-layer-shell-unstable-v1 metadata (versions 1..4), avoiding any
 // external protocol or generated-code dependency.
@@ -309,6 +317,37 @@ struct Buffer {
     }
 };
 
+// wl_shm ARGB8888 uses native-endian words and premultiplied components.
+static void copyIconPixels(void* bytes, const gfx::Image& image) {
+    auto* dst = static_cast<U*>(bytes);
+    for (std::size_t i = 0; i < image.pixels.size(); i += 4) {
+        const auto* src = image.pixels.data() + i;
+        const U alpha = src[3];
+        const auto premul = [alpha](U channel) { return (channel * alpha + 127) / 255; };
+        *dst++ = (alpha << 24) | (premul(src[0]) << 16) | (premul(src[1]) << 8) | premul(src[2]);
+    }
+}
+
+static void assignIcon(Api& api, Proxy* manager, Proxy* top, Proxy* shm, std::span<const gfx::Image> images) {
+    std::vector<Buffer> storage(images.size());
+    Proxy* icon = nullptr;
+    for (std::size_t i = 0; i < images.size(); ++i) {
+        const auto& image = images[i];
+        if (image.width != image.height || !detail::validIcon(image)) continue;
+        auto& buffer = storage[i];
+        if (!buffer.allocate(api, shm, image.width, image.height)) continue;
+        if (!icon) icon = api.make(manager, 1, &iconType);
+        if (!icon) break;
+        copyIconPixels(buffer.bytes, image);
+        api.send(icon, 2, buffer.proxy, 1);
+    }
+    // A null icon restores the compositor default. The icon becomes immutable
+    // on assignment and must be destroyed before any of its wl_buffers.
+    api.send(manager, 2, top, icon);
+    api.release(icon);
+    for (auto& buffer : storage) buffer.reset(api);
+}
+
 bool isFullRect(detail::PixelRect r, U w, U h) {
     return r.x == 0 && r.y == 0 && r.width == w && r.height == h;
 }
@@ -456,11 +495,12 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         {"sync_output","o",&api.output}, {"presented","uuuuuuu",emptyTypes},
         {"discarded","",emptyTypes}};
     const Interface feedbackType{"wp_presentation_feedback",1,0,nullptr,3,feedbackEvents};
+    bool monotonicPresentation{};
     Proxy *presentation{}, *primaryMgr{}, *primaryDevice{}, *primarySource{}, *primarySelection{};
     std::map<Proxy*, detail::WaylandOffer> primaryOffers;
     ClipboardMimeData primaryData;
     detail::XkbHelper keys;
-    Proxy *display{}, *registry{}, *compositor{}, *shm{}, *wm{};
+    Proxy *display{}, *registry{}, *compositor{}, *shm{}, *wm{}, *iconMgr{};
     Proxy *fractionMgr{}, *views{}, *activationMgr{}, *decorMgr{}, *kdeDecorMgr{}, *layerShell{};
     Proxy *seat{}, *pointer{}, *keyboard{}, *inputMgr{}, *input{}, *cursorMgr{}, *cursor{};
     Proxy *dataMgr{}, *device{}, *source{}, *selection{}, *dragOffer_{};
@@ -518,7 +558,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
             {&fractionalManager,&fractionMgr}, {&viewporter,&views}, {&activation,&activationMgr},
             {&presentationType,&presentation}, {&primaryManagerType,&primaryMgr},
             {&exporterType,&exporter}, {&layerShellType,&layerShell,4},
-            {&decoManager,&decorMgr}, {&kdeDecorManager,&kdeDecorMgr},
+            {&decoManager,&decorMgr}, {&kdeDecorManager,&kdeDecorMgr}, {&iconManagerType,&iconMgr},
             {api.seat,&seat,5}, {&inputManager,&inputMgr},
             {api.dataManager,&dataMgr,3}, {&cursorManager,&cursorMgr}};
         for (auto [type, slot, maxVersion] : bindings) {
@@ -536,7 +576,12 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
                             entry.type->name, entry.version, nullptr);
         if (!*slot) return;
         entry.bound = true;
-        if (slot == &presentation) listen<nullptr>(presentation);
+        if (slot == &presentation) {
+            monotonicPresentation = false;
+            listen<&WaylandDisplay::presentationClock>(presentation);
+        }
+        // The caller provides a fixed set of rasters, so size hints are advisory.
+        if (slot == &iconMgr) listen<nullptr, nullptr>(iconMgr);
         if (slot == &wm) listen<&WaylandDisplay::pong>(wm);
         if (slot == &seat) listen<&WaylandDisplay::capabilities, nullptr>(seat);
         setupInput();
@@ -587,6 +632,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
             return api.release(primaryMgr, 2);
         }
         if (slot == &presentation) return api.release(presentation);
+        if (slot == &iconMgr) return api.release(iconMgr);
         if (slot == &seat) return releaseSeat();
         if (slot == &layerShell) {
             for (const auto& target : snapshotTargets()) {
@@ -618,6 +664,9 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         if (next != globals_.end()) bindGlobal(*next);
     }
 
+    void presentationClock(Proxy*, Arg* args) {
+        monotonicPresentation = args[0].u == static_cast<U>(CLOCK_MONOTONIC);
+    }
     void pong(Proxy* object, Arg* args) { api.send(object, 3, args[0].u); }
 
     WaylandTarget* find(Proxy* surface) const {
@@ -1486,6 +1535,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         cancelTransfers(nullptr);
         api.release(primaryMgr, 2);
         api.release(presentation);
+        api.release(iconMgr);
         releaseInput(layerShell, 1, 3);
         for (auto p : {exporter, cursorMgr, inputMgr, decorMgr, kdeDecorMgr, activationMgr, fractionMgr,
                        views, wm, dataMgr, shm, compositor, registry})
@@ -1502,6 +1552,7 @@ class WaylandWindow final : public WaylandTarget {
     U layerWidth_{}, layerHeight_{};
     std::optional<U> pendingSerial_;
     std::map<Proxy*, std::function<void(std::uint64_t)>> feedback_;
+    U refreshNs_{};
     Proxy* remapSync_{};
     bool unmapped_{};
     bool customLayer() const { return config_.role == WindowRole::LayerSurface; }
@@ -1533,6 +1584,7 @@ class WaylandWindow final : public WaylandTarget {
         constexpr auto billion = 1'000'000'000ull;
         if (ns >= billion || seconds > (UINT64_MAX - ns) / billion)
             return finishFeedback(proxy, 0);
+        refreshNs_ = args[3].u;
         finishFeedback(proxy, seconds * billion + ns);
     }
     void discarded(Proxy* proxy, Arg*) { finishFeedback(proxy, 0); }
@@ -1713,7 +1765,7 @@ class WaylandWindow final : public WaylandTarget {
     }
     void closing(Proxy* object, Arg*) {
         if (object == popup) return finishClose(); // popup_done is a dismissal
-        close();
+        queueNativeClose();
     }
     void tokenDone(Proxy* token, Arg* args) {
         auto node = tokens.extract(token);
@@ -2135,6 +2187,10 @@ public:
         api.send(top, 6, session->seat, takePointerPress(), edge);
         return flush();
     }
+    std::uint32_t presentationRefreshNs() const override { return refreshNs_; }
+    bool presentationClockIsMonotonic() const override {
+        return session->presentation && session->monotonicPresentation;
+    }
     bool requestPresentationFeedback(std::function<void(std::uint64_t)> callback) override {
         if (!callback || isClosed() || !session->presentation) return false;
         // Unlike most factory requests, feedback places the new id last.
@@ -2225,7 +2281,13 @@ public:
         api.send(token, 3);
         flush();
     }
-    void setIcon(std::span<const gfx::Image>) override {}
+    void setIcon(std::span<const gfx::Image> images) override {
+        if (isClosed() || !top || !session->iconMgr || !session->shm) return;
+        assignIcon(api, session->iconMgr, top, session->shm, images);
+        // A first frame or pending configure already has a commit coming.
+        if (isExposed() && !pendingSerial_) api.send(surface, 6);
+        flush();
+    }
     std::uint64_t clipboardChangeToken() const override { return session->clipboardToken_; }
     bool ownsClipboard(std::uint64_t expectedToken) const override {
         return session->ownsClipboard(expectedToken);

@@ -710,23 +710,50 @@ RectF positionLayer(RectF area, SizeF size, std::optional<RectF> anchor, WeakRef
             return;
         }
         // A submenu flips across its parent, keeping the triggering row reachable.
-        const float x = anchor->x + box.width <= area.right() ? anchor->x : w.bounds.x - box.width;
+        const float left = w.bounds.x - area.x, right = area.right() - anchor->x;
+        const bool forward = right >= box.width || (left < box.width && right >= left);
+        const float x = forward ? anchor->x : w.bounds.x - box.width;
         box.x = clampSafe(x, area.x, area.right() - box.width);
         box.y = clampSafe(anchor->y, area.y, area.bottom() - box.height);
     });
     return box;
 }
 
+// A dropdown can be taller than the space on either side. Preserve the
+// trigger and let the menu scroll. Point anchors keep the full viewport.
+RectF dropdownArea(RectF area, const Widget& menu, RectF trigger) {
+    const float top = trigger.y - area.y, bottom = area.bottom() - trigger.bottom();
+    if (trigger.height <= 1.f || std::max(top, bottom) < 40.f) return area;
+    if (menu.bounds.y >= trigger.bottom() && bottom >= 40.f) {
+        area.y = trigger.bottom();
+        area.height = bottom;
+    } else if (menu.bounds.bottom() <= trigger.y && top >= 40.f) {
+        area.height = top;
+    }
+    return area;
+}
+
+RectF overlayPosition(RectF area, Widget& w, std::optional<RectF> anchor, WeakRef<Widget> header) {
+    float limit = area.height;
+    if (w.role == SemanticRole::Menu && anchor && anchor->height > 1.f) {
+        const float room = std::max(anchor->y - area.y, area.bottom() - anchor->bottom());
+        if (room >= 40.f) limit = std::min(limit, room);
+    }
+    auto size = w.measureCached(area.width, limit);
+    size.height = std::min(size.height, limit);
+    return positionLayer(area, size, anchor, header);
+}
+
 template <class Layers>
 RectF overlayChildBox(RectF area, Widget* child, const Widget* owner, const Layers& layers) {
     RectF box = area;
     for (const auto& layer : layers) {
-        layer.widget.invoke([&](Widget& w) {
-            if (&w == child && w.parent() == owner) {
-                box = positionLayer(area, w.measureCached(area.width, area.height),
-                                    layer.anchor, layer.interactiveHeader);
-            }
-        });
+        auto* w = attachedOverlayChild(layer.widget, owner);
+        if (!w) continue;
+        if (w == child) return overlayPosition(area, *w, layer.anchor, layer.interactiveHeader);
+        // Descendant submenus share the dropdown's side of the original trigger.
+        if (child->role == SemanticRole::Menu && w->role == SemanticRole::Menu && w->visible && layer.anchor)
+            area = dropdownArea(area, *w, *layer.anchor);
     }
     return box;
 }

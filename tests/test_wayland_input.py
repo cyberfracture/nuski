@@ -12,10 +12,14 @@ import sys
 
 XDG = "zxdg_decoration_manager_v1"
 KDE = "org_kde_kwin_server_decoration_manager"
+ICONS = "xdg_toplevel_icon_manager_v1"
 
 # Each of these requests creates a new object in its first argument.
 CREATES = {
     ("wl_display", 1): "wl_registry",
+    ("wl_shm", 0): "wl_shm_pool",
+    ("wl_shm_pool", 0): "wl_buffer",
+    (ICONS, 1): "xdg_toplevel_icon_v1",
     ("wl_compositor", 0): "wl_surface",
     ("xdg_wm_base", 2): "xdg_surface",
     ("xdg_surface", 1): "xdg_toplevel",
@@ -117,10 +121,31 @@ class Display:
                     raise AssertionError(f"{created}: expected {expected} bindings, got {self.counts[request]}")
 
 
+def check_icons(display):
+    display.send(ICONS, 0, words(32))
+    display.send(ICONS, 1)
+    for side in (1, 2):
+        buf = display.until("wl_shm_pool", 0)
+        if buf != words(display.ids["wl_buffer"], 0, side, side, side * 4, 0):
+            raise AssertionError("Invalid icon buffer")
+        if display.until("xdg_toplevel_icon_v1", 2) != words(display.ids["wl_buffer"], 1):
+            raise AssertionError("Wrong icon attachment")
+    top = display.ids["xdg_toplevel"]
+    if display.until(ICONS, 2) != words(top, display.ids["xdg_toplevel_icon_v1"]):
+        raise AssertionError("Missing toplevel icon")
+    display.until("xdg_toplevel_icon_v1", 0)
+    if display.counts["wl_buffer", 0]:
+        raise AssertionError("Icon buffer destroyed before its owner")
+    if display.until(ICONS, 2) != words(top, 0) or display.counts["wl_buffer", 0] != 2:
+        raise AssertionError("Missing reset or unreleased icon buffers")
+
+
 def exercise(display):
     display.until("wl_surface", 6)  # initial commit
     display.send("xdg_toplevel", 0, words(0, 0, 0))
     display.send("xdg_surface", 0, words(1))
+    if ICONS in display.services:
+        check_icons(display)
     # The seat appears after startup. Its managers arrive in a different order.
     managers = [display.announce(name, version) for name, version in MANAGERS.items()]
     seat = display.announce("wl_seat", 5)
@@ -145,7 +170,9 @@ def exercise(display):
     display.sync()
     display.check_devices(2, 3)
     display.focus()
-    display.send("xdg_toplevel", 1)  # close
+    # Deliver the final press and native close in one socket write.
+    display.sock.sendall(words(display.ids["wl_keyboard"], (24 << 16) | 3, 20, 100, 30, 1,
+                               display.ids["xdg_toplevel"], (8 << 16) | 1))
 
 
 def run_client(binary, option, scenario, services=(), *, x11=""):
@@ -362,8 +389,9 @@ def main(binary, mode="--input"):
         return run_client(binary, "--wayland-ime", composition)
     if mode == "--privacy":
         return run_client(binary, "--wayland-private", privacy)
-    return run_client(binary, "--wayland-input", exercise) or run_client(
-        binary, "--wayland-state", window_state)
+    return (run_client(binary, "--wayland-input", exercise)
+            or run_client(binary, "--wayland-input", exercise, (ICONS,))
+            or run_client(binary, "--wayland-state", window_state))
 
 
 if __name__ == "__main__":

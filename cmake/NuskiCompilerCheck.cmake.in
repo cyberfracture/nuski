@@ -95,7 +95,7 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE)
 endif()
 
 # 3. MSVC CRT & Debug configuration guard + multi-config Release mapping
-if(MSVC AND (_nuski_sdk_compiler_id STREQUAL "MSVC" OR _nuski_sdk_msvc_crt STREQUAL "MultiThreadedDLL"))
+if(MSVC AND (_nuski_sdk_compiler_id STREQUAL "MSVC" OR _nuski_sdk_msvc_crt))
   set(_nuski_map_target_cfg "Release")
   if(_nuski_sdk_config)
     set(_nuski_map_target_cfg "${_nuski_sdk_config}")
@@ -103,7 +103,7 @@ if(MSVC AND (_nuski_sdk_compiler_id STREQUAL "MSVC" OR _nuski_sdk_msvc_crt STREQ
 
   foreach(_nuski_mod IN ITEMS
       core gfx window desktop gpu ui agent i18n a11y dock
-      canvas pdf devtools store app richtext html dialogs net)
+      canvas pdf devtools store app richtext html dialogs net editing)
     if(TARGET Nuski::${_nuski_mod})
       get_target_property(_nuski_tgt_imported Nuski::${_nuski_mod} IMPORTED)
       if(_nuski_tgt_imported)
@@ -114,51 +114,59 @@ if(MSVC AND (_nuski_sdk_compiler_id STREQUAL "MSVC" OR _nuski_sdk_msvc_crt STREQ
     endif()
   endforeach()
 
-  if(_nuski_sdk_msvc_crt STREQUAL "MultiThreadedDLL"
-      OR (NOT _nuski_sdk_msvc_crt AND NOT _nuski_sdk_config MATCHES "^[Dd][Ee][Bb][Uu][Gg]$"))
-    if(NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
-      message(FATAL_ERROR
-        "Nuski MSVC SDK was built with Release dynamic CRT (/MD, _ITERATOR_DEBUG_LEVEL=0), "
-        "which cannot link with a Debug (/MDd) consumer build. "
-        "Configure with -DCMAKE_BUILD_TYPE=Release or RelWithDebInfo, "
-        "build Nuski from source in Debug, or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
-    endif()
-
-    if(CMAKE_CONFIGURATION_TYPES STREQUAL "Debug")
-      message(FATAL_ERROR
-        "Nuski MSVC SDK was built with Release dynamic CRT (/MD) and cannot target a Debug-only "
-        "configuration. Include Release or RelWithDebInfo in CMAKE_CONFIGURATION_TYPES, "
-        "or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
-    endif()
-
-    if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "")
-      if(CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreaded"
-          OR CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreadedDebug"
-          OR (NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL"))
-        message(FATAL_ERROR
-          "Nuski MSVC SDK was built with MultiThreadedDLL (/MD), but consumer selected static CRT "
-          "CMAKE_MSVC_RUNTIME_LIBRARY='${CMAKE_MSVC_RUNTIME_LIBRARY}' (/MT or /MTd). "
-          "Use MultiThreadedDLL or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
-      endif()
-      if(CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreadedDebugDLL")
-        message(FATAL_ERROR
-          "Nuski MSVC SDK was built with MultiThreadedDLL (/MD), which is ABI-incompatible with "
-          "MultiThreadedDebugDLL (/MDd). Set -DNUSKI_SKIP_COMPILER_CHECK=ON to override.")
+  function(_nuski_check_msvc_runtime)
+    set(_sdk "${_nuski_sdk_msvc_crt}")
+    if(NOT _sdk)
+      if(_nuski_sdk_config MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
+        set(_sdk MultiThreadedDebugDLL)
+      else()
+        set(_sdk MultiThreadedDLL)
       endif()
     endif()
 
-    if(_nuski_active_cxx_flags MATCHES "(^|[ \t;])[-/]MTd?($|[ \t;])")
-      message(FATAL_ERROR
-        "Nuski MSVC SDK was built with dynamic CRT (/MD), but consumer CMAKE_CXX_FLAGS contains "
-        "static CRT flag (/MT or /MTd). Use /MD or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+    # A multi-config consumer needs at least one configuration with the
+    # correct iterator debug level. Keep Release, RelWithDebInfo and MinSizeRel
+    # interchangeable, and reject a Debug-only project for a Release SDK.
+    if(CMAKE_CONFIGURATION_TYPES)
+      string(TOLOWER "${CMAKE_CONFIGURATION_TYPES}" _configs)
+    else()
+      string(TOLOWER "${CMAKE_BUILD_TYPE}" _configs)
+    endif()
+    set(_debug "")
+    if(_sdk MATCHES "Debug")
+      set(_debug Debug)
+    endif()
+    if((_debug AND NOT "debug" IN_LIST _configs) OR (NOT _debug AND _configs STREQUAL "debug"))
+      message(FATAL_ERROR "Nuski MSVC SDK uses ${_sdk}, incompatible with configurations '${_configs}'. "
+        "Choose a matching Debug or Release SDK or build Nuski from source.")
     endif()
 
-    if(_nuski_active_cxx_flags MATCHES "(^|[ \t;])[-/]MDd($|[ \t;])")
-      message(FATAL_ERROR
-        "Nuski MSVC SDK was built with Release CRT (/MD), but consumer CMAKE_CXX_FLAGS contains "
-        "debug CRT flag (/MDd). Use /MD or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+    # Resolve CMake's standard per-configuration selector before comparing
+    # all four runtime variants. The default is the dynamic CRT.
+    set(_consumer "MultiThreaded${_debug}DLL")
+    if(CMAKE_MSVC_RUNTIME_LIBRARY)
+      string(REGEX REPLACE "[$]<[$]<CONFIG:[Dd][Ee][Bb][Uu][Gg]>:Debug>" "${_debug}"
+        _consumer "${CMAKE_MSVC_RUNTIME_LIBRARY}")
     endif()
-  endif()
+    if(NOT _consumer STREQUAL _sdk)
+      message(FATAL_ERROR "Nuski MSVC SDK uses ${_sdk}, but consumer selects ${_consumer}. "
+        "Use -DCMAKE_MSVC_RUNTIME_LIBRARY=${_sdk} or a matching SDK.")
+    endif()
+
+    set(_flag MT)
+    if(_sdk MATCHES "DLL$")
+      set(_flag MD)
+    endif()
+    if(_debug)
+      string(APPEND _flag d)
+    endif()
+    foreach(_other IN ITEMS MT MD MTd MDd)
+      if(NOT _other STREQUAL _flag AND _nuski_active_cxx_flags MATCHES "(^|[ \t;])[-/]${_other}($|[ \t;])")
+        message(FATAL_ERROR "Nuski MSVC SDK uses /${_flag}, but consumer flags contain /${_other}.")
+      endif()
+    endforeach()
+  endfunction()
+  _nuski_check_msvc_runtime()
 endif()
 
 # 4. Linux C++ standard library ABI guard (libstdc++ vs libc++)

@@ -540,6 +540,14 @@ void WindowBase::wipeClipboard() noexcept {
     clipboardImage_ = {};
 }
 
+// Keep native close requests in the same FIFO as input from the display.
+// Programmatic close() still runs the interceptor synchronously.
+void WindowBase::queueNativeClose() {
+    if (!loop_) return close();
+    sealPendingMove();
+    loop_->post(WeakRef<WindowBase>(*this), [](WindowBase& w) { w.close(); });
+}
+
 void WindowBase::requestClose() {
     if (checkingClose_) return;
     // Keep a mutable callable alive even if it replaces itself.

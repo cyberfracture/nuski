@@ -16,7 +16,7 @@ function(nuski_test_suite label)
   endif()
 endfunction()
 
-nuski_test_suite(core core_runtime core_data store_net)
+nuski_test_suite(core core_runtime core_data store_net editing)
 nuski_test_suite(graphics gfx_core gfx_font unicode ot_shaper gpu canvas pdf)
 nuski_test_suite(window window window_manager desktop)
 if(NUSKI_DESKTOP_INTEROP AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND Python3_FOUND)

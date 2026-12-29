@@ -1659,7 +1659,7 @@ class XcbWindow final : public detail::MimeWindow {
     void client(const ClientMessage& e) {
         if (e.format != 32) return;
         const std::array<Id, 5> data{e.data[0], e.data[1], e.data[2], e.data[3], e.data[4]};
-        if (e.atom == atoms_.protocols && data[0] == atoms_.deletion) return close();
+        if (e.atom == atoms_.protocols && data[0] == atoms_.deletion) return queueNativeClose();
         if (e.atom == atoms_.xdndEnter) return handleXdndEnter(data);
         if (e.atom == atoms_.xdndPosition) return handleXdndPosition(data);
         if (e.atom == atoms_.xdndLeave) return handleXdndLeave(data[0]);
@@ -2436,6 +2436,10 @@ public:
     bool commitSoftwarePixels(std::span<const Byte> bytes, unsigned w, unsigned h,
                               std::span<const gfx::RectF> damage) override {
         if (!validFrame(bytes, w, h) || w > 32767 || h > 32767) return false;
+        // XCB can read input into its own event queue while a large PutImage
+        // waits for socket space. The fd is then quiet. Drain asynchronously
+        // after painting so the last click never needs a second event.
+        DrainGuard guard{this};
         if (damage.empty()) {
             putBand(bytes, w, 0, h);
             return api.flush(conn) > 0;

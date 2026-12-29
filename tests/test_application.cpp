@@ -134,6 +134,21 @@ void input() {
     win->injectEvent(TextInputEvent{"é"});
     f.loop.run();
     check(edit.text() == "é" && edit.preedit().empty(), "commit once");
+    win->injectEvent(FocusEvent{false});
+    f.loop.run();
+    check(!first.context().focused() && !edit.states.focused, "deactivation clears keyboard focus");
+    win->injectEvent(FocusEvent{true});
+    f.loop.run();
+    check(first.context().focused() == &edit, "reactivation restores focus");
+    win->injectEvent(TextInputEvent{"!"});
+    f.loop.run();
+    check(first.context().focused() == &edit && edit.text() == "é!", "typing resumes on activation");
+    win->injectEvent(FocusEvent{false});
+    f.loop.run();
+    edit.states.enabled = false;
+    win->injectEvent(FocusEvent{true});
+    f.loop.run();
+    check(!first.context().focused(), "disabled target stays unfocused");
     check(!second.context().focused(), "isolated focus");
 }
 

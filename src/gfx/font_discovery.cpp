@@ -753,6 +753,43 @@ void FontCollection::cacheMissing(char32_t cp) const {
 
 namespace {
 
+#if defined(__linux__)
+std::span<const std::string_view> commonFacePaths(char32_t cp) {
+    static constexpr std::string_view symbols[]{
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    };
+    static constexpr std::string_view emoji[]{
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    };
+    static constexpr std::string_view cjk[]{
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    };
+    if (isSmpEmoji(cp)) return emoji;
+    if ((cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7af)) return cjk;
+    return symbols;
+}
+
+// A missing UI symbol should not require indexing every installed font.
+// Keep explicit candidates first and let the normal glyph checks decide
+// whether we can skip catalog discovery for this code point.
+bool offerCommonFace(char32_t cp, std::vector<SystemFont>& list, std::vector<std::uint8_t>& tried) {
+    for (auto path : commonFacePaths(cp)) {
+        std::error_code ec;
+        SystemFont candidate{Path(path), 0, {}};
+        if (!fs::is_regular_file(candidate.path, ec) || alreadyAdded(list, candidate)) continue;
+        list.push_back(std::move(candidate));
+        tried.push_back(0);
+        return true;
+    }
+    return false;
+}
+#endif
+
 bool useLazyCandidate(const FontNames& names, char32_t cp, bool hintedPass, bool colorOnly) {
     return colorOnly || matchesLazyPass(names, cp, hintedPass);
 }
@@ -781,6 +818,12 @@ std::optional<std::uint32_t> FontCollection::tryLazyCandidates(char32_t cp, bool
 }
 
 std::optional<std::uint32_t> FontCollection::resolveLazyColor(char32_t cp) const {
+#if defined(__linux__)
+    if (system_fallbacks_enabled_ && !system_fallbacks_discovered_ &&
+        offerCommonFace(cp, fallback_candidates_, tried_candidates_)) {
+        if (auto id = tryLazyCandidates(cp, true, true)) return id;
+    }
+#endif
     ensureSystemFallbacks();
     if (auto id = tryLazyCandidates(cp, true, true)) return id;
     return tryLazyCandidates(cp, false, true);
@@ -788,6 +831,13 @@ std::optional<std::uint32_t> FontCollection::resolveLazyColor(char32_t cp) const
 
 std::optional<std::uint32_t> FontCollection::resolveLazy(char32_t cp) const {
     if (isMissingCached(cp)) return std::nullopt;
+#if defined(__linux__)
+    if (system_fallbacks_enabled_ && !system_fallbacks_discovered_ &&
+        offerCommonFace(cp, fallback_candidates_, tried_candidates_)) {
+        if (auto id = tryLazyCandidates(cp, true, false)) return id;
+        if (auto id = tryLazyCandidates(cp, false, false)) return id;
+    }
+#endif
     ensureSystemFallbacks();
     if (auto id = tryLazyCandidates(cp, true, false)) return id;
     if (auto id = tryLazyCandidates(cp, false, false)) return id;

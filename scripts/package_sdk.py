@@ -492,9 +492,10 @@ def default_stdlib(compiler_id, os_name, cxx_flags):
 def default_msvc_runtime(compiler_id, config, cache_crt):
     if compiler_id != "MSVC":
         return ""
-    if cache_crt and "$" not in cache_crt:
-        return cache_crt
-    return "MultiThreadedDebugDLL" if config.lower() == "debug" else "MultiThreadedDLL"
+    debug = "Debug" if config.lower() == "debug" else ""
+    if cache_crt:
+        return re.sub(r"\$<\$<CONFIG:(?i:Debug)>:Debug>", debug, cache_crt)
+    return f"MultiThreaded{debug}DLL"
 
 
 def resolve_hint(hints, metadata, key, fallback):

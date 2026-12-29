@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++20" />
   <img src="https://img.shields.io/badge/3rd--Party%20C%2FC%2B%2B-0%20Libraries-00E5FF?style=for-the-badge&labelColor=0F172A" alt="Zero 3rd-Party C/C++ Libraries" />
   <img src="https://img.shields.io/badge/Probe%20budget-1.5%20MiB-10B981?style=for-the-badge&labelColor=0F172A" alt="Stripped minimal probe budget 1.5 MiB" />
-  <img src="https://img.shields.io/badge/CMake%20targets-19-06B6D4?style=for-the-badge&labelColor=0F172A" alt="19 CMake targets" />
+  <img src="https://img.shields.io/badge/CMake%20targets-20-06B6D4?style=for-the-badge&labelColor=0F172A" alt="20 CMake targets" />
 </p>
 
 <p align="center">
@@ -172,6 +172,7 @@ flowchart TB
         store["Nuski::store"]
         net["Nuski::net"]
         desktop["Nuski::desktop"]
+        editing["Nuski::editing"]
         richtext["Nuski::richtext"]
         html["Nuski::html"]
         dialogs["Nuski::dialogs"]
@@ -196,6 +197,7 @@ flowchart TB
     app --> a11y
     html --> richtext
     html --> core
+    editing --> core
     richtext --> ui
     richtext --> gfx
     richtext --> pdf
@@ -241,7 +243,8 @@ flowchart TB
 | Target | Responsibilities |
 | --- | --- |
 | **`Nuski::app`** | Managed windows, shared fonts, event dispatch, accessibility, rendering and shutdown |
-| **`Nuski::richtext`** | Document model, layout, rich text editing and pagination |
+| **`Nuski::editing`** | UTF-8 byte selections, multi-caret edits, incremental line indexes, paged text and recoverable checkpoints |
+| **`Nuski::richtext`** | Document model, layout, rich text editing, variable-height block viewports and pagination |
 | **`Nuski::html`** | HTML parsing and document views |
 | **`Nuski::dialogs`** | Color and font pickers |
 | **`Nuski::i18n`** | 82 CLDR plural rule locales, exact `DecimalOperand` parsing, JSON translation catalogs, locale RTL detection |

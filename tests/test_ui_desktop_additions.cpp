@@ -395,6 +395,39 @@ void testMenuColumns(gfx::FontFace face) {
     check(std::abs(menu.bounds.width - width - 22) < 0.01f);
 }
 
+void testTallDropdown(gfx::FontFace face) {
+    for (bool up : {false, true}) {
+        Scene s(face);
+        auto popup = std::make_unique<PopupMenu>();
+        for (int i = 0; i < 40; ++i) popup->addItem(std::to_string(i), "Item");
+        const RectF trigger{72, up ? 276.f : 12.f, 60, 32};
+        auto& menu = s.root.push(std::move(popup), s.c, trigger);
+        s.frame();
+        check(menu.bounds.x == trigger.x);
+        check(up ? menu.bounds.bottom() == trigger.y : menu.bounds.y == trigger.bottom());
+        check(menu.bounds.height == 276);
+        check(menu.children().front()->bounds.right() < menu.bounds.right() - 12);
+        s.frame(480, 360);
+        check(menu.bounds.height == (up ? 276 : 316));
+    }
+}
+
+void testTallSubmenu(gfx::FontFace face) {
+    Scene s(face);
+    auto popup = std::make_unique<PopupMenu>();
+    auto& row = popup->addSubmenu("lang", "Language", [](PopupMenu& m) {
+        for (int i = 0; i < 40; ++i) m.addItem(std::to_string(i), "Item");
+    });
+    const RectF trigger{275, 8, 40, 32};
+    auto& parent = s.root.push(std::move(popup), s.c, trigger);
+    s.frame();
+    s.send(PointerMoveEvent{row.bounds.x + 10, row.bounds.y + 10});
+    s.frame();
+    auto* child = s.root.top();
+    check(child && child != &parent && child->bounds.right() <= parent.bounds.x);
+    check(child->bounds.y == trigger.bottom() && child->bounds.bottom() == 320);
+}
+
 void testMenuChevron(gfx::FontFace face) {
     Scene s(face);
     auto popup = std::make_unique<PopupMenu>();
@@ -748,6 +781,8 @@ int main() {
         testCompactDesktop(*face);
         testSelectionInk(*face);
         testMenuColumns(*face);
+        testTallDropdown(*face);
+        testTallSubmenu(*face);
         testMenuChevron(*face);
         testPopupKeys(*face);
         testSubmenuCorridor(*face);

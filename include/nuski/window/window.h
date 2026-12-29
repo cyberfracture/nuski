@@ -175,6 +175,10 @@ public:
     // During a pointer press. Edges use xdg_toplevel.resize_edge on both backends.
     virtual bool startInteractiveMove() { return false; }
     virtual bool startInteractiveResize(std::uint32_t) { return false; }
+    // Last compositor-reported refresh period for this surface. Zero if unknown or variable.
+    virtual std::uint32_t presentationRefreshNs() const { return 0; }
+    // True only after the compositor explicitly identifies CLOCK_MONOTONIC.
+    virtual bool presentationClockIsMonotonic() const { return false; }
     // One shot, in compositor clock nanoseconds. Discarded frames report zero.
     virtual bool requestPresentationFeedback(std::function<void(std::uint64_t)>) { return false; }
 

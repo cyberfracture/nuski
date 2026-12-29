@@ -2539,9 +2539,21 @@ int waylandInput() {
     config.decorated = false;
     auto window = Window::createNative(config, loop);
     require(window && window->surfaceHandle().kind == SurfaceKind::Wayland, "Wayland input test");
+    const gfx::Image icons[] = {{1, 2, std::vector<std::uint8_t>(8)},
+                                {1, 1, {255, 120, 20, 128}}, {2, 2, {1, 2}},
+                                {2, 2, std::vector<std::uint8_t>(16, 255)}};
+    window->setIcon(icons);
+    window->setIcon({});
     std::vector<bool> focus;
     int leaves = 0;
+    bool key = false;
+    bool deliveredBeforeClose = false;
+    window->setCloseInterceptor([&] {
+        deliveredBeforeClose = key;
+        return true;
+    });
     window->setEventCallback([&](const InputEvent& e) {
+        if (std::holds_alternative<KeyEvent>(e)) key = true;
         if (const auto* f = std::get_if<FocusEvent>(&e)) focus.push_back(f->focused);
     });
     window->setPlatformEventCallback([&](const PlatformEvent& e) {
@@ -2550,6 +2562,7 @@ int waylandInput() {
     pumpUntilClose(*window, loop);
     require(focus == std::vector<bool>{true, false, true}, "keyboard focus follows seat replacement");
     require(leaves == 1, "removing the active seat clears pointer focus");
+    require(deliveredBeforeClose, "native close follows queued input");
     return 0;
 }
 
@@ -2584,6 +2597,24 @@ int virtualWayland() {
     return 0;
 }
 
+// Exercise both software present paths without a WM generating extra traffic.
+// Queue a ConfigureNotify immediately before a frame large enough to make XCB
+// read from the socket during PutImage. No second input should be necessary.
+void x11EventsDuringPaint(Window& window, EventLoop& loop, bool partial) {
+    for (int i = 0; i < 12; ++i) loop.runOnce(5);
+    const auto w = window.physicalWidth(), h = window.physicalHeight();
+    std::vector<std::uint8_t> frame(std::size_t(w) * h * 4u);
+    const auto next = window.logicalWidth() + 8u;
+    require(window.requestSize(next, window.logicalHeight()), "queue X11 configure during paint");
+    const std::array damage{gfx::RectF{0, 0, float(w), float(h)}};
+    const bool ok = partial ? window.commitSoftwarePixels(frame, w, h, damage)
+                            : window.commitSoftwarePixels(frame, w, h);
+    require(ok, "X11 pixel submission");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (window.logicalWidth() != next && std::chrono::steady_clock::now() < deadline) loop.runOnce(10);
+    require(window.logicalWidth() == next, "X11 event stranded by software present");
+}
+
 int x11Frames(bool managed) {
     if (!std::getenv("NUSKI_PRIVATE_X11")) return 2;
     const bool fallback = privateDisplay();
@@ -2599,6 +2630,10 @@ int x11Frames(bool managed) {
     config.decorated = false;
     auto bare = Window::createNative(config, loop);
     require(bare && bare->decorationMode() == WindowDecorationMode::None, "frameless X11 window");
+    if (!managed) {
+        x11EventsDuringPaint(*bare, loop, false);
+        x11EventsDuringPaint(*bare, loop, true);
+    }
     if (managed) {
         // The two size words push this icon just past the clipboard's 64 KiB chunks.
         std::array icons{gfx::Image{128, 128, {0x10, 0x20, 0x30, 0x40}}};

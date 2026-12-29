@@ -269,6 +269,8 @@ nuski_add_optional_module(nuski_pdf pdf NUSKI_PDF_SOURCES nuski_gfx nuski_core)
 nuski_add_optional_module(nuski_richtext richtext NUSKI_RICHTEXT_SOURCES nuski_ui nuski_gfx nuski_pdf)
 nuski_add_optional_module(nuski_html html NUSKI_HTML_SOURCES nuski_richtext nuski_core)
 nuski_add_optional_module(nuski_devtools devtools NUSKI_DEVTOOLS_SOURCES nuski_agent nuski_ui)
+set(NUSKI_EDITING_SOURCES src/editing/text.cpp)
+nuski_add_optional_module(nuski_editing editing NUSKI_EDITING_SOURCES nuski_core)
 nuski_add_optional_module(nuski_store store NUSKI_STORE_SOURCES nuski_core)
 nuski_add_optional_module(nuski_dialogs dialogs NUSKI_DIALOGS_SOURCES nuski_ui)
 nuski_add_optional_module(nuski_net net NUSKI_NET_SOURCES nuski_core)
@@ -298,14 +300,25 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
     set(NUSKI_SDK_CONFIG "Release")
   endif()
   set(NUSKI_SDK_MSVC_CRT "")
+  set(nuski_check_dir "${CMAKE_CURRENT_BINARY_DIR}")
+  set(nuski_metadata_condition 1)
+  set(nuski_metadata_config "${CMAKE_BUILD_TYPE}")
   if(MSVC)
-    if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL ""
-        AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "\\$")
-      set(NUSKI_SDK_MSVC_CRT "${CMAKE_MSVC_RUNTIME_LIBRARY}")
-    elseif(NUSKI_SDK_CONFIG MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
-      set(NUSKI_SDK_MSVC_CRT "MultiThreadedDebugDLL")
-    else()
-      set(NUSKI_SDK_MSVC_CRT "MultiThreadedDLL")
+    # Evaluate the target's runtime selector at generate time, including /MT[d].
+    get_target_property(NUSKI_SDK_MSVC_CRT nuski_core MSVC_RUNTIME_LIBRARY)
+    if(NOT NUSKI_SDK_MSVC_CRT)
+      set(NUSKI_SDK_MSVC_CRT "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+    if(CMAKE_CONFIGURATION_TYPES)
+      # The packaging manifest describes one configuration. Install a matching
+      # compiler guard even when cmake --install selects a different one.
+      if(NOT NUSKI_SDK_CONFIG IN_LIST CMAKE_CONFIGURATION_TYPES)
+        list(GET CMAKE_CONFIGURATION_TYPES 0 NUSKI_SDK_CONFIG)
+      endif()
+      set(nuski_metadata_condition "$<CONFIG:${NUSKI_SDK_CONFIG}>")
+      set(nuski_metadata_config "$<CONFIG>")
+      set(NUSKI_SDK_CONFIG "$<CONFIG>")
+      string(APPEND nuski_check_dir "/$<CONFIG>")
     endif()
   endif()
   if(MSVC OR WIN32)
@@ -315,8 +328,8 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
   else()
     set(NUSKI_SDK_STDLIB "libstdc++")
   endif()
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/nuski-sdk.json"
-    "{\"version\":\"${PROJECT_VERSION}\",\"configuration\":\"${CMAKE_BUILD_TYPE}\","
+  string(CONCAT nuski_sdk_json
+    "{\"version\":\"${PROJECT_VERSION}\",\"configuration\":\"${nuski_metadata_config}\","
     "\"compiler\":\"${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}\","
     "\"lto\":\"${nuski_sdk_ipo}\",\"tests\":\"${NUSKI_BUILD_TESTS}\","
     "\"gallery\":\"${NUSKI_BUILD_GALLERY}\","
@@ -325,6 +338,8 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
     "\"stdlib\":\"${NUSKI_SDK_STDLIB}\",\"msvcRuntime\":\"${NUSKI_SDK_MSVC_CRT}\","
     "\"os\":\"${CMAKE_SYSTEM_NAME}\",\"arch\":\"${NUSKI_SDK_ARCH}\","
     "\"macosDeploymentTarget\":\"${CMAKE_OSX_DEPLOYMENT_TARGET}\"}}\n")
+  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/nuski-sdk.json"
+    CONTENT "${nuski_sdk_json}" CONDITION "${nuski_metadata_condition}" TARGET nuski_core)
   install(TARGETS ${NUSKI_EXPORT_TARGETS}
     EXPORT NuskiTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -342,8 +357,10 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Nuski")
   configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/NuskiCompilerCheck.cmake.in"
-    "${CMAKE_CURRENT_BINARY_DIR}/NuskiCompilerCheck.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/NuskiCompilerCheck.cmake.gen"
     @ONLY)
+  file(GENERATE OUTPUT "${nuski_check_dir}/NuskiCompilerCheck.cmake"
+    INPUT "${CMAKE_CURRENT_BINARY_DIR}/NuskiCompilerCheck.cmake.gen" TARGET nuski_core)
   write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfigVersion.cmake"
     VERSION "${PROJECT_VERSION}"
@@ -351,7 +368,7 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
   install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfigVersion.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/NuskiCompilerCheck.cmake"
+    "${nuski_check_dir}/NuskiCompilerCheck.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Nuski")
   install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"

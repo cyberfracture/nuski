@@ -3,7 +3,7 @@
 #pragma once
 
 #include <nuski/desktop/dbus_session.h>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace nuski::desktop {
 
@@ -41,6 +41,8 @@ public:
     bool send(NotificationRequest, std::function<void(std::uint32_t)> callback = {});
     bool close(std::uint32_t id);
     std::function<void(std::string_view title, std::string_view body)> fallback;
+    // At most once per successful notification, including replacements.
+    // actionInvoked still reports each action sent by the server.
     Signal<> clicked;
     Signal<std::uint32_t, std::string> actionInvoked;
     Signal<std::uint32_t, std::uint32_t> closed;
@@ -52,7 +54,7 @@ private:
     std::uint32_t remember(const core::dbus::Message&, std::uint64_t generation, std::uint32_t replaces);
     [[maybe_unused]] DbusSession& session_;
     NotificationOptions options_;
-    std::unordered_set<std::uint32_t> notification_ids_;
+    std::unordered_map<std::uint32_t, bool> click_delivered_;
     std::uint64_t server_generation_{};
     std::string server_;
     ScopedConnection signals_;

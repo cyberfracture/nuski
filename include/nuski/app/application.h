@@ -59,6 +59,7 @@ private:
     std::unique_ptr<a11y::PlatformA11y> accessibility_;
     gfx::DrawList frame_;
     bool painting_{};
+    WeakRef<ui::Widget> resumeFocus_;
 };
 
 // Passing an explicit WindowConfig always respects its renderer, including HybridAuto.

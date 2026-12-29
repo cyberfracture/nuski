@@ -44,6 +44,7 @@ All targets are acyclic static libraries (`Nuski::window` falls back to `INTERFA
 | `Nuski::devtools` | `nuski/devtools/` | `Nuski::agent`, `Nuski::ui` | `DevToolsInspector` (F12 live HUD, `isDevToolsOverlay = true`), `FrameProfiler`, `FrameSample` |
 | `Nuski::store` | `nuski/store/` | `Nuski::core` | `Store`, `Snapshot`, `Transaction`, `StoreEntry`, `crc32c`, reactive `watchPrefix`/`watchJsonPrefix` |
 | `Nuski::app` | `nuski/app/` | `Nuski::ui`, `Nuski::gpu`, `Nuski::a11y` | `Application`, `WindowSession`, `FrameReport`, `defaultWindowConfig` |
+| `Nuski::editing` | `nuski/editing/` | `Nuski::core` | `Selection`, `plan`, `Lines`, `transformLines`, `PieceBuffer`, `TextPage`, `Checkpoint` |
 | `Nuski::richtext` | `nuski/richtext/` | `Nuski::ui`, `Nuski::gfx`, `Nuski::pdf` | Document layout, editing and pagination |
 | `Nuski::html` | `nuski/html/` | `Nuski::richtext`, `Nuski::core` | HTML parsing and document views |
 | `Nuski::dialogs` | `nuski/dialogs/` | `Nuski::ui` | Color and font pickers |

@@ -130,11 +130,28 @@ void WindowSession::input(const InputEvent& event) {
         context_.scale = resize->scale;
         return requestFrame();
     }
+    if (auto* focus = std::get_if<FocusEvent>(&event)) {
+        if (!focus->focused) {
+            if (auto* w = context_.focused()) resumeFocus_ = WeakRef<ui::Widget>(*w);
+        } else {
+            // Preserve the active control across activation changes without
+            // overriding a new focus choice or crossing a modal boundary.
+            auto previous = std::exchange(resumeFocus_, {});
+            previous.invoke([&](ui::Widget& w) {
+                if (!context_.focused() && w.within(*root_->focusScope()) && w.interactive()) {
+                    context_.focus(&w, ui::FocusReason::Restore);
+                    requestFrame();
+                }
+            });
+        }
+    }
     context_.dispatch(*root_, event);
 }
 
 void WindowSession::platform(const PlatformEvent& event) {
     if (context_.window->isClosed()) return;
+    if (auto* state = std::get_if<WindowStateEvent>(&event); state && state->minimized)
+        if (auto* w = context_.focused()) resumeFocus_ = WeakRef<ui::Widget>(*w);
     context_.dispatch(*root_, event);
     if (std::holds_alternative<ThemeChangedEvent>(event) && context_.followSystemTheme) {
         if (auto notify = onThemeChanged) notify(context_.theme);

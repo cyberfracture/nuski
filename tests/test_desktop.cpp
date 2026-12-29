@@ -233,6 +233,7 @@ void notificationClicks() {
     bus.action(10, ":1.99");
     CHECK(clicks == 0);
     bus.action(10);
+    bus.action(10);
     CHECK(clicks == 1);
     bus.action(10, ":1.8", true);
     bus.action(10);
@@ -328,6 +329,12 @@ void richNotifications() {
     bus.change(notifications, "", ":1.8");
     bus.deliver(first.reply({V::number('u', 17)}));
     CHECK(id == 17);
+    unsigned clicks{}, actions{};
+    auto clicked = note.clicked.connect([&] { ++clicks; });
+    auto action = note.actionInvoked.connect([&](auto, auto) { ++actions; });
+    bus.action(id);
+    bus.action(id);
+    CHECK(clicks == 1 && actions == 2);
     NotificationRequest request{"New mail", "A & B", id, "email.arrived", "message", true,
                                 {{"archive", "Archive"}, {"reply", "Reply"}}, 2450};
     id = 0;
@@ -336,7 +343,10 @@ void richNotifications() {
     checkRichNotify(replace);
     bus.deliver(replace.reply({V::number('u', 17)}));
     CHECK(id == 17);
+    bus.action(id);
+    CHECK(clicks == 2 && actions == 3);
     checkNoteEvents(bus, note);
+    CHECK(clicks == 2 && actions == 4);
     CHECK(note.send(request, record));
     bus.deliver(bus.receive().reply({V::text("wrong type")}));
     CHECK(!id);

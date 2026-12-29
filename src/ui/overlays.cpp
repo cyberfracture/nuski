@@ -44,8 +44,8 @@ float itemHeight(const Widget& w, bool compact) {
     return compact ? 24.f : 28.f;
 }
 
-float menuScrollbarGutter(bool compact, float contentHeight, float height) {
-    return (compact && contentHeight > height) ? detail::VerticalBar::gutter : 0.f;
+float menuScrollbarGutter(float contentHeight, float height) {
+    return (contentHeight > height) ? detail::VerticalBar::gutter : 0.f;
 }
 
 bool sameWidget(WeakRef<Widget> ref, const Widget* ptr) {
@@ -437,13 +437,13 @@ SizeF PopupMenu::measure(float, float height) {
     }
     for (auto& child : children())
         if (auto* item = dynamic_cast<MenuEntry*>(child.get())) item->columns = columns;
-    const float gutter = menuScrollbarGutter(compactMetrics(), contentHeight_, height);
+    const float gutter = menuScrollbarGutter(contentHeight_, height);
     return sized({std::max(minimumWidth, columns.width() + gutter), contentHeight_});
 }
 
 void PopupMenu::layoutItems() {
     syncRowsWithChildren();
-    const bool scrolling = compactMetrics() && contentHeight_ > bounds.height;
+    const bool scrolling = contentHeight_ > bounds.height;
     const auto margin = compactMetrics() ? 2.f : padding;
     float y = bounds.y + padding - offset_;
     for (size_t i = 0; i < children().size(); ++i) {
@@ -576,7 +576,7 @@ void PopupMenu::openSubmenu(size_t index, UiContext& c, bool keyboard) {
     auto* stack = activeOverlayStack();
     if (finalIdx == kNoHighlight || !stack) return;
     auto anchor = children()[finalIdx]->bounds;
-    anchor = {anchor.right(), anchor.y - padding, 0, 0};
+    anchor = {contentHeight_ > bounds.height ? bounds.right() : anchor.right(), anchor.y - padding, 0, 0};
     openSubmenu_ = WeakRef<PopupMenu>(*child);
     openIndex_ = finalIdx;
     stack->push(std::move(child), c, anchor, WeakRef<Widget>(*this));
@@ -651,10 +651,8 @@ void PopupMenu::choose(size_t i, UiContext& c, bool keyboard) {
 
 void PopupMenu::paint(Painter& p, UiContext& c) {
     c.surface(p, bounds, c.theme.surfaceRaised, c.surfaceRadius(8), c.theme.border);
-    if (c.compactMetrics()) {
-        const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
-        bar.paint(p, c, scrollGrab_ >= 0);
-    }
+    const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
+    bar.paint(p, c, scrollGrab_ >= 0);
 }
 
 bool PopupMenu::navigate(Key key) {
@@ -828,7 +826,6 @@ bool PopupMenu::onMove(const PointerMoveEvent& e, UiContext& c) {
 }
 
 bool PopupMenu::handleScrollPointer(const PointerButtonEvent& e, UiContext& c) {
-    if (!c.compactMetrics()) return false;
     const detail::VerticalBar bar(inset(bounds, 1, 1), contentHeight_ - bounds.height, offset_);
     if (!bar.pointer(e, scrollGrab_)) return false;
     cancelHover(c.loop);
@@ -853,10 +850,15 @@ bool PopupMenu::onPointer(const PointerButtonEvent& e, UiContext& c) {
     return true;
 }
 
-bool PopupMenu::onScroll(const ScrollEvent& e, UiContext&) {
+bool PopupMenu::onScroll(const ScrollEvent& e, UiContext& c) {
     if (!std::isfinite(e.deltaY)) return false;
-    offset_ = std::clamp(offset_ + e.deltaY, 0.f, std::max(0.f, contentHeight_ - bounds.height));
+    const auto next = std::clamp(offset_ + e.deltaY, 0.f, std::max(0.f, contentHeight_ - bounds.height));
+    if (next == offset_) return true;
+    cancelHover(c.loop);
+    closeSubmenus(c);
+    offset_ = next;
     layoutItems();
+    requestFrame();
     return true;
 }
 

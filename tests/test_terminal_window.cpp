@@ -51,6 +51,8 @@ void headless() {
     CHECK(!window->remapLayerSurface());
     CHECK(!window->pendingConfigureSerial());
     CHECK(!window->flushPendingExternalPresent(800, 400));
+    CHECK(window->presentationRefreshNs() == 0);
+    CHECK(!window->presentationClockIsMonotonic());
     CHECK(!window->requestPresentationFeedback([](std::uint64_t) { std::abort(); }));
     window->setClipboardText("clipboard");
     window->setPrimarySelectionText("primary");

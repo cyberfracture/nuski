@@ -138,6 +138,7 @@ public:
 protected:
     virtual std::unique_ptr<WindowBase> makePopup(const WindowConfig& c, const PopupConfig& config,
                                                   EventLoop& loop) const;
+    void queueNativeClose();
     void dismissChildren();
     void attach(SurfaceKind kind, void* display, void* surface, unsigned id = 0);
     bool validFrame(std::span<const std::uint8_t> bytes, unsigned w, unsigned h) const;

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -71,6 +72,45 @@ class QualityTests(unittest.TestCase):
         for mode in ("private", "1"):
             with patch.dict(os.environ, {"NUSKI_ISOLATED_CLIPBOARD": mode}):
                 self.assertIn("native_transfer", quality.required_tests("portable", "win32", False))
+
+    def test_msvc_runtime_selectors(self):
+        # Configure only. The generated guards run in CMake script mode, so
+        # producers and consumers of all four CRT variants are testable on Linux.
+        selector = "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        with tempfile.TemporaryDirectory() as folder:
+            build = Path(folder)
+            probe = build / "consumer.cmake"
+            probe.write_text('cmake_minimum_required(VERSION 3.24)\nset(MSVC ON)\n'
+                             'set(CMAKE_CXX_COMPILER_ID MSVC)\ninclude("${GUARD}")\n')
+            for suffix in ("", "DLL"):
+                runtime = selector + suffix
+                subprocess.run(["cmake", "-S", ROOT, "-B", build, "-G", "Ninja Multi-Config",
+                                "-DNUSKI_BUILD_TESTS=OFF", "-DNUSKI_BUILD_GALLERY=OFF", "-DMSVC=ON",
+                                "-DCMAKE_CONFIGURATION_TYPES=Debug;Release", "-DCMAKE_BUILD_TYPE=Release",
+                                "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF",
+                                f"-DCMAKE_MSVC_RUNTIME_LIBRARY={runtime}"], check=True, stdout=subprocess.PIPE)
+                metadata = json.loads((build / "nuski-sdk.json").read_bytes())
+                self.assertEqual("MultiThreaded" + suffix, metadata["toolchain"]["msvcRuntime"])
+                for config, debug in (("Debug", "Debug"), ("Release", "")):
+                    expected = "MultiThreaded" + debug + suffix
+                    self.assertEqual(expected, package_sdk.default_msvc_runtime("MSVC", config, runtime))
+                    self.check_msvc_guard(probe, config, runtime, selector if suffix else selector + "DLL")
+
+    def check_msvc_guard(self, probe, config, runtime, other):
+        guard = probe.parent / config / "NuskiCompilerCheck.cmake"
+        def check(accepted, crt, *flags):
+            result = subprocess.run(["cmake", f"-DGUARD={guard.as_posix()}", f"-DCMAKE_BUILD_TYPE={config}",
+                                     f"-DCMAKE_MSVC_RUNTIME_LIBRARY={crt}", *flags, "-P", probe],
+                                    capture_output=True, text=True)
+            self.assertEqual(accepted, result.returncode == 0, result.stderr)
+            if not accepted:
+                self.assertIn("Nuski MSVC SDK", result.stderr)
+        check(True, runtime)
+        check(True, runtime, "-DCMAKE_CONFIGURATION_TYPES=Debug;Release")
+        check(False, other)
+        check(False, runtime, "-DCMAKE_CONFIGURATION_TYPES=" + ("Release" if config == "Debug" else "Debug"))
+        check(False, runtime, "-DCMAKE_CXX_FLAGS=" + ("/MT" if runtime.endswith("DLL") else "/MD"))
+        check(runtime.endswith("DLL"), "")
 
     def test_distribution_rejects_test_hooks_and_lto(self):
         release = {"configuration": "Release", "gallery": "ON", "tests": "OFF", "lto": "OFF"}

@@ -92,7 +92,7 @@ bool DesktopNotification::send(NotificationRequest request, std::function<void(s
 }
 
 bool DesktopNotification::close(std::uint32_t id) {
-    if (!notification_ids_.contains(id))
+    if (!click_delivered_.contains(id))
         return false;
     return session_.call(Message::call(service, path, service, "CloseNotification",
                                        {Value::number('u', id)})) != 0;
@@ -108,8 +108,8 @@ std::uint32_t DesktopNotification::remember(const Message& m, std::uint64_t gene
     if (!id)
         return 0;
     server_ = m.sender;
-    notification_ids_.erase(replaces);
-    notification_ids_.insert(id);
+    click_delivered_.erase(replaces);
+    click_delivered_.insert_or_assign(id, false);
     return id;
 }
 
@@ -120,7 +120,7 @@ void DesktopNotification::receive(const Message& m) {
         const auto& next = m.body[2].string;
         if (!previous.empty() && previous != next) {
             ++server_generation_;
-            notification_ids_.clear();
+            click_delivered_.clear();
         }
         server_ = next;
         return;
@@ -128,13 +128,13 @@ void DesktopNotification::receive(const Message& m) {
     if (m.sender != server_ || m.interface != service || m.path != path || m.body.empty())
         return;
     auto id = static_cast<std::uint32_t>(m.body[0].bits);
-    if (notification_ids_.contains(id))
+    if (click_delivered_.contains(id))
         notificationEvent(m, id);
 }
 
 void DesktopNotification::notificationEvent(const Message& m, std::uint32_t id) {
     if (m.member == "NotificationClosed" && m.signature() == "uu") {
-        notification_ids_.erase(id);
+        click_delivered_.erase(id);
         return closed.emit(id, static_cast<std::uint32_t>(m.body[1].bits));
     }
     if (m.signature() != "us")
@@ -144,9 +144,11 @@ void DesktopNotification::notificationEvent(const Message& m, std::uint32_t id) 
         return activationTokenReceived.emit(id, key);
     if (m.member != "ActionInvoked")
         return;
+    // Mark it before dispatch. A listener can reenter, replace or destroy us.
+    const bool clickedNow = key == "default" && !std::exchange(click_delivered_.at(id), true);
     auto weak = WeakRef(lifetime_, *this);
     actionInvoked.emit(id, key);
-    if (key == "default")
+    if (clickedNow)
         weak.invoke([](DesktopNotification& target) { target.clicked.emit(); });
 }
 } // namespace nuski::desktop

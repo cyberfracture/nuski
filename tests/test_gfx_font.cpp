@@ -735,6 +735,33 @@ struct TempFileGuard {
     }
 };
 
+void checkCommonSymbolWithoutCatalog() {
+#if defined(__linux__)
+    namespace fs = std::filesystem;
+    const fs::path arch("/usr/share/fonts/TTF/DejaVuSans.ttf");
+    const fs::path debian("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+    auto systemFace = FontFace::loadFile(fs::exists(arch) ? arch : debian);
+    if (!systemFace || !systemFace->glyphId(0x2192)) return;
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto cache = fs::temp_directory_path() / ("nuski_arrow_" + std::to_string(tick));
+    check(fs::create_directory(cache));
+    const auto* previous = std::getenv("XDG_CACHE_HOME");
+    const std::string saved = previous ? previous : "";
+    const bool hadPrevious = previous != nullptr;
+    check(::setenv("XDG_CACHE_HOME", cache.c_str(), 1) == 0);
+    FontCollection fonts(*FontFace::load(shortLoca()));
+    fonts.enableSystemFallbacks();
+    check(fonts.faceCount() == 1);
+    const auto id = fonts.resolve(0x2192);
+    const bool cold = !fs::exists(cache / "nuski/font_index_v1.bin");
+    if (hadPrevious) ::setenv("XDG_CACHE_HOME", saved.c_str(), 1);
+    else ::unsetenv("XDG_CACHE_HOME");
+    fs::remove_all(cache);
+    check(id != 0 && fonts.face(id).glyphId(0x2192) && cold);
+    check(fonts.resolve(0x2192) == id);
+#endif
+}
+
 void checkLazyFallbacks() {
     auto primary = FontFace::load(shortLoca());
     check(primary.has_value());
@@ -844,6 +871,7 @@ int main() {
     checkMarkPositioning();
     checkMalformedGdefAndGpos();
     checkLazyFallbacks();
+    checkCommonSymbolWithoutCatalog();
     checkSvgMaskAndIcons();
     corrupt(raw);
     corrupt(openType());

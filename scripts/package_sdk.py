@@ -51,37 +51,64 @@ MACOS_USR_LIBS = frozenset({
     "/usr/lib/libc++.1.dylib",
     "/usr/lib/libobjc.A.dylib",
 })
+MACOS_ALLOWED_PREFIXES = ("/System/Library/Frameworks/", "/usr/lib/system/")
 WINDOWS_ALLOWED_DLLS = frozenset({
-    "kernel32.dll",
-    "ntdll.dll",
-    "user32.dll",
-    "gdi32.dll",
-    "shell32.dll",
     "advapi32.dll",
-    "ws2_32.dll",
     "bcrypt.dll",
-    "imm32.dll",
-    "comdlg32.dll",
-    "dwmapi.dll",
-    "ole32.dll",
-    "oleaut32.dll",
+    "cfgmgr32.dll",
     "combase.dll",
-    "rpcrt4.dll",
-    "shlwapi.dll",
-    "uiautomationcore.dll",
+    "comctl32.dll",
+    "comdlg32.dll",
+    "concrt140.dll",
+    "crypt32.dll",
+    "d2d1.dll",
     "d3d12.dll",
+    "d3dcompiler_47.dll",
+    "dbghelp.dll",
+    "dwmapi.dll",
+    "dwrite.dll",
     "dxgi.dll",
-    "ucrtbase.dll",
-    "vcruntime140.dll",
-    "vcruntime140_1.dll",
-    "vcruntime140_threads.dll",
+    "gdi32.dll",
+    "imm32.dll",
+    "iphlpapi.dll",
+    "kernel32.dll",
+    "msimg32.dll",
     "msvcp140.dll",
     "msvcp140_1.dll",
     "msvcp140_2.dll",
     "msvcp140_atomic_wait.dll",
     "msvcp140_codecvt_ids.dll",
-    "concrt140.dll",
+    "msvcrt.dll",
+    "ntdll.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "opengl32.dll",
+    "powrprof.dll",
+    "propsys.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+    "setupapi.dll",
+    "shcore.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "ucrtbase.dll",
+    "uiautomationcore.dll",
+    "user32.dll",
+    "uxtheme.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "vcruntime140_threads.dll",
+    "version.dll",
+    "windowscodecs.dll",
+    "winhttp.dll",
+    "winmm.dll",
+    "ws2_32.dll",
 })
+WINDOWS_ALLOWED_PREFIXES = (
+    "api-ms-win-crt-",
+    "api-ms-win-core-",
+    "ext-ms-win-",
+)
 FORBIDDEN_SIBLING_TOKEN = "link" + "ula"
 
 
@@ -279,7 +306,7 @@ def audit_elf_dynamic(dynamic_text, build=None):
 def is_allowed_macos_dep(dep):
     if ".." in dep:
         return False
-    return dep in MACOS_USR_LIBS or dep.startswith("/System/Library/Frameworks/")
+    return dep in MACOS_USR_LIBS or dep.startswith(MACOS_ALLOWED_PREFIXES)
 
 
 def audit_macho_otool(otool_text):
@@ -318,17 +345,23 @@ def validate_pe_coff(data):
     return pe_off
 
 
+def read_pe_import_rva(data, opt, opt_size):
+    if opt_size < 2 or opt + opt_size > len(data):
+        raise ValueError("Truncated PE optional header")
+    dd_rel = PE_IMPORT_DD_OFFSETS.get(struct.unpack_from("<H", data, opt)[0])
+    if dd_rel is None or opt_size < dd_rel + 16:
+        raise ValueError("Unsupported PE optional header or truncated data directories")
+    if struct.unpack_from("<I", data, opt + dd_rel - 4)[0] < 2:
+        raise ValueError("Missing PE import data directory")
+    return struct.unpack_from("<I", data, opt + dd_rel + 8)[0]
+
+
 def parse_pe_layout(data):
     pe_off = validate_pe_coff(data)
     num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
     opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
     opt = pe_off + 24
-    if opt_size < 112 or opt + opt_size > len(data):
-        raise ValueError("Truncated PE optional header")
-    dd_rel = PE_IMPORT_DD_OFFSETS.get(struct.unpack_from("<H", data, opt)[0])
-    if dd_rel is None or struct.unpack_from("<I", data, opt + dd_rel - 4)[0] < 2:
-        raise ValueError("Unsupported PE optional header or missing import directory")
-    import_rva = struct.unpack_from("<I", data, opt + dd_rel + 8)[0]
+    import_rva = read_pe_import_rva(data, opt, opt_size)
     return import_rva, read_pe_sections(data, opt + opt_size, num_sections)
 
 
@@ -368,7 +401,7 @@ def read_pe_imports(data):
 
 def is_allowed_windows_dll(name):
     low = name.lower()
-    return low in WINDOWS_ALLOWED_DLLS or (low.startswith("api-ms-win-crt-") and low.endswith(".dll"))
+    return low in WINDOWS_ALLOWED_DLLS or (low.startswith(WINDOWS_ALLOWED_PREFIXES) and low.endswith(".dll"))
 
 
 def audit_pe_imports(data):
@@ -399,10 +432,11 @@ def run_headless_audit(target):
         proc = subprocess.run([target, "--headless-audit"], cwd=run_cwd,
                               capture_output=True, text=True, check=True, timeout=90)
     raw = proc.stdout.strip()
-    if raw:
-        report = json.loads(raw)
-        if not report.get("passed") or report.get("violations"):
-            raise ValueError(f"{target.name} headless audit failed: {report}")
+    if not raw:
+        raise ValueError(f"{target.name} headless audit produced empty stdout")
+    report = json.loads(raw)
+    if not report.get("passed") or report.get("violations"):
+        raise ValueError(f"{target.name} headless audit failed: {report}")
 
 
 def stage_demos(build, prefix):

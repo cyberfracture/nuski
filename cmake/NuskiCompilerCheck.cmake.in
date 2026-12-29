@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+
+if(NUSKI_SKIP_COMPILER_CHECK)
+  return()
+endif()
+
+if(NOT CMAKE_CXX_COMPILER_ID)
+  message(FATAL_ERROR
+    "Nuski requires an enabled C++20 compiler. Enable CXX in project() before find_package(Nuski), "
+    "or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+endif()
+
+set(_nuski_sdk_compiler_id "@NUSKI_SDK_COMPILER_ID@")
+set(_nuski_sdk_compiler_version "@NUSKI_SDK_COMPILER_VERSION@")
+set(_nuski_sdk_arch "@NUSKI_SDK_ARCH@")
+set(_nuski_sdk_lto "@NUSKI_SDK_LTO@")
+set(_nuski_sdk_config "@NUSKI_SDK_CONFIG@")
+set(_nuski_sdk_msvc_crt "@NUSKI_SDK_MSVC_CRT@")
+set(_nuski_sdk_stdlib "@NUSKI_SDK_STDLIB@")
+
+function(_nuski_normalize_arch _in _out)
+  string(TOLOWER "${_in}" _low)
+  string(STRIP "${_low}" _low)
+  if(_low MATCHES "^(x86_64|amd64|x64)$")
+    set(${_out} "x86_64" PARENT_SCOPE)
+  elseif(_low MATCHES "^(aarch64|arm64)$")
+    set(${_out} "arm64" PARENT_SCOPE)
+  elseif(_low MATCHES "^(i[3-6]86|x86|win32)$")
+    set(${_out} "x86" PARENT_SCOPE)
+  else()
+    set(${_out} "${_low}" PARENT_SCOPE)
+  endif()
+endfunction()
+
+# 1. Target architecture check
+if(_nuski_sdk_arch)
+  set(_nuski_sdk_arches "")
+  foreach(_arch_item IN LISTS _nuski_sdk_arch)
+    _nuski_normalize_arch("${_arch_item}" _norm_sdk_arch)
+    if(_norm_sdk_arch)
+      list(APPEND _nuski_sdk_arches "${_norm_sdk_arch}")
+    endif()
+  endforeach()
+
+  set(_nuski_consumer_raw_arches "")
+  if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    set(_nuski_consumer_raw_arches ${CMAKE_OSX_ARCHITECTURES})
+  elseif(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+    set(_nuski_consumer_raw_arches "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+  elseif(CMAKE_SYSTEM_PROCESSOR)
+    set(_nuski_consumer_raw_arches "${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+
+  set(_nuski_consumer_arches "")
+  foreach(_arch_item IN LISTS _nuski_consumer_raw_arches)
+    _nuski_normalize_arch("${_arch_item}" _norm_consumer_arch)
+    if(_norm_consumer_arch)
+      list(APPEND _nuski_consumer_arches "${_norm_consumer_arch}")
+    endif()
+  endforeach()
+
+  if(_nuski_sdk_arches AND _nuski_consumer_arches)
+    foreach(_req_arch IN LISTS _nuski_consumer_arches)
+      if(NOT _req_arch IN_LIST _nuski_sdk_arches)
+        message(FATAL_ERROR
+          "Nuski SDK architecture mismatch: SDK targets '${_nuski_sdk_arches}', "
+          "but consumer targets '${_nuski_consumer_arches}'. "
+          "Install the matching Nuski SDK archive or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+      endif()
+    endforeach()
+  endif()
+endif()
+
+# 2. LTO compiler & major-version lock
+if(_nuski_sdk_lto MATCHES "^(ON|TRUE|YES|1)$")
+  string(REGEX REPLACE "^([0-9]+).*" "\\1" _nuski_sdk_major "${_nuski_sdk_compiler_version}")
+  string(REGEX REPLACE "^([0-9]+).*" "\\1" _nuski_cxx_major "${CMAKE_CXX_COMPILER_VERSION}")
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL _nuski_sdk_compiler_id
+      OR NOT _nuski_cxx_major STREQUAL _nuski_sdk_major)
+    message(FATAL_ERROR
+      "Nuski SDK was packaged with LTO enabled (${_nuski_sdk_compiler_id} ${_nuski_sdk_compiler_version}), "
+      "which requires an exact compiler family and major version match. "
+      "Consumer compiler is ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}. "
+      "Use a non-LTO Nuski SDK archive, switch to ${_nuski_sdk_compiler_id} ${_nuski_sdk_major}.x, "
+      "or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+  endif()
+endif()
+
+# Collect consumer C++ flags for ABI checks
+set(_nuski_active_cxx_flags "${CMAKE_CXX_FLAGS}")
+if(NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _nuski_bt_upper)
+  string(APPEND _nuski_active_cxx_flags " ${CMAKE_CXX_FLAGS_${_nuski_bt_upper}}")
+endif()
+
+# 3. MSVC CRT & Debug configuration guard + multi-config Release mapping
+if(MSVC AND (_nuski_sdk_compiler_id STREQUAL "MSVC" OR _nuski_sdk_msvc_crt STREQUAL "MultiThreadedDLL"))
+  set(_nuski_map_target_cfg "Release")
+  if(_nuski_sdk_config)
+    set(_nuski_map_target_cfg "${_nuski_sdk_config}")
+  endif()
+
+  foreach(_nuski_mod IN ITEMS
+      core gfx window desktop gpu ui agent i18n a11y dock
+      canvas pdf devtools store app richtext html dialogs net)
+    if(TARGET Nuski::${_nuski_mod})
+      get_target_property(_nuski_tgt_imported Nuski::${_nuski_mod} IMPORTED)
+      if(_nuski_tgt_imported)
+        set_target_properties(Nuski::${_nuski_mod} PROPERTIES
+          MAP_IMPORTED_CONFIG_RELWITHDEBINFO "${_nuski_map_target_cfg}"
+          MAP_IMPORTED_CONFIG_MINSIZEREL "${_nuski_map_target_cfg}")
+      endif()
+    endif()
+  endforeach()
+
+  if(_nuski_sdk_msvc_crt STREQUAL "MultiThreadedDLL"
+      OR (NOT _nuski_sdk_msvc_crt AND NOT _nuski_sdk_config MATCHES "^[Dd][Ee][Bb][Uu][Gg]$"))
+    if(NOT CMAKE_CONFIGURATION_TYPES AND CMAKE_BUILD_TYPE MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
+      message(FATAL_ERROR
+        "Nuski MSVC SDK was built with Release dynamic CRT (/MD, _ITERATOR_DEBUG_LEVEL=0), "
+        "which cannot link with a Debug (/MDd) consumer build. "
+        "Configure with -DCMAKE_BUILD_TYPE=Release or RelWithDebInfo, "
+        "build Nuski from source in Debug, or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+    endif()
+
+    if(CMAKE_CONFIGURATION_TYPES STREQUAL "Debug")
+      message(FATAL_ERROR
+        "Nuski MSVC SDK was built with Release dynamic CRT (/MD) and cannot target a Debug-only "
+        "configuration. Include Release or RelWithDebInfo in CMAKE_CONFIGURATION_TYPES, "
+        "or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+    endif()
+
+    if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "")
+      if(CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreaded"
+          OR CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreadedDebug"
+          OR (NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL"))
+        message(FATAL_ERROR
+          "Nuski MSVC SDK was built with MultiThreadedDLL (/MD), but consumer selected static CRT "
+          "CMAKE_MSVC_RUNTIME_LIBRARY='${CMAKE_MSVC_RUNTIME_LIBRARY}' (/MT or /MTd). "
+          "Use MultiThreadedDLL or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+      endif()
+      if(CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreadedDebugDLL")
+        message(FATAL_ERROR
+          "Nuski MSVC SDK was built with MultiThreadedDLL (/MD), which is ABI-incompatible with "
+          "MultiThreadedDebugDLL (/MDd). Set -DNUSKI_SKIP_COMPILER_CHECK=ON to override.")
+      endif()
+    endif()
+
+    if(_nuski_active_cxx_flags MATCHES "(^|[ \t;])[-/]MTd?($|[ \t;])")
+      message(FATAL_ERROR
+        "Nuski MSVC SDK was built with dynamic CRT (/MD), but consumer CMAKE_CXX_FLAGS contains "
+        "static CRT flag (/MT or /MTd). Use /MD or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+    endif()
+
+    if(_nuski_active_cxx_flags MATCHES "(^|[ \t;])[-/]MDd($|[ \t;])")
+      message(FATAL_ERROR
+        "Nuski MSVC SDK was built with Release CRT (/MD), but consumer CMAKE_CXX_FLAGS contains "
+        "debug CRT flag (/MDd). Use /MD or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+    endif()
+  endif()
+endif()
+
+# 4. Linux C++ standard library ABI guard (libstdc++ vs libc++)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(_nuski_all_flags "${_nuski_active_cxx_flags} ${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS}")
+  if((_nuski_sdk_stdlib STREQUAL "libstdc++" OR _nuski_sdk_stdlib STREQUAL "")
+      AND _nuski_all_flags MATCHES "(^|[ \t;])-stdlib=libc\\+\\+($|[ \t;])")
+    message(FATAL_ERROR
+      "Nuski Linux SDK was built against libstdc++, which is ABI-incompatible with -stdlib=libc++. "
+      "Compile without -stdlib=libc++, build Nuski from source with libc++, "
+      "or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+  elseif(_nuski_sdk_stdlib STREQUAL "libc++"
+      AND (CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+           OR _nuski_all_flags MATCHES "(^|[ \t;])-stdlib=libstdc\\+\\+($|[ \t;])"))
+    message(FATAL_ERROR
+      "Nuski Linux SDK was built against libc++, which is ABI-incompatible with libstdc++. "
+      "Pass -stdlib=libc++ with Clang or set -DNUSKI_SKIP_COMPILER_CHECK=ON.")
+  endif()
+  unset(_nuski_all_flags)
+endif()
+
+unset(_nuski_sdk_compiler_id)
+unset(_nuski_sdk_compiler_version)
+unset(_nuski_sdk_arch)
+unset(_nuski_sdk_lto)
+unset(_nuski_sdk_config)
+unset(_nuski_sdk_msvc_crt)
+unset(_nuski_sdk_stdlib)
+unset(_nuski_sdk_arches)
+unset(_nuski_consumer_raw_arches)
+unset(_nuski_consumer_arches)
+unset(_arch_item)
+unset(_norm_sdk_arch)
+unset(_norm_consumer_arch)
+unset(_req_arch)
+unset(_nuski_sdk_major)
+unset(_nuski_cxx_major)
+unset(_nuski_active_cxx_flags)
+unset(_nuski_bt_upper)
+unset(_nuski_map_target_cfg)
+unset(_nuski_mod)
+unset(_nuski_tgt_imported)

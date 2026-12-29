@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 @PACKAGE_INIT@
 include("${CMAKE_CURRENT_LIST_DIR}/NuskiTargets.cmake")
+if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/NuskiCompilerCheck.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/NuskiCompilerCheck.cmake")
+endif()
 foreach(_nuski_comp IN LISTS Nuski_FIND_COMPONENTS)
   if(TARGET Nuski::${_nuski_comp})
     set(Nuski_${_nuski_comp}_FOUND TRUE)

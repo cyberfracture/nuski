@@ -11,7 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 DUAL = "GPL-3.0-only OR LicenseRef-Nuski-Commercial"
 DUAL_UNICODE = "(GPL-3.0-only OR LicenseRef-Nuski-Commercial) AND Unicode-3.0"
-MIT_SCRIPTS = frozenset({"nuski_api.py", "nuski_mcp.py", "nuski_scaffold.py"})
+MIT_SCRIPTS = frozenset({"nuski_api.py", "nuski_mcp.py", "nuski_scaffold.py", "verify_sdk.py"})
 UNICODE_FILES = frozenset({"src/core/unicode_norm.cpp", "src/gfx/unicode_props.cpp", "include/nuski/i18n/i18n.h"})
 GENERATED_SUFFIXES = (".spv.h", ".dxbc.h", ".dxil.h", ".metallib.h")
 CODE_SUFFIXES = frozenset({".h", ".hpp", ".cpp", ".mm", ".vert", ".frag", ".metal", ".hlsl"})
@@ -43,12 +43,15 @@ REQUIRED_FILES = (
     "LICENSES/OFL-1.1.txt",
     "LICENSES/Unicode-3.0.txt",
     "LICENSES/LicenseRef-Nuski-Commercial.txt",
+    "release/allowed_signers",
 )
 
 CMAKE_FILES = (
     "CMakeLists.txt",
+    "cmake/NuskiCompilerCheck.cmake.in",
     "cmake/NuskiConfig.cmake.in",
     "cmake/embed_metal_source.cmake",
+    "examples/settings/CMakeLists.txt",
 )
 
 STARTER_FILES = (
@@ -74,6 +77,9 @@ LEAK_CHECK_FILES = (
     "SUPPORT.md",
     "SECURITY.md",
     "docs/agent-quickstart.md",
+    "docs/compatibility.md",
+    "docs/roadmap.md",
+    "docs/testing.md",
     "tests/fixtures/README.md",
 )
 

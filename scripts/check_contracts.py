@@ -87,6 +87,73 @@ def check_module_cycles(graph):
         raise ValueError("Circular module includes: " + chain) from exc
 
 
+def _parse_cmake_version(cmake_path):
+    match = re.search(
+        r"\bproject\s*\(\s*Nuski\b[^)]*\bVERSION\s+(\d+)\.(\d+)\.(\d+)(?=\s|\)|$)",
+        cmake_text(cmake_path),
+    )
+    if not match:
+        raise ValueError(f"Could not parse project(Nuski VERSION X.Y.Z) from {cmake_path}")
+    return tuple(int(part) for part in match.groups())
+
+
+def _define_value(text, name, value_pattern):
+    pattern = rf"^[ \t]*#[ \t]*define[ \t]+{name}[ \t]+({value_pattern})[ \t]*(?://.*|/\*.*?\*/)?$"
+    matches = re.findall(pattern, text, re.MULTILINE)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _check_version_header(header_path, expected):
+    if not header_path.is_file():
+        return []
+    text = header_path.read_text(encoding="utf-8")
+    major, minor, patch = expected
+    expected_str = f"{major}.{minor}.{patch}"
+    checks = (
+        ("NUSKI_VERSION_MAJOR", r"\d+", str(major)),
+        ("NUSKI_VERSION_MINOR", r"\d+", str(minor)),
+        ("NUSKI_VERSION_PATCH", r"\d+", str(patch)),
+        ("NUSKI_VERSION_STRING", r'"[^"\n]*"', f'"{expected_str}"'),
+    )
+    errors = []
+    for macro, pattern, want in checks:
+        got = _define_value(text, macro, pattern)
+        if got != want:
+            errors.append(f"include/nuski/core/version.h: expected {macro} {want}, got {got!r}")
+    return errors
+
+
+def _check_mcp_version(mcp_path, expected_str):
+    if not mcp_path.is_file():
+        return []
+    text = mcp_path.read_text(encoding="utf-8")
+    errors = []
+    const_match = re.search(r'^\s*SERVER_VERSION\s*=\s*(["\'])([^"\'\n]+)\1', text, re.MULTILINE)
+    if const_match and const_match.group(2) != expected_str:
+        errors.append(
+            f"scripts/nuski_mcp.py: expected SERVER_VERSION {expected_str!r}, got {const_match.group(2)!r}"
+        )
+    info_match = re.search(
+        r'["\']serverInfo["\']\s*:\s*\{[^}]*["\']version["\']\s*:\s*(["\'])([^"\'\n]+)\1',
+        text,
+    )
+    if info_match and info_match.group(2) != expected_str:
+        errors.append(
+            f"scripts/nuski_mcp.py: expected serverInfo.version {expected_str!r}, got {info_match.group(2)!r}"
+        )
+    return errors
+
+
+def check_version_parity(root=ROOT):
+    expected = _parse_cmake_version(root / "CMakeLists.txt")
+    expected_str = ".".join(str(part) for part in expected)
+    errors = _check_version_header(root / "include/nuski/core/version.h", expected)
+    errors.extend(_check_mcp_version(root / "scripts/nuski_mcp.py", expected_str))
+    if errors:
+        raise ValueError("\n".join(errors))
+    return expected_str
+
+
 def check_sources():
     errors = list(unregistered_tests(ROOT / "tests"))
     public = ROOT / "include/nuski"
@@ -103,9 +170,10 @@ def check_sources():
                 line = text.count("\n", 0, offset) + 1
                 errors.append(f"{path.relative_to(ROOT)}:{line}: {reason}")
     check_module_cycles(graph)
+    check_version_parity(ROOT)
     if errors:
         raise ValueError("\n".join(errors))
-    print("Test registration, module dependencies, source boundaries and explicit dlopen calls passed")
+    print("Test registration, module dependencies, version parity, source boundaries and explicit dlopen calls passed")
 
 
 def check_needed(dynamic):

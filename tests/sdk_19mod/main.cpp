@@ -29,7 +29,11 @@
 #include <nuski/dialogs/color_picker_dialog.h>
 #include <nuski/dialogs/font_picker_dialog.h>
 #include <nuski/dock/dock_workspace.h>
+#include <nuski/editing/checkpoint.h>
+#include <nuski/editing/pages.h>
+#include <nuski/editing/text.h>
 #include <nuski/gfx/draw_list.h>
+#include <nuski/gfx/editor_row.h>
 #include <nuski/gfx/font.h>
 #include <nuski/gfx/image.h>
 #include <nuski/gfx/painter.h>
@@ -39,6 +43,7 @@
 #include <nuski/i18n/i18n.h>
 #include <nuski/net/net.h>
 #include <nuski/pdf/pdf_writer.h>
+#include <nuski/richtext/block_viewport.h>
 #include <nuski/richtext/document.h>
 #include <nuski/richtext/layout.h>
 #include <nuski/store/store.h>
@@ -51,6 +56,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -73,7 +79,7 @@ void require(bool ok, const char* message) {
 }
 
 void checkCore() {
-    static_assert(NUSKI_VERSION_AT_LEAST(0, 8, 0));
+    static_assert(NUSKI_VERSION_AT_LEAST(0, 9, 0));
     require(core::version() == core::runtimeVersion(), "SDK version mismatch");
     require(core::versionString() == core::runtimeVersionString(), "SDK version string mismatch");
 
@@ -121,6 +127,8 @@ void checkPresentation(ui::UiContext& ctx, const gfx::DrawList& frame) {
     config.renderer = window::RendererPolicy::Software;
     auto win = window::Window::createHeadless(config, loop);
     require(win != nullptr, "Create headless window");
+    require(!win->presentationClockIsMonotonic(), "Headless presentation clock");
+    require(win->presentationRefreshNs() == 0, "Headless presentation refresh");
 
     const auto info = gpu::queryGpuInfo();
     std::cout << "GPU available: " << std::boolalpha << info.available << '\n';
@@ -193,6 +201,126 @@ void checkDocument(const ui::UiContext& ctx) {
         richtext::RichLayoutEngine::layout(doc, ctx.fontCollection(false), 320.f);
     require(layout.height() > 0.f && !layout.lines().empty() &&
             layout.findText("Nuski").size() == 1, "Rich text layout");
+}
+
+void checkEditingText() {
+    const editing::Selection reversed{3, 0};
+    require(reversed.start() == 0, "Editing selection start");
+    require(reversed.end() == 3, "Editing selection end");
+    require(!reversed.empty(), "Editing selection non-empty");
+
+    const auto planned = editing::plan("one two three", {{{8, 13}, "c"}, {reversed, "a"}});
+    require(planned.start == 0 && planned.end == 13, "Editing splice range");
+    require(planned.text == "a two c", "Editing splice text");
+    require(planned.carets.size() == 2, "Editing splice caret count");
+    require(planned.carets.back() == editing::Selection{7, 7}, "Editing splice caret");
+    require(editing::transformLines("b\na\nb\n", editing::LineAction::Unique) == "b\na\n",
+            "Editing line transform");
+
+    editing::Lines lines;
+    lines.reset("alpha\nbeta\n");
+    require(lines.count() == 3 && lines.start(1) == 6, "Editing initial lines");
+    require(lines.lineAt(7) == 1, "Editing initial lineAt");
+    lines.replace(6, 10, "gamma\ndelta");
+    require(lines.count() == 4 && lines.start(2) == 12, "Editing updated lines");
+    require(lines.lineAt(12) == 2, "Editing updated lineAt");
+}
+
+void checkEditingPages() {
+    editing::PieceBuffer buffer(11);
+    buffer.replace(5, 11, " nuski");
+    require(buffer.size() == 11, "PieceBuffer size");
+    require(buffer.spans().size() == 2, "PieceBuffer span count");
+    require(buffer.spans()[0].original(), "PieceBuffer original span");
+    require(buffer.spans()[0].length == 5, "PieceBuffer original length");
+    require(!buffer.spans()[1].original(), "PieceBuffer inserted span");
+    require(buffer.spans()[1].text == " nuski", "PieceBuffer inserted text");
+
+    const auto slice = buffer.range(3, 8);
+    require(slice.size() == 2, "PieceBuffer range size");
+    require(slice[0].offset == 3 && slice[0].length == 2, "PieceBuffer range original");
+    require(slice[1].text == " nu", "PieceBuffer range inserted");
+
+    const std::string_view pagedSource = "line1\nline2\n";
+    const auto page = editing::TextPage::load(
+        static_cast<std::uint64_t>(pagedSource.size()), 0,
+        [pagedSource](std::uint64_t offset, std::uint64_t count) {
+            return std::string(pagedSource.substr(static_cast<std::size_t>(offset),
+                                                  static_cast<std::size_t>(count)));
+        });
+    require(page.start == 0 && page.end == pagedSource.size(), "TextPage bounds");
+    require(page.text == pagedSource, "TextPage content");
+    require(editing::TextPage::boundary("abc\ndef") == 4, "TextPage boundary");
+}
+
+void checkEditingCheckpoint() {
+    const auto dir = fs::temp_directory_path() / ("nuski-sdk-ckpt-" + core::uuidV4());
+    require(fs::create_directory(dir), "Create checkpoint directory");
+    std::error_code ec;
+    try {
+        const auto path = dir / "draft.ckpt";
+        const editing::Checkpoint checkpoint(path, 1024);
+        checkpoint.write("v1", "first");
+        checkpoint.write("v2", "second");
+        const auto latest = checkpoint.read();
+        require(latest.has_value() && !latest->recovered, "Checkpoint read");
+        require(latest->metadata == "v2", "Checkpoint metadata");
+        require(latest->text == "second", "Checkpoint text");
+        {
+            std::ofstream corrupt(path, std::ios::binary);
+            corrupt << "corrupt";
+        }
+        const auto fallback = checkpoint.read();
+        require(fallback.has_value() && fallback->recovered, "Checkpoint recovery");
+        require(fallback->text == "first", "Checkpoint backup content");
+        checkpoint.clear();
+        require(!checkpoint.exists(), "Checkpoint clear");
+    } catch (...) {
+        fs::remove_all(dir, ec);
+        throw;
+    }
+    fs::remove_all(dir, ec);
+}
+
+void checkEditing() {
+    checkEditingText();
+    checkEditingPages();
+    checkEditingCheckpoint();
+}
+
+void checkEditorRowAndViewport(const ui::UiContext& ctx) {
+    const auto& fonts = ctx.fontCollection(false);
+    require(!gfx::EditorRow::shape("plain ascii", fonts, 14.0, 2.0).has_value(),
+            "EditorRow skips ASCII fast path");
+    const std::string_view sample = "Nuski\xe2\x80\x94" "edit";
+    const auto row = gfx::EditorRow::shape(sample, fonts, 14.0, 2.0);
+    require(row.has_value(), "EditorRow shapes complex UTF-8");
+    const double startX = row->caret(0);
+    const double midX = row->caret(5);
+    const double endX = row->caret(sample.size());
+    require(startX >= 0.0 && midX > startX, "EditorRow caret advance");
+    require(endX > midX, "EditorRow end caret");
+    require(row->hit(0.0) == 0, "EditorRow hit start");
+    require(row->hit(endX + 10.0) == sample.size(), "EditorRow hit end");
+    require(row->step(0, false) == 1, "EditorRow step right");
+    require(row->step(1, true) == 0, "EditorRow step left");
+    const auto rects = row->selection(0, 5);
+    require(!rects.empty(), "EditorRow selection rects");
+    require(rects.front().x1 > rects.front().x0, "EditorRow selection width");
+
+    richtext::BlockViewport viewport;
+    const double estimates[] = {20.0, 0.0, 30.0, 40.0};
+    viewport.reset(estimates);
+    require(viewport.size() == 4, "BlockViewport size");
+    require(viewport.height() == 90.0, "BlockViewport initial height");
+    require(viewport.top(3) == 50.0, "BlockViewport initial top");
+    require(viewport.blockAt(25.0) == 2, "BlockViewport blockAt");
+    viewport.measure(2, 45.0);
+    require(viewport.extent(2) == 45.0, "BlockViewport updated extent");
+    require(viewport.top(3) == 65.0, "BlockViewport updated top");
+    require(viewport.height() == 105.0, "BlockViewport updated height");
+    const auto range = viewport.visible(20.0, 50.0);
+    require(range.first == 2 && range.end == 4, "BlockViewport visible range");
 }
 
 void checkCanvasAndPdf(ui::UiContext& ctx) {
@@ -288,14 +416,16 @@ int main() {
     try {
         checkCore();
         checkLocaleAndDesktop();
+        checkEditing();
         checkStore();
         checkHttp();
         checkDockAndDialogs();
         nuski::ui::UiContext ctx(systemFace(), nuski::themeTokens(nuski::Theme::Daylight));
         checkDocument(ctx);
+        checkEditorRowAndViewport(ctx);
         checkCanvasAndPdf(ctx);
         checkUi(ctx);
-        std::cout << "All 19 Nuski SDK modules passed\n";
+        std::cout << "All 20 Nuski SDK modules passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Nuski SDK check failed: " << error.what() << '\n';

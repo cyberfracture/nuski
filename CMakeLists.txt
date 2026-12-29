@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 cmake_minimum_required(VERSION 3.24)
-project(Nuski VERSION 0.7.0 LANGUAGES C CXX)
+project(Nuski VERSION 0.8.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -283,11 +283,48 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
   if(NOT nuski_sdk_ipo)
     set(nuski_sdk_ipo OFF)
   endif()
+  set(NUSKI_SDK_COMPILER_ID "${CMAKE_CXX_COMPILER_ID}")
+  set(NUSKI_SDK_COMPILER_VERSION "${CMAKE_CXX_COMPILER_VERSION}")
+  if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    set(NUSKI_SDK_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+  elseif(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID)
+    set(NUSKI_SDK_ARCH "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+  else()
+    set(NUSKI_SDK_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+  set(NUSKI_SDK_LTO "${nuski_sdk_ipo}")
+  set(NUSKI_SDK_CONFIG "${CMAKE_BUILD_TYPE}")
+  if(NOT NUSKI_SDK_CONFIG)
+    set(NUSKI_SDK_CONFIG "Release")
+  endif()
+  set(NUSKI_SDK_MSVC_CRT "")
+  if(MSVC)
+    if(DEFINED CMAKE_MSVC_RUNTIME_LIBRARY AND NOT CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL ""
+        AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "\\$")
+      set(NUSKI_SDK_MSVC_CRT "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+    elseif(NUSKI_SDK_CONFIG MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
+      set(NUSKI_SDK_MSVC_CRT "MultiThreadedDebugDLL")
+    else()
+      set(NUSKI_SDK_MSVC_CRT "MultiThreadedDLL")
+    endif()
+  endif()
+  if(MSVC OR WIN32)
+    set(NUSKI_SDK_STDLIB "msvc-stl")
+  elseif(APPLE OR CMAKE_CXX_FLAGS MATCHES "-stdlib=libc\\+\\+")
+    set(NUSKI_SDK_STDLIB "libc++")
+  else()
+    set(NUSKI_SDK_STDLIB "libstdc++")
+  endif()
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/nuski-sdk.json"
     "{\"version\":\"${PROJECT_VERSION}\",\"configuration\":\"${CMAKE_BUILD_TYPE}\","
     "\"compiler\":\"${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}\","
     "\"lto\":\"${nuski_sdk_ipo}\",\"tests\":\"${NUSKI_BUILD_TESTS}\","
-    "\"gallery\":\"${NUSKI_BUILD_GALLERY}\"}\n")
+    "\"gallery\":\"${NUSKI_BUILD_GALLERY}\","
+    "\"toolchain\":{\"compilerId\":\"${NUSKI_SDK_COMPILER_ID}\","
+    "\"compilerVersion\":\"${NUSKI_SDK_COMPILER_VERSION}\","
+    "\"stdlib\":\"${NUSKI_SDK_STDLIB}\",\"msvcRuntime\":\"${NUSKI_SDK_MSVC_CRT}\","
+    "\"os\":\"${CMAKE_SYSTEM_NAME}\",\"arch\":\"${NUSKI_SDK_ARCH}\","
+    "\"macosDeploymentTarget\":\"${CMAKE_OSX_DEPLOYMENT_TARGET}\"}}\n")
   install(TARGETS ${NUSKI_EXPORT_TARGETS}
     EXPORT NuskiTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -303,6 +340,10 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
     "${CMAKE_CURRENT_SOURCE_DIR}/cmake/NuskiConfig.cmake.in"
     "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfig.cmake"
     INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Nuski")
+  configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/NuskiCompilerCheck.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/NuskiCompilerCheck.cmake"
+    @ONLY)
   write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfigVersion.cmake"
     VERSION "${PROJECT_VERSION}"
@@ -310,6 +351,7 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
   install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfig.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/NuskiConfigVersion.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/NuskiCompilerCheck.cmake"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Nuski")
   install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
@@ -318,6 +360,12 @@ if(NUSKI_INSTALL AND NUSKI_EXPORT_TARGETS)
     "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/Nuski")
   install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/legal/COMMERCIAL-EULA.md"
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/Nuski/legal")
+  install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/GPL-3.0-only.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/MIT.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/MIT-0.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/Unicode-3.0.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/LicenseRef-Nuski-Commercial.txt"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/Nuski/LICENSES")

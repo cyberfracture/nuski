@@ -15,7 +15,7 @@ OUTPUT = ROOT / "build/quality"
 SMOKE = {"test_core_runtime", "gfx_core", "window", "test_ui", "test_semantics", "test_visual_diff"}
 DESKTOP = {"xcb_desktop", "kwin_scale", "kwin_ime"}
 REQUIRED = SMOKE | {
-    "test_core_data", "test_core_crypto_unicode", "test_store_net", "test_os_edge_cases_core",
+    "test_core_data", "test_core_crypto_unicode", "test_version", "test_version_no_deprecated", "test_store_net", "test_os_edge_cases_core",
     "test_gfx_simd_damage", "test_gfx_font", "test_terminal_text", "test_unicode_bidi", "test_ot_shaper",
     "test_gpu_hybrid", "test_gpu_parity", "test_external_vulkan_renderer", "test_os_edge_cases_gfx", "test_canvas_charts_codecs",
     "test_gfx_codecs", "test_pdf", "test_window_close_clipboard", "test_terminal_window", "test_os_edge_cases_window", "test_window_manager", "test_application",
@@ -31,7 +31,7 @@ REQUIRED = SMOKE | {
     "desktop_trace", "property_frames", "property_trace", "property_overlays", "property_windows",
     "property_docking", "property_drag", "property_reducer",
     "api_spec_check", "api_compatibility", "license_check", "source_contracts", "test_quality", "test_api_spec_tools",
-    "test_scaffold", "test_nuski_mcp", "apex_sweep", "gallery_audit_matrix", "gallery_headless_audit",
+    "test_scaffold", "test_sdk_signing", "test_nuski_mcp", "apex_sweep", "gallery_audit_matrix", "gallery_headless_audit",
     "gallery_apex_headless_audit", "settings_audit", "test_settings_state",
 }
 
@@ -50,7 +50,7 @@ def quick():
     for name in ("check_licenses", "check_api_spec", "check_api_compat", "check_contracts"):
         run(sys.executable, f"scripts/{name}.py")
     run(sys.executable, "-m", "unittest", "tests/test_api_spec_tools.py", "tests/test_quality.py",
-        "tests/test_pre_push.py", "tests.test_nuski_mcp.TestProcessTransport")
+        "tests/test_pre_push.py", "tests/test_sdk_signing.py", "tests.test_nuski_mcp.TestProcessTransport")
     run(lint_python(), "scripts/lint_complexity.py", "--json", OUTPUT / "complexity.json")
 
 

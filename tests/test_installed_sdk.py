@@ -70,6 +70,8 @@ def install(artifact, work, lto):
     metadata = json.loads((prefix / "nuski-sdk.json").read_bytes())
     check_metadata(metadata, lto)
     package_sdk.verify_stage(prefix, metadata["version"])
+    if metadata.get("schemaVersion") != 1 or not metadata.get("files"):
+        raise ValueError("Missing v1 file manifest in nuski-sdk.json")
     for name in package_sdk.DEMOS:
         audit(executable(prefix / "bin" / name))
     configs = list(prefix.rglob("NuskiConfig.cmake"))
@@ -91,6 +93,7 @@ def consumer(work, package, compiler, generator):
     run(executable(build / "installed_composition"))
     run(executable(build / "frozen_v050"))
     run(executable(build / "frozen_v060"))
+    run(executable(build / "frozen_v070"))
     for name in ("app/nuski_consumer", "frozen_consumer", "frozen_app", "installed_settings"):
         audit(executable(build / name))
 

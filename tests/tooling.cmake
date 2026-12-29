@@ -17,6 +17,9 @@ if(Python3_FOUND)
     COMMAND "${Python3_EXECUTABLE}" -m unittest "${CMAKE_SOURCE_DIR}/tests/test_scaffold.py")
   set_tests_properties(test_scaffold PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+  add_test(NAME test_sdk_signing
+    COMMAND "${Python3_EXECUTABLE}" -m unittest "${CMAKE_SOURCE_DIR}/tests/test_sdk_signing.py")
+  set_tests_properties(test_sdk_signing PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
   find_program(NUSKI_GLSLC glslc)
   find_program(NUSKI_SPIRV_VAL spirv-val)
   if(NUSKI_GLSLC AND NUSKI_SPIRV_VAL)

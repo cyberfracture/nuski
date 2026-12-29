@@ -19,7 +19,7 @@
   <img src="https://img.shields.io/badge/1080p%20CPU-2%2C097%20FPS-8B5CF6?style=flat-square&labelColor=0F172A" alt="1080p CPU 2097 FPS" />
   <img src="https://img.shields.io/badge/5%25%20Damage-10%2C872%20FPS-0EA5E9?style=flat-square&labelColor=0F172A" alt="5% Damage 10872 FPS" />
   <img src="https://img.shields.io/badge/100K%20List-41%2C380%20FPS-10B981?style=flat-square&labelColor=0F172A" alt="100K List 41380 FPS" />
-  <a href="https://github.com/cyberfracture/nuski/actions/workflows/quality.yml"><img src="https://github.com/cyberfracture/nuski/actions/workflows/quality.yml/badge.svg" alt="Nuski quality checks" /></a>
+  <a href="https://github.com/kuzkicom/nuski/actions/workflows/quality.yml"><img src="https://github.com/kuzkicom/nuski/actions/workflows/quality.yml/badge.svg" alt="Nuski quality checks" /></a>
   <img src="https://img.shields.io/badge/Complexity-Max%20CCN%2010-3B82F6?style=flat-square&labelColor=0F172A" alt="Max CCN 10" />
   <img src="https://img.shields.io/badge/Platforms-Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-334155?style=flat-square&labelColor=0F172A" alt="Linux Windows macOS" />
   <img src="https://img.shields.io/badge/License-GPLv3%20%7C%20Commercial-22C55E?style=flat-square&labelColor=0F172A" alt="GPLv3 or Commercial License" />
@@ -46,7 +46,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 - **[Binary sizes](#binary-size-reference-release-lto-stripped)** are measured separately for a low-level headless probe, a minimal managed application, the two-window settings application and both galleries. The Linux CI report includes compiler and architecture details.
 - **Tested rendering parity across CPU & GPU paths**: shared 256-entry stem-darkening LUT and SDF coverage math tested across scalar, SSE2, AVX2, NEON, Vulkan 1.1, Metal, and Direct3D 12 configurations.
 - **Built for both humans and autonomous agents**: native F12 live inspector HUD, read-only passive audits, and deterministic NDJSON-RPC 2.0 automation with headless virtual clocks.
-- **[Browse the documentation offline](docs/reading-offline.md)** with [Shadow Wiki](https://github.com/cyberfracture/shadow-wiki). Open the checkout, search by topic and follow links straight to the source.
+- **[Browse the documentation offline](docs/reading-offline.md)** with [Shadow Wiki](https://github.com/kuzkicom/shadow-wiki). Open the checkout, search by topic and follow links straight to the source.
 - **[Application guide](docs/application.md)** shows how to open a GPU-first window, share resources across windows, and run the same widget tree headlessly. The [settings example](examples/settings/main.cpp) demonstrates keyboard navigation, live previews and close confirmation.
 - **[Desktop state and background work](docs/desktop-foundations.md)** covers shared selection, asynchronous loading, scoped commands and undo history.
 - **[Text input](docs/text-input.md)** explains composition, undo, privacy and native range handling for plain and rich editors.
@@ -61,7 +61,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 ```cmake
 include(FetchContent)
 FetchContent_Declare(Nuski
-  GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
+  GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
   GIT_TAG        v1.0.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)

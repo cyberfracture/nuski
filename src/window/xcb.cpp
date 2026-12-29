@@ -171,6 +171,9 @@ struct Api {
     Cookie (*convertSelection)(Connection*, Id, Id, Id, Id, Id){};
     Cookie (*openFont)(Connection*, Id, Word, const char*){};
     Cookie (*closeFont)(Connection*, Id){};
+    Cookie (*createPixmap)(Connection*, Byte, Id, Id, Word, Word){};
+    Cookie (*freePixmap)(Connection*, Id){};
+    Cookie (*createCursor)(Connection*, Id, Id, Id, Word, Word, Word, Word, Word, Word, Word, Word){};
     Cookie (*createGlyphCursor)(Connection*, Id, Id, Id, Word, Word, Word, Word, Word, Word, Word, Word){};
     Cookie (*freeCursor)(Connection*, Id){};
     Cookie (*translateCoords)(Connection*, Id, Id, Coord, Coord){};
@@ -212,6 +215,8 @@ struct Api {
                 {"xcb_get_selection_owner_reply", &getSelectionOwnerReply},
                 {"xcb_convert_selection", &convertSelection},
                 {"xcb_open_font", &openFont}, {"xcb_close_font", &closeFont},
+                {"xcb_create_pixmap", &createPixmap}, {"xcb_free_pixmap", &freePixmap},
+                {"xcb_create_cursor", &createCursor},
                 {"xcb_create_glyph_cursor", &createGlyphCursor}, {"xcb_free_cursor", &freeCursor},
                 {"xcb_translate_coordinates", &translateCoords},
                 {"xcb_translate_coordinates_reply", &translateCoordsReply},
@@ -446,6 +451,7 @@ class XcbWindow final : public detail::MimeWindow {
     Id id{}, gc{}, root_{}, cursorFont_{};
     std::string serverKey_;
     std::array<Id, detail::xcbGlyphs.size()> cursors_{};
+    Id hiddenCursor_{};
     Byte depth{};
     bool clipboardOwnerTimeUnknown_{false};
     ClipboardMimeData selection_;
@@ -693,11 +699,28 @@ class XcbWindow final : public detail::MimeWindow {
         cursorFont_ = api.generate(conn);
         api.openFont(conn, cursorFont_, 6, "cursor");
     }
+    void ensureHiddenCursor() {
+        if (hiddenCursor_ || !conn || !root_) return;
+        const Id pixmap = api.generate(conn);
+        const Id tmpGc = api.generate(conn);
+        constexpr Id gcFgBg = (1u << 2) | (1u << 3);
+        const Id gcVals[]{0u, 0u};
+        const std::array<Byte, 4> zeros{};
+        api.createPixmap(conn, 1, pixmap, root_, 1, 1);
+        if (checked(api.gc(conn, tmpGc, pixmap, gcFgBg, gcVals))) {
+            api.put(conn, 0, pixmap, tmpGc, 1, 1, 0, 0, 0, 1, Id(zeros.size()), zeros.data());
+            hiddenCursor_ = api.generate(conn);
+            api.createCursor(conn, hiddenCursor_, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0);
+            api.freeGc(conn, tmpGc);
+        }
+        api.freePixmap(conn, pixmap);
+    }
     void freeCursors() {
         if (!conn) return;
         for (Id& cid : cursors_) {
             if (cid) api.freeCursor(conn, std::exchange(cid, 0));
         }
+        if (hiddenCursor_) api.freeCursor(conn, std::exchange(hiddenCursor_, 0));
         if (cursorFont_) api.closeFont(conn, std::exchange(cursorFont_, 0));
     }
     static bool validDimension(unsigned w, unsigned h) noexcept {
@@ -829,6 +852,14 @@ class XcbWindow final : public detail::MimeWindow {
         const float delta = detail % 2 ? 48.f : -48.f;
         injectEvent(ScrollEvent{x, y, detail >= 6 ? delta : 0, detail < 6 ? delta : 0, mods});
     }
+    static MouseButton xcbMouseButton(Byte detail) noexcept {
+        constexpr MouseButton buttons[]{MouseButton::None, MouseButton::Left,
+                                        MouseButton::Middle, MouseButton::Right};
+        if (detail < 4) return buttons[detail];
+        if (detail == 8) return MouseButton::X1;
+        if (detail == 9) return MouseButton::X2;
+        return MouseButton::None;
+    }
     void pointer(const Event& e, int type) {
         WeakRef<XcbWindow> self(*this);
         trackDrag(e, type);
@@ -836,13 +867,11 @@ class XcbWindow final : public detail::MimeWindow {
         const float x = e.x / scale(), y = e.y / scale();
         const auto mods = modifiers(e.state);
         if (type == 6) return injectEvent(PointerMoveEvent{x, y, mods});
-        constexpr MouseButton buttons[]{MouseButton::None, MouseButton::Left,
-                                        MouseButton::Middle, MouseButton::Right};
-        if (e.detail < 4) {
+        if (const MouseButton btn = xcbMouseButton(e.detail); btn != MouseButton::None) {
             const bool down = type == 4;
             const std::uint8_t count =
-                down ? clicks_.recordPress(buttons[e.detail], x, y, loop_->now().count()) : std::uint8_t{1};
-            return injectEvent(PointerButtonEvent{x, y, buttons[e.detail], down, mods, count});
+                down ? clicks_.recordPress(btn, x, y, loop_->now().count()) : std::uint8_t{1};
+            return injectEvent(PointerButtonEvent{x, y, btn, down, mods, count});
         }
         if (type == 4) pointerScroll(x, y, e.detail, mods);
     }
@@ -2169,9 +2198,17 @@ public:
     }
     void setCursor(CursorShape shape) override {
         WindowBase::setCursor(shape);
+        if (!conn || !id) return;
+        if (shape == CursorShape::Hidden) {
+            ensureHiddenCursor();
+            if (!hiddenCursor_) return;
+            api.changeAttributes(conn, id, 1u << 14, &hiddenCursor_);
+            api.flush(conn);
+            return;
+        }
         const auto& glyphs = detail::xcbGlyphs;
         const auto index = std::size_t(shape);
-        if (!conn || !cursorFont_ || index >= cursors_.size()) return;
+        if (!cursorFont_ || index >= cursors_.size()) return;
         if (!cursors_[index]) {
             cursors_[index] = api.generate(conn);
             const Word glyph = glyphs[index];
@@ -2232,6 +2269,16 @@ public:
     }
     void setFullscreen(bool fullscreen) override {
         requestWmState(fullscreen, atoms_.netWmFullscreen);
+    }
+    bool setAlwaysOnTop(bool enabled) override {
+        if (isClosed() || !atoms_.netWmState || !atoms_.netWmStateAbove || owner || isToast())
+            return false;
+        requestWmState(enabled, atoms_.netWmStateAbove);
+        return true;
+    }
+    bool flushPendingExternalPresent(std::uint32_t w, std::uint32_t h) override {
+        return config_.externalPresent && isExposed() &&
+               w == physicalWidth() && h == physicalHeight();
     }
     void activate(std::string_view) override {
         if (isToast() || isClosed()) return;
@@ -2435,7 +2482,8 @@ public:
     }
     bool commitSoftwarePixels(std::span<const Byte> bytes, unsigned w, unsigned h,
                               std::span<const gfx::RectF> damage) override {
-        if (!validFrame(bytes, w, h) || w > 32767 || h > 32767) return false;
+        if (config_.externalPresent || !validFrame(bytes, w, h) || w > 32767 || h > 32767)
+            return false;
         // XCB can read input into its own event queue while a large PutImage
         // waits for socket space. The fd is then quiet. Drain asynchronously
         // after painting so the last click never needs a second event.

@@ -223,6 +223,14 @@ public:
     virtual void minimize() {}
     virtual void setMaximized(bool maximized) { (void)maximized; }
     virtual void setFullscreen(bool fullscreen) { (void)fullscreen; }
+    virtual bool setAlwaysOnTop(bool enabled) {
+        (void)enabled;
+        return false;
+    }
+    virtual bool setIdleInhibit(bool enabled) {
+        (void)enabled;
+        return false;
+    }
 
     // Raises/activates this window using an optional Wayland xdg_activation_v1 token.
     virtual void activate(std::string_view activationToken = {}) = 0;

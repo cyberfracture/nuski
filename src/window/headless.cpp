@@ -347,6 +347,8 @@ class HeadlessWindow final : public MimeWindow {
     };
     std::shared_ptr<Drag> drag_;
     float x_{}, y_{};
+    bool alwaysOnTop_{};
+    bool idleInhibited_{};
 
     template<class Event>
     void negotiate() {
@@ -460,7 +462,22 @@ public:
             retired = std::exchange(drag_, {});
         WindowBase::injectPlatformEvent(event);
     }
+    bool setAlwaysOnTop(bool enabled) override {
+        if (isClosed()) return false;
+        alwaysOnTop_ = enabled;
+        return true;
+    }
+    bool setIdleInhibit(bool enabled) override {
+        if (isClosed()) return false;
+        idleInhibited_ = enabled;
+        return true;
+    }
+    bool flushPendingExternalPresent(std::uint32_t w, std::uint32_t h) override {
+        return config_.externalPresent && isExposed() &&
+               w == physicalWidth() && h == physicalHeight();
+    }
     void hide() override {
+        if (isClosed()) idleInhibited_ = false;
         WindowBase::hide();
         endDrag(false);
     }

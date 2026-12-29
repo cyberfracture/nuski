@@ -488,6 +488,17 @@ void collectPanelLeafMap(const DockNode* node,
     collectPanelLeafMap(split->second.get(), out);
 }
 
+void clearMatching(std::string& slot, std::string_view id) noexcept {
+    if (slot == id) slot.clear();
+}
+
+bool isPanelInteraction(bool isTabDrag, std::string_view dragPanelId,
+                        bool isCloseDrag, std::string_view closePanelId,
+                        std::string_view targetId) noexcept {
+    return (isTabDrag && dragPanelId == targetId) ||
+           (isCloseDrag && closePanelId == targetId);
+}
+
 } // namespace
 
 std::uint16_t ratioToQ16(float ratio) noexcept {
@@ -697,6 +708,27 @@ bool DockWorkspace::setPanelTransparent(std::string_view id, bool transparent) {
     const auto it = panels_.find(id);
     if (it == panels_.end()) return false;
     if (std::exchange(it->second.transparent, transparent) != transparent) requestFrame();
+    return true;
+}
+
+bool DockWorkspace::setPanelTabStripVisible(std::string_view id, bool visible) {
+    const auto it = panels_.find(id);
+    if (it == panels_.end()) return false;
+    if (std::exchange(it->second.tabStripVisible, visible) == visible) return true;
+    if (!bounds.empty()) arrange(bounds);
+    if (!visible && tabBoundsForPanel(it->second.id).empty()) {
+        const std::string_view panelId = it->second.id;
+        clearMatching(hoveredTabId_, panelId);
+        clearMatching(hoveredCloseId_, panelId);
+        const bool tabDrag = dragMode_ == DragMode::TabPending ||
+                             dragMode_ == DragMode::TabDragging;
+        if (isPanelInteraction(tabDrag, dragPanelId_,
+                               dragMode_ == DragMode::CloseButton,
+                               pendingClosePanelId_, panelId)) {
+            resetDragState();
+        }
+    }
+    requestFrame();
     return true;
 }
 
@@ -944,8 +976,15 @@ void DockWorkspace::arrangeNode(const DockNode& node, gfx::RectF box,
     path.pop_back();
 }
 
+bool DockWorkspace::leafShowsTabStrip(const DockTabs& tabs) const noexcept {
+    if (!chrome_.showTabStrip) return false;
+    if (tabs.panelIds.size() != 1) return true;
+    const auto it = panels_.find(tabs.panelIds.front());
+    return it == panels_.end() || it->second.tabStripVisible;
+}
+
 void DockWorkspace::arrangeLeaf(const DockTabs& tabs, gfx::RectF box) {
-    const float stripH = chrome_.showTabStrip ? std::min(kTabStripHeight, std::max(0.f, box.height)) : 0.f;
+    const float stripH = leafShowsTabStrip(tabs) ? std::min(kTabStripHeight, std::max(0.f, box.height)) : 0.f;
     CommittedLeaf leaf;
     leaf.leafId = tabs.leafId;
     leaf.activePanelId = tabs.activePanelId;

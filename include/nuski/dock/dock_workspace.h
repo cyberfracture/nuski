@@ -128,6 +128,10 @@ public:
     // active. The widget still paints. This belongs to the panel, not layout JSON.
     // Returns false for unknown ids. See UiContext::setTransparentRoot.
     bool setPanelTransparent(std::string_view id, bool transparent = true);
+    // Hide or show the tab strip when this panel is the sole occupant of a leaf.
+    // Multi-panel tabbed leaves always show their tab strip so tabs stay switchable.
+    // This belongs to the panel, not layout JSON. Returns false for unknown ids.
+    bool setPanelTabStripVisible(std::string_view id, bool visible = true);
     bool closePanel(std::string_view id, bool force = false);
     bool movePanel(std::string_view panelId, std::string_view targetPanelId, DockZone zone);
 
@@ -183,6 +187,7 @@ private:
         ui::Widget* widget{nullptr};
         std::unique_ptr<ui::Widget> parked;
         bool transparent{};
+        bool tabStripVisible{true};
     };
 
     struct CommittedTab {
@@ -237,6 +242,7 @@ private:
     void syncActivePanelId(std::string_view preferred);
 
     void arrangeNode(const DockNode& node, gfx::RectF box, std::vector<std::uint8_t>& path);
+    bool leafShowsTabStrip(const DockTabs& tabs) const noexcept;
     void arrangeLeaf(const DockTabs& tabs, gfx::RectF box);
     void layoutTabStrip(CommittedLeaf& leaf) const;
 

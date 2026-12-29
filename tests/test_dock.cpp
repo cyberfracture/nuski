@@ -195,6 +195,129 @@ class MarkedPanel final : public ui::Widget {
     }
 };
 
+bool sameRect(gfx::RectF a, gfx::RectF b) noexcept {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+void testPanelTabStripVisible() {
+    DockFrame f;
+    CHECK(!f.ws.setPanelTabStripVisible("unknown", false));
+    auto* mainPanel = addStateful(f.ws, "main", "Main");
+    f.render();
+    const auto leafBounds = f.ws.leafBoundsForPanel("main");
+    CHECK(!f.ws.tabBoundsForPanel("main").empty());
+    CHECK(mainPanel->bounds.height == leafBounds.height - DockWorkspace::kTabStripHeight);
+    CHECK(f.pixel(280, 12) == f.ctx.theme.surfaceSunken);
+
+    const auto savedLayout = f.ws.saveLayoutJsonString();
+    CHECK(f.ws.setPanelTabStripVisible("main", false));
+    CHECK(f.ws.setPanelTabStripVisible("main", false));
+    CHECK(f.ws.saveLayoutJsonString() == savedLayout);
+    f.render();
+    CHECK(f.ws.tabBoundsForPanel("main").empty());
+    CHECK(sameRect(mainPanel->bounds, leafBounds));
+    CHECK(f.pixel(280, 12) == f.ctx.theme.surface);
+    CHECK(f.ws.hitTestDropZone(160.f, 12.f).zone == DockZone::North);
+
+    auto* sidePanel = addStateful(f.ws, "side", "Side", "main");
+    f.render();
+    CHECK(!f.ws.tabBoundsForPanel("main").empty());
+    CHECK(!f.ws.tabBoundsForPanel("side").empty());
+    CHECK(sidePanel->bounds.height == leafBounds.height - DockWorkspace::kTabStripHeight);
+    CHECK(f.pixel(280, 12) == f.ctx.theme.surfaceSunken);
+
+    CHECK(f.ws.closePanel("side"));
+    f.render();
+    CHECK(f.ws.tabBoundsForPanel("main").empty());
+    CHECK(sameRect(mainPanel->bounds, leafBounds));
+
+    CHECK(f.ws.restoreLayoutJson(savedLayout));
+    f.render();
+    CHECK(f.ws.tabBoundsForPanel("main").empty());
+    CHECK(sameRect(mainPanel->bounds, leafBounds));
+
+    CHECK(f.ws.setPanelTabStripVisible("main", true));
+    f.render();
+    CHECK(!f.ws.tabBoundsForPanel("main").empty());
+    CHECK(mainPanel->bounds.height == leafBounds.height - DockWorkspace::kTabStripHeight);
+    CHECK(f.pixel(280, 12) == f.ctx.theme.surfaceSunken);
+
+    auto chrome = f.ws.chromeStyle();
+    chrome.showTabStrip = false;
+    f.ws.setChromeStyle(chrome);
+    f.render();
+    CHECK(f.ws.tabBoundsForPanel("main").empty());
+    CHECK(f.ws.setPanelTabStripVisible("main", true));
+    f.render();
+    CHECK(f.ws.tabBoundsForPanel("main").empty());
+}
+
+void testPanelTabStripVisibleCancelsTabInteraction() {
+    TestHarness h;
+    addStateful(h.ws, "main", "Main");
+    bool tornOff = false;
+    h.ws.setOnTearOff([&](std::string, std::unique_ptr<ui::Widget>) { tornOff = true; });
+    h.render(800.f, 600.f);
+
+    // Active TabDragging on a single-panel leaf must cancel cleanly when hidden.
+    auto tab = h.ws.tabBoundsForPanel("main");
+    h.pointerPress(tab.x + 10.f, tab.y + 10.f);
+    h.pointerMove(-40.f, 120.f);
+    CHECK(h.ws.isDraggingTab());
+    CHECK(h.ws.cursorShape() == window::CursorShape::Grabbing);
+    CHECK(h.ws.setPanelTabStripVisible("main", false));
+    CHECK(h.ws.tabBoundsForPanel("main").empty());
+    CHECK(!h.ws.isDraggingTab());
+    CHECK(!h.ws.activeDropTarget().valid());
+    CHECK(!h.ws.states.pressed);
+    CHECK(h.ws.cursorShape() == window::CursorShape::Default);
+    h.pointerRelease(-40.f, 120.f);
+    CHECK(!tornOff);
+    CHECK(h.ws.hasPanel("main"));
+
+    // Pending tab press before drag threshold must also cancel when hidden.
+    CHECK(h.ws.setPanelTabStripVisible("main", true));
+    h.render(800.f, 600.f);
+    tab = h.ws.tabBoundsForPanel("main");
+    h.pointerPress(tab.x + 10.f, tab.y + 10.f);
+    CHECK(h.ws.states.pressed);
+    CHECK(h.ws.setPanelTabStripVisible("main", false));
+    CHECK(!h.ws.states.pressed);
+    h.pointerMove(-40.f, 120.f);
+    CHECK(!h.ws.isDraggingTab());
+    h.pointerRelease(-40.f, 120.f);
+    CHECK(!tornOff);
+    CHECK(h.ws.hasPanel("main"));
+
+    // Active close-button press on a single-panel leaf must cancel when hidden.
+    CHECK(h.ws.setPanelTabStripVisible("main", true));
+    h.render(800.f, 600.f);
+    tab = h.ws.tabBoundsForPanel("main");
+    const float closeX = tab.right() - 12.f;
+    const float closeY = tab.y + tab.height * 0.5f;
+    h.pointerPress(closeX, closeY);
+    CHECK(h.ws.states.pressed);
+    CHECK(h.ws.setPanelTabStripVisible("main", false));
+    CHECK(!h.ws.states.pressed);
+    h.pointerRelease(closeX, closeY);
+    CHECK(h.ws.hasPanel("main"));
+
+    // Multi-panel leaf retains its tab strip and active drag.
+    CHECK(h.ws.setPanelTabStripVisible("main", true));
+    addStateful(h.ws, "side", "Side", "main");
+    h.render(800.f, 600.f);
+    tab = h.ws.tabBoundsForPanel("main");
+    h.pointerPress(tab.x + 10.f, tab.y + 10.f);
+    h.pointerMove(400.f, 300.f);
+    CHECK(h.ws.isDraggingTab());
+    CHECK(h.ws.setPanelTabStripVisible("main", false));
+    CHECK(!h.ws.tabBoundsForPanel("main").empty());
+    CHECK(h.ws.isDraggingTab());
+    CHECK(h.ws.states.pressed);
+    h.ws.onCancel();
+    CHECK(!h.ws.isDraggingTab());
+}
+
 void testTransparentOverlay() {
     DockFrame f;
     f.ctx.setTransparentRoot();
@@ -761,6 +884,8 @@ void testJsonValidationRejections() {
 int main() {
     testTransparentTab();
     testTransparentSplit();
+    testPanelTabStripVisible();
+    testPanelTabStripVisibleCancelsTabInteraction();
     testTransparentOverlay();
     testRecursiveSplitsAndLayout();
     testSplitPanelOperation();

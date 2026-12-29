@@ -85,6 +85,10 @@ inline Key keyFromXkbKeysym(std::uint32_t sym) noexcept {
         {0xffe4, Key::RightCtrl}, {0xffe5, Key::CapsLock}, {0xffe9, Key::LeftAlt},
         {0xffea, Key::RightAlt}, {0xffeb, Key::LeftSuper}, {0xffec, Key::RightSuper},
         {0xffff, Key::Delete},
+        {0x1008ff11, Key::VolumeDown}, {0x1008ff12, Key::VolumeMute},
+        {0x1008ff13, Key::VolumeUp}, {0x1008ff14, Key::MediaPlayPause},
+        {0x1008ff15, Key::MediaStop}, {0x1008ff16, Key::MediaPrev},
+        {0x1008ff17, Key::MediaNext}, {0x1008ff31, Key::MediaPlayPause},
     };
     static_assert(std::ranges::is_sorted(specials, {}, &Entry::sym));
     auto it = std::ranges::lower_bound(specials, sym, {}, &Entry::sym);

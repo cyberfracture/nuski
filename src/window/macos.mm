@@ -89,12 +89,48 @@ std::uint8_t modifiers(NSEvent* event) {
         if (event.modifierFlags & masks[i]) result |= 1u << i;
     return result;
 }
+Key punctuationKey(unichar c) noexcept {
+    constexpr std::pair<unichar, Key> table[]{
+        {';', Key::Semicolon}, {'\'', Key::Apostrophe}, {',', Key::Comma},
+        {'-', Key::Minus}, {'.', Key::Period}, {'/', Key::Slash},
+        {'=', Key::Equal}, {'[', Key::LeftBracket}, {'\\', Key::Backslash},
+        {']', Key::RightBracket}, {'`', Key::Grave},
+    };
+    for (auto [ch, key] : table) {
+        if (c == ch) return key;
+    }
+    return Key::Unknown;
+}
 Key characterKey(NSString* text) {
     if (!text.length) return Key::Unknown;
     auto c = [text characterAtIndex:0];
     if (c >= 'a' && c <= 'z') return Key(unsigned(Key::A) + c - 'a');
     if (c >= '0' && c <= '9') return Key(unsigned(Key::Digit0) + c - '0');
     if (c >= NSF1FunctionKey && c <= NSF12FunctionKey) return Key(unsigned(Key::F1) + c - NSF1FunctionKey);
+    return punctuationKey(c);
+}
+Key keypadKey(unsigned short code) noexcept {
+    constexpr std::pair<unsigned short, Key> table[]{
+        {0x41, Key::KpDecimal}, {0x43, Key::KpMultiply}, {0x45, Key::KpAdd},
+        {0x4B, Key::KpDivide}, {0x4C, Key::KpEnter}, {0x4E, Key::KpSubtract},
+        {0x52, Key::Kp0}, {0x53, Key::Kp1}, {0x54, Key::Kp2}, {0x55, Key::Kp3},
+        {0x56, Key::Kp4}, {0x57, Key::Kp5}, {0x58, Key::Kp6}, {0x59, Key::Kp7},
+        {0x5B, Key::Kp8}, {0x5C, Key::Kp9},
+    };
+    for (auto [vk, key] : table) {
+        if (code == vk) return key;
+    }
+    return Key::Unknown;
+}
+Key auxMediaKey(std::uint32_t code) noexcept {
+    constexpr std::pair<std::uint32_t, Key> table[]{
+        {0, Key::VolumeUp}, {1, Key::VolumeDown}, {7, Key::VolumeMute},
+        {16, Key::MediaPlayPause}, {17, Key::MediaNext}, {18, Key::MediaPrev},
+        {19, Key::MediaNext}, {20, Key::MediaPrev},
+    };
+    for (auto [nx, key] : table) {
+        if (code == nx) return key;
+    }
     return Key::Unknown;
 }
 Key physicalKey(unsigned short code) {
@@ -107,9 +143,10 @@ Key physicalKey(unsigned short code) {
         {0x06, Key::Z}, {0x1D, Key::Digit0}, {0x12, Key::Digit1}, {0x13, Key::Digit2},
         {0x14, Key::Digit3}, {0x15, Key::Digit4}, {0x17, Key::Digit5}, {0x16, Key::Digit6},
         {0x1A, Key::Digit7}, {0x1C, Key::Digit8}, {0x19, Key::Digit9},
-        {0x52, Key::Digit0}, {0x53, Key::Digit1}, {0x54, Key::Digit2}, {0x55, Key::Digit3},
-        {0x56, Key::Digit4}, {0x57, Key::Digit5}, {0x58, Key::Digit6}, {0x59, Key::Digit7},
-        {0x5B, Key::Digit8}, {0x5C, Key::Digit9},
+        {0x18, Key::Equal}, {0x1B, Key::Minus}, {0x1E, Key::RightBracket},
+        {0x21, Key::LeftBracket}, {0x27, Key::Apostrophe}, {0x29, Key::Semicolon},
+        {0x2A, Key::Backslash}, {0x2B, Key::Comma}, {0x2C, Key::Slash},
+        {0x2F, Key::Period}, {0x32, Key::Grave},
     };
     for (auto [vk, key] : kAnsi) {
         if (code == vk) return key;
@@ -118,11 +155,13 @@ Key physicalKey(unsigned short code) {
 }
 Key keyName(NSEvent* event) {
     constexpr std::pair<unsigned,Key> special[]{
-        {53,Key::Escape},{36,Key::Return},{76,Key::Return},{48,Key::Tab},{51,Key::Backspace},
+        {53,Key::Escape},{36,Key::Return},{48,Key::Tab},{51,Key::Backspace},
         {117,Key::Delete},{49,Key::Space},{123,Key::Left},{124,Key::Right},{126,Key::Up},
-        {125,Key::Down},{115,Key::Home},{119,Key::End},{116,Key::PageUp},{121,Key::PageDown}};
+        {125,Key::Down},{115,Key::Home},{119,Key::End},{116,Key::PageUp},{121,Key::PageDown},
+        {0x48,Key::VolumeUp},{0x49,Key::VolumeDown},{0x4A,Key::VolumeMute}};
     for (auto [code,key] : special)
         if (event.keyCode == code) return key;
+    if (const Key kp = keypadKey(event.keyCode); kp != Key::Unknown) return kp;
     if (const Key mapped = characterKey(event.charactersIgnoringModifiers.lowercaseString);
         mapped != Key::Unknown) {
         return mapped;
@@ -193,8 +232,12 @@ void postWakeEvent() {
     if (event) [NSApp postEvent:event atStart:NO];
 }
 
+void dispatchMediaEvent(NSEvent* event);
+
 void dispatchCocoaEvent(NSEvent* event) {
-    if (event && !isWakeEvent(event)) [NSApp sendEvent:event];
+    if (!event || isWakeEvent(event)) return;
+    dispatchMediaEvent(event);
+    [NSApp sendEvent:event];
 }
 
 struct CocoaWakeState {
@@ -494,6 +537,45 @@ void readCocoaThemeForAppearance(SystemThemeInfo& info, NSAppearance* appearance
         }
     }
 }
+
+NSCursor* transparentCursor() {
+    static NSCursor* cursor = []() -> NSCursor* {
+        NSBitmapImageRep* rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:nullptr pixelsWide:1 pixelsHigh:1
+            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+            colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:NSBitmapFormatAlphaNonpremultiplied
+            bytesPerRow:4 bitsPerPixel:32];
+        if (!rep || !rep.bitmapData) return nil;
+        std::memset(rep.bitmapData, 0, 4);
+        NSImage* image = [[NSImage alloc] initWithSize:NSMakeSize(1, 1)];
+        [image addRepresentation:rep];
+        return [[NSCursor alloc] initWithImage:image hotSpot:NSZeroPoint];
+    }();
+    return cursor;
+}
+
+NSCursor* cocoaCursor(CursorShape shape) {
+    if (shape == CursorShape::Hidden) return transparentCursor();
+    NSCursor* cursors[]{
+        NSCursor.arrowCursor,               // Default
+        NSCursor.pointingHandCursor,        // Pointer
+        NSCursor.IBeamCursor,               // Text
+        NSCursor.openHandCursor,            // Grab
+        NSCursor.closedHandCursor,          // Grabbing
+        NSCursor.resizeLeftRightCursor,     // ResizeEW
+        NSCursor.resizeUpDownCursor,        // ResizeNS
+        NSCursor.operationNotAllowedCursor, // NoDrop
+        NSCursor.dragCopyCursor,            // Copy
+        NSCursor.openHandCursor,            // Move (no public 4-way NSCursor)
+        NSCursor.arrowCursor,               // Wait (no public busy NSCursor)
+        NSCursor.crosshairCursor,           // Crosshair
+        NSCursor.resizeLeftRightCursor,     // ResizeNESW (public pre-macOS 15 fallback)
+        NSCursor.resizeLeftRightCursor,     // ResizeNWSE (public pre-macOS 15 fallback)
+    };
+    static_assert(std::size(cursors) == std::size_t(CursorShape::ResizeNWSE) + 1);
+    const auto index = std::size_t(shape);
+    return index < std::size(cursors) ? cursors[index] : NSCursor.arrowCursor;
+}
 } // namespace
 
 @interface NuskiView : NSView <NSTextInputClient, NSWindowDelegate, NSDraggingDestination, NSDraggingSource> {
@@ -539,6 +621,7 @@ class CocoaWindow final : public MimeWindow {
     std::uint64_t zoomGeneration_{};
     std::optional<bool> pendingMaximized_;
     std::uint64_t ownedClipboardToken_{};
+    id<NSObject> idleActivity_{};
 
     void recordClipboardWrite(bool success) {
         ownsClipboard_ = success;
@@ -567,6 +650,7 @@ class CocoaWindow final : public MimeWindow {
 public:
     CocoaWindow(const WindowConfig& config, EventLoop& loop) : MimeWindow(config, &loop) {}
     ~CocoaWindow() override {
+        releaseIdleActivity();
         dismissChildren();
         detachLifetime();
         view.owner = nullptr;
@@ -620,7 +704,7 @@ public:
         view.owner = this;
         view.wantsLayer = YES;
         view.metal = [CAMetalLayer layer];
-        view.metal.opaque = NO;
+        view.metal.opaque = config_.externalPresent ? YES : NO;
         [view.layer addSublayer:view.metal];
         [view registerForDraggedTypes:nativeTypes()];
         board_ = [NSPasteboard generalPasteboard];
@@ -731,7 +815,35 @@ public:
         if (!self.alive()) return;
         WindowBase::show();
     }
+    void releaseIdleActivity() {
+        if (!idleActivity_) return;
+        [[NSProcessInfo processInfo] endActivity:idleActivity_];
+        idleActivity_ = nil;
+    }
+    bool setAlwaysOnTop(bool enabled) override {
+        if (isClosed() || !window) return false;
+        window.level = enabled ? NSFloatingWindowLevel : NSNormalWindowLevel;
+        return true;
+    }
+    bool setIdleInhibit(bool enabled) override {
+        if (isClosed() || !window) return false;
+        if (!enabled) {
+            releaseIdleActivity();
+            return true;
+        }
+        if (idleActivity_) return true;
+        const NSActivityOptions opts =
+            NSActivityIdleDisplaySleepDisabled | NSActivityUserInitiatedAllowingIdleSystemSleep;
+        idleActivity_ = [[NSProcessInfo processInfo] beginActivityWithOptions:opts
+                                                                       reason:@"Nuski idle inhibit"];
+        return idleActivity_ != nil;
+    }
+    bool flushPendingExternalPresent(std::uint32_t w, std::uint32_t h) override {
+        return config_.externalPresent && isExposed() &&
+               w == physicalWidth() && h == physicalHeight();
+    }
     void hide() override {
+        if (isClosed()) releaseIdleActivity();
         WeakRef<CocoaWindow> self(*this);
         cancelZoomTransition();
         if (!self.alive()) return;
@@ -807,11 +919,22 @@ public:
             [NSApp setApplicationIconImage:image];
         }
     }
+    NSCursor* currentCursor() const {
+        if (cursor_ == CursorShape::Hidden && window && !window.isKeyWindow) {
+            return NSCursor.arrowCursor;
+        }
+        return cocoaCursor(cursor_);
+    }
+    bool pointerInsideView() const {
+        if (!window || !view || !window.isKeyWindow) return false;
+        const NSPoint pt = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+        return NSPointInRect(pt, view.bounds) != NO;
+    }
     void setCursor(CursorShape shape) override {
-        NSCursor* cursors[]{NSCursor.arrowCursor,NSCursor.pointingHandCursor,NSCursor.IBeamCursor,
-            NSCursor.openHandCursor,NSCursor.closedHandCursor,NSCursor.resizeLeftRightCursor,
-            NSCursor.resizeUpDownCursor};
-        if (unsigned(shape) < std::size(cursors)) [cursors[unsigned(shape)] set];
+        cursor_ = shape;
+        NSCursor* next = currentCursor();
+        if (window && view) [window invalidateCursorRectsForView:view];
+        if (next && pointerInsideView()) [next set];
     }
     void setImeCursorRect(gfx::RectF r) override {
         view.caret = NSMakeRect(r.x,r.y,r.width,r.height);
@@ -1018,14 +1141,25 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     return NO;
 }
 - (void)windowDidBecomeKey:(NSNotification*)notification {
-    if (_owner) _owner->injectEvent(FocusEvent{true});
+    (void)notification;
+    if (!_owner) return;
+    if (self.window) [self.window invalidateCursorRectsForView:self];
+    _owner->injectEvent(FocusEvent{true});
 }
 - (void)windowDidResignKey:(NSNotification*)notification {
     (void)notification;
     _lastMods = 0;
     if (_marked.length) [self.inputContext discardMarkedText];
     [self clearPreview];
-    if (_owner) _owner->injectEvent(FocusEvent{false});
+    if (!_owner) return;
+    if (self.window) [self.window invalidateCursorRectsForView:self];
+    _owner->injectEvent(FocusEvent{false});
+}
+- (void)resetCursorRects {
+    if (!_owner) return;
+    if (NSCursor* cursor = _owner->currentCursor()) {
+        [self addCursorRect:self.bounds cursor:cursor];
+    }
 }
 - (void)windowDidMiniaturize:(NSNotification*)notification {
     if (_owner) _owner->notifyMiniaturized(true);
@@ -1133,8 +1267,11 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
 - (void)otherMouseDragged:(NSEvent*)event { [self mouseMoved:event]; }
 - (void)button:(NSEvent*)event down:(BOOL)down {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    constexpr MouseButton buttons[]{MouseButton::Left,MouseButton::Right,MouseButton::Middle};
-    if (!_owner || NSUInteger(event.buttonNumber) >= 3) return;
+    constexpr MouseButton buttons[]{
+        MouseButton::Left, MouseButton::Right, MouseButton::Middle,
+        MouseButton::X1, MouseButton::X2};
+    if (!_owner || event.buttonNumber < 0 ||
+        NSUInteger(event.buttonNumber) >= std::size(buttons)) return;
     self.press = down ? event : nil;
     _owner->injectEvent(PointerButtonEvent{float(p.x),float(p.y),buttons[event.buttonNumber],
         down != NO,modifiers(event),std::uint8_t(event.clickCount)});
@@ -1342,6 +1479,24 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     return [self.window convertRectToScreen:[self convertRect:_caret toView:nil]];
 }
 @end
+
+namespace {
+void dispatchMediaEvent(NSEvent* event) {
+    if (event.type != NSEventTypeSystemDefined || event.subtype != 8) return;
+    const auto data = static_cast<std::uint64_t>(event.data1);
+    const auto code = static_cast<std::uint32_t>((data >> 16) & 0xFFFFULL);
+    const auto state = (data >> 8) & 0xFFULL;
+    if (state != 0x0A && state != 0x0B) return;
+    const Key key = auxMediaKey(code);
+    if (key == Key::Unknown) return;
+    NSView* content = NSApp.keyWindow.contentView;
+    if (![content isKindOfClass:[NuskiView class]]) return;
+    auto* owner = ((NuskiView*)content).owner;
+    if (!owner) return;
+    owner->injectEvent(KeyEvent{key, code, state == 0x0A, (data & 0x1ULL) != 0,
+                                modifiers(event), {}});
+}
+} // namespace
 
 namespace nuski::window {
 std::unique_ptr<Window> Window::createNative(const WindowConfig& config, EventLoop& loop) {

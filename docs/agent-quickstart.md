@@ -28,7 +28,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
 FetchContent_Declare(Nuski
-  GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
+  GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
   GIT_TAG        v1.0.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)

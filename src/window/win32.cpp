@@ -17,6 +17,7 @@
 #include <array>
 #include <climits>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <cwchar>
 #include <memory>
@@ -34,6 +35,21 @@ constexpr UINT kModalTimerIntervalMs = 16;
 constexpr UINT kMaxDropPaths = 4096u;
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmUseImmersiveDarkModeLegacy = 19;
+thread_local std::size_t gWinIdleInhibitRefs{};
+
+bool acquireThreadIdleInhibit() noexcept {
+    constexpr EXECUTION_STATE active = ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
+    if (gWinIdleInhibitRefs == 0 && !SetThreadExecutionState(active)) return false;
+    ++gWinIdleInhibitRefs;
+    return true;
+}
+
+bool releaseThreadIdleInhibit() noexcept {
+    if (gWinIdleInhibitRefs == 0) return true;
+    if (gWinIdleInhibitRefs == 1 && !SetThreadExecutionState(ES_CONTINUOUS)) return false;
+    --gWinIdleInhibitRefs;
+    return true;
+}
 
 std::wstring wide(std::string_view text) {
     int n = MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), nullptr, 0);
@@ -48,13 +64,29 @@ std::string utf8(std::wstring_view text) {
     return out;
 }
 
+constexpr void fillWin32ExtraKeys(std::array<Key, 256>& table) {
+    constexpr std::pair<unsigned, Key> extras[]{
+        {VK_OEM_1, Key::Semicolon}, {VK_OEM_PLUS, Key::Equal}, {VK_OEM_COMMA, Key::Comma},
+        {VK_OEM_MINUS, Key::Minus}, {VK_OEM_PERIOD, Key::Period}, {VK_OEM_2, Key::Slash},
+        {VK_OEM_3, Key::Grave}, {VK_OEM_4, Key::LeftBracket}, {VK_OEM_5, Key::Backslash},
+        {VK_OEM_6, Key::RightBracket}, {VK_OEM_7, Key::Apostrophe},
+        {VK_MULTIPLY, Key::KpMultiply}, {VK_ADD, Key::KpAdd}, {VK_SUBTRACT, Key::KpSubtract},
+        {VK_DECIMAL, Key::KpDecimal}, {VK_DIVIDE, Key::KpDivide},
+        {VK_VOLUME_MUTE, Key::VolumeMute}, {VK_VOLUME_DOWN, Key::VolumeDown},
+        {VK_VOLUME_UP, Key::VolumeUp}, {VK_MEDIA_NEXT_TRACK, Key::MediaNext},
+        {VK_MEDIA_PREV_TRACK, Key::MediaPrev}, {VK_MEDIA_STOP, Key::MediaStop},
+        {VK_MEDIA_PLAY_PAUSE, Key::MediaPlayPause},
+    };
+    for (auto [vk, key] : extras) table[vk] = key;
+}
+
 Key keyName(WPARAM code) {
     static constexpr auto keys = [] {
         std::array<Key, 256> table{};
         for (unsigned i = 0; i < 26; ++i) table['A' + i] = Key(unsigned(Key::A) + i);
         for (unsigned i = 0; i < 10; ++i) {
             table['0' + i] = Key(unsigned(Key::Digit0) + i);
-            table[VK_NUMPAD0 + i] = Key(unsigned(Key::Digit0) + i);
+            table[VK_NUMPAD0 + i] = Key(unsigned(Key::Kp0) + i);
         }
         for (unsigned i = 0; i < 12; ++i) table[VK_F1 + i] = Key(unsigned(Key::F1) + i);
         table[VK_ESCAPE] = Key::Escape;
@@ -71,6 +103,7 @@ Key keyName(WPARAM code) {
         table[VK_END] = Key::End;
         table[VK_PRIOR] = Key::PageUp;
         table[VK_NEXT] = Key::PageDown;
+        fillWin32ExtraKeys(table);
         return table;
     }();
     return code < keys.size() ? keys[code] : Key::Unknown;
@@ -870,6 +903,7 @@ class WinWindow final : public detail::MimeWindow {
     bool inMenuLoop_{};
     bool modalTimerActive_{};
     bool resizedDuringDpi_{};
+    bool idleInhibited_{};
     DWORD savedStyle_{};
     WINDOWPLACEMENT savedPlacement_{};
     static constexpr wchar_t className[] = L"Nuski.Window";
@@ -983,10 +1017,7 @@ class WinWindow final : public detail::MimeWindow {
         injectEvent(ScrollEvent{point.x / scale(), point.y / scale(),
             msg == WM_MOUSEHWHEEL ? d : 0, msg == WM_MOUSEWHEEL ? -d : 0, modifiers()});
     }
-    void mouseButton(unsigned n, float x, float y) {
-        constexpr MouseButton buttons[]{MouseButton::Left, MouseButton::Right, MouseButton::Middle};
-        const unsigned idx = n / 3;
-        const bool down = n % 3 != 1;
+    void dispatchMouseButton(MouseButton btn, unsigned idx, bool down, float x, float y) {
         const auto bit = static_cast<std::uint8_t>(1u << idx);
         if (down) {
             if (heldButtons_ == 0) SetCapture(hwnd);
@@ -996,19 +1027,40 @@ class WinWindow final : public detail::MimeWindow {
             if (heldButtons_ == 0 && GetCapture() == hwnd) ReleaseCapture();
         }
         const std::uint8_t count =
-            down ? clicks_.recordPress(buttons[idx], x, y, loop_->now().count()) : std::uint8_t{1};
-        injectEvent(PointerButtonEvent{x, y, buttons[idx], down, modifiers(), count});
+            down ? clicks_.recordPress(btn, x, y, loop_->now().count()) : std::uint8_t{1};
+        injectEvent(PointerButtonEvent{x, y, btn, down, modifiers(), count});
     }
-    void mouse(UINT msg, WPARAM w, LPARAM l) {
+    void mouseButton(unsigned n, float x, float y) {
+        constexpr MouseButton buttons[]{MouseButton::Left, MouseButton::Right, MouseButton::Middle};
+        const unsigned idx = n / 3;
+        dispatchMouseButton(buttons[idx], idx, n % 3 != 1, x, y);
+    }
+    void mouseXButton(UINT msg, WPARAM w, float x, float y) {
+        const WORD xbtn = GET_XBUTTON_WPARAM(w);
+        if (xbtn != XBUTTON1 && xbtn != XBUTTON2) return;
+        const unsigned idx = (xbtn == XBUTTON1) ? 3u : 4u;
+        const MouseButton btn = (xbtn == XBUTTON1) ? MouseButton::X1 : MouseButton::X2;
+        dispatchMouseButton(btn, idx, msg != WM_XBUTTONUP, x, y);
+    }
+    LRESULT mouse(UINT msg, WPARAM w, LPARAM l) {
         POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-        if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) return mouseWheel(msg, w, point);
+        if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+            mouseWheel(msg, w, point);
+            return 0;
+        }
         const float x = point.x / scale(), y = point.y / scale();
         if (msg == WM_MOUSEMOVE) {
             ensureMouseTracking();
-            return injectEvent(PointerMoveEvent{x, y, modifiers()});
+            injectEvent(PointerMoveEvent{x, y, modifiers()});
+            return 0;
+        }
+        if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP || msg == WM_XBUTTONDBLCLK) {
+            mouseXButton(msg, w, x, y);
+            return TRUE;
         }
         const unsigned n = msg - WM_LBUTTONDOWN;
         if (n < 9) mouseButton(n, x, y);
+        return 0;
     }
     void handleMouseLeave() {
         trackingMouse_ = false;
@@ -1167,10 +1219,28 @@ class WinWindow final : public detail::MimeWindow {
         }
         return DefWindowProcW(hwnd, msg, w, flags);
     }
+    bool cursorInClientArea() const noexcept {
+        if (!hwnd) return false;
+        POINT pt{};
+        RECT rc{};
+        if (!GetCursorPos(&pt) || !ScreenToClient(hwnd, &pt) || !GetClientRect(hwnd, &rc)) return false;
+        return PtInRect(&rc, pt) != FALSE;
+    }
+    HCURSOR effectiveClientCursor() const noexcept {
+        if (cursor_ == CursorShape::Hidden && GetFocus() != hwnd) {
+            return LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        }
+        return cursor;
+    }
     void handleFocus(bool focused) {
         if (!focused) {
             if (inputMethod_.invalidate()) cancelNativeComposition();
             clicks_.reset();
+            if (cursor_ == CursorShape::Hidden && cursorInClientArea()) {
+                SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+            }
+        } else if (cursor_ == CursorShape::Hidden && cursorInClientArea()) {
+            SetCursor(nullptr);
         }
         injectEvent(FocusEvent{focused});
     }
@@ -1199,7 +1269,7 @@ class WinWindow final : public detail::MimeWindow {
         return keys(msg, w, l);
     }
     LRESULT input(UINT msg, WPARAM w, LPARAM l) {
-        if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) mouse(msg, w, l);
+        if (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) return mouse(msg, w, l);
         else if (msg == WM_CHAR || msg == WM_IME_CHAR) character(wchar_t(w), msg == WM_IME_CHAR);
         else if (msg >= WM_IME_STARTCOMPOSITION && msg <= WM_IME_COMPOSITION) return ime(msg, w, l);
         else if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS) handleFocus(msg == WM_SETFOCUS);
@@ -1233,7 +1303,7 @@ class WinWindow final : public detail::MimeWindow {
         case WM_TIMER: return handleTimer(w, l);
         case WM_SETCURSOR:
             if (LOWORD(l) != HTCLIENT) return DefWindowProcW(hwnd, msg, w, l);
-            SetCursor(cursor);
+            SetCursor(effectiveClientCursor());
             return TRUE;
         default: return input(msg, w, l);
         }
@@ -1245,6 +1315,7 @@ public:
     void* accessibilityHost() const noexcept override { return hwnd; }
     void setAccessibilityQuery(AccessibilityQuery query) override { accessibility_ = std::move(query); }
     ~WinWindow() override {
+        restoreIdleInhibit();
         if (registeredDrop_) RevokeDragDrop(hwnd);
         cancelDrag();
         dismissChildren();
@@ -1340,10 +1411,32 @@ public:
         replaceIcon(largeIcon_, ICON_BIG, bestIcon(icons, GetSystemMetrics(SM_CXICON)));
     }
     void setCursor(CursorShape shape) override {
-        constexpr WORD ids[]{32512,32649,32513,32649,32646,32644,32645};
-        auto index = unsigned(shape);
-        if (index < std::size(ids)) cursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(ids[index]));
-        SetCursor(cursor);
+        static constexpr std::array<WORD, 14> ids{
+            32512, // IDC_ARROW     (Default)
+            32649, // IDC_HAND      (Pointer)
+            32513, // IDC_IBEAM     (Text)
+            32649, // IDC_HAND      (Grab)
+            32646, // IDC_SIZEALL   (Grabbing)
+            32644, // IDC_SIZEWE    (ResizeEW)
+            32645, // IDC_SIZENS    (ResizeNS)
+            32648, // IDC_NO        (NoDrop)
+            32512, // IDC_ARROW     (Copy)
+            32646, // IDC_SIZEALL   (Move)
+            32514, // IDC_WAIT      (Wait)
+            32515, // IDC_CROSS     (Crosshair)
+            32643, // IDC_SIZENESW  (ResizeNESW)
+            32642, // IDC_SIZENWSE  (ResizeNWSE)
+        };
+        static_assert(ids.size() == std::size_t(CursorShape::ResizeNWSE) + 1);
+        cursor_ = shape;
+        if (shape == CursorShape::Hidden) {
+            cursor = nullptr;
+            if (cursorInClientArea() && GetFocus() == hwnd) SetCursor(nullptr);
+            return;
+        }
+        const auto index = std::size_t(shape);
+        if (index < ids.size()) cursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(ids[index]));
+        if (cursorInClientArea()) SetCursor(cursor);
     }
     void textInputChanged() override {
         const auto state = textInputContext();
@@ -1422,7 +1515,30 @@ public:
         notifyVisible();
         if (self.alive()) requestFrame();
     }
+    void restoreIdleInhibit() noexcept {
+        if (!std::exchange(idleInhibited_, false)) return;
+        if (gWinIdleInhibitRefs > 0 && --gWinIdleInhibitRefs == 0) {
+            SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+    bool setAlwaysOnTop(bool enabled) override {
+        if (isClosed() || !hwnd) return false;
+        return SetWindowPos(hwnd, enabled ? HWND_TOPMOST : HWND_NOTOPMOST,
+                            0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE;
+    }
+    bool setIdleInhibit(bool enabled) override {
+        if (isClosed() || !hwnd) return false;
+        if (enabled == idleInhibited_) return true;
+        const bool ok = enabled ? acquireThreadIdleInhibit() : releaseThreadIdleInhibit();
+        if (ok) idleInhibited_ = enabled;
+        return ok;
+    }
+    bool flushPendingExternalPresent(std::uint32_t w, std::uint32_t h) override {
+        return config_.externalPresent && isExposed() &&
+               w == physicalWidth() && h == physicalHeight();
+    }
     void hide() override {
+        if (isClosed()) restoreIdleInhibit();
         WindowBase::hide();
         if (hwnd) ShowWindow(hwnd, SW_HIDE);
         cancelDrag();

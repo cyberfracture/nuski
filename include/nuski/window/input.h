@@ -43,6 +43,7 @@ enum class Key : std::uint16_t {
     Kp0, Kp1, Kp2, Kp3, Kp4, Kp5, Kp6, Kp7, Kp8, Kp9,
     KpEnter, KpAdd, KpSubtract, KpMultiply, KpDivide, KpDecimal,
     LeftShift, RightShift, LeftCtrl, RightCtrl, LeftAlt, RightAlt, LeftSuper, RightSuper,
+    MediaPlayPause, MediaStop, MediaNext, MediaPrev, VolumeUp, VolumeDown, VolumeMute,
 };
 
 enum Modifier : std::uint8_t {
@@ -58,6 +59,8 @@ enum class MouseButton : std::uint8_t {
     Left,
     Right,
     Middle,
+    X1,
+    X2,
 };
 
 enum class CursorShape : std::uint8_t {
@@ -75,6 +78,7 @@ enum class CursorShape : std::uint8_t {
     Crosshair,
     ResizeNESW,
     ResizeNWSE,
+    Hidden,
 };
 
 struct PointerMoveEvent {

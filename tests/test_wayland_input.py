@@ -13,6 +13,7 @@ import sys
 XDG = "zxdg_decoration_manager_v1"
 KDE = "org_kde_kwin_server_decoration_manager"
 ICONS = "xdg_toplevel_icon_manager_v1"
+IDLE_INHIBIT = "zwp_idle_inhibit_manager_v1"
 
 # Each of these requests creates a new object in its first argument.
 CREATES = {
@@ -20,6 +21,7 @@ CREATES = {
     ("wl_shm", 0): "wl_shm_pool",
     ("wl_shm_pool", 0): "wl_buffer",
     (ICONS, 1): "xdg_toplevel_icon_v1",
+    (IDLE_INHIBIT, 1): "idle_inhibitor",
     ("wl_compositor", 0): "wl_surface",
     ("xdg_wm_base", 2): "xdg_surface",
     ("xdg_surface", 1): "xdg_toplevel",
@@ -378,6 +380,26 @@ def window_state(display):
     display.send("xdg_toplevel", 1)
 
 
+def check_ergonomics(display):
+    display.until("wl_surface", 6)
+    display.send("xdg_toplevel", 0, words(0, 0, 0))
+    display.send("xdg_surface", 0, words(1))
+    display.announce("wl_seat", 5)
+    display.sync()
+    display.sync()
+    display.focus()
+    display.send("wl_pointer", 3, words(21, 100, 0x113, 1))
+    display.send("wl_pointer", 3, words(22, 101, 0x114, 1))
+    if display.until("wl_pointer", 0) != words(2, 0, 0, 0):
+        raise AssertionError("CursorShape::Hidden did not clear wl_pointer surface")
+    if display.counts[IDLE_INHIBIT, 1] != 2 or display.counts["idle_inhibitor", 0] != 1:
+        raise AssertionError(f"Unexpected idle inhibitor lifecycle counts: {display.counts}")
+    idle_name = next(name for name, iface in display.globals.items() if iface == IDLE_INHIBIT)
+    display.send("wl_registry", 1, words(idle_name))
+    display.until("idle_inhibitor", 0)
+    display.send("xdg_toplevel", 1)
+
+
 def main(binary, mode="--input"):
     try:
         ctypes.CDLL("libwayland-client.so.0")
@@ -391,6 +413,7 @@ def main(binary, mode="--input"):
         return run_client(binary, "--wayland-private", privacy)
     return (run_client(binary, "--wayland-input", exercise)
             or run_client(binary, "--wayland-input", exercise, (ICONS,))
+            or run_client(binary, "--wayland-ergonomics", check_ergonomics, (IDLE_INHIBIT,))
             or run_client(binary, "--wayland-state", window_state))
 
 

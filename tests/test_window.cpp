@@ -62,6 +62,23 @@ void require(bool condition, const char* message) {
     std::abort();
 }
 
+void cursorShapes() {
+    static_assert(static_cast<std::uint8_t>(CursorShape::Default) == 0);
+    static_assert(static_cast<std::uint8_t>(CursorShape::ResizeNWSE) == 13);
+    static_assert(static_cast<std::uint8_t>(CursorShape::Hidden) == 14);
+    auto window = Window::createHeadless({});
+    const std::array shapes{
+        CursorShape::Default,    CursorShape::Pointer,   CursorShape::Text,
+        CursorShape::Grab,       CursorShape::Grabbing,  CursorShape::ResizeEW,
+        CursorShape::ResizeNS,   CursorShape::NoDrop,    CursorShape::Copy,
+        CursorShape::Move,       CursorShape::Wait,      CursorShape::Crosshair,
+        CursorShape::ResizeNESW, CursorShape::ResizeNWSE, CursorShape::Hidden,
+    };
+    for (CursorShape shape : shapes) window->setCursor(shape);
+    window->setCursor(CursorShape::Default);
+    require(!window->isClosed(), "window stays open after setting all cursor shapes");
+}
+
 void lifecycle() {
     WindowConfig config;
     config.width = 101;
@@ -2566,6 +2583,37 @@ int waylandInput() {
     return 0;
 }
 
+int waylandErgonomics() {
+    if (!privateDisplay()) return 2;
+    EventLoop loop;
+    WindowConfig config;
+    config.decorated = false;
+    auto window = Window::createNative(config, loop);
+    require(window && window->surfaceHandle().kind == SurfaceKind::Wayland,
+            "Wayland ergonomics test");
+    require(window->setIdleInhibit(true), "idle inhibit enabled");
+    require(window->setIdleInhibit(true), "idle inhibit idempotent enable");
+    require(window->setIdleInhibit(false), "idle inhibit disabled");
+    require(window->setIdleInhibit(false), "idle inhibit idempotent disable");
+    require(window->setIdleInhibit(true), "idle inhibit re-enabled");
+    std::vector<MouseButton> buttons;
+    bool hidCursor = false;
+    window->setEventCallback([&](const InputEvent& e) {
+        const auto* btn = std::get_if<PointerButtonEvent>(&e);
+        if (!btn || !btn->pressed) return;
+        buttons.push_back(btn->button);
+        if (btn->button == MouseButton::X1 && !hidCursor) {
+            hidCursor = true;
+            window->setCursor(CursorShape::Hidden);
+        }
+    });
+    pumpUntilClose(*window, loop);
+    require(buttons == std::vector<MouseButton>{MouseButton::X1, MouseButton::X2},
+            "Wayland X1/X2 buttons");
+    require(hidCursor, "Wayland hidden cursor requested");
+    return 0;
+}
+
 int virtualWayland() {
     const char* name = std::getenv("WAYLAND_DISPLAY");
     if (!name || !std::string_view(name).starts_with("nuski-virt-") || std::getenv("WAYLAND_SOCKET")) {
@@ -2727,6 +2775,7 @@ int x11Maximized() {
 int displayScenario(std::string_view option) {
     if (option == "--wayland") return virtualWayland();
     if (option == "--wayland-input") return waylandInput();
+    if (option == "--wayland-ergonomics") return waylandErgonomics();
     if (option == "--wayland-state") return waylandState();
     if (option == "--wayland-frame") return waylandFrame(true);
     if (option == "--wayland-bare") return waylandFrame(false);
@@ -2770,6 +2819,84 @@ void pointerMoveCoalescingAndSingleFlightPaint() {
     require(paints == 1, "single-flight requestFrame delivers one PaintEvent");
 }
 
+void mediaKeysAndExtraButtons() {
+    static_assert(static_cast<unsigned>(MouseButton::None) == 0);
+    static_assert(static_cast<unsigned>(MouseButton::Left) == 1);
+    static_assert(static_cast<unsigned>(MouseButton::Right) == 2);
+    static_assert(static_cast<unsigned>(MouseButton::Middle) == 3);
+    static_assert(static_cast<unsigned>(MouseButton::X1) == 4);
+    static_assert(static_cast<unsigned>(MouseButton::X2) == 5);
+    static_assert(static_cast<unsigned>(Key::MediaPlayPause) ==
+                  static_cast<unsigned>(Key::RightSuper) + 1);
+    static_assert(static_cast<unsigned>(Key::VolumeMute) ==
+                  static_cast<unsigned>(Key::MediaPlayPause) + 6);
+
+    auto window = Window::createHeadless({});
+    std::vector<MouseButton> buttons;
+    window->setEventCallback([&](const InputEvent& event) {
+        if (const auto* btn = std::get_if<PointerButtonEvent>(&event)) buttons.push_back(btn->button);
+    });
+    window->injectEvent(PointerButtonEvent{1.f, 2.f, MouseButton::X1, true});
+    window->injectEvent(PointerButtonEvent{1.f, 2.f, MouseButton::X2, true});
+    require(buttons == std::vector<MouseButton>{MouseButton::X1, MouseButton::X2},
+            "X1 and X2 pointer buttons delivered");
+
+    MultiClickTracker tracker;
+    require(tracker.recordPress(MouseButton::Left, 4.f, 4.f, 0) == 1, "left click before X1");
+    require(tracker.recordPress(MouseButton::X1, 4.f, 4.f, 100) == 1, "X1 starts own sequence");
+    require(tracker.recordPress(MouseButton::X1, 4.f, 4.f, 200) == 2, "X1 double click");
+    require(tracker.recordPress(MouseButton::X2, 4.f, 4.f, 250) == 1, "X2 starts own sequence");
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+    require(detail::keyFromXkbKeysym(0x1008ff11u) == Key::VolumeDown, "XF86AudioLowerVolume");
+    require(detail::keyFromXkbKeysym(0x1008ff12u) == Key::VolumeMute, "XF86AudioMute");
+    require(detail::keyFromXkbKeysym(0x1008ff13u) == Key::VolumeUp, "XF86AudioRaiseVolume");
+    require(detail::keyFromXkbKeysym(0x1008ff14u) == Key::MediaPlayPause, "XF86AudioPlay");
+    require(detail::keyFromXkbKeysym(0x1008ff15u) == Key::MediaStop, "XF86AudioStop");
+    require(detail::keyFromXkbKeysym(0x1008ff16u) == Key::MediaPrev, "XF86AudioPrev");
+    require(detail::keyFromXkbKeysym(0x1008ff17u) == Key::MediaNext, "XF86AudioNext");
+    require(detail::keyFromXkbKeysym(0x1008ff31u) == Key::MediaPlayPause, "XF86AudioPause");
+    require(evdevKey(113u, true, ModNone).key == Key::VolumeMute, "evdev KEY_MUTE");
+    require(evdevKey(114u, true, ModNone).key == Key::VolumeDown, "evdev KEY_VOLUMEDOWN");
+    require(evdevKey(115u, true, ModNone).key == Key::VolumeUp, "evdev KEY_VOLUMEUP");
+    require(evdevKey(128u, true, ModNone).key == Key::MediaStop, "evdev KEY_STOP");
+    require(evdevKey(163u, true, ModNone).key == Key::MediaNext, "evdev KEY_NEXTSONG");
+    require(evdevKey(164u, true, ModNone).key == Key::MediaPlayPause, "evdev KEY_PLAYPAUSE");
+    require(evdevKey(165u, true, ModNone).key == Key::MediaPrev, "evdev KEY_PREVIOUSSONG");
+    require(evdevKey(166u, true, ModNone).key == Key::MediaStop, "evdev KEY_STOPCD");
+    require(evdevKey(200u, true, ModNone).key == Key::MediaPlayPause, "evdev KEY_PLAYCD");
+    require(evdevKey(201u, true, ModNone).key == Key::MediaPlayPause, "evdev KEY_PAUSECD");
+    require(evdevKey(207u, true, ModNone).key == Key::MediaPlayPause, "evdev KEY_PLAY");
+#endif
+}
+
+void headlessControlsAndExternalPresent() {
+    auto plain = Window::createHeadless(WindowConfig{.width = 320, .height = 200});
+    require(!plain->flushPendingExternalPresent(320, 200), "externalPresent disabled");
+    require(plain->setAlwaysOnTop(true), "headless always on top enable");
+    require(plain->setAlwaysOnTop(false), "headless always on top disable");
+    require(plain->setIdleInhibit(true), "headless idle inhibit enable");
+    require(plain->setIdleInhibit(false), "headless idle inhibit disable");
+    plain->close();
+    require(!plain->setAlwaysOnTop(true), "closed headless rejects always on top");
+    require(!plain->setIdleInhibit(true), "closed headless rejects idle inhibit");
+
+    WindowConfig extConfig{.width = 320, .height = 200, .scale = 1.5f, .externalPresent = true};
+    auto ext = Window::createHeadless(extConfig);
+    const auto w = ext->physicalWidth();
+    const auto h = ext->physicalHeight();
+    require(ext->flushPendingExternalPresent(w, h), "matching external present handshake");
+    require(!ext->flushPendingExternalPresent(w - 1, h), "width mismatch rejected");
+    require(!ext->flushPendingExternalPresent(w, h - 1), "height mismatch rejected");
+    ext->hide();
+    require(!ext->flushPendingExternalPresent(w, h), "hidden window rejects external present");
+    ext->show();
+    require(ext->flushPendingExternalPresent(w, h), "re-shown window accepts external present");
+    ext->minimize();
+    require(!ext->flushPendingExternalPresent(w, h), "minimized window rejects external present");
+    ext->close();
+    require(!ext->flushPendingExternalPresent(w, h), "closed window rejects external present");
+}
+
 } // namespace
 
 int main(int argc, [[maybe_unused]] char** argv) {
@@ -2778,6 +2905,7 @@ int main(int argc, [[maybe_unused]] char** argv) {
 #endif
     if (argc != 1) return 2;
     lifecycle();
+    cursorShapes();
     injection();
     framebuffer();
     exhaustiveInputVisit();
@@ -2788,6 +2916,8 @@ int main(int argc, [[maybe_unused]] char** argv) {
     synchronousFrameWake();
     windowStateControls();
     headlessRestoreNotification();
+    mediaKeysAndExtraButtons();
+    headlessControlsAndExternalPresent();
 #ifdef __APPLE__
     cocoaNormalBounds();
 #endif

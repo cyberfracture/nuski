@@ -50,17 +50,39 @@ void headless() {
     CHECK(!window->unmapLayerSurface());
     CHECK(!window->remapLayerSurface());
     CHECK(!window->pendingConfigureSerial());
-    CHECK(!window->flushPendingExternalPresent(800, 400));
     CHECK(window->presentationRefreshNs() == 0);
     CHECK(!window->presentationClockIsMonotonic());
-    CHECK(!window->requestPresentationFeedback([](std::uint64_t) { std::abort(); }));
-    window->setClipboardText("clipboard");
-    window->setPrimarySelectionText("primary");
-    CHECK(window->clipboardText() == "clipboard");
-    CHECK(window->primarySelectionText() == "primary");
-    window->setPrimarySelectionText("");
-    CHECK(window->primarySelectionText().empty());
-    CHECK(window->clipboardText() == "clipboard");
+    CHECK(window->flushPendingExternalPresent(800, 400));
+    CHECK(!window->flushPendingExternalPresent(799, 400));
+    CHECK(!window->flushPendingExternalPresent(800, 399));
+    CHECK(window->setAlwaysOnTop(true));
+    CHECK(window->setAlwaysOnTop(false));
+    CHECK(window->setIdleInhibit(true));
+    CHECK(window->setIdleInhibit(false));
+    window->hide();
+    CHECK(!window->flushPendingExternalPresent(800, 400));
+    window->show();
+    CHECK(window->flushPendingExternalPresent(800, 400));
+    static_assert(static_cast<std::uint8_t>(CursorShape::ResizeNWSE) == 13);
+    static_assert(static_cast<std::uint8_t>(CursorShape::Hidden) == 14);
+    window->setCursor(CursorShape::Hidden);
+    window->setCursor(CursorShape::Default);
+    window->close();
+    CHECK(!window->setAlwaysOnTop(true));
+    CHECK(!window->setIdleInhibit(true));
+    CHECK(!window->flushPendingExternalPresent(800, 400));
+    auto defaultWindow = Window::createHeadless(WindowConfig{.width = 800, .height = 400});
+    CHECK(!defaultWindow->flushPendingExternalPresent(800, 400));
+    CHECK(defaultWindow->presentationRefreshNs() == 0);
+    CHECK(!defaultWindow->presentationClockIsMonotonic());
+    CHECK(!defaultWindow->requestPresentationFeedback([](std::uint64_t) { std::abort(); }));
+    defaultWindow->setClipboardText("clipboard");
+    defaultWindow->setPrimarySelectionText("primary");
+    CHECK(defaultWindow->clipboardText() == "clipboard");
+    CHECK(defaultWindow->primarySelectionText() == "primary");
+    defaultWindow->setPrimarySelectionText("");
+    CHECK(defaultWindow->primarySelectionText().empty());
+    CHECK(defaultWindow->clipboardText() == "clipboard");
 }
 
 void resizeEdges() {
@@ -73,11 +95,22 @@ void resizeEdges() {
 void keys() {
     KeyEvent event{Key::LeftCtrl, 29, true, false, ModCtrl, {}};
     CHECK(event.keysym == 0 && event.baseKeysym == 0);
+    PointerButtonEvent x1{1.f, 2.f, MouseButton::X1, true};
+    PointerButtonEvent x2{1.f, 2.f, MouseButton::X2, false};
+    CHECK(x1.button == MouseButton::X1 && x2.button == MouseButton::X2);
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
     CHECK(detail::keyFromXkbKeysym(0x60) == Key::Grave);
     CHECK(detail::keyFromXkbKeysym(0xffb9) == Key::Kp9);
     CHECK(detail::keyFromXkbKeysym(0xff63) == Key::Insert);
     CHECK(detail::keyFromXkbKeysym(0xffec) == Key::RightSuper);
+    CHECK(detail::keyFromXkbKeysym(0x1008ff11) == Key::VolumeDown);
+    CHECK(detail::keyFromXkbKeysym(0x1008ff12) == Key::VolumeMute);
+    CHECK(detail::keyFromXkbKeysym(0x1008ff13) == Key::VolumeUp);
+    CHECK(detail::keyFromXkbKeysym(0x1008ff14) == Key::MediaPlayPause);
+    CHECK(detail::keyFromXkbKeysym(0x1008ff15) == Key::MediaStop);
+    CHECK(detail::keyFromXkbKeysym(0x1008ff16) == Key::MediaPrev);
+    CHECK(detail::keyFromXkbKeysym(0x1008ff17) == Key::MediaNext);
+    CHECK(detail::keyFromXkbKeysym(0x1008ff31) == Key::MediaPlayPause);
     CHECK(detail::keyFromXkbKeysym(UINT32_MAX) == Key::Unknown);
     detail::XkbHelper xkb;
     CHECK(xkb.key(96, true).key == Key::KpEnter);

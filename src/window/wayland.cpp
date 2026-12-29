@@ -25,6 +25,19 @@
 namespace nuski::window {
 using U = std::uint32_t;
 
+static Key evdevMediaKey(U code) noexcept {
+    constexpr std::pair<U, Key> media[]{
+        {113, Key::VolumeMute}, {114, Key::VolumeDown}, {115, Key::VolumeUp},
+        {128, Key::MediaStop}, {163, Key::MediaNext}, {164, Key::MediaPlayPause},
+        {165, Key::MediaPrev}, {166, Key::MediaStop}, {200, Key::MediaPlayPause},
+        {201, Key::MediaPlayPause}, {207, Key::MediaPlayPause},
+    };
+    for (auto [scan, key] : media) {
+        if (code == scan) return key;
+    }
+    return Key::Unknown;
+}
+
 static Key evdevCode(U code) {
     static constexpr auto keys = [] {
         std::array<Key, 128> result{};
@@ -67,7 +80,7 @@ static Key evdevCode(U code) {
         for (auto [scan, key] : extra) result[scan] = key;
         return result;
     }();
-    return code < keys.size() ? keys[code] : Key::Unknown;
+    return code < keys.size() && keys[code] != Key::Unknown ? keys[code] : evdevMediaKey(code);
 }
 
 KeyEvent evdevKey(U code, bool down, std::uint8_t mods) {
@@ -216,6 +229,9 @@ constexpr Message cursorManagerOps[] = {destroy, {"get_pointer","no",emptyTypes}
 constexpr Interface cursorManager{"wp_cursor_shape_manager_v1",1,2,cursorManagerOps,0,nullptr};
 constexpr Message cursorOps[] = {destroy, {"set_shape","uu",emptyTypes}};
 constexpr Interface cursorType{"wp_cursor_shape_device_v1",1,2,cursorOps,0,nullptr};
+constexpr Message idleInhibitManagerOps[] = {destroy, {"create_inhibitor","no",emptyTypes}};
+constexpr Interface idleInhibitManagerType{"zwp_idle_inhibit_manager_v1",1,2,idleInhibitManagerOps,0,nullptr};
+constexpr Interface idleInhibitorType{"zwp_idle_inhibitor_v1",1,1,&destroy,0,nullptr};
 
 struct Api {
     void* lib{};
@@ -468,6 +484,7 @@ struct WaylandTarget : detail::MimeWindow {
     void restoreCursor() { setCursor(cursor_); }
     gfx::RectF imeRect() const { return ime_; }
     virtual void layerShellRemoved() {}
+    virtual void idleInhibitRemoved() {}
 };
 
 struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay> {
@@ -502,6 +519,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     detail::XkbHelper keys;
     Proxy *display{}, *registry{}, *compositor{}, *shm{}, *wm{}, *iconMgr{};
     Proxy *fractionMgr{}, *views{}, *activationMgr{}, *decorMgr{}, *kdeDecorMgr{}, *layerShell{};
+    Proxy *idleInhibitMgr{};
     Proxy *seat{}, *pointer{}, *keyboard{}, *inputMgr{}, *input{}, *cursorMgr{}, *cursor{};
     Proxy *dataMgr{}, *device{}, *source{}, *selection{}, *dragOffer_{};
     std::map<Proxy*, detail::WaylandOffer> offers;
@@ -558,6 +576,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
             {&fractionalManager,&fractionMgr}, {&viewporter,&views}, {&activation,&activationMgr},
             {&presentationType,&presentation}, {&primaryManagerType,&primaryMgr},
             {&exporterType,&exporter}, {&layerShellType,&layerShell,4},
+            {&idleInhibitManagerType,&idleInhibitMgr},
             {&decoManager,&decorMgr}, {&kdeDecorManager,&kdeDecorMgr}, {&iconManagerType,&iconMgr},
             {api.seat,&seat,5}, {&inputManager,&inputMgr},
             {api.dataManager,&dataMgr,3}, {&cursorManager,&cursorMgr}};
@@ -626,20 +645,42 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         releaseInput(seat, 3, 5);
     }
 
-    void handleGlobalRemoved(Proxy** slot) {
+    void notifyGlobalRemoved(void (WaylandTarget::*fn)()) {
+        for (const auto& target : snapshotTargets()) {
+            target.invoke([fn](WaylandTarget& w) { (w.*fn)(); });
+        }
+    }
+
+    bool handleExtensionGlobalRemoved(Proxy** slot) {
+        if (slot == &idleInhibitMgr) {
+            notifyGlobalRemoved(&WaylandTarget::idleInhibitRemoved);
+            api.release(idleInhibitMgr);
+            return true;
+        }
+        if (slot == &layerShell) {
+            notifyGlobalRemoved(&WaylandTarget::layerShellRemoved);
+            releaseInput(layerShell, 1, 3);
+            return true;
+        }
         if (slot == &primaryMgr) {
             releasePrimaryDevice();
-            return api.release(primaryMgr, 2);
+            api.release(primaryMgr, 2);
+            return true;
         }
-        if (slot == &presentation) return api.release(presentation);
-        if (slot == &iconMgr) return api.release(iconMgr);
+        if (slot == &presentation) {
+            api.release(presentation);
+            return true;
+        }
+        if (slot == &iconMgr) {
+            api.release(iconMgr);
+            return true;
+        }
+        return false;
+    }
+
+    void handleGlobalRemoved(Proxy** slot) {
+        if (handleExtensionGlobalRemoved(slot)) return;
         if (slot == &seat) return releaseSeat();
-        if (slot == &layerShell) {
-            for (const auto& target : snapshotTargets()) {
-                target.invoke([](WaylandTarget& w) { w.layerShellRemoved(); });
-            }
-            return releaseInput(layerShell, 1, 3);
-        }
         if (slot == &cursorMgr) {
             api.release(cursor);
             return api.release(cursorMgr);
@@ -767,7 +808,9 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
     void motion(Proxy*, Arg* args) { position(args + 1); }
     void button(Proxy*, Arg* args) {
         serial = args[0].u;
-        constexpr MouseButton buttons[]{MouseButton::Left, MouseButton::Right, MouseButton::Middle};
+        constexpr MouseButton buttons[]{
+            MouseButton::Left, MouseButton::Right, MouseButton::Middle,
+            MouseButton::X1, MouseButton::X2};
         U index = args[2].u - 0x110;
         if (index >= std::size(buttons)) return;
         const bool down = args[3].u != 0;
@@ -1535,6 +1578,7 @@ struct WaylandDisplay : WeakAnchor, std::enable_shared_from_this<WaylandDisplay>
         cancelTransfers(nullptr);
         api.release(primaryMgr, 2);
         api.release(presentation);
+        api.release(idleInhibitMgr);
         api.release(iconMgr);
         releaseInput(layerShell, 1, 3);
         for (auto p : {exporter, cursorMgr, inputMgr, decorMgr, kdeDecorMgr, activationMgr, fractionMgr,
@@ -1548,6 +1592,7 @@ class WaylandWindow final : public WaylandTarget {
     std::shared_ptr<WaylandDisplay> session;
     Api& api;
     Proxy *surface{}, *xdg{}, *top{}, *popup{}, *decor{}, *fraction{}, *view{}, *layerSurface{};
+    Proxy *idleInhibitor_{};
     U nextWidth{}, nextHeight{}, scale120_{};
     U layerWidth_{}, layerHeight_{};
     std::optional<U> pendingSerial_;
@@ -1658,6 +1703,9 @@ class WaylandWindow final : public WaylandTarget {
         mapped = ready_ = pendingResize_ = false;
         display->remove(surface);
         if (self.alive()) finishClose();
+    }
+    void idleInhibitRemoved() override {
+        api.release(idleInhibitor_);
     }
 
     void configureBounds(Proxy*, Arg* args) {
@@ -2019,6 +2067,7 @@ public:
         api.release(popup);
         api.release(top);
         api.release(layerSurface, 7);
+        api.release(idleInhibitor_);
         api.release(xdg);
         api.release(surface);
         flush();
@@ -2099,6 +2148,7 @@ public:
     }
     void unmap() {
         const bool wasMapped = mapped || ready_;
+        if (isClosed()) api.release(idleInhibitor_);
         if (isClosed() && popup) {
             resetPendingSurfaceState();
             api.release(popup);
@@ -2216,6 +2266,19 @@ public:
         else api.send(top, 12);
         flush();
     }
+    bool disableIdleInhibit() {
+        if (!idleInhibitor_) return true;
+        api.release(idleInhibitor_);
+        return flush();
+    }
+    bool setIdleInhibit(bool enabled) override {
+        if (isClosed() || !surface) return false;
+        if (!enabled) return disableIdleInhibit();
+        if (idleInhibitor_) return true;
+        if (!session->idleInhibitMgr) return false;
+        idleInhibitor_ = api.make(session->idleInhibitMgr, 1, &idleInhibitorType, surface);
+        return idleInhibitor_ && flush();
+    }
     void setTitle(std::string_view title) override {
         WindowBase::setTitle(title);
         api.send(top, 2, config_.title.c_str());
@@ -2223,9 +2286,15 @@ public:
     }
     void setCursor(CursorShape shape) override {
         cursor_ = shape;
+        if (session->pointerFocus != this || !session->enterSerial) return;
+        if (shape == CursorShape::Hidden) {
+            if (!session->pointer) return;
+            api.send(session->pointer, 0, session->enterSerial, static_cast<Proxy*>(nullptr), 0, 0);
+            flush();
+            return;
+        }
         const auto& shapes = detail::waylandShapes;
-        if (session->pointerFocus != this || !session->cursor || !session->enterSerial) return;
-        if (U(shape) >= std::size(shapes)) return;
+        if (!session->cursor || U(shape) >= std::size(shapes)) return;
         api.send(session->cursor, 1, session->enterSerial, shapes[U(shape)]);
         flush();
     }

@@ -1,10 +1,10 @@
 # Read the Nuski guides offline
 
-[Shadow Wiki](https://github.com/cyberfracture/shadow-wiki) is an optional native reader built with Nuski. The Markdown files in this checkout are the source of the handbook. You can still read and edit them with your usual tools.
+[Shadow Wiki](https://github.com/kuzkicom/shadow-wiki) is an optional native reader built with Nuski. The Markdown files in this checkout are the source of the handbook. You can still read and edit them with your usual tools.
 
 ## Open the handbook
 
-Install the reader following its [build instructions](https://github.com/cyberfracture/shadow-wiki#build). From the Nuski checkout run
+Install the reader following its [build instructions](https://github.com/kuzkicom/shadow-wiki#build). From the Nuski checkout run
 
 ```sh
 shadow-wiki --project .

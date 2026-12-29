@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+name: Unsigned release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to package
+        type: string
+        default: main
+        required: true
+      version:
+        description: Source archive version (defaults to the CMake project version)
+        type: string
+        required: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  source-archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        id: checkout
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Archive the resolved commit
+        env:
+          REF: ${{ steps.checkout.outputs.commit }}
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          args=()
+          if [[ -n "$VERSION" ]]; then
+            args+=("--version=$VERSION")
+          fi
+          python scripts/package_sdk.py --source-archive --ref "${REF}" --output dist "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-source
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+
+  packages:
+    # Build the same commit even if the requested branch moves during assembly.
+    needs: source-archive
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: linux-gcc, os: ubuntu-24.04, cxx: g++, apps: true}
+          - {name: linux-clang, os: ubuntu-24.04, cxx: clang++, apps: false}
+          - {name: macos-appleclang, os: macos-15, cxx: clang++, apps: true}
+          - {name: windows-msvc, os: windows-2025, cxx: cl, apps: true}
+    env:
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.source-archive.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Install Linux build and headless audit tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y binutils ninja-build clang fonts-dejavu-core
+      - name: Build SDK
+        if: runner.os != 'Windows'
+        run: |
+          cmake --preset sdk -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build --preset sdk --parallel 2
+      - name: Build SDK in the Visual Studio developer environment
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
+          where cl || exit /b 1
+          where fxc || exit /b 1
+          cmake --preset sdk -DCMAKE_COMPILE_WARNING_AS_ERROR=ON || exit /b 1
+          cmake --build --preset sdk --parallel 2
+      - name: Package SDK and checksum
+        run: python scripts/package_sdk.py build/sdk --output dist
+      - name: Package reference apps and checksum
+        if: matrix.apps
+        run: python scripts/package_sdk.py --reference-apps build/sdk --output dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-packages-${{ matrix.name }}
+          path: dist/*.zip*
+          if-no-files-found: error
+          compression-level: 0

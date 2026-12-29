@@ -7,6 +7,7 @@ import argparse
 import gzip
 import json
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,13 +15,16 @@ FIXTURES = ROOT / "tests/fixtures"
 BASELINES = {"v0.2.2": "api-reviewed.json", "v0.3.0": "api-reviewed-v0.3.0.json",
              "v0.4.0": "api-reviewed-v0.4.0.json", "v0.4.1": "api-reviewed-v0.4.1.json",
              "v0.5.0": "api-reviewed-v0.5.0.json", "v0.6.0": "api-reviewed-v0.6.0.json",
-             "v0.7.0": "api-reviewed-v0.7.0.json"}
+             "v0.7.0": "api-reviewed-v0.7.0.json",
+             "v0.8.0": "api-reviewed-v0.8.0.json"}
 CURRENT = ROOT / "docs/nuski_api_spec.json"
 GROUPS = ("classes", "structs", "functions", "aliases", "concepts", "enums")
 
 
 def entries(group, record):
     for member, value in record.items():
+        if member in ("deprecated", "methodMetadata", "overloadMetadata"):
+            continue
         if not isinstance(value, list):
             yield member, value
             continue
@@ -31,7 +35,7 @@ def entries(group, record):
 
 
 def declarations(spec):
-    result = set()
+    result = {("modules", mod, "module", mod) for mod in spec.get("modules", [])}
     for group in GROUPS:
         for symbol, record in spec.get(group, {}).items():
             result.add((group, symbol, "symbol", symbol))
@@ -40,19 +44,55 @@ def declarations(spec):
     return result
 
 
+def added_pure_virtuals(released, current):
+    old = released.get("classes", {})
+    new = current.get("classes", {})
+    for symbol in old.keys() & new.keys():
+        added = set(new[symbol].get("methods", [])) - set(old[symbol].get("methods", []))
+        for method in added:
+            if re.search(r"=\s*0\s*$", method):
+                yield "classes", symbol, "added_pure_virtual", method
+
+
 def compare(released, current, reviewed=()):
     old, new = declarations(released), declarations(current)
-    missing = old - new
+    issues = old - new
+    issues.update(added_pure_virtuals(released, current))
     for pair in reviewed:
         if tuple(pair["replacement"]) in new:
-            missing.discard(tuple(pair["published"]))
-    return sorted(missing)
+            issues.discard(tuple(pair["published"]))
+    return sorted(issues)
+
+
+def validate_exception(entry, label):
+    if not isinstance(entry, dict):
+        raise ValueError(f"{label} must be an object")
+    for key in ("published", "replacement"):
+        value = entry.get(key)
+        if not isinstance(value, (list, tuple)) or not value:
+            raise ValueError(f"{label} requires a non-empty declaration for {key}")
+    if entry.get("category") not in ("security", "platform", "correctness"):
+        raise ValueError(f"{label} has invalid category")
+    for key in ("governanceRef", "migrationDoc"):
+        value = entry.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{label} requires a non-empty string for {key}")
+
+
+def validate_reviewed_exceptions(version, reviewed):
+    if not version.startswith("v1."):
+        return
+    if not isinstance(reviewed, (list, tuple)):
+        raise ValueError(f"{version} reviewed exceptions must be a list")
+    for index, entry in enumerate(reviewed):
+        validate_exception(entry, f"{version} exception {index}")
 
 
 def compare_baseline(version, current):
     published = FIXTURES / f"nuski-{version}.json.gz"
     released = json.loads(gzip.decompress(published.read_bytes()))
     reviewed = json.loads((FIXTURES / BASELINES[version]).read_bytes())
+    validate_reviewed_exceptions(version, reviewed)
     return compare(released, current, reviewed)
 
 

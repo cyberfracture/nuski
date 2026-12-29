@@ -11,7 +11,7 @@
 
 Nuski is dual-licensed so the project can be sustainably funded while remaining genuinely open source:
 
-1. **Public open-source availability:** Cyber System Technologies LLC intends to keep all fourteen (14) current Nuski modules (`core`, `gfx`, `window`, `gpu`, `ui`, `agent`, `i18n`, `a11y`, `dock`, `canvas`, `pdf`, `devtools`, `store`, `net`) publicly available under **GNU GPLv3 (`GPL-3.0-only`)**.
+1. **Public open-source availability:** Cyber System Technologies LLC intends to keep all nineteen (19) current Nuski modules (`core`, `gfx`, `window`, `desktop`, `gpu`, `ui`, `agent`, `i18n`, `a11y`, `dock`, `canvas`, `pdf`, `richtext`, `html`, `dialogs`, `devtools`, `store`, `net`, `app`) publicly available under **GNU GPLv3 (`GPL-3.0-only`)**.
 2. **No retroactive revocation:** Validly granted `GPL-3.0-only` permissions in published releases and git tags are permanent and cannot be withdrawn.
 3. **Contributor publication covenant:** Under Section 5 of [CLA.md](CLA.md) and [CORPORATE-CLA.md](CORPORATE-CLA.md), accepted contributions included in any generally available framework release are published in source form under `GPL-3.0-only` (or a GPLv3-compatible OSI-approved license) within 90 days of general release, subject to normal architecture evolution, hosting changes, and security/legal carve-outs.
 4. **Commercial separation:** Cyber System Technologies LLC remains free to sell commercial distribution licenses, optional enterprise maintenance/SLA contracts, and independently developed commercial tools or add-ons.
@@ -22,8 +22,9 @@ Nuski is dual-licensed so the project can be sustainably funded while remaining 
 
 *(Release policy only; does not create a contractual warranty or amend the Commercial EULA.)*
 
-- **`0.x` (Current — `0.5.0`):** Active pre-1.0 stabilization. Public headers under `include/nuski/` may change between `0.x` releases. Public API diffs are tracked in `docs/nuski_api_spec.json` and release notes.
-- **`1.0.0` and `1.x`:** Target source-compatible public API across minor releases (`1.0` → `1.1` → `1.2`), with documented exceptions where required for security, platform compatibility, or correctness fixes. Major breaking changes are deferred to `2.0.0`.
+- **0.9.0 RC** freezes the documented source surface for **1.0.0 GA**. Review changes to public headers under `include/nuski/` and exported CMake targets against the [API specification](docs/nuski_api_spec.json) and [frozen consumers](docs/compatibility.md#frozen-consumers).
+- **1.x** preserves source compatibility with 1.0.0 and subsequent minor releases. Compatible additions and deprecations using `NUSKI_DEPRECATED` are allowed. Document the replacement and retain the deprecated declaration through 1.x. Consumers should rebuild static libraries and applications together. This policy makes no binary ABI guarantee.
+- **Breaking changes** must wait for the next major release. During the freeze and throughout 1.x, removing public declarations, adding pure virtual functions to existing public classes or dropping exported `Nuski::*` targets is forbidden unless a documented `security`, `platform` or `correctness` exception applies. Each exception must identify the affected API and versions, explain why the change is necessary, cite this governance section and include a migration note in the [release notes](CHANGELOG.md).
 - **Commercial alignment:** Founding Indie covers all generally available `0.x` and `1.x` releases (if and when published); annual tiers receive perpetual fallback for all generally available releases published on or before the end of the active paid term.
 
 ---

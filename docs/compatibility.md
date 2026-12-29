@@ -4,7 +4,7 @@
 
 The compatibility checks cover public C++ declarations, headers, CMake target names and compiled consumer examples. The supported surface consists of documented headers under `include/nuski/` and their exported `Nuski::` targets. Internal `detail` namespaces, private members, files under `src/`, fixtures and examples are implementation details. Applications own their generated starter sources.
 
-Before 1.0, document incompatible changes with a migration example and review each affected baseline separately. At 0.9, freeze the documented surface for the release candidate. Keep the 1.0 baseline and subsequent minor-release baselines throughout 1.x. Follow [project governance](../GOVERNANCE.md) for exceptions. Always rebuild static consumers for the target compiler and platform. Binary ABI compatibility is not guaranteed.
+The v0.9.0 RC freeze covers the documented source surface leading to v1.0.0 GA. Keep the 1.0 baseline and subsequent minor-release baselines throughout 1.x. Follow [Governance §2](../GOVERNANCE.md#2-versioning--api-stability-policy) for exceptions. Always rebuild static consumers for the target compiler and platform. Binary ABI compatibility is not guaranteed.
 
 ### Rules for 1.x maintainers
 
@@ -12,6 +12,59 @@ Before 1.0, document incompatible changes with a migration example and review ea
 - Preserve documented subclassing of `Widget` and `Window`. Existing overrides must compile. New virtual extension points require defaults and a source-compatibility review.
 - Deprecate with a replacement and compile a migration example. Keep deprecated public APIs available until the next major release, subject to the documented exceptions.
 - Run `scripts/check_api_compat.py` against every registered snapshot. Register a release using the actual tagged API JSON compressed with gzip, an independent reviewed-change file and a frozen consumer. A declaration comparison cannot detect every change in source behavior.
+
+## Migration from 0.7 to 1.0
+
+### 0.7 → 0.8 — Select and verify the SDK
+
+1. Match the archive to the [compiler matrix](#compiler--distribution-compatibility-matrix), [verify its signature](../SECURITY.md#release-artifact-verification) and extract it to a fresh prefix. Set `CMAKE_PREFIX_PATH` to that prefix in a new build directory. Rebuild all static dependents.
+2. Include `<nuski/core/version.h>` and link `Nuski::core` for version diagnostics. Use `NUSKI_VERSION_AT_LEAST(0, 8, 0)` for compile-time feature guards. Compare `nuski::core::version()` from the headers with `nuski::core::runtimeVersion()` from the linked library to diagnose mixed installations. For builds that still accept 0.7 headers, guard the include and all version checks with `#if __has_include(<nuski/core/version.h>)`.
+3. Build the standalone [settings example](agent-quickstart.md#build-the-standalone-settings-example) from the extracted SDK to confirm package discovery independently of your application.
+
+### 0.8 → 0.9 — Review deprecations
+
+Rebuild with warnings enabled. Check the RC API specification for declarations marked `NUSKI_DEPRECATED("use the replacement")`. Follow the replacement named in each diagnostic and test both old and new call sites during migration. If warnings block a staged upgrade, define `NUSKI_NO_DEPRECATED_WARNINGS` on the affected consumer target before including Nuski headers. Remove the definition after migration. It suppresses diagnostics without changing which declarations are available.
+
+### 0.9 → 1.0 — Update CMake version requirements
+
+The installed package uses CMake `SameMajorVersion`. A request for `0.9` excludes `1.0`. For a project supporting both release lines, select the intended prefix and omit the version. Once the minimum is GA, require `1.0` to accept compatible 1.x packages.
+
+```cmake
+# During migration
+find_package(Nuski CONFIG REQUIRED COMPONENTS app agent)
+
+# After raising the minimum, replace the line above with
+# find_package(Nuski 1.0 CONFIG REQUIRED COMPONENTS app agent)
+```
+
+### Historical exceptions for older consumers
+
+- **Overload selection in 0.7.** Ordinary `list.select(index)` calls still work. The new two-argument overload makes `auto fn = &VirtualList::select` ambiguous. With `using nuski::ui::VirtualList;`, write `auto fn = static_cast<void (VirtualList::*)(std::size_t)>(&VirtualList::select);` to select the original overload.
+- **Shared sprites in 0.6.** `UiContext::sprites` is a reference. Replace a pointer-to-member such as `&UiContext::sprites` with an accessor such as `[](nuski::ui::UiContext& ctx) -> auto& { return ctx.sprites; }`. Keep the shared text resources alive while using that reference. See the [reviewed declaration change](#reviewed-declaration-change) for cache keys and type checks.
+
+## Compiler & Distribution Compatibility Matrix
+
+Use these toolchains for the standard non-LTO Release SDKs. Check the actual compiler, architecture and runtime in `nuski-sdk.json` before choosing an archive.
+
+| Platform | Compiler | Distribution requirements |
+| --- | --- | --- |
+| Ubuntu 24.04+ x86_64 | GCC 13 or Clang 18 | Use `libstdc++` with either compiler. |
+| macOS 15+ arm64 | AppleClang | Target arm64 and respect the SDK deployment target. |
+| Windows 11 x64 | MSVC | Build Release with the dynamic CRT (`/MD`). Build from source for Debug (`/MDd`) or static CRT (`/MT`). |
+
+During `find_package`, `NuskiCompilerCheck.cmake` checks architecture, Linux standard library and MSVC runtime settings. LTO archives additionally require the same compiler family and major version. Prefer a matching archive or rebuild from source. Use `-DNUSKI_SKIP_COMPILER_CHECK=ON` only after independently confirming compatibility. It skips configuration checks and cannot make mismatched binaries compatible.
+
+## Frozen consumers
+
+The [release fixtures](../tests/fixtures/README.md) preserve API snapshots beginning with v0.2.2. The [installed SDK test](../tests/sdk/CMakeLists.txt) compiles prior consumer sources against current headers and libraries. Keep each tagged source unchanged.
+
+| Baseline | Consumer and qualification scope |
+| --- | --- |
+| v0.3.0 | `frozen_consumer` builds the original starter. |
+| v0.4.0 and v0.4.1 | `frozen_app` builds the shared managed starter, custom window and input visitor. The two tags have separate API checks. |
+| v0.5.0 through v0.7.0 | `frozen_v050`, `frozen_v060` and `frozen_v070` cover input, shared resources and larger workloads respectively. |
+| v0.8.0 → v0.9.0 RC | Freeze the distribution consumer and version queries against the v0.8.0 snapshot. Rebuild it with the RC SDK alongside the standalone settings example. |
+| v0.9.0 RC → v1.0.0 GA | Retain the tagged RC snapshot and consumer. Check deprecation metadata and build the standalone 19-module consumer against the relocated GA candidate. |
 
 ## Moving a 0.4 application to 0.5
 
@@ -39,7 +92,7 @@ The `v0.5.0` public API snapshot and frozen consumer (`frozen_v050`) are registe
 
 ## Moving a 0.6 application to 0.7
 
-Rebuild the application and any static dependents with the same SDK. Version 0.7 introduces **zero breaking public declaration changes** relative to 0.6.0; existing `Window` subclasses, `Widget` subclasses, `InputEvent` visitors, and frozen `v0.3.0`–`v0.6.0` consumers compile unchanged.
+Rebuild the application and any static dependents with the same SDK. Version 0.7 retains the 0.6.0 declarations. Review [overload selection](#historical-exceptions-for-older-consumers) when taking a member address. Existing `Window` subclasses, `Widget` subclasses, `InputEvent` visitors, and frozen `v0.3.0`–`v0.6.0` consumers compile unchanged.
 
 ### Additive public APIs in 0.7
 
@@ -57,7 +110,7 @@ See the [desktop roadmap](roadmap.md) for subsequent milestones.
 2. Run the starter and settings application through both installed SDK and FetchContent tests. Run both gallery audits and layout sweeps. Record native accessibility discovery and actions for two windows. Close each in turn and verify that the remaining window still responds.
 3. In a dedicated desktop session, test clipboard exchange and drag in both directions with an independent editor and file manager. Include two windows, Escape, source closure, rejection, Unicode paths, multi-file copy and unsupported formats. Verify one terminal notification and no duplicate file delivery. Check focus after modal dismissal, IME composition, scaling across monitors and native title bars.
 4. Compare at least three Release benchmark reports per revision on the same physical machine. Keep CPU, toolchain, power settings and workload fixed. Preserve the allocation and timing gates in [testing](testing.md). Compare the managed probe, settings and galleries separately using `binary-sizes.json`. The 1.5 MiB limit applies only to the stripped low-level probe.
-5. Build a clean distribution SDK as shown below. Archive the ZIP, its SHA-256 file, compiler and platform details, corresponding source and test reports. The script normalizes archive metadata for identical build inputs. Compilers may still embed timestamps or build paths in their outputs.
+5. Build a clean distribution SDK as shown below. Retain the signed SDK, reference applications, corresponding source, signed checksums, compiler and platform details and [clean-machine verification reports](testing.md#release-artifact-checks). The script normalizes archive metadata for identical build inputs. Compilers may still embed timestamps or build paths in their outputs.
 
 ## Distribution builds
 
@@ -65,12 +118,13 @@ See the [desktop roadmap](roadmap.md) for subsequent milestones.
 cmake --preset sdk
 cmake --build --preset sdk --parallel 2
 python3 scripts/package_sdk.py build/sdk
+python3 scripts/package_sdk.py build/sdk --reference-apps --source-archive
 ```
 
 The `sdk` preset builds Release libraries and demos without test hooks, local font fixture paths or link-time optimization. Consumers still need a compatible C++ toolchain and runtime. To ship a separate LTO build for a matching toolchain, configure a fresh directory with `cmake --preset release -B build/sdk-lto -DNUSKI_BUILD_TESTS=OFF -DNUSKI_REQUIRE_LTO=ON`. Build and package that directory separately. The archive's `nuski-sdk.json` records the compiler, version, build configuration, LTO and test settings.
 
-The package command stages local files only. Publish a release candidate after the automated checks pass. Promote it to 1.0 only after all desktop evidence is collected and regressions are resolved.
+The package commands stage local files only. The source archive defaults to `HEAD`, so build from the same clean revision. Follow the [signing and verification steps](testing.md#release-artifact-checks). Publish a release candidate after the automated checks pass. Promote it to 1.0 only after all desktop evidence is collected and regressions are resolved.
 
-The `installed_sdk` test builds the `sdk` preset in a separate directory and tests the extracted distribution, including the frozen v0.3.0, v0.4.0, v0.5.0 and v0.6.0 applications. The Linux, macOS and Windows jobs retain the verified ZIP and matching checksum. To recheck the same artifact with another compatible toolchain, run `python3 tests/test_installed_sdk.py path/to/nuski.zip c++` with its adjacent `.zip.sha256` file. Pass `--lto` only for a separately packaged LTO build.
+The `installed_sdk` test builds the `sdk` preset in a separate directory and tests the extracted distribution, including the registered [frozen consumers](#frozen-consumers). The Linux, macOS and Windows jobs retain the verified ZIP and matching checksum. To recheck the same artifact with another compatible toolchain, run `python3 tests/test_installed_sdk.py path/to/nuski.zip c++` with its adjacent `.zip.sha256` file. Pass `--lto` only for a separately packaged LTO build.
 
 The v0.4.1 starter and API specification are byte-identical to v0.4.0. The two releases share frozen consumers and retain separate declaration checks. For 0.4.x maintenance tags run `python3 scripts/check_api_compat.py --exact v0.4.0` to catch additions as well as removals.

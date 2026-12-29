@@ -27,7 +27,8 @@ TOKEN_RE = re.compile(
 
 ACCESS_KEYWORDS = {"public", "protected", "private"}
 TYPE_KEYWORDS = {"namespace", "class", "struct", "union", "enum"}
-SKIP_PARENS_AFTER = {"alignas", "decltype", "noexcept", "requires"}
+PAREN_ATTRS = {"alignas", "NUSKI_DEPRECATED"}
+SKIP_PARENS_AFTER = PAREN_ATTRS | {"decltype", "noexcept", "requires"}
 KEYWORD_BEFORE_PAREN = {
     "requires", "return", "if", "while", "for", "switch", "catch", "co_await",
     "sizeof", "alignof", "typeid", "noexcept", "decltype",
@@ -103,15 +104,15 @@ def is_attr_start(tokens: list[str], idx: int) -> bool:
     return idx + 1 < len(tokens) and tokens[idx] == "[" and tokens[idx + 1] == "["
 
 
-def is_alignas_start(tokens: list[str], idx: int) -> bool:
-    return idx + 1 < len(tokens) and tokens[idx] == "alignas" and tokens[idx + 1] == "("
+def is_paren_attr_start(tokens: list[str], idx: int) -> bool:
+    return idx + 1 < len(tokens) and tokens[idx] in PAREN_ATTRS and tokens[idx + 1] == "("
 
 
 def skip_attrs(tokens: list[str], idx: int) -> int:
     while idx < len(tokens):
         if is_attr_start(tokens, idx):
             idx = find_matching(tokens, idx, "[", "]") + 1
-        elif is_alignas_start(tokens, idx):
+        elif is_paren_attr_start(tokens, idx):
             idx = find_matching(tokens, idx + 1, "(", ")") + 1
         else:
             break
@@ -429,6 +430,43 @@ def split_top_level(tokens: list[str], sep: str = ",", allow_angles: bool = True
     return parts
 
 
+def retained_attributes(tokens: list[str]) -> list[str]:
+    """Remove only deprecated from a possibly shared [[...]] block."""
+    if "deprecated" not in tokens:
+        return tokens
+    attrs = split_top_level(tokens[2:-2], allow_angles=False)
+    remaining = [attr for attr in attrs if attr[:1] != ["deprecated"]]
+    if len(remaining) == len(attrs):
+        return tokens
+    kept = []
+    for attr in remaining:
+        if kept:
+            kept.append(",")
+        kept.extend(attr)
+    return ["[", "[", *kept, "]", "]"] if kept else []
+
+
+def strip_deprecation(head: list[str]) -> tuple[list[str], bool]:
+    """Inspect the declaration itself, skipping parameter lists and template arguments."""
+    if "deprecated" not in head and "NUSKI_DEPRECATED" not in head:
+        return head, False
+    clean = []
+    idx = 0
+    while idx < len(head) and head[idx] not in ("=", ":"):
+        if is_attr_start(head, idx):
+            end = find_matching(head, idx, "[", "]") + 1
+            clean.extend(retained_attributes(head[idx:end]))
+        elif head[idx] == "NUSKI_DEPRECATED" and is_paren_attr_start(head, idx):
+            end = find_matching(head, idx + 1, "(", ")") + 1
+        else:
+            end = (find_matching(head, idx, "(", ")") + 1
+                   if head[idx] == "(" else step_func_scan(head, idx))
+            clean.extend(head[idx:end])
+        idx = end
+    clean.extend(head[idx:])
+    return clean, clean != head
+
+
 def parse_bases(tokens: list[str], kind: str) -> list[str]:
     bases = []
     for clause in split_top_level(tokens, ","):
@@ -674,21 +712,25 @@ def parse_free_function(head: list[str]):
     return (name, format_tokens(head)) if name else None
 
 
-def add_alias(spec: dict, scope: str, parsed, header: str) -> None:
+def add_alias(spec: dict, scope: str, parsed, header: str, deprecated: bool) -> None:
     name, target, tmpl = parsed
     full = "::".join(filter(None, (scope, name)))
     entry = {"header": header, "target": target}
     if tmpl:
         entry["template"] = tmpl
+    if deprecated:
+        entry["deprecated"] = True
     spec["aliases"][full] = entry
 
 
-def add_function(spec: dict, scope: str, parsed, header: str) -> None:
+def add_function(spec: dict, scope: str, parsed, header: str, deprecated: bool) -> None:
     name, sig = parsed
     full = "::".join(filter(None, (scope, name)))
     entry = spec["functions"].setdefault(full, {"header": header, "overloads": []})
     if sig not in entry["overloads"]:
         entry["overloads"].append(sig)
+    if deprecated:
+        entry.setdefault("overloadMetadata", {})[sig] = {"deprecated": True}
 
 
 def record_class_fields(item: dict, head: list[str]) -> None:
@@ -701,25 +743,24 @@ def record_class_fields(item: dict, head: list[str]) -> None:
 
 def record_class_member(spec: dict, scope: str, item: dict, head: list[str], body,
                         header: str, include_detail: bool) -> None:
-    if body is not None:
-        parsed_type = parse_type_header(head)
-        if parsed_type:
-            record_type(spec, scope, *parsed_type, body, header, include_detail)
-            return
-        sig = clean_method_signature(head)
-        if sig:
-            item["methods"].append(sig)
+    head, deprecated = strip_deprecation(head)
+    parsed_type = parse_type_header(head) if body is not None else None
+    if parsed_type:
+        record_type(spec, scope, *parsed_type, body, header, include_detail, deprecated)
         return
-    if has_type_keyword(head):
+    if body is None and has_type_keyword(head):
         return
     alias = parse_alias(head)
     if alias:
-        add_alias(spec, scope, alias, header)
+        add_alias(spec, scope, alias, header, deprecated)
         return
     sig = clean_method_signature(head)
     if sig:
         item["methods"].append(sig)
-    else:
+        # Keep signatures as strings and deprecate only the affected overload.
+        if deprecated:
+            item.setdefault("methodMetadata", {})[sig] = {"deprecated": True}
+    elif body is None:
         record_class_fields(item, head)
 
 
@@ -734,20 +775,26 @@ def scan_class_body(spec: dict, scope: str, item: dict, tokens: list[str],
 
 
 def record_type(spec: dict, scope: str, kind: str, name: str, bases: list[str], body: list[str],
-                header: str, include_detail: bool) -> None:
+                header: str, include_detail: bool, deprecated: bool) -> None:
     full = "::".join(filter(None, (scope, name)))
     if kind == "namespace":
         if not include_detail and is_detail_scope(full):
             return
         spec["namespaces"].add(full)
         scan_namespace_body(spec, full, body, header, include_detail)
-    elif kind == "enum":
-        spec["enums"][full] = {"header": header, "values": parse_enum_values(body)}
+        return
+    if kind == "enum":
+        item = {"header": header, "values": parse_enum_values(body)}
+        spec["enums"][full] = item
     elif kind in ("class", "struct"):
         key = "classes" if kind == "class" else "structs"
         item = {"header": header, "bases": bases, "fields": [], "signals": [], "methods": []}
         spec[key][full] = item
         scan_class_body(spec, full, item, body, header, kind == "struct", include_detail)
+    else:
+        return
+    if deprecated:
+        item["deprecated"] = True
 
 
 def handle_namespace_body_stmt(spec: dict, scope: str, head: list[str], body: list[str],
@@ -755,16 +802,18 @@ def handle_namespace_body_stmt(spec: dict, scope: str, head: list[str], body: li
     if is_extern_c(head):
         scan_namespace_body(spec, scope, body, header, include_detail)
         return
+    head, deprecated = strip_deprecation(head)
     parsed_type = parse_type_header(head)
     if parsed_type:
-        record_type(spec, scope, *parsed_type, body, header, include_detail)
+        record_type(spec, scope, *parsed_type, body, header, include_detail, deprecated)
         return
     fn = parse_free_function(head)
     if fn:
-        add_function(spec, scope, fn, header)
+        add_function(spec, scope, fn, header, deprecated)
 
 
 def handle_namespace_decl_stmt(spec: dict, scope: str, head: list[str], header: str) -> None:
+    head, deprecated = strip_deprecation(head)
     if has_type_keyword(head):
         return
     concept = parse_concept(head)
@@ -774,11 +823,11 @@ def handle_namespace_decl_stmt(spec: dict, scope: str, head: list[str], header: 
         return
     alias = parse_alias(head)
     if alias:
-        add_alias(spec, scope, alias, header)
+        add_alias(spec, scope, alias, header, deprecated)
         return
     fn = parse_free_function(head)
     if fn:
-        add_function(spec, scope, fn, header)
+        add_function(spec, scope, fn, header, deprecated)
 
 
 def scan_namespace_body(spec: dict, scope: str, tokens: list[str], header: str, include_detail: bool) -> None:
@@ -806,6 +855,10 @@ def finalize_spec(spec: dict) -> dict:
     spec["namespaces"] = sorted(spec["namespaces"])
     for mod in spec["modules"].values():
         mod["headers"] = sorted(mod["headers"])
+    for fn in spec["functions"].values():
+        if "overloadMetadata" in fn and len(fn["overloadMetadata"]) == len(fn["overloads"]):
+            del fn["overloadMetadata"]
+            fn["deprecated"] = True
     return spec
 
 

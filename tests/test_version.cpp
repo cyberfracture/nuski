@@ -18,11 +18,11 @@
 #error "Missing NUSKI_VERSION or NUSKI_VERSION_STRING"
 #endif
 
-#if !NUSKI_VERSION_AT_LEAST(0, 7, 0) || !NUSKI_VERSION_AT_LEAST(0, 8, 0)
+#if !NUSKI_VERSION_AT_LEAST(0, 7, 0) || !NUSKI_VERSION_AT_LEAST(0, 8, 0) || !NUSKI_VERSION_AT_LEAST(0, 9, 0)
 #error "NUSKI_VERSION_AT_LEAST failed for current or earlier version"
 #endif
 
-#if NUSKI_VERSION_AT_LEAST(0, 8, 1) || NUSKI_VERSION_AT_LEAST(0, 9, 0) || NUSKI_VERSION_AT_LEAST(1, 0, 0)
+#if NUSKI_VERSION_AT_LEAST(0, 9, 1) || NUSKI_VERSION_AT_LEAST(1, 0, 0)
 #error "NUSKI_VERSION_AT_LEAST unexpectedly matched future version"
 #endif
 
@@ -50,25 +50,26 @@ struct DeprecatedProbe {
 };
 
 static_assert(NUSKI_VERSION_MAJOR == 0);
-static_assert(NUSKI_VERSION_MINOR == 8);
+static_assert(NUSKI_VERSION_MINOR == 9);
 static_assert(NUSKI_VERSION_PATCH == 0);
 static_assert(NUSKI_VERSION_ENCODE(0, 0, 0) == 0);
 static_assert(NUSKI_VERSION_ENCODE(0, 8, 0) == 800);
+static_assert(NUSKI_VERSION_ENCODE(0, 9, 0) == 900);
 static_assert(NUSKI_VERSION_ENCODE(1, 2, 3) == 10203);
 static_assert(NUSKI_VERSION_ENCODE(1 + 1, 2 + 1, 3 + 1) == 20304);
-static_assert(NUSKI_VERSION == NUSKI_VERSION_ENCODE(0, 8, 0));
+static_assert(NUSKI_VERSION == NUSKI_VERSION_ENCODE(0, 9, 0));
 static_assert(NUSKI_VERSION_AT_LEAST(0, 0, 0));
 static_assert(NUSKI_VERSION_AT_LEAST(0, 7, 99));
 static_assert(NUSKI_VERSION_AT_LEAST(0, 8, 0));
-static_assert(!NUSKI_VERSION_AT_LEAST(0, 8, 1));
-static_assert(!NUSKI_VERSION_AT_LEAST(0, 9, 0));
+static_assert(NUSKI_VERSION_AT_LEAST(0, 9, 0));
+static_assert(!NUSKI_VERSION_AT_LEAST(0, 9, 1));
 static_assert(!NUSKI_VERSION_AT_LEAST(1, 0, 0));
 
-static_assert(nuski::core::version() == Version{0, 8, 0});
+static_assert(nuski::core::version() == Version{0, 9, 0});
 static_assert(nuski::core::version().major == NUSKI_VERSION_MAJOR);
 static_assert(nuski::core::version().minor == NUSKI_VERSION_MINOR);
 static_assert(nuski::core::version().patch == NUSKI_VERSION_PATCH);
-static_assert(nuski::core::versionString() == "0.8.0");
+static_assert(nuski::core::versionString() == "0.9.0");
 static_assert(nuski::core::versionString() == std::string_view(NUSKI_VERSION_STRING));
 static_assert(noexcept(nuski::core::version()));
 static_assert(noexcept(nuski::core::versionString()));
@@ -86,12 +87,12 @@ static_assert((Version{0, 8, 0} <=> Version{0, 8, 0}) == std::strong_ordering::e
 void testMacrosAndConstexpr() {
     constexpr Version current = nuski::core::version();
     check(current.major == 0, "major matches 0");
-    check(current.minor == 8, "minor matches 8");
+    check(current.minor == 9, "minor matches 9");
     check(current.patch == 0, "patch matches 0");
-    check(NUSKI_VERSION == 800, "NUSKI_VERSION encodes 0.8.0");
-    check(NUSKI_VERSION_AT_LEAST(0, 8, 0), "at least 0.8.0");
-    check(!NUSKI_VERSION_AT_LEAST(0, 8, 1), "not at least 0.8.1");
-    check(nuski::core::versionString() == "0.8.0", "constexpr versionString matches 0.8.0");
+    check(NUSKI_VERSION == 900, "NUSKI_VERSION encodes 0.9.0");
+    check(NUSKI_VERSION_AT_LEAST(0, 9, 0), "at least 0.9.0");
+    check(!NUSKI_VERSION_AT_LEAST(0, 9, 1), "not at least 0.9.1");
+    check(nuski::core::versionString() == "0.9.0", "constexpr versionString matches 0.9.0");
 }
 
 void testOrdering() {
@@ -120,7 +121,7 @@ void testRuntimeParity() {
     check(runtime.minor == NUSKI_VERSION_MINOR, "runtime minor matches macro");
     check(runtime.patch == NUSKI_VERSION_PATCH, "runtime patch matches macro");
     check(runtimeText == nuski::core::versionString(), "runtimeVersionString matches constexpr");
-    check(runtimeText == "0.8.0", "runtimeVersionString matches 0.8.0");
+    check(runtimeText == "0.9.0", "runtimeVersionString matches 0.9.0");
 }
 
 void testDeprecatedMacro() {

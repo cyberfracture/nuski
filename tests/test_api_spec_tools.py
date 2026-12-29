@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 # SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
-"""Unit tests for scripts/gen_api_spec.py and scripts/nuski_api.py."""
+"""Unit tests for API generation, compatibility checks and symbol queries."""
 
 import contextlib
 import io
@@ -16,6 +16,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import check_api_compat as compat  # noqa: E402
 import gen_api_spec  # noqa: E402
 import nuski_api  # noqa: E402
 
@@ -30,6 +31,23 @@ TORTURE_CPP = r"""
 namespace demo {
 
 using ByteVec = std::vector<unsigned char>;
+
+class NUSKI_DEPRECATED("use b") OldBox {};
+struct alignas(16) [[deprecated("old")]] OldRect {};
+enum class [[deprecated("old")]] OldMode { A, B };
+using OldBytes NUSKI_DEPRECATED("use b") = ByteVec;
+
+struct Actions {
+    NUSKI_DEPRECATED("use b") void a();
+    void a(int n);
+    [[nodiscard, deprecated("old")]] int value() const { return 1; }
+    using Mode [[deprecated("old")]] = OldMode;
+};
+
+NUSKI_DEPRECATED("use b") void a();
+[[deprecated("old")]] inline int oldValue() { return 1; }
+template <class T> [[nodiscard]] NUSKI_DEPRECATED("use b") T read(T v);
+void read();
 
 template <class T>
 using PairMap = std::vector<std::pair<std::string, std::vector<T>>>;
@@ -128,6 +146,39 @@ class TestScannerSyntax(unittest.TestCase):
     def setUp(self) -> None:
         self.spec = gen_api_spec.scan_text(TORTURE_CPP, header="nuski/demo/torture.h")
 
+    def test_deprecated_types_and_aliases(self) -> None:
+        for group, name in (("classes", "OldBox"), ("structs", "OldRect"), ("enums", "OldMode"),
+                            ("aliases", "OldBytes"), ("aliases", "Actions::Mode")):
+            self.assertIs(self.spec[group]["demo::" + name]["deprecated"], True)
+        self.assertEqual(self.spec["aliases"]["demo::OldBytes"]["target"], "ByteVec")
+        self.assertNotIn("deprecated", self.spec["classes"]["demo::WidgetBox"])
+        tokens = gen_api_spec.tokenize('[[nodiscard]] NUSKI_DEPRECATED("use b") alignas(16) Box')
+        self.assertEqual(tokens[gen_api_spec.skip_attrs(tokens, 0):], ["Box"])
+
+    def test_deprecated_signatures(self) -> None:
+        actions = self.spec["structs"]["demo::Actions"]
+        self.assertNotIn("deprecated", actions)
+        value = "[[nodiscard]] int value() const"
+        self.assertEqual(actions["methods"], ["void a()", "void a(int n)", value])
+        self.assertEqual(actions["methodMetadata"], {
+            "void a()": {"deprecated": True}, value: {"deprecated": True},
+        })
+        funcs = self.spec["functions"]
+        for name, sig in (("a", "void a()"), ("oldValue", "inline int oldValue()")):
+            self.assertIs(funcs["demo::" + name]["deprecated"], True)
+            self.assertEqual(funcs["demo::" + name]["overloads"], [sig])
+        read = funcs["demo::read"]
+        sig = "template<class T> [[nodiscard]] T read(T v)"
+        self.assertEqual(read["overloads"], [sig, "void read()"])
+        self.assertEqual(read["overloadMetadata"], {sig: {"deprecated": True}})
+        self.assertNotIn("deprecated", read)
+
+    def test_deprecation_does_not_leak_from_parameters_or_messages(self) -> None:
+        spec = gen_api_spec.scan_text('[[nodiscard("deprecated")]] int f(int x [[deprecated]]);')
+        self.assertNotIn("deprecated", spec["functions"]["f"])
+        self.assertEqual(spec["functions"]["f"]["overloads"],
+                         ['[[nodiscard("deprecated")]] int f(int x [[deprecated]])'])
+
     def test_brace_init_multi_fields_and_arrays(self) -> None:
         box = self.spec["classes"]["demo::WidgetBox"]
         field_map = {f["name"]: f["type"] for f in box["fields"]}
@@ -209,6 +260,56 @@ class TestScannerSyntax(unittest.TestCase):
             gen_api_spec.tokenize("a << b >> c <= d >= e <=> f"),
             ["a", "<<", "b", ">>", "c", "<=", "d", ">=", "e", "<=>", "f"],
         )
+
+
+class TestApiCompatibility(unittest.TestCase):
+    def test_pure_virtual_requires_live_reviewed_replacement(self) -> None:
+        existing = "virtual void close() = 0"
+        method = "virtual int read() const =0 "
+        old = {"classes": {"Stream": {"methods": [existing]}}}
+        new = {"classes": {"Stream": {"methods": [existing, method, "virtual void reset(int n = 0)"]},
+                           "NewStream": {"methods": [method]}}}
+        issue = ("classes", "Stream", "added_pure_virtual", method)
+        self.assertEqual(compat.compare(old, new), [issue])
+        review = {"published": issue, "replacement": ("classes", "Stream", "methods", method)}
+        self.assertEqual(compat.compare(old, new, [review]), [])
+        review["replacement"] = ("classes", "Stream", "methods", "void missing()")
+        self.assertEqual(compat.compare(old, new, [review]), [issue])
+
+    def test_module_removal(self) -> None:
+        old = {"modules": {"core": {}, "ui": {}}}
+        new = {"modules": ["core", "app"]}
+        issue = ("modules", "ui", "module", "ui")
+        self.assertEqual(compat.compare(old, new), [issue])
+        review = {"published": issue, "replacement": ("modules", "app", "module", "app")}
+        self.assertEqual(compat.compare(old, new, [review]), [])
+
+    def test_deprecation_preserves_declarations_and_removal_still_fails(self) -> None:
+        api = 'class MARK Box { public: MARK void a(); }; MARK void f(); MARK void g(int); void g();'
+        old = gen_api_spec.scan_text(api.replace("MARK", ""))
+        new = gen_api_spec.scan_text(api.replace("MARK", 'NUSKI_DEPRECATED("use b")'))
+        self.assertEqual(compat.compare(old, new), [])
+        self.assertEqual(compat.declarations(old), compat.declarations(new))
+        del new["functions"]["f"]
+        self.assertIn(("functions", "f", "symbol", "f"), compat.compare(old, new))
+
+    def test_reviewed_exception_schema(self) -> None:
+        entry = {"published": ["modules", "ui", "module", "ui"],
+                 "replacement": ["modules", "app", "module", "app"],
+                 "category": "platform", "governanceRef": "decision-1", "migrationDoc": "migration.md"}
+        for category in ("security", "platform", "correctness"):
+            compat.validate_reviewed_exceptions("v1.0.0", [dict(entry, category=category)])
+        compat.validate_reviewed_exceptions("v0.7.0", [{}])
+        for key in entry:
+            incomplete = entry.copy()
+            del incomplete[key]
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, key):
+                compat.validate_reviewed_exceptions("v1.2.0", [entry, incomplete])
+        for key, value in (("category", "other"), ("published", []), ("replacement", []),
+                           ("governanceRef", " "), ("migrationDoc", ""), ("governanceRef", 1),
+                           ("migrationDoc", ["guide"])):
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                compat.validate_reviewed_exceptions("v1.0.0", [dict(entry, **{key: value})])
 
 
 class TestRealHeadersAndCli(unittest.TestCase):

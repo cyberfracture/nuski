@@ -23,10 +23,16 @@ Build settings persistence and window restoration into the reference application
 
 Profile a large table, a document editor and multiple windows using representative data. Measure layout passes, allocations, memory and frame time separately. Keep selection and scroll anchors stable across edits, sorting, filtering and delayed data. Use matched physical hosts for timing comparisons. Add repeatable regression tests for each measured improvement.
 
-## 0.8 · Distribution
+## v0.8.0 · Distribution complete
 
-Produce signed, versioned SDK archives and reference applications. Verify installation, relocation, compiler compatibility, license notices and checksums on clean machines. A consumer must be able to start from the published archive without a source checkout.
+The release includes relocatable SDKs, reference applications and a source archive. The standalone `examples/settings` project builds with an installed SDK. Consumers can check header and library versions with `<nuski/core/version.h>` and identify toolchain mismatches through `NuskiCompilerCheck.cmake`.
 
-## 0.9 and 1.0 · Compatibility
+Maintainers sign archives and checksums with `scripts/sign_sdk.py`. Consumers can [verify them offline](../SECURITY.md#release-artifact-verification) with `verify_sdk.py`. The [clean-machine check](testing.md#release-artifact-checks) uses `scripts/run_clean_machine_verify.py` to build consumers without a checkout.
 
-Freeze the documented source surface for the release candidate. Publish migration guidance, compile frozen consumers and retest independent applications. Repeat the [release qualification checklist](compatibility.md#candidate-checklist) on the final candidate, including hands-on accessibility, input methods, drag sessions and display changes. Resolve regressions before the 1.0 tag and retain the 1.0 baseline throughout 1.x.
+## v0.9.0 · RC freeze in progress
+
+Freeze the documented C++ surface and 19 exported targets. Track deprecations in the API specification, compile [frozen consumers](compatibility.md#frozen-consumers) and test the standalone 19-module consumer after SDK relocation. Validate the [migration guide](compatibility.md#migration-from-07-to-10) with independent applications.
+
+## v1.0.0 · General availability
+
+Repeat the [release qualification checklist](compatibility.md#candidate-checklist) on the final candidate, including hands-on accessibility, input methods, drag sessions and display changes. Resolve regressions before tagging GA. Retain the 1.0 baseline throughout 1.x under the [source stability policy](../GOVERNANCE.md#2-versioning--api-stability-policy).

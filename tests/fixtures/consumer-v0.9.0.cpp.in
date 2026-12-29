@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone source-compatibility probe for Nuski v0.9.0. Only use installed public headers.
+#include <nuski/core/event_loop.h>
+#include <nuski/core/fs.h>
+#include <nuski/core/version.h>
+#include <nuski/editing/checkpoint.h>
+#include <nuski/editing/pages.h>
+#include <nuski/editing/text.h>
+#include <nuski/gfx/editor_row.h>
+#include <nuski/gfx/font.h>
+#include <nuski/richtext/block_viewport.h>
+#include <nuski/window/window.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace nuski_sdk_v090 {
+namespace editing = nuski::editing;
+namespace gfx = nuski::gfx;
+namespace rt = nuski::richtext;
+namespace win = nuski::window;
+
+static_assert(NUSKI_VERSION_AT_LEAST(0, 9, 0));
+static_assert(NUSKI_VERSION_ENCODE(0, 9, 0) <= NUSKI_VERSION);
+
+constexpr nuski::core::Version baseline{0, 9, 0};
+static_assert((nuski::core::version() <=> baseline) >= 0);
+static_assert(!nuski::core::versionString().empty());
+static_assert(editing::TextPage::block == std::uint64_t{1024} * 1024);
+
+bool checkVersion() {
+    return nuski::core::version() == nuski::core::runtimeVersion() &&
+           nuski::core::versionString() == nuski::core::runtimeVersionString();
+}
+
+bool checkSelectionAndPlan() {
+    const editing::Selection reversed{3, 0};
+    const editing::Selection caret{7, 7};
+    if (reversed.start() != 0 || reversed.end() != 3 || reversed.empty() || !caret.empty()) {
+        return false;
+    }
+    const std::vector<editing::Change> changes{{{8, 13}, "c"}, {reversed, "a"}};
+    const editing::Splice planned = editing::plan("one two three", changes);
+    if (planned.start != 0 || planned.end != 13 || planned.text != "a two c") {
+        return false;
+    }
+    return planned.carets.size() == 2 && planned.carets.back() == caret;
+}
+
+bool checkLinesAndTransforms() {
+    if (editing::transformLines("b\na\nb\n", editing::LineAction::Unique) != "b\na\n") {
+        return false;
+    }
+    if (editing::transformLines("a\nb", editing::LineAction::Indent, "> ") != "> a\n> b") {
+        return false;
+    }
+    editing::Lines lines;
+    lines.reset("alpha\nbeta\n");
+    if (lines.count() != 3 || lines.start(1) != 6 || lines.lineAt(7) != 1) {
+        return false;
+    }
+    lines.replace(6, 10, "gamma\ndelta");
+    return lines.count() == 4 && lines.start(2) == 12 && lines.lineAt(12) == 2;
+}
+
+bool checkPieceBufferRange(const editing::PieceBuffer& buffer) {
+    const std::vector<editing::PieceBuffer::Span> slice = buffer.range(3, 8);
+    if (slice.size() != 2) return false;
+    if (!slice[0].original() || slice[0].offset != 3 || slice[0].length != 2) return false;
+    return !slice[1].original() && slice[1].text == " nu";
+}
+
+bool checkPieceBuffer() {
+    editing::PieceBuffer buffer(11);
+    buffer.replace(5, 11, " nuski");
+    const auto& spans = buffer.spans();
+    if (buffer.size() != 11 || spans.size() != 2) return false;
+    if (!spans[0].original() || spans[0].length != 5) return false;
+    if (spans[1].original() || spans[1].text != " nuski") return false;
+    return checkPieceBufferRange(buffer);
+}
+
+bool checkTextPage() {
+    constexpr std::string_view source = "line1\nline2\n";
+    if (editing::TextPage::boundary(source) != 6) return false;
+    const auto page = editing::TextPage::load(
+        static_cast<std::uint64_t>(source.size()), 0,
+        [source](std::uint64_t offset, std::uint64_t count) {
+            return std::string(source.substr(static_cast<std::size_t>(offset),
+                                             static_cast<std::size_t>(count)));
+        });
+    return page.start == 0 && page.end == static_cast<std::uint64_t>(source.size()) &&
+           page.text == source;
+}
+
+struct CheckpointCleanup {
+    std::filesystem::path primary;
+    std::filesystem::path backup;
+    ~CheckpointCleanup() noexcept {
+        std::error_code ec;
+        std::filesystem::remove(backup, ec);
+        std::filesystem::remove(primary, ec);
+    }
+};
+
+bool checkCheckpoint() {
+    const auto primary = std::filesystem::temp_directory_path() /
+                         ("nuski-v090-" + nuski::core::uuidV4() + ".ckpt");
+    auto backup = primary;
+    backup += ".bak";
+    const CheckpointCleanup cleanup{primary, backup};
+    const editing::Checkpoint checkpoint(primary, 1024);
+    if (checkpoint.exists() || checkpoint.read().has_value()) return false;
+    checkpoint.write("v1", "first");
+    checkpoint.write("v2", "second");
+    const std::optional<editing::Checkpoint::Record> record = checkpoint.read();
+    if (!record.has_value() || record->recovered) return false;
+    if (record->metadata != "v2" || record->text != "second") return false;
+    checkpoint.clear();
+    return !checkpoint.exists();
+}
+
+bool checkEditing() {
+    return checkSelectionAndPlan() && checkLinesAndTransforms() &&
+           checkPieceBuffer() && checkTextPage() && checkCheckpoint();
+}
+
+bool checkEditorRowCarets(const gfx::EditorRow& row, std::size_t length) {
+    const double startX = row.caret(0);
+    const double midX = row.caret(5);
+    const double endX = row.caret(length);
+    if (!(startX >= 0.0) || !(midX > startX) || !(endX > midX)) return false;
+    return row.hit(0.0) == 0 && row.hit(endX + 10.0) == length;
+}
+
+bool checkEditorRowSelection(const gfx::EditorRow& row) {
+    if (row.step(0, false) != 1 || row.step(1, true) != 0) return false;
+    const auto rects = row.selection(0, 5);
+    return !rects.empty() && rects.front().x1 > rects.front().x0;
+}
+
+bool checkEditorRow(const gfx::FontCollection& fonts) {
+    if (gfx::EditorRow::shape("plain ascii", fonts, 14.0, 2.0).has_value()) return false;
+    constexpr std::string_view sample = "Nuski\xe2\x80\x94" "edit";
+    const auto row = gfx::EditorRow::shape(sample, fonts, 14.0, 2.0);
+    if (!row.has_value() || row->scale != 2.0 || row->run.glyphs.empty()) return false;
+    return checkEditorRowCarets(*row, sample.size()) && checkEditorRowSelection(*row);
+}
+
+bool checkBlockViewportMeasure(rt::BlockViewport& viewport) {
+    viewport.measure(2, 45.0);
+    if (viewport.extent(2) != 45.0 || viewport.top(3) != 65.0 || viewport.height() != 105.0) {
+        return false;
+    }
+    const rt::BlockViewport::Range visible = viewport.visible(20.0, 50.0);
+    const rt::BlockViewport::Range padded = viewport.visible(20.0, 10.0, 25.0);
+    return visible.first == 2 && visible.end == 4 && padded.first == 0 && padded.end == 3;
+}
+
+bool checkBlockViewport() {
+    rt::BlockViewport viewport;
+    constexpr std::array<double, 4> estimates{20.0, 0.0, 30.0, 40.0};
+    viewport.reset(estimates);
+    if (viewport.size() != 4 || viewport.height() != 90.0) return false;
+    if (viewport.top(3) != 50.0 || viewport.blockAt(25.0) != 2) return false;
+    return checkBlockViewportMeasure(viewport);
+}
+
+bool checkWindowPresentation(const win::Window& window) {
+    return !window.presentationClockIsMonotonic() && window.presentationRefreshNs() == 0;
+}
+
+} // namespace nuski_sdk_v090
+
+int main() {
+    auto font = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    if (!font) return 2;
+    const nuski::gfx::FontCollection fonts(std::move(*font));
+    nuski::HeadlessEventLoop loop;
+    auto window = nuski::window::Window::createHeadless({}, loop);
+    if (!window) return 2;
+    if (!nuski_sdk_v090::checkVersion()) return 1;
+    if (!nuski_sdk_v090::checkEditing()) return 1;
+    if (!nuski_sdk_v090::checkEditorRow(fonts)) return 1;
+    if (!nuski_sdk_v090::checkBlockViewport()) return 1;
+    if (!nuski_sdk_v090::checkWindowPresentation(*window)) return 1;
+    return 0;
+}

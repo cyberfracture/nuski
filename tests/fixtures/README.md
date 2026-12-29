@@ -21,14 +21,20 @@ The v0.6.0 release follows the same convention with `nuski-v0.6.0.json.gz` (from
 | --- | --- | --- | --- |
 | v0.7.0 | `nuski-v0.7.0.json.gz` | `api-reviewed-v0.7.0.json` (empty) | `consumer-v0.7.0.cpp.in` covers list and table updates, rich text, image caching, atlas changes and presenter threading. |
 | v0.8.0 | `nuski-v0.8.0.json.gz` | `api-reviewed-v0.8.0.json` (empty) | `consumer-v0.8.0.cpp.in` checks the minimum SDK version, version ordering, and agreement between headers and the linked library. It declares a deprecated function without calling it. |
+| v0.9.0 | `nuski-v0.9.0.json.gz` | `api-reviewed-v0.9.0.json` (empty) | `consumer-v0.9.0.cpp.in` covers the 20-module RC freeze across `Nuski::core` version parity (`NUSKI_VERSION_AT_LEAST(0, 9, 0)`), `Nuski::editing` (`Selection`, `plan`, `transformLines`, `Lines`, `PieceBuffer`, `TextPage`, `Checkpoint`), `Nuski::gfx::EditorRow`, `Nuski::richtext::BlockViewport`, and `Nuski::window::Window` presentation clock and refresh queries. |
 
 ## Release freeze
 
-At 0.9.0, freeze the documented public API for the release candidate. Run
-`python3 scripts/check_api_compat.py` against all registered baselines and build
-and run the frozen consumers with the installed SDK. Review each affected
-baseline separately and document any approved change with a migration example.
-Keep released snapshots and consumer sources unchanged.
+`v0.9.0` freezes the documented public API across all 20 exported `Nuski::` modules
+as the release candidate baseline (`nuski-v0.9.0.json.gz`, empty
+`api-reviewed-v0.9.0.json`, and standalone `consumer-v0.9.0.cpp.in`). Promoting
+`v0.9.0` RC to `v1.0.0` GA proves zero public API declaration drift by running
+`python3 scripts/check_api_compat.py --exact v0.9.0` (requiring byte-for-byte
+identity between `docs/nuski_api_spec.json` and `nuski-v0.9.0.json.gz`) alongside
+all prior baselines, and by building and running every frozen consumer against the
+installed SDK before registering the permanent `v1.0.0` baseline. Review each
+affected baseline separately and document any approved change with a migration
+example. Keep released snapshots and consumer sources unchanged.
 
 For each release tag, capture the raw bytes of `git show <tag>:docs/nuski_api_spec.json`.
 Write `nuski-<tag>.json.gz` with `gzip.compress(raw, mtime=0)` and verify that

@@ -23,10 +23,48 @@ Please include:
 - Public reporter attribution in release notes is published **only with the reporter's affirmative written permission**.
 - Applicable mandatory statutory reporting obligations and separately signed Enterprise maintenance agreements remain unaffected.
 
+## Release Artifact Verification
+
+Nuski signs release archives and `SHA256SUMS` offline with OpenSSH SSHSIG v1 and Ed25519. The signer is `release@cyberfracture.com` in the `nuski-release` namespace. The pinned key has SHA-256 fingerprint `SHA256:1dNT0RAjkCrc+lZjvXlfRU5h43y/uO8wxYe2g58Td6I`.
+
+Obtain [verify_sdk.py](scripts/verify_sdk.py) and [allowed_signers](release/allowed_signers) from a trusted copy of the project independently of the archive under test. Check that the entire `allowed_signers` file contains only this entry.
+
+```text
+release@cyberfracture.com namespaces="nuski-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnX6i9prbNxlWWsPr8saiOI3DeGfscQwUR3ZhTG4Hyo
+```
+
+Keep the archive, its detached `.sig`, `SHA256SUMS` and `SHA256SUMS.sig` together with those two trusted files. Preserve the published filenames. Stop if any check fails.
+
+### Standalone verification on Linux, macOS and Windows
+
+Replace both occurrences of `<zip>` with the SDK filename before running this command offline.
+
+```sh
+python3 verify_sdk.py --archive <zip> --sig <zip>.sig --allowed-signers allowed_signers --sums SHA256SUMS
+```
+
+The RFC 8032 Ed25519 verifier uses only the Python 3 standard library and has zero external dependencies. It checks both signatures and matches the archive digest to the signed manifest before extraction. The default SDK run also inspects binaries, runs headless demos and builds relocated consumers, which requires platform tools, CMake, Ninja and a compatible C++ compiler. See [distribution testing](docs/testing.md#release-artifact-checks).
+
+**Windows users should use `verify_sdk.py` without `--cross-check-ssh`.** Win32-OpenSSH `ssh-keygen -Y verify` hangs on large stdin inputs over 64 KiB.
+
+### POSIX verification with OpenSSH
+
+Set `zip` to the published filename. Verify both signatures over the original bytes. Compare the printed SHA-256 digest with the entry for that exact filename in the authenticated `SHA256SUMS`.
+
+```sh
+zip='nuski-0.8.0-linux-x86_64-gnu-13.2.0-release.zip'
+ssh-keygen -Y verify -f allowed_signers -I release@cyberfracture.com -n nuski-release -s "$zip.sig" < "$zip" &&
+ssh-keygen -Y verify -f allowed_signers -I release@cyberfracture.com -n nuski-release -s SHA256SUMS.sig < SHA256SUMS &&
+shasum -a 256 "$zip"
+```
+
+On systems with GNU coreutils, `sha256sum "$zip"` also prints the digest. These OpenSSH checks can be performed without running any programs from the archive.
+
 ## Supported Releases
 
 | Release Line | Security Triage Status |
 | --- | --- |
-| Latest tagged `0.x` release (`main`) | Best-effort triage |
+| Latest `1.x` release, starting at `1.0.0` GA | Best-effort triage |
+| `0.9.0` RC | Best-effort triage during the freeze leading to GA |
 | Older `0.x` tags | Unmaintained (upgrade to latest) |
 | Enterprise LTS branches (`1.x+`) | Per separately signed Enterprise Maintenance Schedule |

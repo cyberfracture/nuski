@@ -143,13 +143,32 @@ ctest --test-dir build/sanitize -R '^(foundation_.*|desktop_trace|unicode_.*|api
 build/sanitize/test_foundations soak
 ```
 
+## Release artifact checks
+
+The v0.8.0 Distribution milestone is complete. During the v0.9.0 RC freeze, repeat these checks on the artifacts intended for v1.0.0 GA. Use the [compiler matrix](compatibility.md#compiler--distribution-compatibility-matrix) and retain the results with the [candidate checklist](compatibility.md#candidate-checklist).
+
+1. [Package](compatibility.md#distribution-builds) the SDK, reference applications and source from the same revision. On the offline signing machine, maintainers use `scripts/sign_sdk.py` with `--write-sums SHA256SUMS` and `--verify-with release/allowed_signers` to sign all three archives and the manifest in one invocation.
+2. Follow [Release Artifact Verification](../SECURITY.md#release-artifact-verification) for each archive on a clean host. For the SDK, add `--json` to the standalone `verify_sdk.py` command. Keep the report and check `consumers.starterPrefixA`, `consumers.relocatedToPrefixB`, `consumers.settingsPrefixB` and `consumers.sdk19ModPrefixB`. A false consumer flag means that check did not pass or the example was absent. Require all four for the RC.
+3. Confirm that the standalone `examples/settings` builds and passes `--headless-audit` after relocation. Check the public header sweep and compare the header and linked versions from `<nuski/core/version.h>`. Repeat on each native platform.
+
+On Linux, prepare the Ubuntu 24.04 toolchain image once with rootless Podman and network access. Then place the signed files in `build/sdk/packages` and substitute the SDK filename below. The verification containers run without network access or a source checkout. They mount the artifacts, trusted verifier and signer list read-only.
+
+```sh
+python3 scripts/run_clean_machine_verify.py --prepare-image
+python3 scripts/run_clean_machine_verify.py \
+  --release-dir build/sdk/packages --archive nuski-0.8.0-linux-x86_64-gnu-13.2.0-release.zip \
+  --allowed-signers release/allowed_signers --verifier scripts/verify_sdk.py --sums SHA256SUMS
+```
+
+The default matrix builds with GCC and Clang in C++20 and C++23 modes. Packaged demo audits run on the first combination.
+
 ## Public API and Unicode conformance
 
-`scripts/check_api_compat.py` compares the generated declarations with the compressed release specs in [the fixtures](../tests/fixtures/README.md) (`v0.2.2` through `v0.6.0`). It checks names, headers, bases, members, signatures, aliases, enum positions and struct field order. The nine differences predating this gate plus the reviewed v0.6 `UiContext::sprites` reference transition are listed in `tests/fixtures/api-reviewed.json`, and later baselines each have separate review files (`api-reviewed-v0.6.0.json` is empty). Each record names the exact replacement declaration. Further changes to that replacement fail the check. The installed SDK test also compiles the published starters (`v0.3.0`, `v0.4.0`, `v0.5.0`, and `v0.6.0` frozen consumers) and a window subclass that visits every v0.4.0 input event. Rebuild static consumers with a matching SDK and compiler.
+`scripts/check_api_compat.py` compares generated declarations with the [release fixtures](../tests/fixtures/README.md) starting at v0.2.2. It checks names, headers, bases, members, signatures, aliases, enum positions and struct field order. Each baseline has a reviewed-change list with exact replacements. Further changes to a replacement fail the check. Compile the [frozen consumers](compatibility.md#frozen-consumers) against the extracted SDK as well. In particular, check the original window overrides, input visitor and [historical exceptions](compatibility.md#historical-exceptions-for-older-consumers). Rebuild static consumers with a matching SDK and compiler.
 
 The Unicode tests run all 91,707 bidirectional character cases, 766 grapheme cases and 19,338 line-breaking cases from the pinned [Unicode 17 UCD](https://www.unicode.org/Public/17.0.0/ucd/). They require zero failures and the expected number of cases. A failure reports the original UCD line number. The Python driver decompresses the local data and feeds the C++ binary without network access. For example, run `python3 scripts/unicode_conformance.py build/sanitize/test_conformance line`.
 
-To regenerate the line-break, width and Indic tables, run `python3 scripts/gen_unicode_breaks.py /path/to/unpacked/ucd` with Unicode 17.0.0 data. Preserve its `emoji/` and `extracted/` directories. The existing Gurmukhi and Kannada conjunct handling and the Latin middle-dot separator are intentional desktop tailoring. The suites verify the published test vectors and separate regression tests cover the tailoring.
+To regenerate the line-break, width and Indic tables, run `python3 scripts/gen_unicode_breaks.py build/ucd` with Unicode 17.0.0 data. Preserve its `emoji/` and `extracted/` directories. The existing Gurmukhi and Kannada conjunct handling and the Latin middle-dot separator are intentional desktop tailoring. The suites verify the published test vectors and separate regression tests cover the tailoring.
 
 ## Prevent regressions before a push
 

@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+
+// Direct -I builds expose GCC's constructor parameter warnings in the SDK.
+// Keep shadow diagnostics enabled for the consumer itself.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#endif
+#include <nuski/core/signal.h>
+#include <nuski/ui/layout.h>
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+#include <nuski/a11y/uia_bridge.h>
+#include <nuski/agent/audits.h>
+#include <nuski/app/application.h>
+#include <nuski/canvas/canvas2d.h>
+#include <nuski/canvas/codecs.h>
+#include <nuski/core/event_loop.h>
+#include <nuski/core/json.h>
+#include <nuski/core/reactive.h>
+#include <nuski/core/theme.h>
+#include <nuski/core/version.h>
+#include <nuski/desktop/dbus_session.h>
+#include <nuski/desktop/notification.h>
+#include <nuski/devtools/inspector.h>
+#include <nuski/dialogs/color_picker_dialog.h>
+#include <nuski/dialogs/font_picker_dialog.h>
+#include <nuski/dock/dock_workspace.h>
+#include <nuski/gfx/draw_list.h>
+#include <nuski/gfx/font.h>
+#include <nuski/gfx/image.h>
+#include <nuski/gfx/painter.h>
+#include <nuski/gfx/software_backend.h>
+#include <nuski/gpu/gpu_presenter.h>
+#include <nuski/html/html_document.h>
+#include <nuski/i18n/i18n.h>
+#include <nuski/net/net.h>
+#include <nuski/pdf/pdf_writer.h>
+#include <nuski/richtext/document.h>
+#include <nuski/richtext/layout.h>
+#include <nuski/store/store.h>
+#include <nuski/ui/dsl.h>
+#include <nuski/ui/semantics.h>
+#include <nuski/ui/ui_context.h>
+#include <nuski/window/window.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+
+namespace {
+using namespace nuski;
+namespace fs = std::filesystem;
+
+constexpr unsigned width = 480;
+constexpr unsigned height = 260;
+
+void require(bool ok, const char* message) {
+    if (!ok) throw std::runtime_error(message);
+}
+
+void checkCore() {
+    static_assert(NUSKI_VERSION_AT_LEAST(0, 8, 0));
+    require(core::version() == core::runtimeVersion(), "SDK version mismatch");
+    require(core::versionString() == core::runtimeVersionString(), "SDK version string mismatch");
+
+    Observable<int> count(1);
+    auto doubled = makeComputed([&count] { return count.get() * 2; }, count);
+    require(doubled.get() == 2, "Initial computed value");
+    HeadlessEventLoop loop;
+    require(loop.post([&count] { count.set(3); }), "Post update");
+    loop.run();
+    require(doubled.get() == 6, "Computed update");
+    require(core::JsonValue::parse("6") == core::JsonValue(doubled.get()), "JSON integer");
+}
+
+void checkLocaleAndDesktop() {
+    i18n::MessageCatalog catalog;
+    require(catalog.loadLocaleJson("fr", R"({"save":"Enregistrer"})"), "Load catalog");
+    require(catalog.format("fr", "save") == "Enregistrer", "Translate message");
+    require(i18n::pluralCardinal("en", 1) == i18n::PluralCategory::One, "English singular");
+    require(i18n::localeIsRtl("ar") && !i18n::localeIsRtl("fr"), "Locale direction");
+
+    HeadlessEventLoop loop;
+    // An explicit unsupported address bypasses discovery of the user's session bus.
+    desktop::DbusSession bus(loop, "disabled:");
+    desktop::DesktopNotification notification(bus);
+    require(!bus.ready(), "Disconnected desktop session");
+    require(!notification.close(1), "Reject unknown notification ID");
+}
+
+gfx::FontFace systemFace() {
+    const auto system = gfx::defaultSystemFont();
+    require(system.has_value(), "No system font found");
+    auto face = gfx::FontFace::loadFile(system->path, system->face_index);
+    require(face.has_value(), "Cannot load default system font");
+    return std::move(*face);
+}
+
+void checkPresentation(ui::UiContext& ctx, const gfx::DrawList& frame) {
+    HeadlessEventLoop loop;
+    app::Application application(loop);
+    auto config = app::defaultWindowConfig();
+    require(&application.loop() == &loop && config.renderer == window::RendererPolicy::GpuFirst,
+            "Application defaults");
+    config.width = width;
+    config.height = height;
+    config.renderer = window::RendererPolicy::Software;
+    auto win = window::Window::createHeadless(config, loop);
+    require(win != nullptr, "Create headless window");
+
+    const auto info = gpu::queryGpuInfo();
+    std::cout << "GPU available: " << std::boolalpha << info.available << '\n';
+    std::unique_ptr<gpu::HybridPresenter> presenter =
+        gpu::createPresenter(win->surfaceHandle(), config.renderer);
+    require(presenter && presenter->resize(width, height, 1.f), "Resize hybrid presenter");
+    const auto result = presenter->present(frame, ctx.glyphs.atlas, ctx.sprites.atlas,
+                                           ui::UiContext::rgba(ctx.theme.window));
+    require(result.ok && !result.usedGpu, "Headless software presentation");
+}
+
+void checkSnapshot(const a11y::Snapshot& snapshot, const gfx::DrawList& frame) {
+    HeadlessEventLoop loop;
+    a11y::UiaBridge bridge(loop, {});
+    bridge.onSnapshot(snapshot, nullptr);
+    require(bridge.provider(snapshot->nodes.front().id).has_value(), "Accessibility provider");
+
+    devtools::DevToolsInspector inspector;
+    inspector.setSnapshot(snapshot);
+    devtools::FrameSample sample;
+    sample.primCount = static_cast<std::uint32_t>(frame.prims().size());
+    inspector.recordFrameSample(sample);
+    const devtools::FrameProfiler& profiler = inspector.profiler();
+    require(profiler.size() == 1 && profiler.latest().primCount == sample.primCount,
+            "Inspector frame sample");
+}
+
+void checkUi(ui::UiContext& ctx) {
+    ui::OverlayStack root;
+    root.role = ui::SemanticRole::Window;
+    root.semanticId = "sdk/window";
+    root.add(ui::dsl::col(ui::dsl::label("Document").id("sdk/title"),
+                          ui::dsl::button("Save", ui::ButtonVariant::Primary).id("sdk/save"))
+                 .id("sdk/body").gap(12.f).padding(16.f).build());
+
+    gfx::DrawList frame;
+    ctx.RenderFrame(root, frame, static_cast<float>(width), static_cast<float>(height), 1.f);
+    const std::shared_ptr<const ui::SemanticSnapshot> snapshot = ctx.semanticSnapshot();
+    require(snapshot && !snapshot->nodes.empty() && !frame.prims().empty(), "Render UI");
+    gfx::SoftwareBackend backend;
+    require(backend.resize(width, height, gfx::FramebufferFormat::RGBA8), "Resize UI framebuffer");
+    backend.render(frame, ctx.glyphs.atlas, ctx.sprites.atlas, ui::UiContext::rgba(ctx.theme.window));
+    const auto audit = agent::auditPassive(frame, *snapshot, backend.pixels(), width, height, &ctx);
+    if (!audit.passed || !audit.violations.empty())
+        throw std::runtime_error(audit.toJson().serialize());
+    checkSnapshot(snapshot, frame);
+    checkPresentation(ctx, frame);
+}
+
+void checkDockAndDialogs() {
+    dock::DockWorkspace workspace;
+    require(workspace.addPanel("editor", "Editor", ui::dsl::label("Page").build()), "Add panel");
+    const auto saved = workspace.saveLayoutJsonString();
+    dock::DockWorkspace restored;
+    require(restored.registerPanel("editor", "Editor", ui::dsl::label("Page").build()),
+            "Register panel for restore");
+    require(restored.restoreLayoutJson(saved) && restored.isPanelDocked("editor") &&
+            restored.saveLayoutJsonString() == saved, "Restore dock layout");
+
+    dialogs::ColorPickerDialog colors;
+    dialogs::FontPickerDialog fonts;
+    require(colors.setHex("#336699") && !colors.setHex("#xyz"), "Color input");
+    require(fonts.selectedFont().sizePt > 0.f, "Font picker size");
+}
+
+void checkDocument(const ui::UiContext& ctx) {
+    const richtext::RichDocument doc = html::parseHtml("<p>Hello <strong>Nuski</strong></p>");
+    require(doc.plainText() == "Hello Nuski", "HTML text");
+    const richtext::RichLayout layout =
+        richtext::RichLayoutEngine::layout(doc, ctx.fontCollection(false), 320.f);
+    require(layout.height() > 0.f && !layout.lines().empty() &&
+            layout.findText("Nuski").size() == 1, "Rich text layout");
+}
+
+void checkCanvasAndPdf(ui::UiContext& ctx) {
+    gfx::DrawList drawing;
+    gfx::Painter painter(drawing);
+    const gfx::RectF viewport{0.f, 0.f, 32.f, 32.f};
+    painter.fillRoundedRect(viewport, {}, {255, 255, 255, 255});
+    {
+        canvas::Canvas2D surface(painter, ctx.glyphs.atlas, ctx.sprites.atlas, viewport);
+        surface.roundedRect({4.f, 4.f, 24.f, 24.f}, 3.f);
+        require(surface.fill(gfx::Rgba8{0, 64, 128, 255}), "Canvas fill");
+    }
+    gfx::SoftwareBackend backend;
+    require(backend.resize(32, 32, gfx::FramebufferFormat::RGBA8), "Resize canvas framebuffer");
+    backend.render(drawing, ctx.glyphs.atlas, ctx.sprites.atlas);
+    const auto pixels = backend.pixels();
+    require(pixels.size() == 32 * 32 * 4, "Canvas framebuffer size");
+    constexpr std::size_t center = (16 * 32 + 16) * 4;
+    require(pixels[center] == 0 && pixels[center + 1] == 64 &&
+            pixels[center + 2] == 128 && pixels[center + 3] == 255, "Canvas center RGBA");
+    const gfx::Image image{32, 32, {pixels.begin(), pixels.end()}};
+    const auto decoded = canvas::decodeQoi(canvas::encodeQoi(image));
+    require(decoded && decoded->width == image.width && decoded->height == image.height &&
+            decoded->pixels == image.pixels, "QOI round trip");
+
+    pdf::PdfDocument document;
+    document.addDrawListPage(viewport.width, viewport.height, drawing);
+    const auto bytes = document.finalize();
+    require(!bytes.empty(), "Empty PDF");
+    const std::string_view output(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    require(output.starts_with("%PDF-") && output.ends_with("%%EOF\n"), "PDF markers");
+}
+
+void checkStore() {
+    require(store::crc32c("123456789") == 0xe3069283u, "CRC32C");
+    const auto dir = fs::temp_directory_path() / ("nuski-sdk-" + std::to_string(std::random_device{}()));
+    require(fs::create_directory(dir), "Create store directory");
+    std::error_code ec;
+    try {
+        const auto wal = dir / "test.wal";
+        {
+            store::Store db(wal);
+            store::Transaction tx;
+            tx.put("document", "saved");
+            db.commit(tx);
+        }
+        store::Store reopened(wal);
+        require(reopened.snapshot().get("document") == "saved", "Store recovery");
+    } catch (...) {
+        fs::remove_all(dir, ec);
+        throw;
+    }
+    fs::remove_all(dir, ec);
+}
+
+class MemoryTransport final : public net::Transport {
+public:
+    explicit MemoryTransport(std::string& output) : output_(output) {}
+    int fd() const noexcept override { return 41; } // Synthetic headless descriptor.
+
+    net::Io write(std::string_view bytes) override {
+        output_.append(bytes);
+        return {static_cast<std::ptrdiff_t>(bytes.size())};
+    }
+
+    net::Io read(std::span<char> destination) override {
+        const auto count = input_.copy(destination.data(), destination.size());
+        input_.remove_prefix(count);
+        return {static_cast<std::ptrdiff_t>(count)};
+    }
+
+private:
+    std::string& output_;
+    std::string_view input_ = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+};
+
+void checkHttp() {
+    HeadlessEventLoop loop;
+    std::string sent;
+    bool received = false;
+    net::Client client(loop, std::make_unique<MemoryTransport>(sent), "sdk.invalid");
+    net::Request request;
+    request.target = "/status";
+    require(client.request(request, [&received](net::Response response, std::string error) {
+        received = error.empty() && response.status == 200 && response.body == "OK";
+    }), "Start HTTP request");
+    loop.run();
+    require(received && sent.starts_with("GET /status HTTP/1.1\r\n"), "In-memory HTTP exchange");
+}
+} // namespace
+
+int main() {
+    try {
+        checkCore();
+        checkLocaleAndDesktop();
+        checkStore();
+        checkHttp();
+        checkDockAndDialogs();
+        nuski::ui::UiContext ctx(systemFace(), nuski::themeTokens(nuski::Theme::Daylight));
+        checkDocument(ctx);
+        checkCanvasAndPdf(ctx);
+        checkUi(ctx);
+        std::cout << "All 19 Nuski SDK modules passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "Nuski SDK check failed: " << error.what() << '\n';
+        return 1;
+    }
+}

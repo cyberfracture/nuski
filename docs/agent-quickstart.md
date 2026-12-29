@@ -4,11 +4,13 @@ This guide covers **consuming Nuski** to build, test, and ship standalone C++20 
 
 ---
 
+The v0.8.0 Distribution milestone is complete. The v0.9.0 RC source freeze is in progress toward v1.0.0 GA. The examples use v0.8.0. See the [migration guide](compatibility.md#migration-from-07-to-10) when switching versions.
+
 ## 1. Prerequisites
 
 - **C++20 compiler:** GCC 12+, Clang 16+, or MSVC 2022 (`19.34+`).
 - **Build tools:** CMake `3.24+` and Ninja (recommended).
-- **Python 3.10+** (standard library only) for `nuski_api.py`, `nuski_scaffold.py`, and `nuski_mcp.py`.
+- **Python 3.10+** (standard library only) for `nuski_api.py`, `nuski_scaffold.py`, `nuski_mcp.py` and `verify_sdk.py`.
 - **Fonts in minimal containers / CI:** Windowed and headless apps load a system UI font via `nuski::gfx::defaultSystemFont()`. In bare Linux Docker containers, install at least one TrueType font package (e.g., `fonts-liberation` or `fonts-dejavu-core`) so font discovery succeeds.
 
 ---
@@ -27,7 +29,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
-  GIT_TAG        v0.7.0
+  GIT_TAG        v0.8.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
@@ -39,7 +41,9 @@ target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 
 ### Option B · Installed SDK (`find_package`)
 
-Extract a matching SDK ZIP into `./nuski-sdk`. To make your own ZIP from a checkout, run these commands at the repository root and extract the archive from `build/sdk/packages` into `./nuski-sdk`.
+Choose a ZIP from the [distribution matrix](compatibility.md#compiler--distribution-compatibility-matrix). Follow the [offline verification instructions](../SECURITY.md#release-artifact-verification) with a trusted standalone `verify_sdk.py` and signer list. Extract the verified ZIP into `./nuski-sdk`. The release team uses `scripts/sign_sdk.py` to sign artifacts and `scripts/run_clean_machine_verify.py` for [clean-machine testing](testing.md#release-artifact-checks).
+
+To make your own ZIP from a checkout, run these commands at the repository root and extract the archive from `build/sdk/packages` into `./nuski-sdk`.
 
 ```sh
 cmake --preset sdk
@@ -50,9 +54,24 @@ python3 scripts/package_sdk.py build/sdk
 Pass the SDK prefix to CMake as shown below. In an existing CMake project, link the application and agent targets with these lines.
 
 ```cmake
-find_package(Nuski 0.7.0 REQUIRED COMPONENTS app agent)
+find_package(Nuski CONFIG REQUIRED COMPONENTS app agent)
 target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
+
+Use `<nuski/core/version.h>` to compare `nuski::core::version()` with `nuski::core::runtimeVersion()` if headers and linked libraries may come from different installations.
+
+### Build the standalone settings example
+
+The SDK contains the `examples/settings` CMake project. From the directory containing `nuski-sdk`, build and audit it without a Nuski checkout.
+
+```sh
+cmake -G Ninja -S nuski-sdk/share/nuski/examples/settings -B build/settings \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/nuski-sdk"
+cmake --build build/settings --parallel 2
+./build/settings/nuski_settings --headless-audit
+```
+
+For a source checkout, change the source directory after `-S` to `examples/settings` and keep the same SDK prefix.
 
 ---
 

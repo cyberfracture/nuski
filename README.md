@@ -35,6 +35,8 @@
 
 ---
 
+**[Release status](CHANGELOG.md)** · v0.8.0 Distribution is complete. The v0.9.0 RC source freeze is in progress toward v1.0.0 GA. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for CMake and API changes.
+
 ## Why Nuski?
 
 Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/Electron runtimes, meta-object preprocessors (`moc`), embedded JavaScript engines, and dozens of third-party C libraries (`ICU`, `HarfBuzz`, `FreeType`, `Skia`, `OpenSSL`, `SQLite`, `libdbus`) — or give up rich layout, complex scripts, accessibility, vector export, and developer ergonomics.
@@ -60,7 +62,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
-  GIT_TAG        v0.7.0
+  GIT_TAG        v0.8.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
@@ -70,7 +72,9 @@ add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
 
-The starter links `Nuski::app` for managed windows and `Nuski::agent` for headless audits. With an installed SDK, use `find_package(Nuski 0.7.0 REQUIRED COMPONENTS app agent)` and the same link line. Apps that manage their own event loop and presenter can still link `Nuski::ui` and `Nuski::gpu` directly.
+The starter links `Nuski::app` for managed windows and `Nuski::agent` for headless audits. With an installed SDK, use `find_package(Nuski CONFIG REQUIRED COMPONENTS app agent)` and the same link line. Apps that manage their own event loop and presenter can still link `Nuski::ui` and `Nuski::gpu` directly.
+
+For a prebuilt SDK, choose a [matching toolchain](docs/compatibility.md#compiler--distribution-compatibility-matrix) and [verify the signed ZIP offline](SECURITY.md#release-artifact-verification) with `verify_sdk.py` before extraction. Build the [standalone `examples/settings` project](docs/agent-quickstart.md#build-the-standalone-settings-example) without a checkout. Use `<nuski/core/version.h>` to compare the header and linked library versions.
 
 ### 2. Scaffold an App, Query Exact APIs, or Drive via MCP
 
@@ -319,6 +323,8 @@ python3 scripts/quality.py smoke
 python3 scripts/quality.py all
 ```
 
+Release maintainers use `scripts/sign_sdk.py` for detached signatures and `scripts/run_clean_machine_verify.py` to test SDK relocation and consumer builds in an isolated Linux container. See [release artifact checks](docs/testing.md#release-artifact-checks).
+
 ### Release LTO Build, Showcase & Benchmarks
 
 ```sh
@@ -333,7 +339,7 @@ cmake --build --preset release --parallel 6
 ./build/release/nuski_gallery_apex
 
 # Headless audit + Vector PDF 1.4 export verification
-./build/release/nuski_gallery_apex --headless-audit --export-pdf /tmp/nuski_apex.pdf
+./build/release/nuski_gallery_apex --headless-audit --export-pdf build/nuski_apex.pdf
 
 # Open the Buttons tab in the core Gallery or run its 432-case audit matrix
 ./build/release/nuski_gallery
@@ -376,7 +382,7 @@ Nuski is **dual-licensed** under **GNU GPLv3 (`GPL-3.0-only`)** and the **Nuski 
 
 - **Self-serve checkout (Stripe):** [https://cyberfracture.com/nuski/license](https://cyberfracture.com/nuski/license)
 - **Commercial summary & binding EULA:** [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) · [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md) · Enterprise inquiries: `licensing@cyberfracture.com`
-- **Starter & DX carve-outs:** `examples/minimal_starter/**` and README/doc code snippets are `MIT-0`, and standalone DX tooling (`scripts/nuski_api.py`, `scripts/nuski_mcp.py`, `scripts/nuski_scaffold.py`) is `MIT`. See [LICENSING.md](LICENSING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Starter & DX carve-outs:** `examples/minimal_starter/**` and README/doc code snippets are `MIT-0`, and standalone DX tooling (`scripts/nuski_api.py`, `scripts/nuski_mcp.py`, `scripts/nuski_scaffold.py`, `scripts/verify_sdk.py`) is `MIT`. See [LICENSING.md](LICENSING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 > **As-Is & No Active Support Commitment:** Community and self-serve Commercial licenses (Founding Indie, Studio, Business) are provided **"AS IS"**, without warranty of any kind and with no guaranteed support, response time, or SLA (subject to mandatory consumer law where applicable). Optional paid maintenance and SLAs are contracted separately for Enterprise customers — see [SUPPORT.md](SUPPORT.md).
 

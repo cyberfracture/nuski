@@ -80,6 +80,7 @@ LEAK_CHECK_FILES = (
     "docs/compatibility.md",
     "docs/roadmap.md",
     "docs/testing.md",
+    "CHANGELOG.md",
     "tests/fixtures/README.md",
 )
 

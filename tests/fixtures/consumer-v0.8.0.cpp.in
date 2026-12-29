@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone source-compatibility probe for Nuski v0.8.0. Only use installed public headers.
+#include <nuski/core/version.h>
+
+namespace nuski_sdk_v080 {
+
+static_assert(NUSKI_VERSION_AT_LEAST(0, 8, 0));
+static_assert(NUSKI_VERSION_ENCODE(0, 8, 0) <= NUSKI_VERSION);
+
+constexpr nuski::core::Version baseline{0, 8, 0};
+static_assert((nuski::core::version() <=> baseline) >= 0);
+static_assert((baseline <=> nuski::core::Version{1, 0, 0}) < 0);
+static_assert(!nuski::core::versionString().empty());
+
+NUSKI_DEPRECATED("v0.8.0 macro syntax probe") inline int legacyProbe() noexcept { return 1; }
+
+bool checkVersion() {
+    return nuski::core::version() == nuski::core::runtimeVersion() &&
+           nuski::core::versionString() == nuski::core::runtimeVersionString();
+}
+
+} // namespace nuski_sdk_v080
+
+int main() {
+    if (!nuski_sdk_v080::checkVersion()) return 1;
+    return 0;
+}

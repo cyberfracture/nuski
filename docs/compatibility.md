@@ -4,7 +4,7 @@
 
 The compatibility checks cover public C++ declarations, headers, CMake target names and compiled consumer examples. The supported surface consists of documented headers under `include/nuski/` and their exported `Nuski::` targets. Internal `detail` namespaces, private members, files under `src/`, fixtures and examples are implementation details. Applications own their generated starter sources.
 
-The v0.9.0 RC freeze covers the documented source surface across all 20 exported `Nuski::` targets leading to v1.0.0 GA. Keep the 1.0 baseline and subsequent minor-release baselines throughout 1.x. Follow [Governance §2](../GOVERNANCE.md#2-versioning--api-stability-policy) for exceptions. Always rebuild static consumers for the target compiler and platform. Binary ABI compatibility is not guaranteed.
+Nuski `v1.0.0` GA establishes the active `1.x` source-compatibility surface across all 20 exported `Nuski::` targets (promoted from `v0.9.0` RC with zero public API declaration drift, verified via `scripts/check_api_compat.py --exact v0.9.0`). Keep the `1.0.0` baseline and subsequent `1.x` minor-release baselines throughout `1.x`. Follow [Governance §2](../GOVERNANCE.md#2-versioning--api-stability-policy) for exceptions. Always rebuild static consumers for the target compiler and platform. Binary ABI compatibility is not guaranteed.
 
 ### Rules for 1.x maintainers
 
@@ -31,14 +31,14 @@ The v0.9.0 RC freeze covers the documented source surface across all 20 exported
 
 ### 0.9 → 1.0 — Update CMake version requirements
 
-The installed package uses CMake `SameMajorVersion`. A request for `0.9` excludes `1.0`. For a project supporting both release lines, select the intended prefix and omit the version. Once the minimum is GA, require `1.0` to accept compatible 1.x packages.
+Nuski `v1.0.0` GA has zero public API declaration drift from `v0.9.0` RC (`scripts/check_api_compat.py --exact v0.9.0`), so source code that compiled cleanly against `v0.9.0` compiles unchanged against `v1.0.0`. The installed package uses CMake `SameMajorVersion`, so a request for `0.9` excludes `1.0`. For a project supporting both release lines during transition, select the intended prefix and omit the version. Once targeting GA, require `1.0` to accept compatible `1.x` packages.
 
 ```cmake
-# During migration
-find_package(Nuski CONFIG REQUIRED COMPONENTS app agent)
+# Target v1.0.0 GA and compatible 1.x releases
+find_package(Nuski 1.0 CONFIG REQUIRED COMPONENTS app agent)
 
-# After raising the minimum, replace the line above with
-# find_package(Nuski 1.0 CONFIG REQUIRED COMPONENTS app agent)
+# If supporting both 0.9 and 1.0 prefixes during transition, omit the version:
+# find_package(Nuski CONFIG REQUIRED COMPONENTS app agent)
 ```
 
 ### Historical exceptions for older consumers
@@ -68,8 +68,8 @@ The [release fixtures](../tests/fixtures/README.md) preserve API snapshots begin
 | v0.3.0 | `frozen_consumer` builds the original starter. |
 | v0.4.0 and v0.4.1 | `frozen_app` builds the shared managed starter, custom window and input visitor. The two tags have separate API checks. |
 | v0.5.0 through v0.7.0 | `frozen_v050`, `frozen_v060` and `frozen_v070` cover input, shared resources and larger workloads respectively. |
-| v0.8.0 → v0.9.0 RC | Freeze the distribution consumer and version queries against the v0.8.0 snapshot. Rebuild it with the RC SDK alongside the standalone settings example. |
-| v0.9.0 RC → v1.0.0 GA | Retain the tagged RC snapshot and consumer. Check deprecation metadata and build the standalone 20-module consumer (`tests/sdk_19mod`) against the relocated GA candidate. |
+| v0.8.0 | `frozen_v080` (`consumer-v0.8.0.cpp.in`) checks `<nuski/core/version.h>` compile-time and runtime version queries alongside the standalone settings example. |
+| v0.9.0 (verified byte-identical at v1.0.0 GA) | `nuski-v0.9.0.json.gz` and `consumer-v0.9.0.cpp.in` cover the 20-module freeze (`Nuski::editing`, `gfx::EditorRow`, `richtext::BlockViewport`, presentation clock/refresh queries, and version checks). Verified byte-identical at `v1.0.0` GA via `scripts/check_api_compat.py --exact v0.9.0`, alongside the standalone 20-module consumer (`tests/sdk_19mod`). |
 
 ## Moving a 0.4 application to 0.5
 
@@ -128,8 +128,8 @@ python3 scripts/package_sdk.py build/sdk --reference-apps --source-archive
 
 The `sdk` preset builds Release libraries and demos without test hooks, local font fixture paths or link-time optimization. Consumers still need a compatible C++ toolchain and runtime. To ship a separate LTO build for a matching toolchain, configure a fresh directory with `cmake --preset release -B build/sdk-lto -DNUSKI_BUILD_TESTS=OFF -DNUSKI_REQUIRE_LTO=ON`. Build and package that directory separately. The archive's `nuski-sdk.json` records the compiler, version, build configuration, LTO and test settings.
 
-The package commands stage local files only. The source archive defaults to `HEAD`, so build from the same clean revision. Follow the [signing and verification steps](testing.md#release-artifact-checks). Publish a release candidate after the automated checks pass. Promote it to 1.0 only after all desktop evidence is collected and regressions are resolved.
+The package commands stage local files only. The source archive defaults to `HEAD`, so build from the same clean revision. Follow the [signing and verification steps](testing.md#release-artifact-checks). Publish a release candidate after the automated checks pass, and promote to a GA release only after all cross-OS qualification evidence is collected and regressions are resolved (`v1.0.0` GA was promoted from `v0.9.0` RC with zero public API declaration drift).
 
 The `installed_sdk` test builds the `sdk` preset in a separate directory and tests the extracted distribution, including the registered [frozen consumers](#frozen-consumers). The Linux, macOS and Windows jobs retain the verified ZIP and matching checksum. To recheck the same artifact with another compatible toolchain, run `python3 tests/test_installed_sdk.py path/to/nuski.zip c++` with its adjacent `.zip.sha256` file. Pass `--lto` only for a separately packaged LTO build.
 
-The v0.4.1 starter and API specification are byte-identical to v0.4.0. The two releases share frozen consumers and retain separate declaration checks. For 0.4.x maintenance tags run `python3 scripts/check_api_compat.py --exact v0.4.0` to catch additions as well as removals.
+The v0.4.1 starter and API specification are byte-identical to v0.4.0. The two releases share frozen consumers and retain separate declaration checks. For 0.4.x maintenance tags run `python3 scripts/check_api_compat.py --exact v0.4.0` to catch additions as well as removals. Similarly, `v1.0.0` GA is byte-identical to `v0.9.0` RC (verified with `python3 scripts/check_api_compat.py --exact v0.9.0`).

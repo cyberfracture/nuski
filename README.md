@@ -35,7 +35,7 @@
 
 ---
 
-**[Release status](CHANGELOG.md)** · v0.8.0 Distribution is shipped. The v0.9.0 RC source freeze is in progress, freezing all 20 exported CMake modules for v1.0.0 GA. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for CMake and API changes.
+**[Release status](CHANGELOG.md)** · **Nuski v1.0.0 GA** is shipped across all 20 exported CMake modules with active 1.x source compatibility (promoted from v0.9.0 RC with zero public API declaration drift). See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for upgrading from 0.x.
 
 ## Why Nuski?
 
@@ -62,7 +62,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
-  GIT_TAG        v0.8.0
+  GIT_TAG        v1.0.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
@@ -72,7 +72,7 @@ add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
 
-The starter links `Nuski::app` for managed windows and `Nuski::agent` for headless audits. With an installed SDK, use `find_package(Nuski CONFIG REQUIRED COMPONENTS app agent)` and the same link line. Apps that manage their own event loop and presenter can still link `Nuski::ui` and `Nuski::gpu` directly.
+The starter links `Nuski::app` for managed windows and `Nuski::agent` for headless audits. With an installed SDK, use `find_package(Nuski 1.0 CONFIG REQUIRED COMPONENTS app agent)` and the same link line. Apps that manage their own event loop and presenter can still link `Nuski::ui` and `Nuski::gpu` directly.
 
 For a prebuilt SDK, choose a [matching toolchain](docs/compatibility.md#compiler--distribution-compatibility-matrix) and [verify the signed ZIP offline](SECURITY.md#release-artifact-verification) with `verify_sdk.py` before extraction. Build the [standalone `examples/settings` project](docs/agent-quickstart.md#build-the-standalone-settings-example) without a checkout. Use `<nuski/core/version.h>` to compare the header and linked library versions.
 

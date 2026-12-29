@@ -52,7 +52,7 @@ The RFC 8032 Ed25519 verifier uses only the Python 3 standard library and has ze
 Set `zip` to the published filename. Verify both signatures over the original bytes. Compare the printed SHA-256 digest with the entry for that exact filename in the authenticated `SHA256SUMS`.
 
 ```sh
-zip='nuski-0.8.0-linux-x86_64-gnu-13.2.0-release.zip'
+zip='nuski-1.0.0-linux-x86_64-gnu-13.2.0-release.zip'
 ssh-keygen -Y verify -f allowed_signers -I release@cyberfracture.com -n nuski-release -s "$zip.sig" < "$zip" &&
 ssh-keygen -Y verify -f allowed_signers -I release@cyberfracture.com -n nuski-release -s SHA256SUMS.sig < SHA256SUMS &&
 shasum -a 256 "$zip"
@@ -64,7 +64,6 @@ On systems with GNU coreutils, `sha256sum "$zip"` also prints the digest. These 
 
 | Release Line | Security Triage Status |
 | --- | --- |
-| Latest `1.x` release, starting at `1.0.0` GA | Best-effort triage |
-| `0.9.0` RC | Best-effort triage during the freeze leading to GA |
-| Older `0.x` tags | Unmaintained (upgrade to latest) |
+| **`1.x` (`1.0.0`, Current GA)** | Best-effort triage |
+| `0.x` (including `0.9.0` RC) | Superseded by `1.0.0` (upgrade to latest `1.x`) |
 | Enterprise LTS branches (`1.x+`) | Per separately signed Enterprise Maintenance Schedule |

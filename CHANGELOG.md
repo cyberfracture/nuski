@@ -1,14 +1,24 @@
 # Nuski changelog
 
-## v0.9.0 — Release candidate (in progress)
+## [1.0.0] — 2026-12-28
 
-- Freeze documented C++ declarations and all 20 exported CMake targets for v1.0.0 GA. Apply the [1.x compatibility rules](GOVERNANCE.md#2-versioning--api-stability-policy) and record deprecations in the API specification.
+**Nuski 1.0.0 General Availability (GA)**
+
+- Promoted from `v0.9.0` RC with **zero public API declaration drift** (`scripts/check_api_compat.py --exact v0.9.0` byte-identical).
+- Ships 20 acyclic static C++20 modules (`Nuski::core` through `Nuski::editing`) with zero third-party C/C++ libraries, activating the [1.x source-compatibility guarantee](GOVERNANCE.md#2-versioning--api-stability-policy) across all documented public headers and exported `Nuski::*` CMake targets.
+- Completed cross-OS qualification across Linux (GCC and Clang, ASan/UBSan/LSan sanitizers, Release LTO, and clean-machine Ubuntu 24.04 Podman `--network=none` verification), macOS Apple Silicon (AppleClang and matched Release LTO A-B-B-A benchmarks), and Windows 11 x64 (MSVC, Visual Studio 17 2022 Release/Debug CRT guard checks, and matched Release LTO A-B-B-A benchmarks).
+- Publishes signed relocatable SDKs, standalone reference applications, the corresponding GPLv3 source archive, and the pure-Python standard-library offline `SSHSIG` Ed25519 verifier (`scripts/verify_sdk.py`; see [release artifact verification](SECURITY.md#release-artifact-verification)).
+- Preserves the [migration guide](docs/compatibility.md#migration-from-07-to-10) and [release qualification checklist](docs/compatibility.md#candidate-checklist) for `0.x` adopters upgrading to `1.0.0` (`find_package(Nuski 1.0 CONFIG REQUIRED ...)`).
+
+## v0.9.0 — Release candidate
+
+- Froze documented C++ declarations and all 20 exported CMake targets for v1.0.0 GA. Applied the [1.x compatibility rules](GOVERNANCE.md#2-versioning--api-stability-policy) and recorded deprecation metadata in the API specification.
 - Added the 20th module, `Nuski::editing` (`<nuski/editing/text.h>`, `<nuski/editing/pages.h>`, `<nuski/editing/checkpoint.h>`), providing `Selection`, `plan`, `Lines`, `transformLines`, `PieceBuffer`, `TextPage`, and `Checkpoint` on top of `Nuski::core`.
 - Added `gfx::EditorRow` (`<nuski/gfx/editor_row.h>`) for visual caret navigation and hit-testing in shaped rows, and `richtext::BlockViewport` (`<nuski/richtext/block_viewport.h>`) for variable-height block viewports.
 - Updated `WindowSession` to restore an eligible focused control on reactivation and process queued input before native close requests; updated `desktop::DesktopNotification` so `clicked` fires at most once per notification or replacement while `actionInvoked` still reports each server action.
 - Added defaulted `window::Window::presentationClockIsMonotonic()` and `window::Window::presentationRefreshNs()` queries for presentation timestamp and refresh-period reporting.
 - Extended `NuskiCompilerCheck.cmake` to detect MSVC multi-config `/MT[d]` and `/MD[d]` runtime mismatches across all four CRT variants and map all 20 imported `Nuski::*` targets.
-- Qualify the relocated SDK with the 20-module standalone consumer (`tests/sdk_19mod`) and frozen applications. Follow the [release workflow](docs/compatibility.md#candidate-checklist) and [migration guide](docs/compatibility.md#migration-from-07-to-10) before promotion.
+- Qualified the relocated SDK with the 20-module standalone consumer (`tests/sdk_19mod`) and frozen applications following the [release workflow](docs/compatibility.md#candidate-checklist) and [migration guide](docs/compatibility.md#migration-from-07-to-10).
 
 ## v0.8.0 — Distribution
 

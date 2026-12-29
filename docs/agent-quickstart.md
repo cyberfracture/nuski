@@ -4,7 +4,7 @@ This guide covers **consuming Nuski** to build, test, and ship standalone C++20 
 
 ---
 
-v0.8.0 Distribution is shipped. The v0.9.0 RC freeze is stabilizing the 20-module public surface (including `Nuski::editing`) for v1.0.0 GA. The `FetchContent` example below pins v0.8.0; see the [migration guide](compatibility.md#migration-from-07-to-10) when adopting v0.9.0 RC or upgrading toward v1.0.0.
+**Nuski v1.0.0 GA** is shipped across all 20 exported modules (including `Nuski::editing`) with active `1.x` source compatibility. The `FetchContent` and `find_package` examples below target `v1.0.0`; see the [migration guide](compatibility.md#migration-from-07-to-10) when upgrading from `0.x`.
 
 ## 1. Prerequisites
 
@@ -29,7 +29,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/cyberfracture/nuski.git
-  GIT_TAG        v0.8.0
+  GIT_TAG        v1.0.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
@@ -54,7 +54,7 @@ python3 scripts/package_sdk.py build/sdk
 Pass the SDK prefix to CMake as shown below. In an existing CMake project, link the application and agent targets with these lines.
 
 ```cmake
-find_package(Nuski CONFIG REQUIRED COMPONENTS app agent)
+find_package(Nuski 1.0 CONFIG REQUIRED COMPONENTS app agent)
 target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
 ```
 

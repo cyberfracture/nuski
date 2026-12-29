@@ -29,10 +29,10 @@ The shipped release includes relocatable SDKs, reference applications and a sour
 
 Maintainers sign archives and checksums with `scripts/sign_sdk.py`. Consumers can [verify them offline](../SECURITY.md#release-artifact-verification) with `verify_sdk.py`. The [clean-machine check](testing.md#release-artifact-checks) uses `scripts/run_clean_machine_verify.py` to build consumers without a checkout.
 
-## v0.9.0 · RC freeze in progress
+## v0.9.0 · Release candidate freeze (shipped)
 
-Freeze the documented C++ surface and all 20 exported targets (including `Nuski::editing`). Track deprecations in the API specification, compile [frozen consumers](compatibility.md#frozen-consumers) and test the standalone 20-module consumer (`tests/sdk_19mod`) after SDK relocation. Validate the [migration guide](compatibility.md#migration-from-07-to-10) with independent applications.
+Froze the documented C++ surface and all 20 exported targets (including `Nuski::editing`). Recorded deprecation metadata in the API specification, compiled [frozen consumers](compatibility.md#frozen-consumers), and qualified the standalone 20-module consumer (`tests/sdk_19mod`) after SDK relocation alongside the [migration guide](compatibility.md#migration-from-07-to-10).
 
-## v1.0.0 · General availability
+## v1.0.0 · General availability (shipped)
 
-Repeat the [release qualification checklist](compatibility.md#candidate-checklist) on the final candidate, including hands-on accessibility, input methods, drag sessions and display changes. Resolve regressions before tagging GA. Retain the 1.0 baseline throughout 1.x under the [source stability policy](../GOVERNANCE.md#2-versioning--api-stability-policy).
+Promoted from `v0.9.0` RC with zero public API declaration drift (`scripts/check_api_compat.py --exact v0.9.0`) after completing the [release qualification checklist](compatibility.md#candidate-checklist) across Linux, macOS Apple Silicon, and Windows 11 x64. Ships signed relocatable SDKs, standalone reference applications, the corresponding GPLv3 source archive, and the offline `SSHSIG` Ed25519 verifier. The `1.0.0` baseline is retained throughout `1.x` under the active [source stability policy](../GOVERNANCE.md#2-versioning--api-stability-policy).

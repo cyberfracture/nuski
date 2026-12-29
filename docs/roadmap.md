@@ -23,15 +23,15 @@ Build settings persistence and window restoration into the reference application
 
 Profile a large table, a document editor and multiple windows using representative data. Measure layout passes, allocations, memory and frame time separately. Keep selection and scroll anchors stable across edits, sorting, filtering and delayed data. Use matched physical hosts for timing comparisons. Add repeatable regression tests for each measured improvement.
 
-## v0.8.0 · Distribution complete
+## v0.8.0 · Distribution (shipped)
 
-The release includes relocatable SDKs, reference applications and a source archive. The standalone `examples/settings` project builds with an installed SDK. Consumers can check header and library versions with `<nuski/core/version.h>` and identify toolchain mismatches through `NuskiCompilerCheck.cmake`.
+The shipped release includes relocatable SDKs, reference applications and a source archive. The standalone `examples/settings` project builds with an installed SDK. Consumers can check header and library versions with `<nuski/core/version.h>` and identify toolchain mismatches through `NuskiCompilerCheck.cmake`.
 
 Maintainers sign archives and checksums with `scripts/sign_sdk.py`. Consumers can [verify them offline](../SECURITY.md#release-artifact-verification) with `verify_sdk.py`. The [clean-machine check](testing.md#release-artifact-checks) uses `scripts/run_clean_machine_verify.py` to build consumers without a checkout.
 
 ## v0.9.0 · RC freeze in progress
 
-Freeze the documented C++ surface and 19 exported targets. Track deprecations in the API specification, compile [frozen consumers](compatibility.md#frozen-consumers) and test the standalone 19-module consumer after SDK relocation. Validate the [migration guide](compatibility.md#migration-from-07-to-10) with independent applications.
+Freeze the documented C++ surface and all 20 exported targets (including `Nuski::editing`). Track deprecations in the API specification, compile [frozen consumers](compatibility.md#frozen-consumers) and test the standalone 20-module consumer (`tests/sdk_19mod`) after SDK relocation. Validate the [migration guide](compatibility.md#migration-from-07-to-10) with independent applications.
 
 ## v1.0.0 · General availability
 

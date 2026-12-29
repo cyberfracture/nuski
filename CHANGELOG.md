@@ -2,8 +2,13 @@
 
 ## v0.9.0 — Release candidate (in progress)
 
-- Freeze documented C++ declarations and all 19 exported CMake targets for v1.0.0 GA. Apply the [1.x compatibility rules](GOVERNANCE.md#2-versioning--api-stability-policy) and record deprecations in the API specification.
-- Qualify the relocated SDK with a standalone 19-module consumer and frozen applications. Follow the [release workflow](docs/compatibility.md#candidate-checklist) and [migration guide](docs/compatibility.md#migration-from-07-to-10) before promotion.
+- Freeze documented C++ declarations and all 20 exported CMake targets for v1.0.0 GA. Apply the [1.x compatibility rules](GOVERNANCE.md#2-versioning--api-stability-policy) and record deprecations in the API specification.
+- Added the 20th module, `Nuski::editing` (`<nuski/editing/text.h>`, `<nuski/editing/pages.h>`, `<nuski/editing/checkpoint.h>`), providing `Selection`, `plan`, `Lines`, `transformLines`, `PieceBuffer`, `TextPage`, and `Checkpoint` on top of `Nuski::core`.
+- Added `gfx::EditorRow` (`<nuski/gfx/editor_row.h>`) for visual caret navigation and hit-testing in shaped rows, and `richtext::BlockViewport` (`<nuski/richtext/block_viewport.h>`) for variable-height block viewports.
+- Updated `WindowSession` to restore an eligible focused control on reactivation and process queued input before native close requests; updated `desktop::DesktopNotification` so `clicked` fires at most once per notification or replacement while `actionInvoked` still reports each server action.
+- Added defaulted `window::Window::presentationClockIsMonotonic()` and `window::Window::presentationRefreshNs()` queries for presentation timestamp and refresh-period reporting.
+- Extended `NuskiCompilerCheck.cmake` to detect MSVC multi-config `/MT[d]` and `/MD[d]` runtime mismatches across all four CRT variants and map all 20 imported `Nuski::*` targets.
+- Qualify the relocated SDK with the 20-module standalone consumer (`tests/sdk_19mod`) and frozen applications. Follow the [release workflow](docs/compatibility.md#candidate-checklist) and [migration guide](docs/compatibility.md#migration-from-07-to-10) before promotion.
 
 ## v0.8.0 — Distribution
 

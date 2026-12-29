@@ -4,7 +4,7 @@ This guide covers **consuming Nuski** to build, test, and ship standalone C++20 
 
 ---
 
-The v0.8.0 Distribution milestone is complete. The v0.9.0 RC source freeze is in progress toward v1.0.0 GA. The examples use v0.8.0. See the [migration guide](compatibility.md#migration-from-07-to-10) when switching versions.
+v0.8.0 Distribution is shipped. The v0.9.0 RC freeze is stabilizing the 20-module public surface (including `Nuski::editing`) for v1.0.0 GA. The `FetchContent` example below pins v0.8.0; see the [migration guide](compatibility.md#migration-from-07-to-10) when adopting v0.9.0 RC or upgrading toward v1.0.0.
 
 ## 1. Prerequisites
 

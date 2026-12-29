@@ -35,7 +35,7 @@
 
 ---
 
-**[Release status](CHANGELOG.md)** · v0.8.0 Distribution is complete. The v0.9.0 RC source freeze is in progress toward v1.0.0 GA. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for CMake and API changes.
+**[Release status](CHANGELOG.md)** · v0.8.0 Distribution is shipped. The v0.9.0 RC source freeze is in progress, freezing all 20 exported CMake modules for v1.0.0 GA. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for CMake and API changes.
 
 ## Why Nuski?
 
@@ -162,7 +162,7 @@ For AI coding assistants (Cursor, Claude Code, Codex, Antigravity, Copilot), poi
   <img src="docs/assets/nuski-architecture.jpg" alt="Nuski Engine Architecture — Acyclic Modular CMake Libraries" width="100%" />
 </p>
 
-Nuski provides **acyclic static CMake libraries**. Applications link the modules they use. The Linux CI size budget applies only to the low-level rendering probe.
+Nuski provides **20 acyclic static CMake libraries**. Applications link the modules they use. The Linux CI size budget applies only to the low-level rendering probe.
 
 ```mermaid
 flowchart TB

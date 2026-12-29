@@ -4,7 +4,7 @@
 
 The compatibility checks cover public C++ declarations, headers, CMake target names and compiled consumer examples. The supported surface consists of documented headers under `include/nuski/` and their exported `Nuski::` targets. Internal `detail` namespaces, private members, files under `src/`, fixtures and examples are implementation details. Applications own their generated starter sources.
 
-The v0.9.0 RC freeze covers the documented source surface leading to v1.0.0 GA. Keep the 1.0 baseline and subsequent minor-release baselines throughout 1.x. Follow [Governance §2](../GOVERNANCE.md#2-versioning--api-stability-policy) for exceptions. Always rebuild static consumers for the target compiler and platform. Binary ABI compatibility is not guaranteed.
+The v0.9.0 RC freeze covers the documented source surface across all 20 exported `Nuski::` targets leading to v1.0.0 GA. Keep the 1.0 baseline and subsequent minor-release baselines throughout 1.x. Follow [Governance §2](../GOVERNANCE.md#2-versioning--api-stability-policy) for exceptions. Always rebuild static consumers for the target compiler and platform. Binary ABI compatibility is not guaranteed.
 
 ### Rules for 1.x maintainers
 
@@ -17,13 +17,17 @@ The v0.9.0 RC freeze covers the documented source surface leading to v1.0.0 GA. 
 
 ### 0.7 → 0.8 — Select and verify the SDK
 
-1. Match the archive to the [compiler matrix](#compiler--distribution-compatibility-matrix), [verify its signature](../SECURITY.md#release-artifact-verification) and extract it to a fresh prefix. Set `CMAKE_PREFIX_PATH` to that prefix in a new build directory. Rebuild all static dependents.
+1. Match the archive to the [compiler matrix](#compiler--distribution-compatibility-matrix), [verify its signature](../SECURITY.md#release-artifact-verification) and extract it to a fresh prefix. Set `CMAKE_PREFIX_PATH` to that prefix in a new build directory, and reconfigure with a fresh build directory when switching between a source checkout and a packaged SDK. Match the compiler, target architecture and runtime — on MSVC this includes static vs. dynamic CRT (`/MT[d]` vs. `/MD[d]`) and Debug vs. Release iterator mode. Rebuild all static dependents.
 2. Include `<nuski/core/version.h>` and link `Nuski::core` for version diagnostics. Use `NUSKI_VERSION_AT_LEAST(0, 8, 0)` for compile-time feature guards. Compare `nuski::core::version()` from the headers with `nuski::core::runtimeVersion()` from the linked library to diagnose mixed installations. For builds that still accept 0.7 headers, guard the include and all version checks with `#if __has_include(<nuski/core/version.h>)`.
 3. Build the standalone [settings example](agent-quickstart.md#build-the-standalone-settings-example) from the extracted SDK to confirm package discovery independently of your application.
+4. Check `ui::Widget` subclasses for `requestFrame()` name hiding. A subclass of `ui::Widget` inherits `void requestFrame() const`, which can hide an application helper of the same name. If the helper only requests a frame on the current window, replace `requestFrame(self.contextPtr())` with `self.requestFrame()`. This is safe before attachment and after detachment. Qualify any application helper that also performs other work.
 
-### 0.8 → 0.9 — Review deprecations
+### 0.8 → 0.9 — Review deprecations and 20-module RC updates
 
-Rebuild with warnings enabled. Check the RC API specification for declarations marked `NUSKI_DEPRECATED("use the replacement")`. Follow the replacement named in each diagnostic and test both old and new call sites during migration. If warnings block a staged upgrade, define `NUSKI_NO_DEPRECATED_WARNINGS` on the affected consumer target before including Nuski headers. Remove the definition after migration. It suppresses diagnostics without changing which declarations are available.
+- **Deprecations:** Rebuild with warnings enabled. Check the RC API specification for declarations marked `NUSKI_DEPRECATED("use the replacement")`. Follow the replacement named in each diagnostic and test both old and new call sites during migration. If warnings block a staged upgrade, define `NUSKI_NO_DEPRECATED_WARNINGS` on the affected consumer target before including Nuski headers. Remove the definition after migration. It suppresses diagnostics without changing which declarations are available.
+- **20th module (`Nuski::editing`) and editor helpers:** Applications using the new text model can request the `editing` CMake component or check `if(TARGET Nuski::editing)` in a source build. The target depends only on `Nuski::core`, and its selections and lines (`Selection`, `plan`, `Lines`, `transformLines`, `PieceBuffer`, `TextPage`, `Checkpoint`) use UTF-8 byte offsets. For visual caret motion in a shaped row, use `gfx::EditorRow` from `Nuski::gfx`. For variable-height blocks, use `richtext::BlockViewport` from `Nuski::richtext`.
+- **Window reactivation, close ordering and notifications:** `WindowSession` restores an eligible focused control on reactivation, and a native close request follows queued input. Recheck editor focus after switching windows and confirm the last character is saved on close. `desktop::DesktopNotification::clicked` fires at most once per notification or replacement while `actionInvoked` still reports each server action.
+- **Presentation clock and refresh queries:** `window::Window::presentationClockIsMonotonic()` defaults to `false`. Compare presentation timestamps with a monotonic clock only when the backend confirms compatibility. Treat zero from `window::Window::presentationRefreshNs()` as an unknown or variable refresh period. Both virtual queries have defaults for custom `Window` backends.
 
 ### 0.9 → 1.0 — Update CMake version requirements
 
@@ -41,6 +45,7 @@ find_package(Nuski CONFIG REQUIRED COMPONENTS app agent)
 
 - **Overload selection in 0.7.** Ordinary `list.select(index)` calls still work. The new two-argument overload makes `auto fn = &VirtualList::select` ambiguous. With `using nuski::ui::VirtualList;`, write `auto fn = static_cast<void (VirtualList::*)(std::size_t)>(&VirtualList::select);` to select the original overload.
 - **Shared sprites in 0.6.** `UiContext::sprites` is a reference. Replace a pointer-to-member such as `&UiContext::sprites` with an accessor such as `[](nuski::ui::UiContext& ctx) -> auto& { return ctx.sprites; }`. Keep the shared text resources alive while using that reference. See the [reviewed declaration change](#reviewed-declaration-change) for cache keys and type checks.
+- **Tray options from 0.1 or 0.2.** When migrating a tray from 0.1 or 0.2, set the `title`, `iconName`, `icon` and `menu` members of `desktop::TrayOptions` by name. The fourth field is now `icons`, the optional list of icon sizes. A positional initializer with the menu in that slot fails to compile.
 
 ## Compiler & Distribution Compatibility Matrix
 
@@ -50,9 +55,9 @@ Use these toolchains for the standard non-LTO Release SDKs. Check the actual com
 | --- | --- | --- |
 | Ubuntu 24.04+ x86_64 | GCC 13 or Clang 18 | Use `libstdc++` with either compiler. |
 | macOS 15+ arm64 | AppleClang | Target arm64 and respect the SDK deployment target. |
-| Windows 11 x64 | MSVC | Build Release with the dynamic CRT (`/MD`). Build from source for Debug (`/MDd`) or static CRT (`/MT`). |
+| Windows 11 x64 | MSVC | Build Release with the dynamic CRT (`/MD`). Build from source for Debug (`/MDd`) or static CRT (`/MT`, `/MTd`). |
 
-During `find_package`, `NuskiCompilerCheck.cmake` checks architecture, Linux standard library and MSVC runtime settings. LTO archives additionally require the same compiler family and major version. Prefer a matching archive or rebuild from source. Use `-DNUSKI_SKIP_COMPILER_CHECK=ON` only after independently confirming compatibility. It skips configuration checks and cannot make mismatched binaries compatible.
+During `find_package`, `NuskiCompilerCheck.cmake` checks architecture, Linux standard library and MSVC runtime settings — including multi-config Debug/Release iterator modes and all four CRT variants (`/MD`, `/MDd`, `/MT`, `/MTd`) across all 20 imported `Nuski::*` targets. LTO archives additionally require the same compiler family and major version. Prefer a matching archive or rebuild from source. Use `-DNUSKI_SKIP_COMPILER_CHECK=ON` only after independently confirming compatibility. It skips configuration checks and cannot make mismatched binaries compatible.
 
 ## Frozen consumers
 
@@ -64,7 +69,7 @@ The [release fixtures](../tests/fixtures/README.md) preserve API snapshots begin
 | v0.4.0 and v0.4.1 | `frozen_app` builds the shared managed starter, custom window and input visitor. The two tags have separate API checks. |
 | v0.5.0 through v0.7.0 | `frozen_v050`, `frozen_v060` and `frozen_v070` cover input, shared resources and larger workloads respectively. |
 | v0.8.0 → v0.9.0 RC | Freeze the distribution consumer and version queries against the v0.8.0 snapshot. Rebuild it with the RC SDK alongside the standalone settings example. |
-| v0.9.0 RC → v1.0.0 GA | Retain the tagged RC snapshot and consumer. Check deprecation metadata and build the standalone 19-module consumer against the relocated GA candidate. |
+| v0.9.0 RC → v1.0.0 GA | Retain the tagged RC snapshot and consumer. Check deprecation metadata and build the standalone 20-module consumer (`tests/sdk_19mod`) against the relocated GA candidate. |
 
 ## Moving a 0.4 application to 0.5
 
@@ -103,20 +108,6 @@ Rebuild the application and any static dependents with the same SDK. Version 0.7
 The `v0.6.0` public API snapshot (`tests/fixtures/nuski-v0.6.0.json.gz`), empty reviewed-change list (`tests/fixtures/api-reviewed-v0.6.0.json`), and standalone frozen consumer (`frozen_v060`) are registered alongside `v0.2.2`–`v0.5.0` in `scripts/check_api_compat.py` and `tests/sdk/CMakeLists.txt`.
 
 See the [desktop roadmap](roadmap.md) for subsequent milestones.
-
-## Updating older applications to 0.8
-
-Rebuild all consumers using the same checkout or installed SDK. A subclass of `ui::Widget` inherits `void requestFrame() const`. This member can hide an application helper of the same name. If the helper only requests a frame on the current window, replace `requestFrame(self.contextPtr())` with `self.requestFrame()`. This is safe before attachment and after detachment. Qualify any application helper that also performs other work.
-
-When migrating a tray from 0.1 or 0.2, set the `title`, `iconName`, `icon` and `menu` members of `desktop::TrayOptions` by name. The fourth field is now `icons`, the optional list of icon sizes. A positional initializer with the menu in that slot fails to compile.
-
-For an installed SDK, match the compiler, target architecture and runtime to the package. On MSVC this includes the static or dynamic runtime and the Debug or Release iterator mode. Reconfigure with a fresh build directory when switching between a source checkout and a packaged SDK.
-
-### Changes in the development tree since v0.8.0
-
-- Applications using the new text model can request the `editing` CMake component or check `if(TARGET Nuski::editing)` in a source build. The target depends only on `Nuski::core`. Its selections and lines use UTF-8 byte offsets. For visual caret motion in a shaped row, use `gfx::EditorRow` from `Nuski::gfx`. For variable-height blocks, use `richtext::BlockViewport` from `Nuski::richtext`.
-- `WindowSession` restores an eligible focused control on reactivation. A native close request follows queued input. Recheck editor focus after switching windows and the last character saved on close.
-- `window::Window::presentationClockIsMonotonic()` defaults to false. Compare presentation timestamps with a monotonic clock only when the backend confirms compatibility. Treat zero from `presentationRefreshNs()` as an unknown refresh period. Both queries have defaults for custom backends.
 
 ## Candidate checklist
 

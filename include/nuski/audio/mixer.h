@@ -44,6 +44,10 @@ struct PlayOptions {
 
 // Real-time-safe stereo audio mixer with 32 fixed voices, 4 buses, 256-slot
 // immutable clip registry, and lock-free 256-entry SPSC command ring.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
 class AudioMixer {
 public:
     AudioMixer() noexcept;
@@ -168,5 +172,8 @@ private:
     std::array<Voice, kMaxVoices> voices_{};
     std::uint64_t nextBirthOrder_{1u};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 } // namespace nuski::audio

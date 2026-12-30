@@ -66,14 +66,15 @@ private:
         desc.mFramesPerPacket = 1u;
         desc.mChannelsPerFrame = kDefaultChannels;
         desc.mBitsPerChannel = 32u;
-        desc.mBytesPerFrame = kDefaultChannels * sizeof(float);
+        desc.mBytesPerFrame = kDefaultChannels * static_cast<UInt32>(sizeof(float));
         desc.mBytesPerPacket = desc.mBytesPerFrame;
         return AudioQueueNewOutput(&desc, &CoreAudioOutput::audioQueueCallback, this,
                                    nullptr, nullptr, 0u, &queue_) == noErr;
     }
 
     bool primeBuffers() noexcept {
-        const UInt32 byteSize = bufferFrames_ * kDefaultChannels * sizeof(float);
+        const UInt32 byteSize =
+            bufferFrames_ * kDefaultChannels * static_cast<UInt32>(sizeof(float));
         for (std::size_t i = 0u; i < kCoreAudioBufferCount; ++i) {
             if (AudioQueueAllocateBuffer(queue_, byteSize, &buffers_[i]) != noErr) {
                 return false;

@@ -108,10 +108,12 @@ void afterglowRowSwar(std::uint8_t* curr, std::uint8_t* prev, std::size_t pixelC
     }
 }
 
+#if !NUSKI_HOLO_NEON
 void dotHaloRowSwar(std::uint8_t* row, std::size_t pixelCount, unsigned x0,
                     const HaloParams& params) noexcept {
     dotHaloScalarTail(row, pixelCount, x0, params);
 }
+#endif
 
 #if NUSKI_HOLO_NEON
 

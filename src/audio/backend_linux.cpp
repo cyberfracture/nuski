@@ -218,7 +218,8 @@ std::unique_ptr<AudioOutput> tryOpenPulseSimple(const AudioEngineOptions& option
         kDefaultSampleRate,
         static_cast<std::uint8_t>(kDefaultChannels),
     };
-    const std::uint32_t targetBytes = options.bufferFrames * kDefaultChannels * sizeof(float) * 2u;
+    const std::uint32_t targetBytes =
+        options.bufferFrames * kDefaultChannels * static_cast<std::uint32_t>(sizeof(float)) * 2u;
     const linux_abi::PaBufferAttr attr{
         linux_abi::kPaInvalidAttr,
         targetBytes,

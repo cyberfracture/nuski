@@ -46,6 +46,10 @@ std::unique_ptr<AudioOutput> createPlatformOutput(const AudioEngineOptions& opti
 
 // High-level audio playback engine owning an AudioMixer and platform audio sink.
 // Respects NUSKI_AUDIO_BACKEND=null and SDL_AUDIO_DRIVER=dummy for silent offscreen execution.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
 class AudioEngine {
 public:
     explicit AudioEngine(AudioEngineOptions options = {});
@@ -85,5 +89,8 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<AudioBackendKind> activeBackend_{AudioBackendKind::Null};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 } // namespace nuski::audio

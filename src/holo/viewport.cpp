@@ -325,8 +325,10 @@ bool HoloViewport::onMove(const ui::PointerMoveEvent& e, ui::UiContext&) {
 }
 
 bool HoloViewport::onScroll(const ui::ScrollEvent& e, ui::UiContext&) {
-    if (!states.enabled || !interactiveZoom || e.deltaY == 0.0f) return false;
-    const float factor = e.deltaY > 0.0f ? 1.12f : (1.0f / 1.12f);
+    if (!states.enabled || !interactiveZoom || !std::isfinite(e.deltaY) || e.deltaY == 0.0f) {
+        return false;
+    }
+    const float factor = e.deltaY < 0.0f ? 1.12f : (1.0f / 1.12f);
     if (interactiveGeo) {
         geo.zoomBy(factor);
     } else {

@@ -96,6 +96,10 @@ struct PointerButtonEvent {
     std::uint8_t clickCount = 1;
 };
 
+// Cross-platform wheel/scroll convention unified across Wayland, XCB, Win32, and macOS:
+//   deltaY > 0: scroll down / wheel rolled toward user (zoom out, step down).
+//   deltaY < 0: scroll up   / wheel rolled away from user (zoom in, step up).
+//   deltaX > 0: scroll right; deltaX < 0: scroll left.
 struct ScrollEvent {
     float x = 0.0f;
     float y = 0.0f;

@@ -176,9 +176,26 @@ void testInteractiveOrbitZoomClick() {
     ctx.dispatch(vp, window::PointerButtonEvent{145.0f, 82.0f, ui::MouseButton::Left, false, 0});
     check(vp.orbit.yaw != yaw0);
 
-    // Wheel zooms camera.
-    ctx.dispatch(vp, window::ScrollEvent{160.0f, 100.0f, 0.0f, 1.0f, 0});
-    check(vp.orbit.fovScale != fov0);
+    // Wheel up (deltaY < 0) zooms in; wheel down (deltaY > 0) zooms out.
+    ctx.dispatch(vp, window::ScrollEvent{160.0f, 100.0f, 0.0f, -48.0f, 0});
+    check(vp.orbit.fovScale > fov0);
+    const float fovZoomedIn = vp.orbit.fovScale;
+    ctx.dispatch(vp, window::ScrollEvent{160.0f, 100.0f, 0.0f, 48.0f, 0});
+    check(vp.orbit.fovScale < fovZoomedIn);
+    ctx.dispatch(vp, window::ScrollEvent{160.0f, 100.0f, 0.0f, 48.0f, 0});
+    check(vp.orbit.fovScale < fov0);
+
+    // Same directional wheel convention in interactive geo mode.
+    vp.interactiveGeo = true;
+    const double geoZoom0 = vp.geo.zoom;
+    ctx.dispatch(vp, window::ScrollEvent{160.0f, 100.0f, 0.0f, -48.0f, 0});
+    check(vp.geo.zoom > geoZoom0);
+    const double geoZoomIn = vp.geo.zoom;
+    ctx.dispatch(vp, window::ScrollEvent{160.0f, 100.0f, 0.0f, 48.0f, 0});
+    check(vp.geo.zoom < geoZoomIn);
+    ctx.dispatch(vp, window::ScrollEvent{160.0f, 100.0f, 0.0f, 48.0f, 0});
+    check(vp.geo.zoom < geoZoom0);
+    vp.interactiveGeo = false;
 
     // Right-click resets camera.
     ctx.dispatch(vp, window::PointerButtonEvent{160.0f, 100.0f, ui::MouseButton::Right, true, 0});

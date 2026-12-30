@@ -842,6 +842,105 @@ void testTrefoilAutoFitMargins() {
     verifyTrefoilMargins(220u, 280u, pal);
 }
 
+float discLandFraction(const HoloFb& fb, float cx, float cy, float radius, Rgb8 land) noexcept {
+    const float r2 = radius * radius;
+    std::size_t inside = 0u;
+    std::size_t landPx = 0u;
+    for (unsigned y = 0u; y < fb.height(); ++y) {
+        const float dy = static_cast<float>(y) + 0.5f - cy;
+        for (unsigned x = 0u; x < fb.width(); ++x) {
+            const float dx = static_cast<float>(x) + 0.5f - cx;
+            if (dx * dx + dy * dy <= r2) {
+                ++inside;
+                if (pxRgbAt(fb, x, y) == land) {
+                    ++landPx;
+                }
+            }
+        }
+    }
+    return inside > 0u ? static_cast<float>(landPx) / static_cast<float>(inside) : 0.0f;
+}
+
+void testOrthoAndPolarLimbRejoinSweep() {
+    const DraftingPalette pal = draftingPaletteFromTheme(nuski::themeTokens(nuski::Theme::Daylight));
+    // Simple concave multi-peninsula ring (triggers 4+ horizon crossings when grazing the limb)
+    // paired with a polar-cap ring wrapping -180..+180 around the South Pole.
+    const std::vector<GeoPoint> multiLobe{{
+        {59.0f, -6.0f},  {56.0f, -1.0f},  {57.5f, 1.5f},   {54.5f, 0.5f},
+        {55.5f, 3.0f},   {52.5f, 1.5f},   {53.0f, 4.0f},   {49.5f, 2.0f},
+        {49.5f, -5.0f},  {52.0f, -4.0f},  {53.5f, -6.5f},  {56.0f, -5.0f},
+        {59.0f, -6.0f},
+    }};
+    std::vector<GeoPoint> polarCap;
+    for (int lon = -180; lon <= 180; lon += 10) {
+        const float lat = -71.0f + (((lon / 10) & 1) ? 4.5f : -3.0f);
+        polarCap.push_back(GeoPoint{lat, static_cast<float>(lon)});
+    }
+    const std::array<GeoPolyline, 2> rings{{
+        makeGeoPolyline(multiLobe),
+        makeGeoPolyline(polarCap),
+    }};
+
+    HoloFb fb;
+    fb.resizeNoClear(180u, 180u);
+    const std::array<double, 5> lats{{-60.0, -20.0, 0.0, 20.0, 60.0}};
+    for (double lat : lats) {
+        for (int lon = -180; lon < 180; lon += 5) {
+            GeoCamera cam{};
+            cam.proj = GeoProjection::OrthographicGlobe;
+            cam.centerLat = lat;
+            cam.centerLon = static_cast<double>(lon);
+            cam.zoom = 1.0;
+            fb.fillBg(pal.paper);
+            renderGeoDraftingBackdrop(fb, cam, rings, {}, {}, 0.0, 0.0, pal, false, false, 1.0f);
+            const float lf = discLandFraction(fb, 90.0f, 90.0f, 72.0f, pal.paper);
+            require(lf < 0.40f, "OrthographicGlobe limb rejoin inverted ocean to land color");
+        }
+    }
+
+    // Verify PolarNorth and PolarSouth with an equator-crossing multi-lobe ring.
+    const std::vector<GeoPoint> eqComb{{
+        {14.0f, -25.0f}, {14.0f, 25.0f},  {-12.0f, 20.0f}, {6.0f, 12.0f},
+        {-10.0f, 4.0f},  {6.0f, -4.0f},   {-12.0f, -14.0f},{14.0f, -25.0f},
+    }};
+    const std::array<GeoPolyline, 1> eqRings{{makeGeoPolyline(eqComb)}};
+    for (GeoProjection proj : {GeoProjection::PolarNorth, GeoProjection::PolarSouth}) {
+        for (int lon = -180; lon < 180; lon += 30) {
+            GeoCamera cam{};
+            cam.proj = proj;
+            cam.centerLon = static_cast<double>(lon);
+            cam.zoom = 1.0;
+            fb.fillBg(pal.paper);
+            renderGeoDraftingBackdrop(fb, cam, eqRings, {}, {}, 0.0, 0.0, pal, false, false, 1.0f);
+            const float lf = discLandFraction(fb, 90.0f, 90.0f, 72.0f, pal.paper);
+            require(lf < 0.40f, "Polar projection limb rejoin inverted ocean to land color");
+        }
+    }
+
+    // Verify open coastline chains split at the +/-180 antimeridian stitch and fill interior land.
+    const std::vector<GeoPoint> halfA{{
+        {10.0f, 160.0f}, {30.0f, 160.0f}, {30.0f, 180.0f},
+    }};
+    const std::vector<GeoPoint> halfB{{
+        {30.0f, -180.0f}, {30.0f, -170.0f}, {10.0f, -170.0f}, {10.0f, -180.0f},
+    }};
+    const std::vector<GeoPoint> halfC{{
+        {10.0f, 180.0f}, {10.0f, 160.0f},
+    }};
+    const std::array<GeoPolyline, 3> splitCont{{
+        makeGeoPolyline(halfA),
+        makeGeoPolyline(halfB),
+        makeGeoPolyline(halfC),
+    }};
+    GeoCamera camSplit{GeoProjection::OrthographicGlobe, 20.0, 175.0, 1.0};
+    fb.fillBg(pal.paper);
+    renderGeoDraftingBackdrop(fb, camSplit, splitCont, {}, {}, 0.0, 0.0, pal, false, false, 1.0f);
+    float sx = 0.0f, sy = 0.0f;
+    require(projectGeo(camSplit, 20.0f, 175.0f, 180.0f, 180.0f, sx, sy), "split continent center");
+    require(pxRgbAt(fb, static_cast<unsigned>(sx), static_cast<unsigned>(sy)) == pal.paper,
+            "stitched antimeridian continent interior must fill as land");
+}
+
 } // namespace
 
 int main() {
@@ -866,6 +965,7 @@ int main() {
         testLandOceanAcrossProjections();
         testSlerpAndSphereClippedGeoHelpers();
         testTrefoilAutoFitMargins();
+        testOrthoAndPolarLimbRejoinSweep();
         std::cout << "test_holo_3d_geo: ALL PASSED\n";
         return 0;
     } catch (const std::exception& ex) {

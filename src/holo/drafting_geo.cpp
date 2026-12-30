@@ -518,10 +518,11 @@ void canonicalizeRingCCW(std::span<const GeoPoint> pts, std::vector<GeoPoint>& o
     }
 }
 
-struct HemiVert {
-    Vec3d v{};
+struct LimbCrossing {
+    double angle{};
+    float x{};
+    float y{};
     bool isExit{false};
-    bool isEnter{false};
 };
 
 Vec3d hemiPlaneNormal(const GeoCamera& cam) noexcept {
@@ -532,32 +533,6 @@ Vec3d hemiPlaneNormal(const GeoCamera& cam) noexcept {
         return Vec3d{0.0, 0.0, -1.0};
     }
     return dirFromLatLonD(cam.centerLat, cam.centerLon);
-}
-
-void clipRingToHemisphere(std::span<const GeoPoint> ring, Vec3d planeN,
-                          std::vector<HemiVert>& out) {
-    out.clear();
-    const std::size_t n = ring.size();
-    if (n < 3u) {
-        return;
-    }
-    out.reserve(n + 8u);
-    Vec3d prev = dirFromLatLonD(ring[n - 1u].lat, ring[n - 1u].lon);
-    double dp = dotD(prev, planeN);
-    for (const GeoPoint& pt : ring) {
-        const Vec3d cur = dirFromLatLonD(pt.lat, pt.lon);
-        const double dc = dotD(cur, planeN);
-        if (dp >= 0.0 && dc >= 0.0) {
-            out.push_back(HemiVert{cur, false, false});
-        } else if (dp >= 0.0 && dc < 0.0) {
-            out.push_back(HemiVert{clipPlaneMid(prev, dp, cur, dc), true, false});
-        } else if (dp < 0.0 && dc >= 0.0) {
-            out.push_back(HemiVert{clipPlaneMid(prev, dp, cur, dc), false, true});
-            out.push_back(HemiVert{cur, false, false});
-        }
-        prev = cur;
-        dp = dc;
-    }
 }
 
 void projectDiscVec(const GeoCamera& cam, Vec3d v, Vec3d front, float wf, float hf,
@@ -573,65 +548,181 @@ void projectDiscVec(const GeoCamera& cam, Vec3d v, Vec3d front, float wf, float 
     projectGeo(cam, lat, lon, wf, hf, outX, outY);
 }
 
-void appendLimbArcCCW(std::vector<float>& xy, float cx, float cy, float r,
-                      float x0, float y0, float x1, float y1) {
-    const double a0 = std::atan2(static_cast<double>(cy - y0), static_cast<double>(x0 - cx));
-    const double a1 = std::atan2(static_cast<double>(cy - y1), static_cast<double>(x1 - cx));
-    double delta = a1 - a0;
-    while (delta <= 0.0) {
-        delta += kTwoPi;
-    }
-    if (delta >= kTwoPi - 1e-4) {
-        return;
-    }
-    const int steps = std::max(1, static_cast<int>(std::ceil(delta / (4.0 * kDeg2Rad))));
-    for (int s = 1; s < steps; ++s) {
-        const double a = a0 + delta * (static_cast<double>(s) / static_cast<double>(steps));
-        xy.push_back(cx + static_cast<float>(std::cos(a)) * r);
-        xy.push_back(cy - static_cast<float>(std::sin(a)) * r);
+void pushScanSeg(std::vector<ScanEdge>& edges, float x0, float y0, float x1, float y1) {
+    if (std::fabs(y1 - y0) > 1e-4f) {
+        edges.push_back(ScanEdge{x0, y0, x1, y1});
     }
 }
 
-void appendPolyScanEdges(std::vector<ScanEdge>& edges, std::span<const float> xy) {
-    const std::size_t n = xy.size() / 2u;
+std::size_t trimmedSphereRingLen(std::span<const GeoPoint> ccw) noexcept {
+    std::size_t n = ccw.size();
+    while (n > 3u) {
+        const Vec3d v0 = dirFromLatLonD(ccw[0].lat, ccw[0].lon);
+        const Vec3d vn = dirFromLatLonD(ccw[n - 1u].lat, ccw[n - 1u].lon);
+        if (dotD(v0, vn) <= 1.0 - 1e-10) {
+            break;
+        }
+        --n;
+    }
+    return n;
+}
+
+double safeHemiDot(Vec3d v, Vec3d planeN) noexcept {
+    const double d = dotD(v, planeN);
+    return (std::fabs(d) < 1e-12) ? 1e-12 : d;
+}
+
+double limbAngleCCW(const MapRowBounds& mb, float x, float y) noexcept {
+    double a = std::atan2(static_cast<double>(mb.cy - y), static_cast<double>(x - mb.cx));
+    return (a < 0.0) ? (a + kTwoPi) : a;
+}
+
+struct DiscClipState {
+    Vec3d prev{};
+    double dp{};
+    float px{};
+    float py{};
+};
+
+void stepDiscClipEdge(const GeoCamera& cam, Vec3d planeN, const MapRowBounds& mb,
+                      float wf, float hf, Vec3d cur, double dc, DiscClipState& st,
+                      std::vector<ScanEdge>& edges, std::vector<LimbCrossing>& crossings) {
+    if (st.dp > 0.0 && dc > 0.0) {
+        float cx = 0.0f;
+        float cy = 0.0f;
+        projectDiscVec(cam, cur, planeN, wf, hf, cx, cy);
+        pushScanSeg(edges, st.px, st.py, cx, cy);
+        st.px = cx;
+        st.py = cy;
+    } else if (st.dp > 0.0 && dc < 0.0) {
+        const Vec3d mid = clipPlaneMid(st.prev, st.dp, cur, dc);
+        float mx = 0.0f;
+        float my = 0.0f;
+        projectDiscVec(cam, mid, planeN, wf, hf, mx, my);
+        pushScanSeg(edges, st.px, st.py, mx, my);
+        crossings.push_back(LimbCrossing{limbAngleCCW(mb, mx, my), mx, my, true});
+    } else if (st.dp < 0.0 && dc > 0.0) {
+        const Vec3d mid = clipPlaneMid(st.prev, st.dp, cur, dc);
+        float mx = 0.0f;
+        float my = 0.0f;
+        projectDiscVec(cam, mid, planeN, wf, hf, mx, my);
+        crossings.push_back(LimbCrossing{limbAngleCCW(mb, mx, my), mx, my, false});
+        float cx = 0.0f;
+        float cy = 0.0f;
+        projectDiscVec(cam, cur, planeN, wf, hf, cx, cy);
+        pushScanSeg(edges, mx, my, cx, cy);
+        st.px = cx;
+        st.py = cy;
+    }
+    st.prev = cur;
+    st.dp = dc;
+}
+
+void collectDiscCrossings(const GeoCamera& cam, std::span<const GeoPoint> ccw,
+                          Vec3d planeN, const MapRowBounds& mb, float wf, float hf,
+                          std::vector<ScanEdge>& edges, std::vector<LimbCrossing>& crossings) {
+    crossings.clear();
+    const std::size_t n = trimmedSphereRingLen(ccw);
     if (n < 3u) {
         return;
     }
+    DiscClipState st{};
+    st.prev = dirFromLatLonD(ccw[n - 1u].lat, ccw[n - 1u].lon);
+    st.dp = safeHemiDot(st.prev, planeN);
+    if (st.dp > 0.0) {
+        projectDiscVec(cam, st.prev, planeN, wf, hf, st.px, st.py);
+    }
     for (std::size_t i = 0u; i < n; ++i) {
-        const std::size_t j = (i + 1u) % n;
-        const float y0 = xy[i * 2u + 1u];
-        const float y1 = xy[j * 2u + 1u];
-        if (std::fabs(y1 - y0) > 1e-4f) {
-            edges.push_back(ScanEdge{xy[i * 2u], y0, xy[j * 2u], y1});
+        const Vec3d cur = dirFromLatLonD(ccw[i].lat, ccw[i].lon);
+        stepDiscClipEdge(cam, planeN, mb, wf, hf, cur, safeHemiDot(cur, planeN), st, edges,
+                         crossings);
+    }
+}
+
+void emitLimbArcEdges(std::vector<ScanEdge>& edges, const MapRowBounds& mb,
+                      const LimbCrossing& a, const LimbCrossing& b) {
+    double delta = b.angle - a.angle;
+    if (delta < 0.0) {
+        delta += kTwoPi;
+    }
+    const int steps = std::max(1, static_cast<int>(std::ceil(delta / (4.0 * kDeg2Rad))));
+    float px = a.x;
+    float py = a.y;
+    for (int s = 1; s < steps; ++s) {
+        const double ang = a.angle + delta * (static_cast<double>(s) / static_cast<double>(steps));
+        const float nx = mb.cx + static_cast<float>(std::cos(ang)) * mb.rx;
+        const float ny = mb.cy - static_cast<float>(std::sin(ang)) * mb.rx;
+        pushScanSeg(edges, px, py, nx, ny);
+        px = nx;
+        py = ny;
+    }
+    pushScanSeg(edges, px, py, b.x, b.y);
+}
+
+std::size_t chooseLimbPairPhase(std::span<const LimbCrossing> crossings) noexcept {
+    const std::size_t m = crossings.size();
+    std::size_t evenVotes = 0u;
+    std::size_t oddVotes = 0u;
+    for (std::size_t i = 0u; i < m; ++i) {
+        if (crossings[i].isExit && !crossings[(i + 1u) % m].isExit) {
+            if ((i & 1u) == 0u) {
+                ++evenVotes;
+            } else {
+                ++oddVotes;
+            }
         }
+    }
+    return (oddVotes > evenVotes) ? 1u : 0u;
+}
+
+bool isGrazingPair(const LimbCrossing& a, const LimbCrossing& b) noexcept {
+    return a.isExit != b.isExit &&
+           std::fabs(a.x - b.x) < 1e-3f && std::fabs(a.y - b.y) < 1e-3f;
+}
+
+void cancelGrazingCrossings(std::vector<LimbCrossing>& cs) {
+    std::vector<LimbCrossing> out;
+    out.reserve(cs.size());
+    for (const LimbCrossing& c : cs) {
+        if (!out.empty() && isGrazingPair(out.back(), c)) {
+            out.pop_back();
+        } else {
+            out.push_back(c);
+        }
+    }
+    while (out.size() >= 2u && isGrazingPair(out.front(), out.back())) {
+        out.pop_back();
+        out.erase(out.begin());
+    }
+    cs.swap(out);
+}
+
+void emitSortedLimbArcs(std::vector<ScanEdge>& edges, std::vector<LimbCrossing>& crossings,
+                        const MapRowBounds& mb) {
+    cancelGrazingCrossings(crossings);
+    const std::size_t m = crossings.size();
+    if (m < 2u) {
+        return;
+    }
+    std::sort(crossings.begin(), crossings.end(),
+              [](const LimbCrossing& a, const LimbCrossing& b) noexcept {
+                  if (a.angle != b.angle) {
+                      return a.angle < b.angle;
+                  }
+                  return a.isExit && !b.isExit;
+              });
+    const std::size_t phase = chooseLimbPairPhase(crossings);
+    for (std::size_t k = 0u; k + 1u < m; k += 2u) {
+        emitLimbArcEdges(edges, mb, crossings[(phase + k) % m], crossings[(phase + k + 1u) % m]);
     }
 }
 
 void emitDiscRingEdges(std::vector<ScanEdge>& edges, const GeoCamera& cam,
                        std::span<const GeoPoint> ccw, const MapRowBounds& mb,
-                       float wf, float hf, std::vector<HemiVert>& hv, std::vector<float>& xy) {
+                       float wf, float hf, std::vector<LimbCrossing>& crossings) {
     const Vec3d planeN = hemiPlaneNormal(cam);
-    clipRingToHemisphere(ccw, planeN, hv);
-    if (hv.size() < 3u) {
-        return;
-    }
-    xy.clear();
-    xy.reserve(hv.size() * 2u + 180u);
-    for (std::size_t i = 0u; i < hv.size(); ++i) {
-        float x0 = 0.0f;
-        float y0 = 0.0f;
-        projectDiscVec(cam, hv[i].v, planeN, wf, hf, x0, y0);
-        xy.push_back(x0);
-        xy.push_back(y0);
-        const HemiVert& nxt = hv[(i + 1u) % hv.size()];
-        if (hv[i].isExit && nxt.isEnter) {
-            float x1 = 0.0f;
-            float y1 = 0.0f;
-            projectDiscVec(cam, nxt.v, planeN, wf, hf, x1, y1);
-            appendLimbArcCCW(xy, mb.cx, mb.cy, mb.rx, x0, y0, x1, y1);
-        }
-    }
-    appendPolyScanEdges(edges, xy);
+    collectDiscCrossings(cam, ccw, planeN, mb, wf, hf, edges, crossings);
+    emitSortedLimbArcs(edges, crossings, mb);
 }
 
 using LonLatD = std::pair<double, double>;
@@ -861,32 +952,108 @@ void fillScanEdgesEvenOdd(HoloFb& fb, std::span<const ScanEdge> edges,
     }
 }
 
+bool sameCoastPt(GeoPoint a, GeoPoint b) noexcept {
+    return std::fabs(a.lat - b.lat) < 0.05f &&
+           std::fabs(wrapLonD(static_cast<double>(a.lon) - b.lon)) < 0.05;
+}
+
+bool tryAttachOpenChain(std::vector<GeoPoint>& chain, std::span<const GeoPoint> seg) {
+    const GeoPoint tail = chain.back();
+    if (sameCoastPt(tail, seg.front())) {
+        chain.insert(chain.end(), seg.begin() + 1, seg.end());
+        return true;
+    }
+    if (sameCoastPt(tail, seg.back())) {
+        for (std::size_t k = seg.size() - 1u; k > 0u; --k) {
+            chain.push_back(seg[k - 1u]);
+        }
+        return true;
+    }
+    return false;
+}
+
+void extendOpenChain(std::vector<GeoPoint>& chain, std::span<const GeoPolyline> coasts,
+                     std::span<const std::size_t> openIdx, std::vector<bool>& used) {
+    bool grew = true;
+    while (grew && !isClosedRing(chain)) {
+        grew = false;
+        for (std::size_t idx : openIdx) {
+            if (!used[idx] && tryAttachOpenChain(chain, coasts[idx].pts)) {
+                used[idx] = true;
+                grew = true;
+                break;
+            }
+        }
+    }
+}
+
+void stitchOpenCoastRings(std::span<const GeoPolyline> coasts,
+                          std::vector<std::vector<GeoPoint>>& outRings) {
+    std::vector<std::size_t> openIdx;
+    for (std::size_t i = 0u; i < coasts.size(); ++i) {
+        if (coasts[i].pts.size() >= 2u && !isClosedRing(coasts[i].pts)) {
+            openIdx.push_back(i);
+        }
+    }
+    if (openIdx.size() < 2u) {
+        return;
+    }
+    std::sort(openIdx.begin(), openIdx.end(), [&](std::size_t a, std::size_t b) noexcept {
+        return coasts[a].pts.size() > coasts[b].pts.size();
+    });
+    std::vector<bool> used(coasts.size(), false);
+    for (std::size_t seed : openIdx) {
+        if (used[seed]) {
+            continue;
+        }
+        used[seed] = true;
+        std::vector<GeoPoint> chain(coasts[seed].pts.begin(), coasts[seed].pts.end());
+        extendOpenChain(chain, coasts, openIdx, used);
+        if (isClosedRing(chain)) {
+            outRings.push_back(std::move(chain));
+        }
+    }
+}
+
+struct LandRingScratch {
+    std::vector<GeoPoint> ccw;
+    std::vector<LimbCrossing> crossings;
+    std::vector<LonLatD> unwrapped;
+    std::vector<LonLatD> shifted;
+    std::vector<LonLatD> tmp;
+};
+
+void emitLandRingForProj(std::vector<ScanEdge>& edges, const GeoCamera& cam,
+                         std::span<const GeoPoint> pts, const MapRowBounds& mb,
+                         float wf, float hf, LandRingScratch& sc) {
+    double totalDlon = 0.0;
+    double meanLat = 0.0;
+    canonicalizeRingCCW(pts, sc.ccw, totalDlon, meanLat);
+    if (isDiscProj(cam.proj)) {
+        emitDiscRingEdges(edges, cam, sc.ccw, mb, wf, hf, sc.crossings);
+    } else if (std::fabs(totalDlon) > 180.0 && meanLat < -55.0) {
+        emitPlanarAntarcticaRing(edges, cam, sc.ccw, wf, hf);
+    } else if (std::fabs(totalDlon) <= 180.0) {
+        emitPlanarNormalRing(edges, cam, sc.ccw, wf, hf, sc.unwrapped, sc.shifted, sc.tmp);
+    }
+}
+
 void fillGeoLandRings(HoloFb& fb, const GeoCamera& cam,
                       std::span<const GeoPolyline> coasts, Rgb8 landFill) {
     const float wf = static_cast<float>(fb.width());
     const float hf = static_cast<float>(fb.height());
     const MapRowBounds mb = computeMapBounds(cam, wf, hf);
     std::vector<ScanEdge> edges;
-    std::vector<GeoPoint> ccw;
-    std::vector<HemiVert> hv;
-    std::vector<float> xy;
-    std::vector<LonLatD> unwrapped;
-    std::vector<LonLatD> shifted;
-    std::vector<LonLatD> tmp;
+    LandRingScratch sc{};
     for (const GeoPolyline& poly : coasts) {
-        if (!isClosedRing(poly.pts) || !polyVisibleOnOrtho(poly, cam)) {
-            continue;
+        if (isClosedRing(poly.pts) && polyVisibleOnOrtho(poly, cam)) {
+            emitLandRingForProj(edges, cam, poly.pts, mb, wf, hf, sc);
         }
-        double totalDlon = 0.0;
-        double meanLat = 0.0;
-        canonicalizeRingCCW(poly.pts, ccw, totalDlon, meanLat);
-        if (isDiscProj(cam.proj)) {
-            emitDiscRingEdges(edges, cam, ccw, mb, wf, hf, hv, xy);
-        } else if (std::fabs(totalDlon) > 180.0 && meanLat < -55.0) {
-            emitPlanarAntarcticaRing(edges, cam, ccw, wf, hf);
-        } else if (std::fabs(totalDlon) <= 180.0) {
-            emitPlanarNormalRing(edges, cam, ccw, wf, hf, unwrapped, shifted, tmp);
-        }
+    }
+    std::vector<std::vector<GeoPoint>> stitched;
+    stitchOpenCoastRings(coasts, stitched);
+    for (const auto& ring : stitched) {
+        emitLandRingForProj(edges, cam, ring, mb, wf, hf, sc);
     }
     fillScanEdgesEvenOdd(fb, edges, mb, landFill);
 }

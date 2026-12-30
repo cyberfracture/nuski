@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone source-compatibility probe for Nuski v1.1.0. Only use installed public headers.
+#include <nuski/agent/audits.h>
+#include <nuski/app/application.h>
+#include <nuski/core/event_loop.h>
+#include <nuski/core/version.h>
+#include <nuski/dock/dock_workspace.h>
+#include <nuski/gfx/font.h>
+#include <nuski/gfx/software_backend.h>
+#include <nuski/ui/dsl.h>
+#include <nuski/ui/layout.h>
+#include <nuski/ui/ui_context.h>
+#include <nuski/window/input.h>
+#include <nuski/window/window.h>
+
+#include <array>
+#include <cstddef>
+#include <memory>
+#include <utility>
+
+namespace nuski_sdk_v110 {
+namespace agent = nuski::agent;
+namespace app = nuski::app;
+namespace dock = nuski::dock;
+namespace gfx = nuski::gfx;
+namespace ui = nuski::ui;
+namespace win = nuski::window;
+
+static_assert(NUSKI_VERSION_MAJOR >= 1);
+static_assert(NUSKI_VERSION_AT_LEAST(1, 1, 0));
+static_assert(NUSKI_VERSION_ENCODE(1, 1, 0) <= NUSKI_VERSION);
+
+constexpr nuski::core::Version baseline{1, 1, 0};
+static_assert((nuski::core::version() <=> baseline) >= 0);
+static_assert(!nuski::core::versionString().empty());
+
+bool checkVersion() {
+    const auto header = nuski::core::version();
+    const auto runtime = nuski::core::runtimeVersion();
+    const bool same = header == runtime;
+    const bool newer = header >= baseline;
+    const bool sameText = nuski::core::versionString() == nuski::core::runtimeVersionString();
+    return same && newer && sameText;
+}
+
+bool checkAppDefaults() {
+    const auto config = app::defaultWindowConfig();
+    return config.width > 0 && config.height > 0;
+}
+
+bool auditWorkspaceFrame(ui::UiContext& ctx, dock::DockWorkspace& ws) {
+    gfx::DrawList drawList;
+    ctx.RenderFrame(ws, drawList, 640.0f, 360.0f, 1.0f);
+    gfx::SoftwareBackend sw;
+    if (!sw.resize(640, 360, gfx::FramebufferFormat::RGBA8)) return false;
+    sw.render(drawList, ctx.glyphs.atlas, ctx.sprites.atlas, ui::UiContext::rgba(ctx.theme.window));
+    const auto report = agent::auditPassive(
+        drawList, *ctx.semanticSnapshot(), sw.pixels(), sw.width(), sw.height(), &ctx);
+    return report.passed && report.violations.empty();
+}
+
+bool checkTabStripHidden(ui::UiContext& ctx, dock::DockWorkspace& ws, float leafHeight) {
+    if (!ws.setPanelTabStripVisible("main", false)) return false;
+    gfx::DrawList drawList;
+    ctx.RenderFrame(ws, drawList, 640.0f, 360.0f, 1.0f);
+    const auto* panel = ws.panelWidget("main");
+    return panel != nullptr && ws.tabBoundsForPanel("main").empty() &&
+           panel->bounds.height == leafHeight;
+}
+
+bool checkTabStripShown(ui::UiContext& ctx, dock::DockWorkspace& ws, float leafHeight) {
+    if (!ws.setPanelTabStripVisible("main", true)) return false;
+    if (!auditWorkspaceFrame(ctx, ws)) return false;
+    const auto* panel = ws.panelWidget("main");
+    return panel != nullptr && !ws.tabBoundsForPanel("main").empty() &&
+           panel->bounds.height == leafHeight - dock::DockWorkspace::kTabStripHeight;
+}
+
+bool checkDockTabStrip(gfx::FontFace font) {
+    ui::UiContext ctx(std::move(font));
+    dock::DockWorkspace ws;
+    ws.semanticId = "v110/dock";
+    if (!ws.addPanel("main", "Main", ui::dsl::label("Sheet").id("v110/sheet").build())) {
+        return false;
+    }
+    gfx::DrawList initial;
+    ctx.RenderFrame(ws, initial, 640.0f, 360.0f, 1.0f);
+    const float leafHeight = ws.leafBoundsForPanel("main").height;
+    if (ws.tabBoundsForPanel("main").empty() || leafHeight <= dock::DockWorkspace::kTabStripHeight) {
+        return false;
+    }
+    return checkTabStripHidden(ctx, ws, leafHeight) && checkTabStripShown(ctx, ws, leafHeight);
+}
+
+bool checkWindowControls(win::Window& window) {
+    if (!window.setAlwaysOnTop(true) || !window.setAlwaysOnTop(false)) return false;
+    if (!window.setIdleInhibit(true) || !window.setIdleInhibit(false)) return false;
+    window.setCursor(win::CursorShape::Hidden);
+    window.setCursor(win::CursorShape::Default);
+    return true;
+}
+
+bool checkInputEnums() {
+    constexpr std::array<win::Key, 7> mediaKeys{
+        win::Key::MediaPlayPause, win::Key::MediaStop, win::Key::MediaNext,
+        win::Key::MediaPrev,      win::Key::VolumeUp,  win::Key::VolumeDown,
+        win::Key::VolumeMute,
+    };
+    for (std::size_t i = 0; i < mediaKeys.size(); ++i) {
+        if (mediaKeys[i] == win::Key::Unknown) return false;
+        for (std::size_t j = i + 1; j < mediaKeys.size(); ++j) {
+            if (mediaKeys[i] == mediaKeys[j]) return false;
+        }
+    }
+    return win::CursorShape::Hidden != win::CursorShape::Default &&
+           win::MouseButton::X1 != win::MouseButton::X2;
+}
+
+} // namespace nuski_sdk_v110
+
+int main() {
+    auto uiFont = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    if (!uiFont) return 2;
+    nuski::HeadlessEventLoop loop;
+    auto window = nuski::window::Window::createHeadless({}, loop);
+    if (!window) return 2;
+    const bool ok = nuski_sdk_v110::checkVersion() &&
+                    nuski_sdk_v110::checkAppDefaults() &&
+                    nuski_sdk_v110::checkDockTabStrip(std::move(*uiFont)) &&
+                    nuski_sdk_v110::checkWindowControls(*window) &&
+                    nuski_sdk_v110::checkInputEnums();
+    return ok ? 0 : 1;
+}

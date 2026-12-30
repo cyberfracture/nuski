@@ -23,6 +23,7 @@ The v0.6.0 release follows the same convention with `nuski-v0.6.0.json.gz` (from
 | v0.8.0 | `nuski-v0.8.0.json.gz` | `api-reviewed-v0.8.0.json` (empty) | `consumer-v0.8.0.cpp.in` checks the minimum SDK version, version ordering, and agreement between headers and the linked library. It declares a deprecated function without calling it. |
 | v0.9.0 | `nuski-v0.9.0.json.gz` | `api-reviewed-v0.9.0.json` (empty) | `consumer-v0.9.0.cpp.in` covers the 20-module RC freeze across `Nuski::core` version parity (`NUSKI_VERSION_AT_LEAST(0, 9, 0)`), `Nuski::editing` (`Selection`, `plan`, `transformLines`, `Lines`, `PieceBuffer`, `TextPage`, `Checkpoint`), `Nuski::gfx::EditorRow`, `Nuski::richtext::BlockViewport`, and `Nuski::window::Window` presentation clock and refresh queries. |
 | v1.0.0 | `nuski-v1.0.0.json.gz` | `api-reviewed-v1.0.0.json` (empty) | `consumer-v1.0.0.cpp.in` anchors the permanent 1.x GA baseline (`NUSKI_VERSION_AT_LEAST(1, 0, 0)`, runtime/header version parity, `Nuski::editing`, `Nuski::gfx::EditorRow`, `Nuski::richtext::BlockViewport`, headless DSL + passive audit, and `Nuski::window::Window` presentation queries). |
+| v1.1.0 | `nuski-v1.1.0.json.gz` | `api-reviewed-v1.1.0.json` (empty) | `consumer-v1.1.0.cpp.in` covers `NUSKI_VERSION_AT_LEAST(1, 1, 0)`, header/runtime version parity, `DockWorkspace::setPanelTabStripVisible`, headless `Window::setAlwaysOnTop`/`setIdleInhibit`, `CursorShape::Hidden`, `MouseButton::X1`/`X2`, and media/volume `Key` values. |
 
 ## Release freeze
 

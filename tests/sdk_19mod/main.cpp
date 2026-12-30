@@ -16,6 +16,7 @@
 #include <nuski/a11y/uia_bridge.h>
 #include <nuski/agent/audits.h>
 #include <nuski/app/application.h>
+#include <nuski/audio/audio.h>
 #include <nuski/canvas/canvas2d.h>
 #include <nuski/canvas/codecs.h>
 #include <nuski/core/event_loop.h>
@@ -39,6 +40,10 @@
 #include <nuski/gfx/painter.h>
 #include <nuski/gfx/software_backend.h>
 #include <nuski/gpu/gpu_presenter.h>
+#include <nuski/holo/annotation.h>
+#include <nuski/holo/drafting.h>
+#include <nuski/holo/fb.h>
+#include <nuski/holo/viewport.h>
 #include <nuski/html/html_document.h>
 #include <nuski/i18n/i18n.h>
 #include <nuski/net/net.h>
@@ -52,6 +57,8 @@
 #include <nuski/ui/ui_context.h>
 #include <nuski/window/window.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -66,6 +73,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace {
 using namespace nuski;
@@ -410,6 +418,109 @@ void checkHttp() {
     loop.run();
     require(received && sent.starts_with("GET /status HTTP/1.1\r\n"), "In-memory HTTP exchange");
 }
+
+void appendLe16(std::vector<std::uint8_t>& out, std::uint16_t value) {
+    out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xFFu));
+}
+
+void appendLe32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((value >> 16u) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((value >> 24u) & 0xFFu));
+}
+
+void appendTag(std::vector<std::uint8_t>& out, std::string_view tag) {
+    for (const char ch : tag) {
+        out.push_back(static_cast<std::uint8_t>(ch));
+    }
+}
+
+std::vector<std::uint8_t> makeSampleWavBytes(std::uint32_t frames) {
+    constexpr std::uint16_t channels = 2u;
+    constexpr std::uint16_t bitsPerSample = 16u;
+    constexpr std::uint16_t blockAlign = channels * (bitsPerSample / 8u);
+    const std::uint32_t dataBytes = frames * static_cast<std::uint32_t>(blockAlign);
+    std::vector<std::uint8_t> wav;
+    wav.reserve(44u + dataBytes);
+    appendTag(wav, "RIFF");
+    appendLe32(wav, 36u + dataBytes);
+    appendTag(wav, "WAVEfmt ");
+    appendLe32(wav, 16u);
+    appendLe16(wav, 1u);
+    appendLe16(wav, channels);
+    appendLe32(wav, audio::kDefaultSampleRate);
+    appendLe32(wav, audio::kDefaultSampleRate * static_cast<std::uint32_t>(blockAlign));
+    appendLe16(wav, blockAlign);
+    appendLe16(wav, bitsPerSample);
+    appendTag(wav, "data");
+    appendLe32(wav, dataBytes);
+    for (std::uint32_t i = 0u; i < frames; ++i) {
+        const auto sample = static_cast<std::uint16_t>((i & 1u) == 0u ? 16384u : 49152u);
+        appendLe16(wav, sample);
+        appendLe16(wav, sample);
+    }
+    return wav;
+}
+
+void checkAudio() {
+    constexpr std::uint32_t frames = 64u;
+    const auto wavBytes = makeSampleWavBytes(frames);
+    auto clip = audio::decodeWav(wavBytes);
+    require(clip.has_value() && !clip->empty() && clip->frameCount() == frames, "Decode WAV");
+
+    audio::AudioMixer mixer;
+    const audio::ClipId clipId = mixer.registerClip(std::move(*clip));
+    require(clipId != audio::kInvalidClipId && mixer.hasClip(clipId) && mixer.clipCount() == 1u,
+            "Register audio clip");
+    const audio::VoiceId voiceId = mixer.play(clipId, audio::PlayOptions{});
+    require(voiceId != audio::kInvalidVoiceId, "Play voice");
+
+    constexpr std::uint32_t renderCount = 32u;
+    std::array<float, renderCount * 2u> stereo{};
+    mixer.renderFrames(stereo, renderCount);
+    require(mixer.activeVoiceCount() == 1u, "Active voice after render");
+    const bool nonZero = std::any_of(stereo.begin(), stereo.end(),
+                                     [](float sample) { return sample != 0.0f; });
+    require(nonZero, "Audio mixer rendered samples");
+    require(audio::AudioMixer::softLimit(0.0f) == 0.0f &&
+                audio::AudioMixer::softLimit(2.0f) <= 1.0f,
+            "Audio softLimit");
+}
+
+void checkHolo(ui::UiContext& ctx) {
+    const holo::DraftingPalette palette = holo::draftingPaletteFromTheme(ctx.theme);
+    holo::HoloFb fb;
+    fb.resizeClear(64u, 32u);
+    fb.fillBg(palette.paper);
+    holo::penLineAA(fb, 4.0f, 4.0f, 60.0f, 28.0f, palette.ink, holo::PenNib::Fine);
+    require(!fb.empty() && fb.width() == 64u && fb.height() == 32u, "HoloFb dimensions");
+    const auto px = fb.pixels();
+    require(px.size() == 64u * 32u * 4u, "HoloFb pixel size");
+
+    holo::AnnotationList list;
+    list.addLabel(8.0f, 8.0f, "SDK", ctx.theme.text);
+    require(!list.empty() && list.labels.size() == 1u, "AnnotationList addLabel");
+
+    holo::HoloViewport viewport;
+    viewport.semanticId = "sdk/holo";
+    viewport.setStreamKey("sdk/holo");
+    bool rendered = false;
+    viewport.onRenderAnnotated = [&rendered, &palette, &ctx](
+                                     holo::HoloFb& target, holo::AnnotationList& annotations,
+                                     const holo::ViewportState&) {
+        rendered = true;
+        target.fillBg(palette.paper);
+        holo::penLineAA(target, 2.0f, 2.0f, 60.0f, 30.0f, palette.ink, holo::PenNib::Fine);
+        annotations.addLabel(6.0f, 6.0f, "HOLO", ctx.theme.text);
+    };
+    gfx::DrawList drawList;
+    ctx.RenderFrame(viewport, drawList, 128.0f, 96.0f, 1.0f);
+    require(rendered && viewport.uploadCount() >= 1u && !viewport.annotations().empty() &&
+                !drawList.prims().empty(),
+            "HoloViewport annotated render");
+}
 } // namespace
 
 int main() {
@@ -417,6 +528,7 @@ int main() {
         checkCore();
         checkLocaleAndDesktop();
         checkEditing();
+        checkAudio();
         checkStore();
         checkHttp();
         checkDockAndDialogs();
@@ -424,8 +536,9 @@ int main() {
         checkDocument(ctx);
         checkEditorRowAndViewport(ctx);
         checkCanvasAndPdf(ctx);
+        checkHolo(ctx);
         checkUi(ctx);
-        std::cout << "All 20 Nuski SDK modules passed\n";
+        std::cout << "All 22 Nuski SDK modules passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Nuski SDK check failed: " << error.what() << '\n';

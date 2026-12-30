@@ -98,6 +98,7 @@ def consumer(work, package, compiler, generator):
     run(executable(build / "frozen_v090"))
     run(executable(build / "frozen_v100"))
     run(executable(build / "frozen_v110"))
+    run(executable(build / "frozen_v120"))
     for name in ("app/nuski_consumer", "frozen_consumer", "frozen_app", "installed_settings"):
         audit(executable(build / name))
 

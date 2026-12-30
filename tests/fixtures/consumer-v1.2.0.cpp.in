@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone source-compatibility probe for Nuski v1.2.0. Only use installed public headers.
+#include <nuski/audio/audio.h>
+#include <nuski/core/theme.h>
+#include <nuski/core/version.h>
+#include <nuski/gfx/draw_list.h>
+#include <nuski/gfx/font.h>
+#include <nuski/holo/annotation.h>
+#include <nuski/holo/drafting.h>
+#include <nuski/holo/fb.h>
+#include <nuski/holo/viewport.h>
+#include <nuski/ui/animation.h>
+#include <nuski/ui/ui_context.h>
+#include <nuski/window/input.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace nuski_sdk_v120 {
+namespace audio = nuski::audio;
+namespace gfx = nuski::gfx;
+namespace holo = nuski::holo;
+namespace ui = nuski::ui;
+namespace win = nuski::window;
+
+static_assert(NUSKI_VERSION_MAJOR >= 1);
+static_assert(NUSKI_VERSION_AT_LEAST(1, 2, 0));
+static_assert(NUSKI_VERSION_ENCODE(1, 2, 0) <= NUSKI_VERSION);
+
+constexpr nuski::core::Version baseline{1, 2, 0};
+static_assert((nuski::core::version() <=> baseline) >= 0);
+static_assert(!nuski::core::versionString().empty());
+
+bool checkVersion() {
+    const auto header = nuski::core::version();
+    const auto runtime = nuski::core::runtimeVersion();
+    const bool same = header == runtime;
+    const bool newer = header >= baseline;
+    const bool sameText = nuski::core::versionString() == nuski::core::runtimeVersionString();
+    return same && newer && sameText;
+}
+
+void appendLe16(std::vector<std::uint8_t>& out, std::uint16_t value) {
+    out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xFFu));
+}
+
+void appendLe32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((value >> 16u) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((value >> 24u) & 0xFFu));
+}
+
+void appendTag(std::vector<std::uint8_t>& out, std::string_view tag) {
+    for (const char ch : tag) {
+        out.push_back(static_cast<std::uint8_t>(ch));
+    }
+}
+
+std::vector<std::uint8_t> makeSampleWavBytes(std::uint32_t frames) {
+    constexpr std::uint16_t channels = 2u;
+    constexpr std::uint16_t bitsPerSample = 16u;
+    constexpr std::uint16_t bytesPerSample = static_cast<std::uint16_t>(bitsPerSample / 8u);
+    constexpr std::uint16_t blockAlign = static_cast<std::uint16_t>(channels * bytesPerSample);
+    const std::uint32_t dataBytes = frames * static_cast<std::uint32_t>(blockAlign);
+    std::vector<std::uint8_t> wav;
+    wav.reserve(static_cast<std::size_t>(44u + dataBytes));
+    appendTag(wav, "RIFF");
+    appendLe32(wav, 36u + dataBytes);
+    appendTag(wav, "WAVEfmt ");
+    appendLe32(wav, 16u);
+    appendLe16(wav, 1u);
+    appendLe16(wav, channels);
+    appendLe32(wav, audio::kDefaultSampleRate);
+    appendLe32(wav, audio::kDefaultSampleRate * static_cast<std::uint32_t>(blockAlign));
+    appendLe16(wav, blockAlign);
+    appendLe16(wav, bitsPerSample);
+    appendTag(wav, "data");
+    appendLe32(wav, dataBytes);
+    for (std::uint32_t i = 0u; i < frames; ++i) {
+        const auto sample = static_cast<std::uint16_t>((i & 1u) == 0u ? 16384u : 49152u);
+        appendLe16(wav, sample);
+        appendLe16(wav, sample);
+    }
+    return wav;
+}
+
+std::optional<audio::AudioClip> decodeSampleClip(std::uint32_t frames) {
+    auto clip = audio::decodeWav(makeSampleWavBytes(frames));
+    if (!clip.has_value() || clip->empty()) return std::nullopt;
+    if (clip->frameCount() != static_cast<std::size_t>(frames)) return std::nullopt;
+    return clip;
+}
+
+bool checkMixerRender(audio::AudioClip clip) {
+    audio::AudioMixer mixer;
+    const audio::ClipId clipId = mixer.registerClip(std::move(clip));
+    if (clipId == audio::kInvalidClipId || !mixer.hasClip(clipId)) return false;
+    if (mixer.clipCount() != 1u) return false;
+    if (mixer.play(clipId, audio::PlayOptions{}) == audio::kInvalidVoiceId) return false;
+    constexpr std::uint32_t renderCount = 32u;
+    std::array<float, static_cast<std::size_t>(renderCount * 2u)> stereo{};
+    mixer.renderFrames(stereo, renderCount);
+    const bool nonZero = std::any_of(stereo.begin(), stereo.end(),
+                                     [](float sample) { return sample != 0.0f; });
+    return nonZero && mixer.activeVoiceCount() == 1u;
+}
+
+bool checkAudio() {
+    auto clip = decodeSampleClip(64u);
+    if (!clip.has_value()) return false;
+    const bool rendered = checkMixerRender(std::move(*clip));
+    const bool limited = audio::AudioMixer::softLimit(0.0f) == 0.0f &&
+                         audio::AudioMixer::softLimit(2.0f) <= 1.0f;
+    return rendered && limited;
+}
+
+bool checkPrimFlags() {
+    constexpr auto rotated = static_cast<std::uint16_t>(gfx::PrimFlag::Rotated);
+    constexpr auto tileRepeat = static_cast<std::uint16_t>(gfx::PrimFlag::TileRepeat);
+    constexpr auto roundedSprite = static_cast<std::uint16_t>(gfx::PrimFlag::RoundedSprite);
+    constexpr auto combined = static_cast<std::uint16_t>(rotated | tileRepeat | roundedSprite);
+    return rotated == std::uint16_t{32u} && tileRepeat == std::uint16_t{64u} &&
+           roundedSprite == std::uint16_t{128u} && combined == std::uint16_t{224u};
+}
+
+bool springStatesEqual(const ui::Spring2D::State& a, const ui::Spring2D::State& b) {
+    return a.position.x == b.position.x && a.position.y == b.position.y &&
+           a.velocity.x == b.velocity.x && a.velocity.y == b.velocity.y;
+}
+
+bool checkSpring2D() {
+    ui::Spring2D spring({10.0f, -20.0f}, {110.0f, 180.0f}, {30.0f, -10.0f}, 24.0f, 0.6f);
+    const bool deterministic = springStatesEqual(spring.evaluate(0.12), spring.evaluate(0.12));
+    const auto velocity = spring.initialVelocity();
+    const bool paramsOk = velocity.x == 30.0f && velocity.y == -10.0f &&
+                          spring.omega() == 24.0f && spring.dampingRatio() == 0.6f;
+    return deterministic && paramsOk && !spring.isSettled(0.05) && spring.isSettled(2.5);
+}
+
+bool checkHoloFramebuffer(const nuski::ThemeTokens& theme) {
+    const holo::DraftingPalette palette = holo::draftingPaletteFromTheme(theme);
+    holo::HoloFb fb;
+    fb.resizeClear(64u, 32u);
+    fb.fillBg(palette.paper);
+    holo::penLineAA(fb, 4.0f, 4.0f, 60.0f, 28.0f, palette.ink, holo::PenNib::Fine);
+    const auto pixels = fb.pixels();
+    return !fb.empty() && fb.width() == 64u && fb.height() == 32u &&
+           pixels.size() == static_cast<std::size_t>(64u * 32u * 4u) &&
+           palette.seriesInks.size() == 6u;
+}
+
+bool checkHoloViewport(ui::UiContext& ctx) {
+    const holo::DraftingPalette palette = holo::draftingPaletteFromTheme(ctx.theme);
+    const nuski::Color textColor = ctx.theme.text;
+    holo::HoloViewport viewport;
+    viewport.semanticId = "v120/holo";
+    viewport.setStreamKey("v120/holo");
+    viewport.bounds = {0.0f, 0.0f, 128.0f, 96.0f};
+    bool rendered = false;
+    viewport.onRenderAnnotated = [&rendered, palette, textColor](
+                                     holo::HoloFb& target, holo::AnnotationList& annotations,
+                                     const holo::ViewportState&) {
+        rendered = true;
+        target.fillBg(palette.paper);
+        holo::penLineAA(target, 2.0f, 2.0f, 120.0f, 88.0f, palette.ink, holo::PenNib::Fine);
+        annotations.addLabel(6.0f, 6.0f, "v1.2", textColor);
+    };
+    if (!viewport.needsPrepare(1.0f)) return false;
+    viewport.prepareRender(1.0f);
+    if (!rendered || viewport.needsPrepare(1.0f) || viewport.uploadCount() != 0u ||
+        viewport.annotations().empty()) {
+        return false;
+    }
+
+    gfx::DrawList drawList;
+    ctx.RenderFrame(viewport, drawList, 128.0f, 96.0f, 1.0f);
+    return viewport.uploadCount() == 1u && viewport.lastRegion().has_value() &&
+           !drawList.prims().empty();
+}
+
+bool checkCursorOverride(ui::UiContext& ctx) {
+    ctx.setCursorOverride(win::CursorShape::Hidden);
+    const bool hidden = ctx.cursorOverride() == win::CursorShape::Hidden;
+    ctx.setCursorOverride(std::nullopt);
+    return hidden && !ctx.cursorOverride().has_value();
+}
+
+} // namespace nuski_sdk_v120
+
+int main() {
+    auto uiFont = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    if (!uiFont) return 2;
+    nuski::ui::UiContext ctx(std::move(*uiFont), nuski::themeTokens(nuski::Theme::Paper));
+    const bool ok = nuski_sdk_v120::checkVersion() &&
+                    nuski_sdk_v120::checkAudio() &&
+                    nuski_sdk_v120::checkPrimFlags() &&
+                    nuski_sdk_v120::checkSpring2D() &&
+                    nuski_sdk_v120::checkHoloFramebuffer(ctx.theme) &&
+                    nuski_sdk_v120::checkHoloViewport(ctx) &&
+                    nuski_sdk_v120::checkCursorOverride(ctx);
+    return ok ? 0 : 1;
+}

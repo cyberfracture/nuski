@@ -1373,14 +1373,18 @@ void drawPlanetTerminatorHatch(HoloFb& fb, const PlanetGeom& g, Vec3 sun,
                         0.70f, false, dpi);
 }
 
-Vec3 planetSphereRot(float latRad, float lonRad, float yaw, float tilt) noexcept {
+Vec3 planetSphereRot(float latRad, float lonRad, float yaw, float pitch, float tilt) noexcept {
     const float cl = std::cos(latRad);
     const float x0 = cl * std::sin(lonRad + yaw);
     const float y0 = std::sin(latRad);
     const float z0 = cl * std::cos(lonRad + yaw);
+    const float cp = std::cos(pitch);
+    const float sp = std::sin(pitch);
+    const float y1 = y0 * cp - z0 * sp;
+    const float z1 = y0 * sp + z0 * cp;
     const float ct = std::cos(tilt);
     const float st = std::sin(tilt);
-    return Vec3{x0 * ct - y0 * st, x0 * st + y0 * ct, z0};
+    return Vec3{x0 * ct - y1 * st, x0 * st + y1 * ct, z1};
 }
 
 void strokeSphereArc(HoloFb& fb, const PlanetGeom& g, std::span<const Vec3> spherePts,
@@ -1440,12 +1444,13 @@ void strokeCraterRim(HoloFb& fb, const PlanetGeom& g, Vec3 center, float angRad,
 void drawPlanetGraticuleAndFeatures(HoloFb& fb, const PlanetGeom& g, const OrbitCamera& cam,
                                     const PlanetDesc& desc, Vec3 sun,
                                     const DraftingPalette& pal, float dpi) {
+    const float pitch = std::clamp(cam.pitch, -1.25f, 1.25f);
     std::array<Vec3, 49> pts{};
     for (int lat = -60; lat <= 60; lat += 30) {
         const float latR = static_cast<float>(lat) * (kPi / 180.0f);
         for (std::size_t i = 0; i < pts.size(); ++i) {
             const float lonR = -kPi + kTwoPi * static_cast<float>(i) / 48.0f;
-            pts[i] = planetSphereRot(latR, lonR, cam.yaw, desc.axialTiltRad);
+            pts[i] = planetSphereRot(latR, lonR, cam.yaw, pitch, desc.axialTiltRad);
         }
         strokeSphereArc(fb, g, pts, pal.inkMuted, (lat == 0) ? 0.56f : 0.38f, dpi);
     }
@@ -1453,7 +1458,7 @@ void drawPlanetGraticuleAndFeatures(HoloFb& fb, const PlanetGeom& g, const Orbit
         const float lonR = static_cast<float>(lon) * (kPi / 180.0f);
         for (std::size_t i = 0; i < pts.size(); ++i) {
             const float latR = -1.42f + 2.84f * static_cast<float>(i) / 48.0f;
-            pts[i] = planetSphereRot(latR, lonR, cam.yaw, desc.axialTiltRad);
+            pts[i] = planetSphereRot(latR, lonR, cam.yaw, pitch, desc.axialTiltRad);
         }
         strokeSphereArc(fb, g, pts, pal.inkMuted, 0.36f, dpi);
     }
@@ -1463,7 +1468,7 @@ void drawPlanetGraticuleAndFeatures(HoloFb& fb, const PlanetGeom& g, const Orbit
             {-0.45f, -0.35f, 0.07f}, {0.50f, 0.18f, 0.08f}, {-0.10f, -0.65f, 0.09f},
         }};
         for (const auto& c : kCr) {
-            const Vec3 p = planetSphereRot(c[0], c[1], cam.yaw, desc.axialTiltRad);
+            const Vec3 p = planetSphereRot(c[0], c[1], cam.yaw, pitch, desc.axialTiltRad);
             strokeCraterRim(fb, g, p, c[2], sun, pal, dpi);
         }
     }

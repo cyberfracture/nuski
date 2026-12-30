@@ -939,6 +939,25 @@ void testOrthoAndPolarLimbRejoinSweep() {
     require(projectGeo(camSplit, 20.0f, 175.0f, 180.0f, 180.0f, sx, sy), "split continent center");
     require(pxRgbAt(fb, static_cast<unsigned>(sx), static_cast<unsigned>(sy)) == pal.paper,
             "stitched antimeridian continent interior must fill as land");
+
+    // Verify renderPlanetDrafting3D responds to both yaw and pitch rotation.
+    PlanetDesc pDesc{};
+    pDesc.radiusScale = 0.38f;
+    pDesc.craters = true;
+    OrbitCamera pBase{};
+    HoloFb fbP0, fbPYaw, fbPPitch;
+    fbP0.resizeFillBg(180u, 180u, pal.paper);
+    fbPYaw.resizeFillBg(180u, 180u, pal.paper);
+    fbPPitch.resizeFillBg(180u, 180u, pal.paper);
+    renderPlanetDrafting3D(fbP0, pBase, pDesc, pal, 1.0f);
+    OrbitCamera pYaw = pBase;
+    pYaw.orbitDrag(60.0f, 0.0f);
+    renderPlanetDrafting3D(fbPYaw, pYaw, pDesc, pal, 1.0f);
+    OrbitCamera pPitch = pBase;
+    pPitch.orbitDrag(0.0f, 60.0f);
+    renderPlanetDrafting3D(fbPPitch, pPitch, pDesc, pal, 1.0f);
+    require(countPixelDiffs(fbP0, fbPYaw) > 60u, "renderPlanetDrafting3D must rotate on yaw");
+    require(countPixelDiffs(fbP0, fbPPitch) > 60u, "renderPlanetDrafting3D must tilt on pitch");
 }
 
 } // namespace

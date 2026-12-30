@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+#include <nuski/core/theme.h>
+#include <nuski/holo/drafting.h>
+#include <nuski/holo/drafting_3d.h>
 #include <nuski/holo/geo.h>
 #include <nuski/holo/mesh3d.h>
+#include <nuski/holo/postfx.h>
 #include <nuski/holo/stage25d.h>
 
 #include <array>
@@ -414,6 +418,242 @@ void testGeoBackdropGreatCircleRadarAndHeat() {
     require(countChangedPixels(fbHeat, pal.bg) > 3000u, "drawGeoHeatGrid drew too few pixels");
 }
 
+Rgb8 pxRgbAt(const HoloFb& fb, unsigned x, unsigned y) noexcept {
+    const auto px = fb.pixels();
+    const std::size_t off = (static_cast<std::size_t>(y) * fb.width() + x) * 4u;
+    return Rgb8{px[off], px[off + 1u], px[off + 2u]};
+}
+
+int pxSumAt(const HoloFb& fb, unsigned x, unsigned y) noexcept {
+    const auto px = fb.pixels();
+    const std::size_t off = (static_cast<std::size_t>(y) * fb.width() + x) * 4u;
+    return static_cast<int>(px[off]) + px[off + 1u] + px[off + 2u];
+}
+
+void verifyPaperPlate(const HoloFb& fb, std::size_t minDarkInkPx) {
+    const auto px = fb.pixels();
+    const std::size_t totalPx = static_cast<std::size_t>(fb.width()) * fb.height();
+    std::size_t lightPx = 0u;
+    std::size_t darkInkPx = 0u;
+    for (std::size_t i = 0; i + 3u < px.size(); i += 4u) {
+        require(px[i + 3u] == 255u, "drafting framebuffer pixel alpha must stay 255");
+        const int sum = static_cast<int>(px[i]) + px[i + 1u] + px[i + 2u];
+        if (sum >= 540) {
+            ++lightPx;
+        }
+        if (sum <= 450) {
+            ++darkInkPx;
+        }
+    }
+    require(lightPx * 100u > totalPx * 55u, "drafting plate must remain predominantly light paper");
+    require(darkInkPx >= minDarkInkPx, "drafting plate rendered insufficient dark ink strokes");
+}
+
+void testDraftingHeightfieldAndRidge() {
+    const DraftingPalette pal = draftingPaletteFromTheme(nuski::themeTokens(nuski::Theme::Daylight));
+    const std::vector<float> vals = makeVolcanoField(36u, 36u);
+    OrbitCamera cam{};
+    HeightfieldDesc desc{};
+    desc.values = vals.data();
+    desc.rows = 36u;
+    desc.cols = 36u;
+    desc.minVal = 0.0f;
+    desc.maxVal = 1.0f;
+
+    HoloFb fbBase;
+    fbBase.resizeFillBg(320u, 240u, pal.paper);
+    renderHeightfieldDrafting3D(fbBase, cam, desc, pal);
+    verifyPaperPlate(fbBase, 250u);
+
+    HeightfieldDesc trDesc = desc;
+    trDesc.transectRow = 18;
+    trDesc.transectCol = 18;
+    HoloFb fbTr;
+    fbTr.resizeFillBg(320u, 240u, pal.paper);
+    renderHeightfieldDrafting3D(fbTr, cam, trDesc, pal);
+    verifyPaperPlate(fbTr, 300u);
+    require(countPixelDiffs(fbBase, fbTr) > 80u, "drafting heightfield transect profile missing");
+
+    HoloFb fbRidge;
+    fbRidge.resizeFillBg(320u, 240u, pal.paper);
+    renderRidgeRelief3D(fbRidge, cam, trDesc, pal);
+    verifyPaperPlate(fbRidge, 300u);
+
+    cam.yaw = 2.65f;
+    fbRidge.resizeFillBg(320u, 240u, pal.paper);
+    renderRidgeRelief3D(fbRidge, cam, desc, pal);
+    verifyPaperPlate(fbRidge, 250u);
+}
+
+void testDraftingMeshesAndStage() {
+    const DraftingPalette pal = draftingPaletteBlueprint();
+    const std::array<ParametricMesh, 8> allMeshes{{
+        ParametricMesh::Trefoil,        ParametricMesh::Torus,
+        ParametricMesh::Mobius,         ParametricMesh::Klein,
+        ParametricMesh::Hyperboloid,    ParametricMesh::HarmonicSphere,
+        ParametricMesh::Lorenz,         ParametricMesh::DoubleHelix,
+    }};
+    HoloFb fb;
+    OrbitCamera cam{};
+    for (ParametricMesh m : allMeshes) {
+        fb.resizeFillBg(280u, 220u, pal.paper);
+        renderMeshDrafting3D(fb, m, cam, 1.1f, pal);
+        verifyPaperPlate(fb, 120u);
+    }
+
+    const std::array<Vec3, 6> verts{{
+        {0.0f, 1.0f, 0.0f},  {1.0f, 0.0f, 0.0f},  {0.0f, 0.0f, 1.0f},
+        {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, -1.0f}, {0.0f, -1.0f, 0.0f},
+    }};
+    const std::array<std::uint32_t, 24> indices{{
+        0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1,
+        5, 2, 1, 5, 3, 2, 5, 4, 3, 5, 1, 4,
+    }};
+    fb.resizeFillBg(260u, 220u, pal.paper);
+    renderIndexedMeshDrafting3D(fb, verts, indices, cam, pal, pal.accent);
+    verifyPaperPlate(fb, 100u);
+
+    std::array<float, 40> y0{};
+    std::array<float, 40> y1{};
+    for (std::size_t i = 0; i < y0.size(); ++i) {
+        y0[i] = std::sin(static_cast<float>(i) * 0.22f) + 1.2f;
+        y1[i] = std::cos(static_cast<float>(i) * 0.31f) * 10.0f + 20.0f;
+    }
+    const std::array<StageSeries, 2> lanes{{{"A", y0, pal.seriesInks[0]}, {"B", y1, pal.seriesInks[1]}}};
+    fb.resizeFillBg(320u, 220u, pal.paper);
+    renderStageDrafting25D(fb, cam, lanes, pal);
+    verifyPaperPlate(fb, 200u);
+}
+
+void testDraftingPlanetsAndRings() {
+    const DraftingPalette pal = draftingPaletteIndiaInk();
+    OrbitCamera cam{};
+    PlanetDesc moon{};
+    moon.craters = true;
+    moon.radiusScale = 0.34f;
+    HoloFb fbPlanet;
+    fbPlanet.resizeFillBg(280u, 220u, pal.paper);
+    renderPlanetDrafting3D(fbPlanet, cam, moon, pal);
+    verifyPaperPlate(fbPlanet, 180u);
+    require(pxSumAt(fbPlanet, 4u, 4u) == pxSumAt(fbPlanet, 275u, 215u) &&
+                pxSumAt(fbPlanet, 4u, 4u) > 740,
+            "planet drafting plate must keep white paper corners without dark starfield");
+
+    PlanetDesc saturn{};
+    saturn.banded = true;
+    saturn.radiusScale = 0.20f;
+    saturn.axialTiltRad = 0.16f;
+    std::vector<RingSample> rings;
+    for (unsigned i = 0u; i < 60u; ++i) {
+        const float r = 1.25f + 1.05f * (static_cast<float>(i) / 59.0f);
+        const bool gap = (r > 1.88f && r < 1.98f);
+        rings.push_back(RingSample{r, gap ? 0.03f : 1.40f, gap ? 0.96f : 0.22f});
+    }
+    HoloFb fbNoLaser;
+    fbNoLaser.resizeFillBg(320u, 240u, pal.paper);
+    renderRingsDrafting3D(fbNoLaser, cam, saturn, rings, 0.0f, pal);
+    verifyPaperPlate(fbNoLaser, 300u);
+
+    HoloFb fbLaser;
+    fbLaser.resizeFillBg(320u, 240u, pal.paper);
+    renderRingsDrafting3D(fbLaser, cam, saturn, rings, 1.82f, pal);
+    verifyPaperPlate(fbLaser, 320u);
+    require(countPixelDiffs(fbNoLaser, fbLaser) > 60u, "occultation laser & marker not rendered");
+}
+
+void testDraftingGeoAndContours() {
+    const DraftingPalette pal = draftingPaletteFromTheme(nuski::themeTokens(nuski::Theme::Daylight));
+    const std::array<GeoPoint, 4> coastPts{{{35.0f, -10.0f}, {44.0f, 2.0f}, {47.0f, 14.0f}, {36.0f, 18.0f}}};
+    const std::array<GeoPoint, 3> borderPts{{{42.0f, 0.0f}, {45.0f, 6.0f}, {44.0f, 12.0f}}};
+    const std::array<GeoPoint, 3> platePts{{{5.0f, -28.0f}, {22.0f, -24.0f}, {38.0f, -18.0f}}};
+    const std::array<GeoPolyline, 1> coasts{{makeGeoPolyline(coastPts)}};
+    const std::array<GeoPolyline, 1> borders{{makeGeoPolyline(borderPts)}};
+    const std::array<GeoPolyline, 1> plates{{makeGeoPolyline(platePts)}};
+    const std::array<GeoProjection, 6> projs{{
+        GeoProjection::Equirectangular,   GeoProjection::Mercator,
+        GeoProjection::OrthographicGlobe, GeoProjection::PolarNorth,
+        GeoProjection::PolarSouth,        GeoProjection::Mollweide,
+    }};
+    HoloFb fb;
+    for (GeoProjection p : projs) {
+        GeoCamera cam{};
+        cam.proj = p;
+        fb.resizeFillBg(240u, 160u, pal.paper);
+        renderGeoDraftingBackdrop(fb, cam, coasts, borders, plates, 15.0, -35.0, pal, true, true);
+        verifyPaperPlate(fb, 80u);
+    }
+
+    GeoCamera globe{};
+    globe.proj = GeoProjection::OrthographicGlobe;
+    fb.resizeFillBg(260u, 200u, pal.paper);
+    drawGreatCirclePen(fb, globe, 37.77f, -122.42f, 51.51f, -0.13f, pal.accent, PenNib::Medium,
+                       DashPattern::dashShort(), 0.92f);
+    verifyPaperPlate(fb, 40u);
+
+    fb.resizeFillBg(200u, 200u, pal.paper);
+    drawRadarSweepPen(fb, 100.0f, 100.0f, 72.0f, 0.75f, pal);
+    verifyPaperPlate(fb, 100u);
+
+    std::vector<float> grid(24u * 48u, 0.35f);
+    for (unsigned r = 0u; r < 24u; ++r) {
+        for (unsigned c = 0u; c < 48u; ++c) {
+            const float la = 0.5f - static_cast<float>(r) / 23.0f;
+            const float lo = 0.5f - static_cast<float>(c) / 47.0f;
+            grid[static_cast<std::size_t>(r) * 48u + c] =
+                0.35f + 0.65f * std::exp(-(la * la + lo * lo) * 8.0f);
+        }
+    }
+    grid[12u * 48u + 20u] = 0.0f; // Interior minimum ensures limb cells carry non-zero value > min
+    const std::array<float, 3> levels{0.55f, 0.72f, 0.88f};
+    fb.resizeFillBg(260u, 200u, pal.paper);
+    drawGeoContours(fb, globe, grid.data(), 24u, 48u, levels, pal, true);
+    verifyPaperPlate(fb, 60u);
+    // Globe center=(130,100), radius=88 -> pixels (219,100) and (41,100) are 1px outside limb.
+    require(pxRgbAt(fb, 219u, 100u) == pal.paper && pxRgbAt(fb, 41u, 100u) == pal.paper,
+            "drawGeoContours bled wash 1px outside OrthographicGlobe limb");
+}
+
+void testDraftingAntimeridianAndLoupe() {
+    const DraftingPalette pal = draftingPaletteFromTheme(nuski::themeTokens(nuski::Theme::Daylight));
+    const std::array<GeoPoint, 2> seamPts{{{10.0f, 175.0f}, {10.0f, -175.0f}}};
+    const std::array<GeoPolyline, 1> coasts{{makeGeoPolyline(seamPts)}};
+    GeoCamera eq{};
+    eq.proj = GeoProjection::Equirectangular;
+    eq.centerLat = 0.0;
+    eq.centerLon = 0.0;
+    HoloFb fbMap;
+    fbMap.resizeFillBg(360u, 180u, pal.paper);
+    renderGeoDraftingBackdrop(fbMap, eq, coasts, {}, {}, 0.0, 0.0, pal, false, false);
+    require(pxSumAt(fbMap, 165u, 80u) > 650,
+            "antimeridian seam leaked across Equirectangular drafting map");
+
+    HoloFb fbLoupe;
+    const Rgb8 white{255, 255, 255};
+    fbLoupe.resizeFillBg(200u, 160u, white);
+    penLineAA(fbLoupe, 20.0f, 20.0f, 60.0f, 40.0f, pal.ink, PenNib::Medium, 1.0f);
+    applyLoupe(fbLoupe, 100.0f, 80.0f, pal.ink, white, 2.5f);
+    verifyPaperPlate(fbLoupe, 60u);
+    // Crosshair arms at (100, 70) and (110, 80) sit over pure #FFFFFF paper and must be crisp dark ink.
+    require(pxSumAt(fbLoupe, 100u, 70u) < 280 && pxSumAt(fbLoupe, 110u, 80u) < 280,
+            "light-paper applyLoupe crosshair was not dark ink on #FFFFFF paper");
+    // Loupe radius = clamp(min(200, 160) / 5, 16, 86) = 32 -> outer rim at x=132, inner paper sep at x=131.
+    require(pxSumAt(fbLoupe, 132u, 80u) < 300, "light-paper applyLoupe outer ink rim missing");
+    require(pxSumAt(fbLoupe, 131u, 80u) > 600, "light-paper applyLoupe inner paper separator missing");
+
+    HoloFb emptyFb;
+    renderHeightfieldDrafting3D(emptyFb, OrbitCamera{}, HeightfieldDesc{}, pal);
+    renderRidgeRelief3D(emptyFb, OrbitCamera{}, HeightfieldDesc{}, pal);
+    renderMeshDrafting3D(emptyFb, ParametricMesh::Torus, OrbitCamera{}, 0.0f, pal);
+    renderIndexedMeshDrafting3D(emptyFb, {}, {}, OrbitCamera{}, pal, pal.accent);
+    renderStageDrafting25D(emptyFb, OrbitCamera{}, {}, pal);
+    renderPlanetDrafting3D(emptyFb, OrbitCamera{}, PlanetDesc{}, pal);
+    renderRingsDrafting3D(emptyFb, OrbitCamera{}, PlanetDesc{}, {}, 1.5f, pal);
+    renderGeoDraftingBackdrop(emptyFb, GeoCamera{}, {}, {}, {}, 0.0, 0.0, pal);
+    drawGreatCirclePen(emptyFb, GeoCamera{}, 0.0f, 0.0f, 10.0f, 10.0f, pal.ink);
+    drawRadarSweepPen(emptyFb, 10.0f, 10.0f, 5.0f, 0.0f, pal);
+    drawGeoContours(emptyFb, GeoCamera{}, nullptr, 0u, 0u, {}, pal);
+}
+
 } // namespace
 
 int main() {
@@ -429,6 +669,11 @@ int main() {
         testAntimeridianClipping();
         testGeoBackdropGreatCircleRadarAndHeat();
         testAllBackdropsAndDegenerateGuards();
+        testDraftingHeightfieldAndRidge();
+        testDraftingMeshesAndStage();
+        testDraftingPlanetsAndRings();
+        testDraftingGeoAndContours();
+        testDraftingAntimeridianAndLoupe();
         std::cout << "test_holo_3d_geo: ALL PASSED\n";
         return 0;
     } catch (const std::exception& ex) {

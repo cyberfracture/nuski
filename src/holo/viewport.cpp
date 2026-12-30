@@ -20,6 +20,18 @@ bool validBounds(gfx::RectF box) noexcept {
     return box.width >= 1.0f && box.height >= 1.0f;
 }
 
+std::uint16_t resolveSpriteFlags(bool bilinearFilter, bool crispNearestWhenNative,
+                                 unsigned renderedW, unsigned renderedH,
+                                 gfx::RectF physBounds) noexcept {
+    if (!bilinearFilter) return 0u;
+    const unsigned physW = static_cast<unsigned>(std::round(std::max(0.0f, physBounds.width)));
+    const unsigned physH = static_cast<unsigned>(std::round(std::max(0.0f, physBounds.height)));
+    if (crispNearestWhenNative && renderedW == physW && renderedH == physH) {
+        return 0u;
+    }
+    return static_cast<std::uint16_t>(gfx::Bilinear);
+}
+
 } // namespace
 
 HoloViewport::HoloViewport(RenderCallback callback)
@@ -85,7 +97,8 @@ PostFxConfig HoloViewport::resolvedPostFx(float scale) const noexcept {
 void HoloViewport::renderAndUpload(unsigned w, unsigned h, ui::UiContext& c) {
     const HoloPalette pal = holoPalette(palettePreset);
     fb_.resizeFillBg(w, h, pal.bg);
-    if (onRender) {
+    annotations_.clear();
+    if (onRenderAnnotated || onRender) {
         ViewportState st{};
         st.fbWidth = w;
         st.fbHeight = h;
@@ -96,7 +109,11 @@ void HoloViewport::renderAndUpload(unsigned w, unsigned h, ui::UiContext& c) {
         st.orbit = orbit;
         st.geo = geo;
         st.palette = pal;
-        onRender(fb_, st);
+        if (onRenderAnnotated) {
+            onRenderAnnotated(fb_, annotations_, st);
+        } else {
+            onRender(fb_, st);
+        }
     }
     applyPostFx(fb_, afterglowBuf_, resolvedPostFx(c.scale), pal);
     if (c.sprites.atlas.maxPages() < 6u) {
@@ -123,8 +140,11 @@ void HoloViewport::paint(gfx::Painter& p, ui::UiContext& c) {
     }
     if (!lastRegion_ || !c.sprites.atlas.valid(*lastRegion_)) return;
     p.setSpriteAtlas(&c.sprites.atlas);
-    const std::uint16_t flags = bilinearFilter ? static_cast<std::uint16_t>(gfx::Bilinear) : std::uint16_t{0};
-    p.drawSprite(c.physical(bounds), *lastRegion_, {255, 255, 255, 255}, flags);
+    const gfx::RectF phys = c.physical(bounds);
+    const std::uint16_t flags =
+        resolveSpriteFlags(bilinearFilter, crispNearestWhenNative, renderedW_, renderedH_, phys);
+    p.drawSprite(phys, *lastRegion_, {255, 255, 255, 255}, flags);
+    renderAnnotations(p, c, annotations_, bounds, renderedW_, renderedH_);
 }
 
 void HoloViewport::applyDragDelta(float dx, float dy) {

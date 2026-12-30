@@ -18,7 +18,7 @@ REQUIRED = SMOKE | {
     "test_core_data", "test_core_crypto_unicode", "test_version", "test_version_no_deprecated", "test_store_net", "test_audio", "test_os_edge_cases_core",
     "test_gfx_simd_damage", "test_gfx_font", "test_terminal_text", "test_unicode_bidi", "test_ot_shaper",
     "test_gpu_hybrid", "test_gpu_parity", "test_external_vulkan_renderer", "test_os_edge_cases_gfx", "test_canvas_charts_codecs",
-    "test_gfx_codecs", "test_pdf", "test_streaming_atlas", "test_holo_fb", "test_holo_3d_geo", "test_holo_viewport", "test_window_close_clipboard", "test_terminal_window", "test_os_edge_cases_window", "test_window_manager", "test_application",
+    "test_gfx_codecs", "test_pdf", "test_streaming_atlas", "test_holo_fb", "test_holo_drafting", "test_holo_3d_geo", "test_holo_viewport", "test_window_close_clipboard", "test_terminal_window", "test_os_edge_cases_window", "test_window_manager", "test_application",
     "test_desktop", "test_buttons", "test_theme_buttons", "test_dialogs", "test_composition", "test_text_input",
     "test_window_dnd_clip", "test_dataviews_rich", "test_dnd", "test_richtext",
     "test_editing", "test_block_viewport", "test_richtext_editor", "test_html", "editor_reflow", "test_desktop_controls", "test_data_chrome", "test_spec_probe",

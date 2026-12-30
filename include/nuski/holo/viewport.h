@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #pragma once
 
+#include <nuski/holo/annotation.h>
 #include <nuski/holo/backdrop_cache.h>
 #include <nuski/holo/fb.h>
 #include <nuski/holo/geo.h>
@@ -35,12 +36,14 @@ struct ViewportState {
 class HoloViewport : public ui::Widget {
 public:
     using RenderCallback = std::function<void(HoloFb&, const ViewportState&)>;
+    using AnnotatedRenderCallback = std::function<void(HoloFb&, AnnotationList&, const ViewportState&)>;
     using ClickCallback = std::function<void(float normX, float normY, ui::MouseButton button)>;
 
     explicit HoloViewport(RenderCallback callback = {});
     ~HoloViewport() override;
 
     RenderCallback onRender;
+    AnnotatedRenderCallback onRenderAnnotated;
     ClickCallback onClicked;
 
     OrbitCamera orbit{};
@@ -51,6 +54,7 @@ public:
     bool interactiveGeo{false};
     bool interactiveZoom{true};
     bool bilinearFilter{true};
+    bool crispNearestWhenNative{true};
 
     void invalidate() noexcept;
     void resetCamera();
@@ -60,6 +64,7 @@ public:
 
     HoloFb& framebuffer() noexcept { return fb_; }
     const HoloFb& framebuffer() const noexcept { return fb_; }
+    const AnnotationList& annotations() const noexcept { return annotations_; }
     std::uint64_t uploadCount() const noexcept { return uploadCount_; }
     std::optional<gfx::AtlasRegion> lastRegion() const noexcept { return lastRegion_; }
 
@@ -81,6 +86,7 @@ private:
 
     std::string streamKey_;
     HoloFb fb_;
+    AnnotationList annotations_;
     std::vector<std::uint8_t> afterglowBuf_;
     std::optional<gfx::AtlasRegion> lastRegion_;
     std::uint64_t dirtyVersion_{1};

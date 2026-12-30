@@ -9,6 +9,11 @@ list(APPEND NUSKI_HOLO_SOURCES
   src/holo/stage25d.cpp
   src/holo/mesh3d.cpp
   src/holo/geo.cpp
+  src/holo/drafting_pen.cpp
+  src/holo/drafting_contour.cpp
+  src/holo/drafting_3d.cpp
+  src/holo/drafting_geo.cpp
+  src/holo/annotation.cpp
   src/holo/viewport.cpp)
 
 if(MSVC)

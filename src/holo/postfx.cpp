@@ -46,6 +46,41 @@ std::uint8_t satAddU8(std::uint8_t a, std::uint8_t b) noexcept {
     return static_cast<std::uint8_t>(sum > 255u ? 255u : sum);
 }
 
+int rgbSum(Rgb8 c) noexcept {
+    return static_cast<int>(c.r) + static_cast<int>(c.g) + static_cast<int>(c.b);
+}
+
+bool isLightLoupeSheet(const LoupePatch& patch) noexcept {
+    const int stepX = std::max(1, patch.w / 4);
+    const int stepY = std::max(1, patch.h / 4);
+    long total = 0;
+    int samples = 0;
+    for (int y = 0; y < patch.h; y += stepY) {
+        for (int x = 0; x < patch.w; x += stepX) {
+            const std::size_t off =
+                (static_cast<std::size_t>(y) * static_cast<std::size_t>(patch.w) +
+                 static_cast<std::size_t>(x)) * 4u;
+            total += static_cast<long>(patch.rgba[off]) + patch.rgba[off + 1u] + patch.rgba[off + 2u];
+            ++samples;
+        }
+    }
+    return samples > 0 && (total / samples) > 384;
+}
+
+Rgb8 resolveLoupeDarkRim(Rgb8 rim, Rgb8 highlight) noexcept {
+    if (rgbSum(rim) <= 384) {
+        return rim;
+    }
+    if (rgbSum(highlight) <= 384) {
+        return highlight;
+    }
+    return scaleRgb(rim, 0.18f);
+}
+
+Rgb8 resolveLoupePaperSep(Rgb8 highlight) noexcept {
+    return (rgbSum(highlight) > 500) ? highlight : Rgb8{252, 252, 250};
+}
+
 bool isLoupeCrosshair(int px, int py, int cx, int cy, float dx, float dy) noexcept {
     const float adx = std::abs(dx);
     const float ady = std::abs(dy);
@@ -62,21 +97,46 @@ void writeLoupeInteriorPixel(std::uint8_t* dst, const LoupePatch& patch,
     const int ly = std::clamp(sy - patch.y0, 0, patch.h - 1);
     const std::size_t sidx = (static_cast<std::size_t>(ly) * static_cast<std::size_t>(patch.w) +
                               static_cast<std::size_t>(lx)) * 4u;
-    if (isLoupeCrosshair(px, py, cx, cy, dx, dy)) {
-        dst[0] = satAddU8(patch.rgba[sidx + 0u], static_cast<std::uint8_t>(rim.r / 2u));
-        dst[1] = satAddU8(patch.rgba[sidx + 1u], static_cast<std::uint8_t>(rim.g / 2u));
-        dst[2] = satAddU8(patch.rgba[sidx + 2u], static_cast<std::uint8_t>(rim.b / 2u));
-    } else {
-        dst[0] = patch.rgba[sidx + 0u];
-        dst[1] = patch.rgba[sidx + 1u];
-        dst[2] = patch.rgba[sidx + 2u];
-    }
+    const std::uint8_t pr = patch.rgba[sidx + 0u];
+    const std::uint8_t pg = patch.rgba[sidx + 1u];
+    const std::uint8_t pb = patch.rgba[sidx + 2u];
+    dst[0] = pr;
+    dst[1] = pg;
+    dst[2] = pb;
     dst[3] = 255u;
+    if (!isLoupeCrosshair(px, py, cx, cy, dx, dy)) {
+        return;
+    }
+    if (static_cast<int>(pr) + static_cast<int>(pg) + static_cast<int>(pb) > 384) {
+        const Rgb8 darkInk = (rgbSum(rim) <= 384) ? rim : scaleRgb(rim, 0.18f);
+        simd::blendPxOver(dst, darkInk, 212u);
+    } else if (rgbSum(rim) <= 384) {
+        simd::blendPxOver(dst, rim, 160u);
+    } else {
+        dst[0] = satAddU8(pr, static_cast<std::uint8_t>(rim.r / 2u));
+        dst[1] = satAddU8(pg, static_cast<std::uint8_t>(rim.g / 2u));
+        dst[2] = satAddU8(pb, static_cast<std::uint8_t>(rim.b / 2u));
+    }
+}
+
+void paintLoupeLightRing(std::uint8_t* dst, float dist, float radiusF,
+                         Rgb8 inkRim, Rgb8 paperSep) noexcept {
+    if (dist < radiusF - 0.25f) {
+        dst[0] = paperSep.r;
+        dst[1] = paperSep.g;
+        dst[2] = paperSep.b;
+        dst[3] = 255u;
+        const float rimMix = std::clamp(dist - (radiusF - 0.75f), 0.0f, 1.0f);
+        simd::blendPxOver(dst, inkRim, static_cast<std::uint32_t>(rimMix * 256.0f));
+        return;
+    }
+    const float outerCov = std::clamp(radiusF + 1.70f - dist, 0.0f, 1.0f);
+    simd::blendPxOver(dst, inkRim, static_cast<std::uint32_t>(outerCov * 256.0f));
 }
 
 void paintLoupePixel(HoloFb& fb, const LoupePatch& patch, int cx, int cy,
                      int px, int py, float radiusF, float invZoom,
-                     Rgb8 rim, Rgb8 highlight) noexcept {
+                     Rgb8 rim, Rgb8 highlight, bool lightSheet) noexcept {
     const float dx = static_cast<float>(px - cx);
     const float dy = static_cast<float>(py - cy);
     const float dist = std::hypot(dx, dy);
@@ -85,6 +145,16 @@ void paintLoupePixel(HoloFb& fb, const LoupePatch& patch, int cx, int cy,
     const std::size_t idx =
         (static_cast<std::size_t>(py) * fb.width() + static_cast<std::size_t>(px)) * 4u;
     std::uint8_t* dst = fb.pixelsMut().data() + idx;
+    if (lightSheet) {
+        if (dist > radiusF + 1.70f) return;
+        const Rgb8 inkRim = resolveLoupeDarkRim(rim, highlight);
+        if (dist >= radiusF - 1.65f) {
+            paintLoupeLightRing(dst, dist, radiusF, inkRim, resolveLoupePaperSep(highlight));
+            return;
+        }
+        writeLoupeInteriorPixel(dst, patch, cx, cy, px, py, dx, dy, invZoom, inkRim);
+        return;
+    }
     if (dist >= radiusF - 1.6f) {
         const Rgb8 edge = dist >= radiusF - 0.3f ? rim : highlight;
         dst[0] = edge.r;
@@ -127,6 +197,7 @@ void applyLoupe(HoloFb& fb, float cx, float cy, Rgb8 rim, Rgb8 highlight, float 
     const int radius = std::clamp(minDim / 5, 16, 86);
     const int halfExtent = static_cast<int>(std::ceil(static_cast<float>(radius) * invZoom)) + 4;
     const LoupePatch patch = captureLoupePatch(fb, icx, icy, halfExtent);
+    const bool lightSheet = isLightLoupeSheet(patch);
 
     const int x0 = std::max(icx - radius - 2, 0);
     const int y0 = std::max(icy - radius - 2, 0);
@@ -135,7 +206,8 @@ void applyLoupe(HoloFb& fb, float cx, float cy, Rgb8 rim, Rgb8 highlight, float 
     const auto radiusF = static_cast<float>(radius);
     for (int py = y0; py <= y1; ++py) {
         for (int px = x0; px <= x1; ++px) {
-            paintLoupePixel(fb, patch, icx, icy, px, py, radiusF, invZoom, rim, highlight);
+            paintLoupePixel(fb, patch, icx, icy, px, py, radiusF, invZoom, rim, highlight,
+                            lightSheet);
         }
     }
 }

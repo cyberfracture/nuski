@@ -4,6 +4,10 @@ add_executable(test_holo_fb tests/test_holo_fb.cpp)
 target_link_libraries(test_holo_fb PRIVATE Nuski::holo nuski_warnings)
 add_test(NAME test_holo_fb COMMAND test_holo_fb)
 
+add_executable(test_holo_drafting tests/test_holo_drafting.cpp)
+target_link_libraries(test_holo_drafting PRIVATE Nuski::holo nuski_warnings)
+add_test(NAME test_holo_drafting COMMAND test_holo_drafting)
+
 add_executable(test_holo_3d_geo tests/test_holo_3d_geo.cpp)
 target_link_libraries(test_holo_3d_geo PRIVATE Nuski::holo nuski_warnings)
 add_test(NAME test_holo_3d_geo COMMAND test_holo_3d_geo)

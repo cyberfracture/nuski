@@ -2118,6 +2118,12 @@ public:
             // externalPresent mode because no swapchain buffer is attached yet).
             api.send(surface, 6);
             flush();
+            // A Vulkan swapchain init on a separate Wayland event queue may have
+            // already read the initial configure into the default queue before poll().
+            if (loop_) {
+                loop_->post(WeakRef<WaylandDisplay>(*session),
+                            [](WaylandDisplay& d) { d.dispatch(); });
+            }
         }
         WeakRef<WaylandWindow> self(*this);
         WindowBase::show();
@@ -2146,30 +2152,39 @@ public:
             b.pendingDamage.clear();
         }
     }
-    void unmap() {
-        const bool wasMapped = mapped || ready_;
-        if (isClosed()) api.release(idleInhibitor_);
-        if (isClosed() && popup) {
+    void unmapClosed() {
+        api.release(idleInhibitor_);
+        if (popup) {
             resetPendingSurfaceState();
             api.release(popup);
             flush();
             return;
         }
-        if (isClosed() && layerSurface) {
+        if (layerSurface) {
             resetPendingSurfaceState();
             api.release(layerSurface, 7);
             pendingResize_ = false;
             flush();
             return;
         }
+        // Leave wl_surface untouched during toplevel close so an attached Vulkan
+        // swapchain (wp_fifo_v1 / wp_linux_drm_syncobj_surface_v1) tears down
+        // cleanly before ~WaylandWindow() destroys the xdg_toplevel and wl_surface.
+        if (mapped || ready_) resetPendingSurfaceState();
+        else pending.clear();
+    }
+    void unmap() {
+        if (isClosed()) return unmapClosed();
+        const bool wasShmMapped = mapped;
         // Preserve an in-flight initial configure when no protocol unmap occurs.
-        if (!wasMapped) {
+        if (!mapped && !ready_) {
             pending.clear();
             return;
         }
         resetPendingSurfaceState();
-        if (config_.externalPresent) return;
-        // A GPU presenter may have mapped the surface without using SHM.
+        // Only detach via wl_surface.attach(NULL) when this window owns SHM
+        // commits; never commit a null buffer underneath an active Vulkan WSI surface.
+        if (config_.externalPresent || !wasShmMapped) return;
         api.send(surface, 1, nullptr, 0, 0);
         api.send(surface, 6);
         flush();

@@ -6,6 +6,7 @@
 #include <nuski/ui/layout.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -390,6 +391,149 @@ void testCrispNearestWhenNative() {
     check((sp4->flags & gfx::Bilinear) != 0u);
 }
 
+void testDoubleClickNativeFallbackAndNoDrag() {
+    auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    check(font.has_value());
+    ui::UiContext ctx(*font);
+
+    HoloViewport vp([](HoloFb& fb, const ViewportState&) { fb.fillBg({24, 32, 40}); });
+    vp.semanticId = "test/dblclick";
+    unsigned clickCount = 0;
+    unsigned dblClickCount = 0;
+    float lastNx = -1.0f;
+    float lastNy = -1.0f;
+    ui::MouseButton lastBtn = ui::MouseButton::Right;
+    vp.onClicked = [&](float, float, ui::MouseButton) { ++clickCount; };
+    vp.onDoubleClicked = [&](float nx, float ny, ui::MouseButton btn) {
+        ++dblClickCount;
+        lastNx = nx;
+        lastNy = ny;
+        lastBtn = btn;
+    };
+
+    gfx::DrawList dl;
+    ctx.RenderFrame(vp, dl, 320.0f, 200.0f, 1.0f);
+    const float yaw0 = vp.orbit.yaw;
+
+    // Native clickCount == 2 fires onDoubleClicked without starting a drag or firing onClicked.
+    ctx.dispatch(vp, window::PointerButtonEvent{160.0f, 100.0f, ui::MouseButton::Left, true, 0, 2});
+    ctx.dispatch(vp, window::PointerMoveEvent{210.0f, 120.0f, 0});
+    ctx.dispatch(vp, window::PointerButtonEvent{210.0f, 120.0f, ui::MouseButton::Left, false, 0, 2});
+    check(dblClickCount == 1u);
+    check(clickCount == 0u);
+    check(vp.orbit.yaw == yaw0);
+    check(std::fabs(lastNx - 0.5f) < 0.01f && std::fabs(lastNy - 0.5f) < 0.01f);
+    check(lastBtn == ui::MouseButton::Left);
+
+    // Rapid two-click fallback (clickCount == 1 twice within 380ms & 6px) fires onDoubleClicked.
+    ctx.dispatch(vp, window::PointerButtonEvent{80.0f, 50.0f, ui::MouseButton::Left, true, 0, 1});
+    ctx.dispatch(vp, window::PointerButtonEvent{80.0f, 50.0f, ui::MouseButton::Left, false, 0, 1});
+    check(clickCount == 1u);
+    check(dblClickCount == 1u);
+    ctx.dispatch(vp, window::PointerButtonEvent{83.0f, 52.0f, ui::MouseButton::Left, true, 0, 1});
+    ctx.dispatch(vp, window::PointerButtonEvent{83.0f, 52.0f, ui::MouseButton::Left, false, 0, 1});
+    check(clickCount == 1u);
+    check(dblClickCount == 2u);
+
+    // A drag (past 3px threshold, within 6px dblclick slop) does not trigger a double-click.
+    ctx.dispatch(vp, window::PointerButtonEvent{200.0f, 140.0f, ui::MouseButton::Left, true, 0, 1});
+    ctx.dispatch(vp, window::PointerMoveEvent{204.0f, 140.0f, 0});
+    ctx.dispatch(vp, window::PointerButtonEvent{204.0f, 140.0f, ui::MouseButton::Left, false, 0, 1});
+    ctx.dispatch(vp, window::PointerButtonEvent{204.0f, 140.0f, ui::MouseButton::Left, true, 0, 1});
+    ctx.dispatch(vp, window::PointerButtonEvent{204.0f, 140.0f, ui::MouseButton::Left, false, 0, 1});
+    check(dblClickCount == 2u);
+    check(clickCount == 2u);
+}
+
+void testHoverOverlayZeroUpload() {
+    auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    check(font.has_value());
+    ui::UiContext ctx(*font);
+
+    HoloViewport vp;
+    vp.semanticId = "test/hover";
+    unsigned renderCalls = 0;
+    unsigned overlayCalls = 0;
+    float lastHoverX = -1.0f;
+    float lastHoverY = -1.0f;
+    vp.onRenderAnnotated = [&](HoloFb& fb, AnnotationList&, const ViewportState&) {
+        ++renderCalls;
+        fb.fillBg({255, 255, 255});
+    };
+    vp.onHoverOverlay = [&](gfx::Painter&, ui::UiContext&, const ViewportState& st, gfx::RectF b) {
+        ++overlayCalls;
+        lastHoverX = st.hoverX;
+        lastHoverY = st.hoverY;
+        check(st.hoverInside);
+        check(st.fbWidth == 320u && st.fbHeight == 200u);
+        check(b.width == 320.0f && b.height == 200.0f);
+    };
+
+    gfx::DrawList dl;
+    ctx.RenderFrame(vp, dl, 320.0f, 200.0f, 1.0f);
+    check(renderCalls == 1u);
+    check(vp.uploadCount() == 1u);
+    check(overlayCalls == 0u);
+
+    ctx.dispatch(vp, window::PointerMoveEvent{120.0f, 75.0f, 0});
+    ctx.RenderFrame(vp, dl, 320.0f, 200.0f, 1.0f);
+    check(overlayCalls == 1u);
+    check(renderCalls == 1u);
+    check(vp.uploadCount() == 1u);
+    check(std::fabs(lastHoverX - 120.0f) < 0.01f && std::fabs(lastHoverY - 75.0f) < 0.01f);
+
+    ctx.dispatch(vp, window::PointerMoveEvent{210.0f, 140.0f, 0});
+    ctx.RenderFrame(vp, dl, 320.0f, 200.0f, 1.0f);
+    check(overlayCalls == 2u);
+    check(renderCalls == 1u);
+    check(vp.uploadCount() == 1u);
+    check(std::fabs(lastHoverX - 210.0f) < 0.01f && std::fabs(lastHoverY - 140.0f) < 0.01f);
+
+    ctx.dispatch(vp, window::PointerMoveEvent{400.0f, 300.0f, 0});
+    ctx.RenderFrame(vp, dl, 320.0f, 200.0f, 1.0f);
+    check(overlayCalls == 2u);
+    check(renderCalls == 1u);
+    check(vp.uploadCount() == 1u);
+}
+
+void testPrepareRenderCommitsWithoutDoubleRender() {
+    auto font = gfx::FontFace::loadFile(NUSKI_TEST_FONT);
+    check(font.has_value());
+    ui::UiContext ctx(*font);
+
+    HoloViewport vp;
+    vp.semanticId = "test/prepare";
+    unsigned renderCalls = 0;
+    vp.onRenderAnnotated = [&](HoloFb& fb, AnnotationList&, const ViewportState&) {
+        ++renderCalls;
+        fb.fillBg({30, 48, 64});
+    };
+
+    vp.bounds = {0.0f, 0.0f, 320.0f, 200.0f};
+    check(vp.needsPrepare(1.0f));
+    vp.prepareRender(1.0f);
+    check(renderCalls == 1u);
+    check(vp.uploadCount() == 0u);
+    check(!vp.needsPrepare(1.0f));
+
+    gfx::DrawList dl;
+    ctx.RenderFrame(vp, dl, 320.0f, 200.0f, 1.0f);
+    check(renderCalls == 1u);
+    check(vp.uploadCount() == 1u);
+    check(vp.lastRegion().has_value());
+    check(ctx.sprites.atlas.valid(*vp.lastRegion()));
+
+    // Subsequent invalidation + prepareRender + paint increments each counter by exactly 1.
+    vp.invalidate();
+    check(vp.needsPrepare(1.0f));
+    vp.prepareRender(1.0f);
+    check(renderCalls == 2u);
+    check(vp.uploadCount() == 1u);
+    ctx.RenderFrame(vp, dl, 320.0f, 200.0f, 1.0f);
+    check(renderCalls == 2u);
+    check(vp.uploadCount() == 2u);
+}
+
 } // namespace
 
 int main() {
@@ -398,6 +542,9 @@ int main() {
     testAnnotatedOverlayAndCachedRetention();
     testImhofAnchoredCollisionPlacement();
     testCrispNearestWhenNative();
+    testDoubleClickNativeFallbackAndNoDrag();
+    testHoverOverlayZeroUpload();
+    testPrepareRenderCommitsWithoutDoubleRender();
     std::cout << "test_holo_viewport: ALL PASSED\n";
     return 0;
 }

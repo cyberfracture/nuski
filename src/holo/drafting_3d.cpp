@@ -286,33 +286,70 @@ Rgb8 hfPaperHillshade(const DraftHfCtx& ctx, unsigned r, unsigned c) noexcept {
     return clampPaperShift(ctx.pal.paper, raw, 30);
 }
 
-void rasterHfPaperSurface(HoloFb& fb, const DraftHfCtx& ctx, unsigned stride) {
-    const unsigned rEnd = ((ctx.desc.rows - 1u) / stride) * stride;
-    const unsigned cEnd = ((ctx.desc.cols - 1u) / stride) * stride;
-    for (unsigned r = 0u; r < rEnd; r += stride) {
-        for (unsigned c = 0u; c < cEnd; c += stride) {
-            const ProjectedPt p00 = hfProj(ctx, r, c);
-            const ProjectedPt p01 = hfProj(ctx, r, c + stride);
-            const ProjectedPt p10 = hfProj(ctx, r + stride, c);
-            const ProjectedPt p11 = hfProj(ctx, r + stride, c + stride);
-            const Rgb8 shade = hfPaperHillshade(ctx, r, c);
+struct HfGridCache {
+    unsigned gRows{};
+    unsigned gCols{};
+    unsigned stride{1u};
+    std::vector<ProjectedPt> proj;
+    std::vector<float> norm;
+
+    ProjectedPt projAt(unsigned gr, unsigned gc) const noexcept {
+        return proj[static_cast<std::size_t>(gr) * gCols + gc];
+    }
+
+    float normAt(unsigned gr, unsigned gc) const noexcept {
+        return norm[static_cast<std::size_t>(gr) * gCols + gc];
+    }
+};
+
+HfGridCache buildHfGridCache(const DraftHfCtx& ctx, unsigned stride) {
+    const unsigned gRows = ((ctx.desc.rows - 1u) / stride) + 1u;
+    const unsigned gCols = ((ctx.desc.cols - 1u) / stride) + 1u;
+    HfGridCache cache{gRows, gCols, stride, {}, {}};
+    cache.proj.resize(static_cast<std::size_t>(gRows) * gCols);
+    cache.norm.resize(static_cast<std::size_t>(gRows) * gCols);
+    for (unsigned gr = 0u; gr < gRows; ++gr) {
+        const unsigned r = gr * stride;
+        const std::size_t rowOff = static_cast<std::size_t>(gr) * gCols;
+        for (unsigned gc = 0u; gc < gCols; ++gc) {
+            const unsigned c = gc * stride;
+            const float h = hfNorm(ctx, r, c);
+            cache.norm[rowOff + gc] = h;
+            cache.proj[rowOff + gc] =
+                ctx.cam.project(hfWorld(ctx, static_cast<float>(r), static_cast<float>(c), h));
+        }
+    }
+    return cache;
+}
+
+void rasterHfPaperSurface(HoloFb& fb, const DraftHfCtx& ctx, const HfGridCache& cache) {
+    for (unsigned gr = 0u; gr + 1u < cache.gRows; ++gr) {
+        const unsigned r = gr * cache.stride;
+        for (unsigned gc = 0u; gc + 1u < cache.gCols; ++gc) {
+            const ProjectedPt p00 = cache.projAt(gr, gc);
+            const ProjectedPt p01 = cache.projAt(gr, gc + 1u);
+            const ProjectedPt p10 = cache.projAt(gr + 1u, gc);
+            const ProjectedPt p11 = cache.projAt(gr + 1u, gc + 1u);
+            const Rgb8 shade = hfPaperHillshade(ctx, r, gc * cache.stride);
             rasterZTri(fb, p00, p01, p11, shade);
             rasterZTri(fb, p00, p11, p10, shade);
         }
     }
 }
 
-void rasterSkirtWallZ(HoloFb& fb, const DraftHfCtx& ctx, bool alongRow,
-                      unsigned fixedIdx, unsigned endIdx, unsigned stride, Rgb8 fill) {
-    for (unsigned k = 0u; k < endIdx; k += stride) {
-        const unsigned r0 = alongRow ? fixedIdx : k;
-        const unsigned c0 = alongRow ? k : fixedIdx;
-        const unsigned r1 = alongRow ? fixedIdx : (k + stride);
-        const unsigned c1 = alongRow ? (k + stride) : fixedIdx;
-        const ProjectedPt t0 = hfProj(ctx, r0, c0);
-        const ProjectedPt t1 = hfProj(ctx, r1, c1);
-        Vec3 w0 = hfWorld(ctx, static_cast<float>(r0), static_cast<float>(c0), 0.0f);
-        Vec3 w1 = hfWorld(ctx, static_cast<float>(r1), static_cast<float>(c1), 0.0f);
+void rasterSkirtWallZ(HoloFb& fb, const DraftHfCtx& ctx, const HfGridCache& cache,
+                      bool alongRow, unsigned fixedG, unsigned endG, Rgb8 fill) {
+    for (unsigned k = 0u; k < endG; ++k) {
+        const unsigned gr0 = alongRow ? fixedG : k;
+        const unsigned gc0 = alongRow ? k : fixedG;
+        const unsigned gr1 = alongRow ? fixedG : (k + 1u);
+        const unsigned gc1 = alongRow ? (k + 1u) : fixedG;
+        const ProjectedPt t0 = cache.projAt(gr0, gc0);
+        const ProjectedPt t1 = cache.projAt(gr1, gc1);
+        Vec3 w0 = hfWorld(ctx, static_cast<float>(gr0 * cache.stride),
+                          static_cast<float>(gc0 * cache.stride), 0.0f);
+        Vec3 w1 = hfWorld(ctx, static_cast<float>(gr1 * cache.stride),
+                          static_cast<float>(gc1 * cache.stride), 0.0f);
         w0.y = ctx.footY;
         w1.y = ctx.footY;
         const ProjectedPt b0 = ctx.cam.project(w0);
@@ -322,21 +359,19 @@ void rasterSkirtWallZ(HoloFb& fb, const DraftHfCtx& ctx, bool alongRow,
     }
 }
 
-void hatchSkirtWall(HoloFb& fb, const DraftHfCtx& ctx, bool alongRow,
-                    unsigned fixedIdx, unsigned endIdx, unsigned stride) {
+void hatchSkirtWall(HoloFb& fb, const DraftHfCtx& ctx, const HfGridCache& cache,
+                    bool alongRow, unsigned fixedG, unsigned endG) {
     std::vector<float> poly;
-    poly.reserve((endIdx / stride + 4u) * 2u);
-    for (unsigned k = 0u; k <= endIdx; k += stride) {
-        const unsigned r = alongRow ? fixedIdx : k;
-        const unsigned c = alongRow ? k : fixedIdx;
-        const ProjectedPt pt = hfProj(ctx, r, c);
+    poly.reserve((endG + 4u) * 2u);
+    for (unsigned k = 0u; k <= endG; ++k) {
+        const ProjectedPt pt = cache.projAt(alongRow ? fixedG : k, alongRow ? k : fixedG);
         poly.push_back(pt.sx);
         poly.push_back(pt.sy);
     }
-    const unsigned rEnd = alongRow ? fixedIdx : endIdx;
-    const unsigned cEnd = alongRow ? endIdx : fixedIdx;
-    const unsigned rBeg = alongRow ? fixedIdx : 0u;
-    const unsigned cBeg = alongRow ? 0u : fixedIdx;
+    const unsigned rEnd = (alongRow ? fixedG : endG) * cache.stride;
+    const unsigned cEnd = (alongRow ? endG : fixedG) * cache.stride;
+    const unsigned rBeg = (alongRow ? fixedG : 0u) * cache.stride;
+    const unsigned cBeg = (alongRow ? 0u : fixedG) * cache.stride;
     Vec3 wEnd = hfWorld(ctx, static_cast<float>(rEnd), static_cast<float>(cEnd), 0.0f);
     Vec3 wBeg = hfWorld(ctx, static_cast<float>(rBeg), static_cast<float>(cBeg), 0.0f);
     wEnd.y = ctx.footY;
@@ -351,42 +386,43 @@ void hatchSkirtWall(HoloFb& fb, const DraftHfCtx& ctx, bool alongRow,
     penPolylineAA(fb, poly, ctx.pal.inkSecondary, PenNib::Fine, 0.82f, true, ctx.dpi);
 }
 
-void processFrontSkirts(HoloFb& fb, const DraftHfCtx& ctx, unsigned stride, bool hatchPass) {
-    const unsigned rEnd = ((ctx.desc.rows - 1u) / stride) * stride;
-    const unsigned cEnd = ((ctx.desc.cols - 1u) / stride) * stride;
+void processFrontSkirts(HoloFb& fb, const DraftHfCtx& ctx, const HfGridCache& cache,
+                        bool hatchPass) {
+    const unsigned rEndG = cache.gRows - 1u;
+    const unsigned cEndG = cache.gCols - 1u;
     const float viewX = ctx.cam.sinYaw() * ctx.cam.cosPitch();
     const float viewZ = ctx.cam.cosYaw() * ctx.cam.cosPitch();
-    const unsigned frontR = (viewZ >= 0.0f) ? rEnd : 0u;
-    const unsigned frontC = (viewX >= 0.0f) ? cEnd : 0u;
+    const unsigned frontR = (viewZ >= 0.0f) ? rEndG : 0u;
+    const unsigned frontC = (viewX >= 0.0f) ? cEndG : 0u;
     if (!hatchPass) {
         const Rgb8 skirtPaper =
             clampPaperShift(ctx.pal.paper, lerpRgb(ctx.pal.paper, ctx.pal.shadeCool, 0.45f), 22);
-        rasterSkirtWallZ(fb, ctx, true, frontR, cEnd, stride, skirtPaper);
-        rasterSkirtWallZ(fb, ctx, false, frontC, rEnd, stride, skirtPaper);
+        rasterSkirtWallZ(fb, ctx, cache, true, frontR, cEndG, skirtPaper);
+        rasterSkirtWallZ(fb, ctx, cache, false, frontC, rEndG, skirtPaper);
         return;
     }
-    hatchSkirtWall(fb, ctx, true, frontR, cEnd, stride);
-    hatchSkirtWall(fb, ctx, false, frontC, rEnd, stride);
+    hatchSkirtWall(fb, ctx, cache, true, frontR, cEndG);
+    hatchSkirtWall(fb, ctx, cache, false, frontC, rEndG);
 }
 
-void drawHfStructuralRulings(HoloFb& fb, const DraftHfCtx& ctx, unsigned stride) {
-    const unsigned rEnd = ((ctx.desc.rows - 1u) / stride) * stride;
-    const unsigned cEnd = ((ctx.desc.cols - 1u) / stride) * stride;
-    const unsigned rStep = std::max(stride, ((ctx.desc.rows - 1u) / 10u / stride) * stride);
-    const unsigned cStep = std::max(stride, ((ctx.desc.cols - 1u) / 10u / stride) * stride);
+void drawHfStructuralRulings(HoloFb& fb, const DraftHfCtx& ctx, const HfGridCache& cache) {
+    const unsigned rEndG = cache.gRows - 1u;
+    const unsigned cEndG = cache.gCols - 1u;
+    const unsigned rStepG = std::max(1u, (ctx.desc.rows - 1u) / 10u / cache.stride);
+    const unsigned cStepG = std::max(1u, (ctx.desc.cols - 1u) / 10u / cache.stride);
     const float hw = penHalfWidth(PenNib::Hairline, ctx.dpi);
-    for (unsigned r = 0u; r <= rEnd; r += std::max(rStep, stride)) {
-        for (unsigned c = 0u; c < cEnd; c += stride) {
-            const ProjectedPt a = hfProj(ctx, r, c);
-            const ProjectedPt b = hfProj(ctx, r, c + stride);
+    for (unsigned gr = 0u; gr <= rEndG; gr += rStepG) {
+        for (unsigned gc = 0u; gc < cEndG; ++gc) {
+            const ProjectedPt a = cache.projAt(gr, gc);
+            const ProjectedPt b = cache.projAt(gr, gc + 1u);
             fb.lineAAZ(a.sx, a.sy, a.depth, b.sx, b.sy, b.depth, ctx.pal.rule, hw, 0.36f, 0.020f,
                        0.0f);
         }
     }
-    for (unsigned c = 0u; c <= cEnd; c += std::max(cStep, stride)) {
-        for (unsigned r = 0u; r < rEnd; r += stride) {
-            const ProjectedPt a = hfProj(ctx, r, c);
-            const ProjectedPt b = hfProj(ctx, r + stride, c);
+    for (unsigned gc = 0u; gc <= cEndG; gc += cStepG) {
+        for (unsigned gr = 0u; gr < rEndG; ++gr) {
+            const ProjectedPt a = cache.projAt(gr, gc);
+            const ProjectedPt b = cache.projAt(gr + 1u, gc);
             fb.lineAAZ(a.sx, a.sy, a.depth, b.sx, b.sy, b.depth, ctx.pal.rule, hw, 0.36f, 0.020f,
                        0.0f);
         }
@@ -443,27 +479,27 @@ void drawHfContourCell(HoloFb& fb, const DraftHfCtx& ctx, unsigned r, unsigned c
     }
 }
 
-void drawHfContours3D(HoloFb& fb, const DraftHfCtx& ctx, unsigned stride) {
-    const unsigned rEnd = ((ctx.desc.rows - 1u) / stride) * stride;
-    const unsigned cEnd = ((ctx.desc.cols - 1u) / stride) * stride;
+void drawHfContours3D(HoloFb& fb, const DraftHfCtx& ctx, const HfGridCache& cache) {
     const float hwMajor = penHalfWidth(PenNib::Medium, ctx.dpi);
     const float hwMinor = penHalfWidth(PenNib::Hairline, ctx.dpi);
     constexpr int kLevels = 9;
-    for (unsigned r = 0u; r < rEnd; r += stride) {
-        for (unsigned c = 0u; c < cEnd; c += stride) {
+    for (unsigned gr = 0u; gr + 1u < cache.gRows; ++gr) {
+        const unsigned r = gr * cache.stride;
+        for (unsigned gc = 0u; gc + 1u < cache.gCols; ++gc) {
             const std::array<float, 4> h{
-                hfNorm(ctx, r, c),
-                hfNorm(ctx, r, c + stride),
-                hfNorm(ctx, r + stride, c + stride),
-                hfNorm(ctx, r + stride, c),
+                cache.normAt(gr, gc),
+                cache.normAt(gr, gc + 1u),
+                cache.normAt(gr + 1u, gc + 1u),
+                cache.normAt(gr + 1u, gc),
             };
             const float cMin = std::min({h[0], h[1], h[2], h[3]});
             const float cMax = std::max({h[0], h[1], h[2], h[3]});
+            const unsigned c = gc * cache.stride;
             for (int lv = 1; lv <= kLevels; ++lv) {
                 const float level = static_cast<float>(lv) / static_cast<float>(kLevels + 1);
                 if (level >= cMin && level <= cMax) {
                     const bool major = (lv % 3) == 0;
-                    drawHfContourCell(fb, ctx, r, c, stride, h, level,
+                    drawHfContourCell(fb, ctx, r, c, cache.stride, h, level,
                                       major ? ctx.pal.ink : ctx.pal.inkSecondary,
                                       major ? hwMajor : hwMinor);
                 }
@@ -1337,21 +1373,64 @@ bool ringInShadow(Vec3 p, Vec3 sun) noexcept {
     return dot(closest, closest) < 0.96f;
 }
 
-void strokeDraftingRingHalf(HoloFb& fb, const OrthoCam25& cam, float rad, float sinT, float cosT,
-                            Vec3 sun, bool front, Rgb8 ink, PenNib nib, float alpha, float dpi) {
-    constexpr int kSteps = 88;
-    ProjectedPt prev = cam.project(ringPtWorld(rad, 0.0f, sinT, cosT));
-    for (int s = 1; s <= kSteps; ++s) {
-        const float a = kTwoPi * static_cast<float>(s) / static_cast<float>(kSteps);
-        const Vec3 wp = ringPtWorld(rad, a, sinT, cosT);
+constexpr std::size_t kRingSteps = 64u;
+
+struct RingTrigLut {
+    std::array<float, kRingSteps + 1u> c{};
+    std::array<float, kRingSteps + 1u> s{};
+};
+
+RingTrigLut makeRingTrigLut() noexcept {
+    RingTrigLut lut{};
+    for (std::size_t i = 0u; i < kRingSteps; ++i) {
+        const float a = kTwoPi * static_cast<float>(i) / static_cast<float>(kRingSteps);
+        lut.c[i] = std::cos(a);
+        lut.s[i] = std::sin(a);
+    }
+    lut.c[kRingSteps] = lut.c[0];
+    lut.s[kRingSteps] = lut.s[0];
+    return lut;
+}
+
+void flushRingRun(HoloFb& fb, std::vector<float>& run, Rgb8 ink, PenNib nib,
+                  float alpha, float dpi) {
+    if (run.size() >= 4u) {
+        penPolylineAA(fb, run, ink, nib, alpha, false, dpi);
+    }
+    run.clear();
+}
+
+void strokeDraftingRingHalf(HoloFb& fb, const OrthoCam25& cam, const RingTrigLut& lut,
+                            float rad, float sinT, float cosT, Vec3 sun, bool front,
+                            Rgb8 ink, PenNib nib, float alpha, float dpi,
+                            std::vector<float>& run) {
+    run.clear();
+    const Vec3 wp0{rad * lut.c[0] * cosT, rad * lut.c[0] * sinT, rad * lut.s[0]};
+    ProjectedPt prev = cam.project(wp0);
+    bool runShadow = false;
+    for (std::size_t s = 1u; s <= kRingSteps; ++s) {
+        const float x0 = rad * lut.c[s];
+        const Vec3 wp{x0 * cosT, x0 * sinT, rad * lut.s[s]};
         const ProjectedPt cur = cam.project(wp);
         const bool isFront = (prev.depth + cur.depth) * 0.5f >= 0.0f;
-        if (isFront == front) {
-            const float effA = ringInShadow(wp, sun) ? (alpha * 0.35f) : alpha;
-            penLineAA(fb, prev.sx, prev.sy, cur.sx, cur.sy, ink, nib, effA, dpi);
+        if (isFront != front) {
+            flushRingRun(fb, run, ink, nib, runShadow ? (alpha * 0.35f) : alpha, dpi);
+        } else {
+            const bool sh = ringInShadow(wp, sun);
+            if (!run.empty() && sh != runShadow) {
+                flushRingRun(fb, run, ink, nib, runShadow ? (alpha * 0.35f) : alpha, dpi);
+            }
+            if (run.empty()) {
+                runShadow = sh;
+                run.push_back(prev.sx);
+                run.push_back(prev.sy);
+            }
+            run.push_back(cur.sx);
+            run.push_back(cur.sy);
         }
         prev = cur;
     }
+    flushRingRun(fb, run, ink, nib, runShadow ? (alpha * 0.35f) : alpha, dpi);
 }
 
 struct RingBandStyle {
@@ -1387,16 +1466,19 @@ void drawDraftingRingPass(HoloFb& fb, const OrthoCam25& cam, const PlanetDesc& p
     if (rings.empty()) {
         return;
     }
+    const RingTrigLut lut = makeRingTrigLut();
+    std::vector<float> run;
+    run.reserve((kRingSteps + 1u) * 2u);
     const float sinT = std::sin(planet.axialTiltRad);
     const float cosT = std::cos(planet.axialTiltRad);
     const std::size_t n = rings.size();
-    const std::size_t bands = std::min<std::size_t>(n, 76u);
+    const std::size_t bands = std::min<std::size_t>(n, 56u);
     for (std::size_t b = 0; b < bands; ++b) {
         const std::size_t idx = (bands <= 1u) ? 0u : (b * (n - 1u) / (bands - 1u));
         const RingBandStyle st = evalRingBandStyle(rings[idx], laserRadiusNorm, pal);
         if (st.visible) {
-            strokeDraftingRingHalf(fb, cam, rings[idx].radiusNorm, sinT, cosT, sun, front, st.ink,
-                                   st.nib, st.alpha, dpi);
+            strokeDraftingRingHalf(fb, cam, lut, rings[idx].radiusNorm, sinT, cosT, sun, front,
+                                   st.ink, st.nib, st.alpha, dpi, run);
         }
     }
 }
@@ -1433,20 +1515,21 @@ void renderHeightfieldDrafting3D(HoloFb& fb, const OrbitCamera& cam,
     const DraftHfCtx ctx = makeDraftHfCtx(fb, cam, desc, pal, dpiScale);
     const unsigned maxDim = std::max(desc.rows, desc.cols);
     const unsigned stride = (maxDim > 180u) ? 3u : ((maxDim > 96u) ? 2u : 1u);
+    const HfGridCache cache = buildHfGridCache(ctx, stride);
     if (!desc.drawSkirt) {
         drawHfBasePlinthPen(fb, ctx);
     }
     fb.clearZBuf(false);
-    rasterHfPaperSurface(fb, ctx, stride);
+    rasterHfPaperSurface(fb, ctx, cache);
     if (desc.drawSkirt) {
-        processFrontSkirts(fb, ctx, stride, false);
+        processFrontSkirts(fb, ctx, cache, false);
     }
-    drawHfStructuralRulings(fb, ctx, stride);
+    drawHfStructuralRulings(fb, ctx, cache);
     if (desc.drawContours) {
-        drawHfContours3D(fb, ctx, stride);
+        drawHfContours3D(fb, ctx, cache);
     }
     if (desc.drawSkirt) {
-        processFrontSkirts(fb, ctx, stride, true);
+        processFrontSkirts(fb, ctx, cache, true);
     }
     drawHfDraftingTransects(fb, ctx);
 }

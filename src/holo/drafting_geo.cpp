@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/holo/drafting_3d.h>
 
+#include "holo_simd.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -16,9 +18,12 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 6.28318530717958647692;
-constexpr double kSqrt2 = 1.41421356237309504880;
 constexpr double kDeg2Rad = kPi / 180.0;
 constexpr double kRad2Deg = 180.0 / kPi;
+constexpr double kMaxMercLat = 85.0511;
+constexpr float kInvSqrt2 = 0.70710678118654752440f;
+constexpr unsigned kTermGridW = 48u;
+constexpr unsigned kTermGridH = 32u;
 
 struct Vec3d {
     double x{};
@@ -146,7 +151,7 @@ void strokeGeoTrackPen(HoloFb& fb, const GeoCamera& cam, std::span<const GeoPoin
         if (!run.empty() && crossesMapSeam(cam, pLon, pt.lon, px, py, x, y, wf, hf)) {
             flushPenRun(fb, run, ink, nib, pattern, alpha, dpi);
         }
-        if (run.empty() || (std::fabs(x - px) + std::fabs(y - py)) >= 0.65f) {
+        if (run.empty() || (std::fabs(x - px) + std::fabs(y - py)) >= 1.15f) {
             run.push_back(x);
             run.push_back(y);
             px = x;
@@ -251,96 +256,141 @@ void fillGeoOceanRegion(HoloFb& fb, const GeoCamera& cam, const DraftingPalette&
     }
 }
 
-bool evalNightAtScreen(const GeoCamera& cam, float wf, float hf, float x, float y,
-                       Vec3d sun, float& outSunDot) noexcept {
-    float lat = 0.0f;
-    float lon = 0.0f;
-    if (!unprojectGeo(cam, x, y, wf, hf, lat, lon)) {
+struct MapRowBounds {
+    float cx{};
+    float cy{};
+    float rx{};
+    float ry{};
+    bool ellipse{false};
+};
+
+MapRowBounds computeMapBounds(const GeoCamera& cam, float wf, float hf) noexcept {
+    const float zoom = static_cast<float>(std::clamp(cam.zoom, 0.25, 32.0));
+    if (cam.proj == GeoProjection::OrthographicGlobe || cam.proj == GeoProjection::PolarNorth ||
+        cam.proj == GeoProjection::PolarSouth) {
+        const float r = std::min(wf, hf) * 0.44f * zoom;
+        return {wf * 0.5f, hf * 0.5f, r, r, true};
+    }
+    if (cam.proj == GeoProjection::Mollweide) {
+        float topX = 0.0f;
+        float topY = 0.0f;
+        float botX = 0.0f;
+        float botY = 0.0f;
+        float eqLx = 0.0f;
+        float eqLy = 0.0f;
+        float eqRx = 0.0f;
+        float eqRy = 0.0f;
+        const float lonL = static_cast<float>(wrapLonD(cam.centerLon - 179.95));
+        const float lonR = static_cast<float>(wrapLonD(cam.centerLon + 179.95));
+        projectGeo(cam, 89.9f, static_cast<float>(cam.centerLon), wf, hf, topX, topY);
+        projectGeo(cam, -89.9f, static_cast<float>(cam.centerLon), wf, hf, botX, botY);
+        projectGeo(cam, 0.0f, lonL, wf, hf, eqLx, eqLy);
+        projectGeo(cam, 0.0f, lonR, wf, hf, eqRx, eqRy);
+        return {wf * 0.5f, 0.5f * (topY + botY),
+                std::max(1.0f, 0.5f * std::fabs(eqRx - eqLx)),
+                std::max(1.0f, 0.5f * std::fabs(botY - topY)), true};
+    }
+    const float maxLat = (cam.proj == GeoProjection::Mercator) ? 85.0f : 90.0f;
+    const float lonL = static_cast<float>(wrapLonD(cam.centerLon - 179.98));
+    const float lonR = static_cast<float>(wrapLonD(cam.centerLon + 179.98));
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    projectGeo(cam, maxLat, lonL, wf, hf, x0, y0);
+    projectGeo(cam, -maxLat, lonR, wf, hf, x1, y1);
+    return {0.5f * (x0 + x1), 0.5f * (y0 + y1),
+            0.5f * std::fabs(x1 - x0), 0.5f * std::fabs(y1 - y0), false};
+}
+
+bool rowClipSpan(const MapRowBounds& mb, unsigned y, unsigned w,
+                 unsigned& outX0, unsigned& outX1) noexcept {
+    const float fy = static_cast<float>(y) + 0.5f;
+    const float dy = fy - mb.cy;
+    if (std::fabs(dy) >= mb.ry) {
         return false;
     }
-    outSunDot = static_cast<float>(dotD(dirFromLatLonD(lat, lon), sun));
+    const float halfW = mb.ellipse ? (mb.rx * std::sqrt(1.0f - (dy / mb.ry) * (dy / mb.ry))) : mb.rx;
+    const int x0 = std::max(0, static_cast<int>(std::ceil(mb.cx - halfW - 0.5f)));
+    const int x1 = std::min(static_cast<int>(w), static_cast<int>(std::floor(mb.cx + halfW - 0.5f)) + 1);
+    if (x0 >= x1) {
+        return false;
+    }
+    outX0 = static_cast<unsigned>(x0);
+    outX1 = static_cast<unsigned>(x1);
     return true;
 }
 
-float refineNightEdge(const GeoCamera& cam, float wf, float hf, Vec3d sun,
-                      float xIn, float yIn, float dIn,
-                      float xOut, float yOut) noexcept {
-    float dOut = 0.0f;
-    if (evalNightAtScreen(cam, wf, hf, xOut, yOut, sun, dOut) && dOut > 0.0f) {
-        const float denom = dOut - dIn;
-        return (std::fabs(denom) > 1e-6f) ? std::clamp(-dIn / denom, 0.0f, 1.0f) : 0.5f;
+float interpSunDotCell(float d00, float d01, float d10, float d11,
+                       float tx, float ty) noexcept {
+    const float w00 = std::isfinite(d00) ? (1.0f - tx) * (1.0f - ty) : 0.0f;
+    const float w01 = std::isfinite(d01) ? tx * (1.0f - ty) : 0.0f;
+    const float w10 = std::isfinite(d10) ? (1.0f - tx) * ty : 0.0f;
+    const float w11 = std::isfinite(d11) ? tx * ty : 0.0f;
+    const float wSum = w00 + w01 + w10 + w11;
+    if (wSum <= 1e-6f) {
+        return 1.0f;
     }
-    float lo = 0.0f;
-    float hi = 1.0f;
-    for (int iter = 0; iter < 4; ++iter) {
-        const float mid = 0.5f * (lo + hi);
-        float dm = 0.0f;
-        const bool ok =
-            evalNightAtScreen(cam, wf, hf, xIn + (xOut - xIn) * mid, yIn + (yOut - yIn) * mid,
-                              sun, dm);
-        if (ok && dm <= 0.0f) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
+    const float acc = (w00 > 0.0f ? w00 * d00 : 0.0f) + (w01 > 0.0f ? w01 * d01 : 0.0f) +
+                      (w10 > 0.0f ? w10 * d10 : 0.0f) + (w11 > 0.0f ? w11 * d11 : 0.0f);
+    return acc / wSum;
 }
 
-struct NightTraceState {
-    float intercept{};
-    float xMin{};
-    float prevX{};
-    float prevD{};
-    float segStartX{};
-    bool inNight{false};
+void fillSolarDotGrid(const GeoCamera& cam, float wf, float hf, Vec3d sun,
+                      std::array<float, kTermGridW * kTermGridH>& dots) noexcept {
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    for (unsigned gy = 0u; gy < kTermGridH; ++gy) {
+        const float y = hf * static_cast<float>(gy) / static_cast<float>(kTermGridH - 1u);
+        for (unsigned gx = 0u; gx < kTermGridW; ++gx) {
+            const float x = wf * static_cast<float>(gx) / static_cast<float>(kTermGridW - 1u);
+            float lat = 0.0f;
+            float lon = 0.0f;
+            dots[gy * kTermGridW + gx] = unprojectGeo(cam, x, y, wf, hf, lat, lon)
+                                             ? static_cast<float>(dotD(dirFromLatLonD(lat, lon), sun))
+                                             : nanVal;
+        }
+    }
+}
+
+struct TermHatchStyle {
+    float spacing{};
+    float invSpacing{};
+    float diagStep{};
+    float cutoff{};
+    float fracCut{};
+    float peak{};
+    float aScale{};
+    Rgb8 ink{};
 };
 
-void stepNightSample(HoloFb& fb, const GeoCamera& cam, Vec3d sun, float wf, float hf,
-                     float cx, Rgb8 ink, float dpi, NightTraceState& st) {
-    const float cy = st.intercept - cx;
-    float d = 0.0f;
-    const bool night = evalNightAtScreen(cam, wf, hf, cx, cy, sun, d) && (d <= 0.0f);
-    if (night && !st.inNight) {
-        const float f = (cx > st.xMin)
-                            ? refineNightEdge(cam, wf, hf, sun, cx, cy, d,
-                                              st.prevX, st.intercept - st.prevX)
-                            : 0.0f;
-        st.segStartX = cx + (st.prevX - cx) * f;
-        st.inNight = true;
-    } else if (!night && st.inNight) {
-        const float f = refineNightEdge(cam, wf, hf, sun, st.prevX, st.intercept - st.prevX,
-                                        st.prevD, cx, cy);
-        const float endX = st.prevX + (cx - st.prevX) * f;
-        penLineAA(fb, st.segStartX, st.intercept - st.segStartX, endX, st.intercept - endX, ink,
-                  PenNib::Hairline, 0.13f, dpi);
-        st.inNight = false;
-    }
-    st.prevX = cx;
-    st.prevD = d;
-}
-
-void traceNightDiagLine(HoloFb& fb, const GeoCamera& cam, Vec3d sun, float intercept,
-                        Rgb8 ink, float dpi) {
-    const float wf = static_cast<float>(fb.width());
-    const float hf = static_cast<float>(fb.height());
-    const float xMin = std::max(0.0f, intercept - hf);
-    const float xMax = std::min(wf, intercept);
-    if (xMax - xMin < 1.0f) {
-        return;
-    }
-    const float step = (wf > 720.0f) ? 4.0f : 3.0f;
-    NightTraceState st{intercept, xMin, xMin, 0.0f, 0.0f, false};
-    for (float x = xMin; x <= xMax + step * 0.5f; x += step) {
-        const float cx = std::min(x, xMax);
-        stepNightSample(fb, cam, sun, wf, hf, cx, ink, dpi, st);
-        if (cx >= xMax) {
-            break;
+void stampNightHatchRow(std::uint8_t* row, unsigned x0, unsigned x1, unsigned y,
+                        float wf, const std::array<float, kTermGridW * kTermGridH>& dots,
+                        unsigned gy0, float ty, const TermHatchStyle& st) noexcept {
+    const float fy = static_cast<float>(y) + 0.5f;
+    const float gxScale = static_cast<float>(kTermGridW - 1u) / wf;
+    float f = ((static_cast<float>(x0) + 0.5f + fy) * kInvSqrt2 - 0.5f) * st.invSpacing;
+    f -= std::floor(f);
+    if (f >= 1.0f) f = 0.0f;
+    const unsigned rOff0 = gy0 * kTermGridW;
+    const unsigned rOff1 = rOff0 + kTermGridW;
+    std::uint8_t* px = row + static_cast<std::size_t>(x0) * 4u;
+    for (unsigned x = x0; x < x1; ++x, px += 4u) {
+        const float dFrac = std::min(f, 1.0f - f);
+        if (dFrac < st.fracCut) {
+            const float gxf = std::clamp((static_cast<float>(x) + 0.5f) * gxScale,
+                                         0.0f, static_cast<float>(kTermGridW - 2u));
+            const auto gx0 = static_cast<unsigned>(gxf);
+            const float sunDot = interpSunDotCell(
+                dots[rOff0 + gx0], dots[rOff0 + gx0 + 1u],
+                dots[rOff1 + gx0], dots[rOff1 + gx0 + 1u], gxf - static_cast<float>(gx0), ty);
+            if (sunDot <= 0.0f) {
+                const float cov = std::min(st.cutoff - dFrac * st.spacing, st.peak);
+                const auto a256 = std::min(static_cast<std::uint32_t>(cov * st.aScale + 0.5f), 256u);
+                if (a256 != 0u) simd::blendPxOver(px, st.ink, a256);
+            }
         }
-    }
-    if (st.inNight) {
-        penLineAA(fb, st.segStartX, intercept - st.segStartX, st.prevX, intercept - st.prevX, ink,
-                  PenNib::Hairline, 0.13f, dpi);
+        f += st.diagStep;
+        if (f >= 1.0f) f -= 1.0f;
     }
 }
 
@@ -362,11 +412,29 @@ void strokeTerminatorBoundaryCurve(HoloFb& fb, const GeoCamera& cam, Vec3d sun,
 
 void drawGeoSolarTerminatorPen(HoloFb& fb, const GeoCamera& cam, Vec3d sun,
                                const DraftingPalette& pal, float dpi) {
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    std::array<float, kTermGridW * kTermGridH> dots{};
+    fillSolarDotGrid(cam, wf, hf, sun, dots);
+    const MapRowBounds mb = computeMapBounds(cam, wf, hf);
     const float spacing = 5.0f * dpi;
-    const float interceptStep = spacing * static_cast<float>(kSqrt2);
-    const float maxIntercept = static_cast<float>(fb.width() + fb.height());
-    for (float c = interceptStep * 0.5f; c < maxIntercept; c += interceptStep) {
-        traceNightDiagLine(fb, cam, sun, c, pal.ink, dpi);
+    const float invSpacing = 1.0f / spacing;
+    const float hw = penHalfWidth(PenNib::Hairline, dpi);
+    const float cutoff = hw + 0.5f;
+    const TermHatchStyle st{spacing, invSpacing, kInvSqrt2 * invSpacing, cutoff,
+                            cutoff * invSpacing, std::min(1.0f, 2.0f * hw), 0.13f * 256.0f,
+                            pal.ink};
+    const float gyScale = static_cast<float>(kTermGridH - 1u) / hf;
+    const std::size_t rowStride = static_cast<std::size_t>(fb.width()) * 4u;
+    std::uint8_t* row = fb.pixelsMut().data();
+    for (unsigned y = 0u; y < fb.height(); ++y, row += rowStride) {
+        unsigned x0 = 0u;
+        unsigned x1 = 0u;
+        if (!rowClipSpan(mb, y, fb.width(), x0, x1)) continue;
+        const float gyf = std::clamp((static_cast<float>(y) + 0.5f) * gyScale,
+                                     0.0f, static_cast<float>(kTermGridH - 2u));
+        const auto gy0 = static_cast<unsigned>(gyf);
+        stampNightHatchRow(row, x0, x1, y, wf, dots, gy0, gyf - static_cast<float>(gy0), st);
     }
     strokeTerminatorBoundaryCurve(fb, cam, sun, pal.inkSecondary, dpi);
 }
@@ -430,6 +498,72 @@ bool validGeoContourArgs(const HoloFb& fb, const float* grid, unsigned rows,
     return rows >= 2u && cols >= 2u;
 }
 
+float projectEquirectGrid(const GeoCamera& cam, const float* grid, unsigned rows, unsigned cols,
+                           unsigned vRows, unsigned vCols, float wf, float hf,
+                           std::vector<float>& outContourGrid) {
+    const double latC = std::clamp(cam.centerLat, -85.0, 85.0);
+    const double lonC = wrapLonD(cam.centerLon);
+    const double zoom = std::clamp(cam.zoom, 0.25, 32.0);
+    const double unit = std::min(static_cast<double>(wf) / 360.0,
+                                 static_cast<double>(hf) / 180.0) * zoom;
+    const double invUnit = 1.0 / unit;
+    float minFinite = std::numeric_limits<float>::infinity();
+    for (unsigned vr = 0u; vr < vRows; ++vr) {
+        const double y = static_cast<double>(hf) * vr / static_cast<double>(vRows - 1u);
+        const double lat = latC + (static_cast<double>(hf) * 0.5 - y) * invUnit;
+        if (lat < -90.0 || lat > 90.0) continue;
+        const auto flat = static_cast<float>(lat);
+        const std::size_t rowOff = static_cast<std::size_t>(vr) * vCols;
+        for (unsigned vc = 0u; vc < vCols; ++vc) {
+            const double x = static_cast<double>(wf) * vc / static_cast<double>(vCols - 1u);
+            const double dlon = (x - static_cast<double>(wf) * 0.5) * invUnit;
+            if (std::fabs(dlon) > 180.0) continue;
+            const float val = sampleGeoScalarBilinear(
+                grid, rows, cols, flat, static_cast<float>(wrapLonD(lonC + dlon)));
+            if (std::isfinite(val)) {
+                outContourGrid[rowOff + vc] = val;
+                minFinite = std::min(minFinite, val);
+            }
+        }
+    }
+    return minFinite;
+}
+
+float projectMercatorGrid(const GeoCamera& cam, const float* grid, unsigned rows, unsigned cols,
+                          unsigned vRows, unsigned vCols, float wf, float hf,
+                          std::vector<float>& outContourGrid) {
+    const double latC = std::clamp(cam.centerLat, -85.0, 85.0);
+    const double lonC = wrapLonD(cam.centerLon);
+    const double zoom = std::clamp(cam.zoom, 0.25, 32.0);
+    const double maxM = std::asinh(std::tan(85.0 * kDeg2Rad));
+    const double world = std::min(static_cast<double>(wf),
+                                  static_cast<double>(hf) * (kPi / maxM)) * zoom;
+    const double invSx = 360.0 / world;
+    const double invSy = kTwoPi / world;
+    const double centerYOff = std::asinh(std::tan(std::clamp(latC, -kMaxMercLat, kMaxMercLat) * kDeg2Rad));
+    float minFinite = std::numeric_limits<float>::infinity();
+    for (unsigned vr = 0u; vr < vRows; ++vr) {
+        const double y = static_cast<double>(hf) * vr / static_cast<double>(vRows - 1u);
+        const double ny = centerYOff + (static_cast<double>(hf) * 0.5 - y) * invSy;
+        const double lat = std::atan(std::sinh(ny)) * kRad2Deg;
+        if (std::fabs(lat) > 85.15) continue;
+        const auto flat = static_cast<float>(std::clamp(lat, -kMaxMercLat, kMaxMercLat));
+        const std::size_t rowOff = static_cast<std::size_t>(vr) * vCols;
+        for (unsigned vc = 0u; vc < vCols; ++vc) {
+            const double x = static_cast<double>(wf) * vc / static_cast<double>(vCols - 1u);
+            const double dlon = (x - static_cast<double>(wf) * 0.5) * invSx;
+            if (std::fabs(dlon) > 180.0) continue;
+            const float val = sampleGeoScalarBilinear(
+                grid, rows, cols, flat, static_cast<float>(wrapLonD(lonC + dlon)));
+            if (std::isfinite(val)) {
+                outContourGrid[rowOff + vc] = val;
+                minFinite = std::min(minFinite, val);
+            }
+        }
+    }
+    return minFinite;
+}
+
 float projectViewportScalarGrid(const HoloFb& fb, const GeoCamera& cam,
                                 const float* grid, unsigned rows, unsigned cols,
                                 unsigned vRows, unsigned vCols,
@@ -438,9 +572,15 @@ float projectViewportScalarGrid(const HoloFb& fb, const GeoCamera& cam,
     const float hf = static_cast<float>(fb.height());
     const float nanVal = std::numeric_limits<float>::quiet_NaN();
     outContourGrid.assign(static_cast<std::size_t>(vRows) * vCols, nanVal);
+    if (cam.proj == GeoProjection::Equirectangular) {
+        return projectEquirectGrid(cam, grid, rows, cols, vRows, vCols, wf, hf, outContourGrid);
+    }
+    if (cam.proj == GeoProjection::Mercator) {
+        return projectMercatorGrid(cam, grid, rows, cols, vRows, vCols, wf, hf, outContourGrid);
+    }
     float minFinite = std::numeric_limits<float>::infinity();
     for (unsigned vr = 0u; vr < vRows; ++vr) {
-        const float y = wf > 0.0f ? (hf * static_cast<float>(vr) / static_cast<float>(vRows - 1u)) : 0.0f;
+        const float y = hf * static_cast<float>(vr) / static_cast<float>(vRows - 1u);
         for (unsigned vc = 0u; vc < vCols; ++vc) {
             const float x = wf * static_cast<float>(vc) / static_cast<float>(vCols - 1u);
             float lat = 0.0f;
@@ -549,7 +689,7 @@ void drawGeoContours(HoloFb& fb, const GeoCamera& cam,
         return;
     }
     const float dpi = std::clamp(dpiScale, 0.75f, 4.0f);
-    const unsigned cellPx = (fb.width() > 720u || fb.height() > 480u) ? 5u : 4u;
+    const unsigned cellPx = (fb.width() > 720u || fb.height() > 480u) ? 7u : 6u;
     const unsigned vCols = std::max(4u, fb.width() / cellPx + 1u);
     const unsigned vRows = std::max(4u, fb.height() / cellPx + 1u);
     std::vector<float> contourGrid;

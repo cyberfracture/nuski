@@ -12,6 +12,7 @@
 #include <nuski/ui/ui_context.h>
 #include <nuski/ui/widget.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -38,6 +39,10 @@ public:
     using RenderCallback = std::function<void(HoloFb&, const ViewportState&)>;
     using AnnotatedRenderCallback = std::function<void(HoloFb&, AnnotationList&, const ViewportState&)>;
     using ClickCallback = std::function<void(float normX, float normY, ui::MouseButton button)>;
+    using DoubleClickCallback =
+        std::function<void(float normX, float normY, ui::MouseButton button)>;
+    using HoverOverlayCallback =
+        std::function<void(gfx::Painter&, ui::UiContext&, const ViewportState&, gfx::RectF bounds)>;
 
     explicit HoloViewport(RenderCallback callback = {});
     ~HoloViewport() override;
@@ -45,6 +50,8 @@ public:
     RenderCallback onRender;
     AnnotatedRenderCallback onRenderAnnotated;
     ClickCallback onClicked;
+    DoubleClickCallback onDoubleClicked;
+    HoverOverlayCallback onHoverOverlay;
 
     OrbitCamera orbit{};
     GeoCamera geo{};
@@ -68,6 +75,13 @@ public:
     std::uint64_t uploadCount() const noexcept { return uploadCount_; }
     std::optional<gfx::AtlasRegion> lastRegion() const noexcept { return lastRegion_; }
 
+    // Two-stage thread-safe parallel rasterization API: call `prepareRender(scale)`
+    // across worker threads (writes only to this viewport's own buffers), then call
+    // `commitPrepared(c)` or `paint(p, c)` on the UI thread to upload into SpriteAtlas.
+    bool needsPrepare(float scale) const noexcept;
+    void prepareRender(float scale);
+    void commitPrepared(ui::UiContext& c);
+
     void paint(gfx::Painter& p, ui::UiContext& c) override;
     bool onPointer(const ui::PointerButtonEvent& e, ui::UiContext& c) override;
     bool onMove(const ui::PointerMoveEvent& e, ui::UiContext& c) override;
@@ -81,6 +95,8 @@ private:
     bool needsRerender(unsigned w, unsigned h) const noexcept;
     PostFxConfig resolvedPostFx(float scale) const noexcept;
     void renderAndUpload(unsigned w, unsigned h, ui::UiContext& c);
+    void renderIntoBuffers(unsigned w, unsigned h, float scale);
+    ViewportState makeViewportState(unsigned w, unsigned h, const HoloPalette& pal) const noexcept;
     void applyDragDelta(float dx, float dy);
     bool handleLeftPointer(const ui::PointerButtonEvent& e, ui::UiContext& c);
 
@@ -90,8 +106,11 @@ private:
     std::vector<std::uint8_t> afterglowBuf_;
     std::optional<gfx::AtlasRegion> lastRegion_;
     std::uint64_t dirtyVersion_{1};
+    std::uint64_t preparedVersion_{0};
     std::uint64_t renderedVersion_{0};
     std::uint64_t uploadCount_{0};
+    unsigned preparedW_{0};
+    unsigned preparedH_{0};
     unsigned renderedW_{0};
     unsigned renderedH_{0};
     float pressX_{0.0f};
@@ -103,6 +122,10 @@ private:
     bool hoverInside_{false};
     bool dragging_{false};
     bool draggedPastThreshold_{false};
+    bool hasLastClick_{false};
+    float lastClickX_{0.0f};
+    float lastClickY_{0.0f};
+    std::chrono::steady_clock::time_point lastClickTime_{};
 };
 
 } // namespace nuski::holo

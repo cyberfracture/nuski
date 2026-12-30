@@ -71,6 +71,7 @@ The [release fixtures](../tests/fixtures/README.md) preserve API snapshots begin
 | v0.8.0 | `frozen_v080` (`consumer-v0.8.0.cpp.in`) checks `<nuski/core/version.h>` compile-time and runtime version queries alongside the standalone settings example. |
 | v0.9.0 (verified byte-identical at v1.0.0 GA) | `nuski-v0.9.0.json.gz` and `consumer-v0.9.0.cpp.in` cover the 20-module freeze (`Nuski::editing`, `gfx::EditorRow`, `richtext::BlockViewport`, presentation clock/refresh queries, and version checks). Verified byte-identical at `v1.0.0` GA via `scripts/check_api_compat.py --exact v0.9.0`, alongside the standalone all-module consumer (`tests/sdk_19mod`, 20 modules at `v0.9.0`/`v1.0.0` and 22 modules in `v1.2.0`). |
 | v1.1.0 | `frozen_v110` (`nuski-v1.1.0.json.gz` and `consumer-v1.1.0.cpp.in`) checks `dock::DockWorkspace::setPanelTabStripVisible`, `window::Window::setAlwaysOnTop` and `setIdleInhibit`, `window::CursorShape::Hidden`, `window::MouseButton::X1`/`X2`, media/volume `window::Key` codes, and version parity. |
+| v1.2.0 | `frozen_v120` (`nuski-v1.2.0.json.gz` and `consumer-v1.2.0.cpp.in`) checks `NUSKI_VERSION_AT_LEAST(1, 2, 0)` and header/runtime version parity, `Nuski::audio` WAV decoding and mixer playback, `Nuski::holo` framebuffer/drafting/annotated viewport APIs, `ui::Spring2D`, the added `gfx::PrimFlag` values, and `ui::UiContext::setCursorOverride`. |
 
 ## Moving a 0.4 application to 0.5
 
@@ -116,6 +117,13 @@ Rebuild static dependents with the `v1.2.0` SDK. Existing `1.0` and `1.1` applic
 
 - **Opt-in modules (`Nuski::audio`, `Nuski::holo`):** Request `audio` and/or `holo` in `find_package(Nuski 1.2 CONFIG REQUIRED COMPONENTS ...)` (or check `if(TARGET Nuski::audio)` / `if(TARGET Nuski::holo)` in source builds). `Nuski::audio` depends on `Nuski::core` (plus platform audio backends); `Nuski::holo` depends on `Nuski::ui` and `Nuski::gfx`.
 - **Additive rendering, motion & session APIs:** `gfx::PrimFlag` adds `Rotated`, `TileRepeat`, and `RoundedSprite`; `gfx::SkylineAtlas` adds streaming slot allocation and read-fence helpers; `ui::Spring2D` and additional `ui::Easing` values expand motion support; `app::WindowSession` adds `onTick` / `wakeTick()`; and `ui::UiContext` adds `setCursorOverride(...)`.
+
+## Moving a 1.2 application to 1.3
+
+Rebuild static dependents with the `v1.3.0` SDK. Existing `1.0` through `1.2` applications remain source-compatible without code changes; `find_package(Nuski 1.0 CONFIG REQUIRED ...)` continues to match `1.3.0` via `SameMajorVersion`, and projects adopting `1.3`-only APIs can require `1.3` or guard on `NUSKI_VERSION_AT_LEAST(1, 3, 0)`.
+
+- **Additive holo cartographic drafting APIs:** `<nuski/holo/drafting_3d.h>` adds `holo::orthoGlobeDisc`, `holo::slerpGeoPoint`, `holo::drawGeoRangeCirclePen`, `holo::drawGeoRadarSweepPen`, and `holo::drawGreatCircleCorridorPen`.
+- **Corrected holo presentation behavior:** globe limb clipping now rejoins visible horizon crossings in circular CCW order, split coastlines stitch into closed continental land rings, and `holo::HoloViewport` wheel zoom follows the documented `window::ScrollEvent` sign convention (`deltaY < 0` zooms in; `deltaY > 0` zooms out). Review visual expectations only if an application depended on the prior inverted zoom or limb-fill artifacts.
 
 ## Candidate checklist
 

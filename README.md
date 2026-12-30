@@ -35,7 +35,7 @@
 
 ---
 
-**[Release status](CHANGELOG.md)** · **Nuski v1.2.0** is the current `1.x` release across all 22 exported CMake modules with active `1.x` source compatibility. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for upgrading from `0.x`.
+**[Release status](CHANGELOG.md)** · **Nuski v1.3.0** is the current `1.x` release across all 22 exported CMake modules with active `1.x` source compatibility. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for upgrading from `0.x`.
 
 ## Why Nuski?
 
@@ -62,7 +62,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
-  GIT_TAG        v1.2.0
+  GIT_TAG        v1.3.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)

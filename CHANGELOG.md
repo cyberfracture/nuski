@@ -1,5 +1,13 @@
 # Nuski changelog
 
+## [1.3.0] — 2026-12-29
+
+- Added five `Nuski::holo` cartographic drafting helpers in `<nuski/holo/drafting_3d.h>`: `holo::orthoGlobeDisc`, `holo::slerpGeoPoint`, `holo::drawGeoRangeCirclePen`, `holo::drawGeoRadarSweepPen`, and `holo::drawGreatCircleCorridorPen` for orthographic globe bounds, spherical interpolation, sphere-clipped range rings and radar sweeps, and arrowed great-circle corridors.
+- Upgraded `Nuski::holo` cartographic and technical drafting presentation with filled continental land rings across projections, polar hemisphere projection edge handling, lunar copperplate shading, and automatic CAD mesh framing margins.
+- Fixed globe limb clipping inversion in `src/holo/drafting_geo.cpp` by replacing polygon-order stitching with circular CCW-sorted horizon-crossing rejoins; duplicate closing vertices are stripped during 3D clipping, grazing vertices cancel pairwise, and split coastlines stitch into closed continental rings.
+- Unified `holo::HoloViewport::onScroll` mouse-wheel zoom direction with the documented cross-platform `window::ScrollEvent` convention in `<nuski/window/input.h>`: `deltaY < 0` zooms in and `deltaY > 0` zooms out.
+- Registered the permanent `v1.2.0` API compatibility baseline (`nuski-v1.2.0.json.gz`, `api-reviewed-v1.2.0.json`, `consumer-v1.2.0.cpp.in`, `frozen_v120`).
+
 ## [1.2.0] — 2026-12-29
 
 - Added the 21st module, `Nuski::audio` (`<nuski/audio/audio.h>`, `engine.h`, `mixer.h`, `wav.h`): zero-dependency RIFF/WAVE decoder (`audio::decodeWav`, `audio::loadWavFile`, `audio::AudioClip`), 32-voice 4-bus real-time-safe lock-free SPSC `audio::AudioMixer` (`kMaxVoices = 32`, `kAudioBusCount = 4`, `kCommandRingCapacity = 256`), and `audio::AudioEngine` supporting Linux PulseAudio/ALSA (via allowlisted `dlopen` of `libpulse-simple.so.0` and `libasound.so.2`), Win32 (`winmm`), macOS CoreAudio (`AudioToolbox`), and a `Null` backend.

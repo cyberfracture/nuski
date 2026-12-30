@@ -44,3 +44,7 @@ Added `dock::DockWorkspace::setPanelTabStripVisible`, cross-platform `window::Wi
 ## v1.2.0 · Audio, Holo drafting & 22-module SDK (shipped)
 
 Ships `Nuski::audio` (WAV decoder, 32-voice 4-bus mixer, multi-OS audio backends) and `Nuski::holo` (SIMD framebuffer, 2.5D/3D/geospatial rendering, technical pen-on-paper drafting engine, and native TrueType `AnnotationList` overlays), alongside GPU+CPU parity `DrawPrim` flags, streaming atlas slots, `Spring2D`, `WindowSession::onTick`, `UiContext::setCursorOverride`, the permanent `v1.1.0` compatibility baseline, and the 22-module standalone SDK consumer.
+
+## v1.3.0 · Holo cartography & globe corrections (shipped)
+
+Adds sphere-clipped `Nuski::holo` range-ring, radar-sweep, and great-circle corridor drafting helpers, improves continental land fill, polar hemisphere edges, lunar shading, and CAD mesh framing, fixes globe limb rejoin and split-coastline stitching, unifies `HoloViewport` wheel zoom direction, and registers the permanent `v1.2.0` compatibility baseline.

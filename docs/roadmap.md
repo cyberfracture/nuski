@@ -36,3 +36,11 @@ Froze the documented C++ surface and all 20 exported targets (including `Nuski::
 ## v1.0.0 · General availability (shipped)
 
 Promoted from `v0.9.0` RC with zero public API declaration drift (`scripts/check_api_compat.py --exact v0.9.0`) after completing the [release qualification checklist](compatibility.md#candidate-checklist) across Linux, macOS Apple Silicon, and Windows 11 x64. Ships signed relocatable SDKs, standalone reference applications, the corresponding GPLv3 source archive, and the offline `SSHSIG` Ed25519 verifier. The `1.0.0` baseline is retained throughout `1.x` under the active [source stability policy](../GOVERNANCE.md#2-versioning--api-stability-policy).
+
+## v1.1.0 · Window controls & dock chrome (shipped)
+
+Added `dock::DockWorkspace::setPanelTabStripVisible`, cross-platform `window::Window::setAlwaysOnTop` and `setIdleInhibit`, `window::CursorShape::Hidden`, `window::MouseButton::X1`/`X2`, media/volume `window::Key` codes, and updated repository/licensing/signer endpoints to `kuzki.com`.
+
+## v1.2.0 · Audio, Holo drafting & 22-module SDK (shipped)
+
+Ships `Nuski::audio` (WAV decoder, 32-voice 4-bus mixer, multi-OS audio backends) and `Nuski::holo` (SIMD framebuffer, 2.5D/3D/geospatial rendering, technical pen-on-paper drafting engine, and native TrueType `AnnotationList` overlays), alongside GPU+CPU parity `DrawPrim` flags, streaming atlas slots, `Spring2D`, `WindowSession::onTick`, `UiContext::setCursorOverride`, the permanent `v1.1.0` compatibility baseline, and the 22-module standalone SDK consumer.

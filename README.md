@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++20" />
   <img src="https://img.shields.io/badge/3rd--Party%20C%2FC%2B%2B-0%20Libraries-00E5FF?style=for-the-badge&labelColor=0F172A" alt="Zero 3rd-Party C/C++ Libraries" />
   <img src="https://img.shields.io/badge/Probe%20budget-1.5%20MiB-10B981?style=for-the-badge&labelColor=0F172A" alt="Stripped minimal probe budget 1.5 MiB" />
-  <img src="https://img.shields.io/badge/CMake%20targets-20-06B6D4?style=for-the-badge&labelColor=0F172A" alt="20 CMake targets" />
+  <img src="https://img.shields.io/badge/CMake%20targets-22-06B6D4?style=for-the-badge&labelColor=0F172A" alt="22 CMake targets" />
 </p>
 
 <p align="center">
@@ -35,7 +35,7 @@
 
 ---
 
-**[Release status](CHANGELOG.md)** · **Nuski v1.1.0** is the current `1.x` release across all 20 exported CMake modules with active `1.x` source compatibility. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for upgrading from `0.x`.
+**[Release status](CHANGELOG.md)** · **Nuski v1.2.0** is the current `1.x` release across all 22 exported CMake modules with active `1.x` source compatibility. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for upgrading from `0.x`.
 
 ## Why Nuski?
 
@@ -62,7 +62,7 @@ Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
-  GIT_TAG        v1.1.0
+  GIT_TAG        v1.2.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
@@ -162,7 +162,7 @@ For AI coding assistants (Cursor, Claude Code, Codex, Antigravity, Copilot), poi
   <img src="docs/assets/nuski-architecture.jpg" alt="Nuski Engine Architecture — Acyclic Modular CMake Libraries" width="100%" />
 </p>
 
-Nuski provides **20 acyclic static CMake libraries**. Applications link the modules they use. The Linux CI size budget applies only to the low-level rendering probe.
+Nuski provides **22 acyclic static CMake libraries**. Applications link the modules they use. The Linux CI size budget applies only to the low-level rendering probe.
 
 ```mermaid
 flowchart TB
@@ -180,6 +180,8 @@ flowchart TB
         richtext["Nuski::richtext"]
         html["Nuski::html"]
         dialogs["Nuski::dialogs"]
+        audio["Nuski::audio"]
+        holo["Nuski::holo"]
         app["Nuski::app"]
     end
 
@@ -221,6 +223,9 @@ flowchart TB
     i18n --> core
     store --> core
     net --> core
+    audio --> core
+    holo --> ui
+    holo --> gfx
     agent --> ui
     agent --> gfx
     ui --> gfx

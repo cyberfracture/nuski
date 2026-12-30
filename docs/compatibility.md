@@ -57,7 +57,7 @@ Use these toolchains for the standard non-LTO Release SDKs. Check the actual com
 | macOS 15+ arm64 | AppleClang | Target arm64 and respect the SDK deployment target. |
 | Windows 11 x64 | MSVC | Build Release with the dynamic CRT (`/MD`). Build from source for Debug (`/MDd`) or static CRT (`/MT`, `/MTd`). |
 
-During `find_package`, `NuskiCompilerCheck.cmake` checks architecture, Linux standard library and MSVC runtime settings — including multi-config Debug/Release iterator modes and all four CRT variants (`/MD`, `/MDd`, `/MT`, `/MTd`) across all 20 imported `Nuski::*` targets. LTO archives additionally require the same compiler family and major version. Prefer a matching archive or rebuild from source. Use `-DNUSKI_SKIP_COMPILER_CHECK=ON` only after independently confirming compatibility. It skips configuration checks and cannot make mismatched binaries compatible.
+During `find_package`, `NuskiCompilerCheck.cmake` checks architecture, Linux standard library and MSVC runtime settings — including multi-config Debug/Release iterator modes and all four CRT variants (`/MD`, `/MDd`, `/MT`, `/MTd`) across all 22 imported `Nuski::*` targets. LTO archives additionally require the same compiler family and major version. Prefer a matching archive or rebuild from source. Use `-DNUSKI_SKIP_COMPILER_CHECK=ON` only after independently confirming compatibility. It skips configuration checks and cannot make mismatched binaries compatible.
 
 ## Frozen consumers
 
@@ -69,7 +69,8 @@ The [release fixtures](../tests/fixtures/README.md) preserve API snapshots begin
 | v0.4.0 and v0.4.1 | `frozen_app` builds the shared managed starter, custom window and input visitor. The two tags have separate API checks. |
 | v0.5.0 through v0.7.0 | `frozen_v050`, `frozen_v060` and `frozen_v070` cover input, shared resources and larger workloads respectively. |
 | v0.8.0 | `frozen_v080` (`consumer-v0.8.0.cpp.in`) checks `<nuski/core/version.h>` compile-time and runtime version queries alongside the standalone settings example. |
-| v0.9.0 (verified byte-identical at v1.0.0 GA) | `nuski-v0.9.0.json.gz` and `consumer-v0.9.0.cpp.in` cover the 20-module freeze (`Nuski::editing`, `gfx::EditorRow`, `richtext::BlockViewport`, presentation clock/refresh queries, and version checks). Verified byte-identical at `v1.0.0` GA via `scripts/check_api_compat.py --exact v0.9.0`, alongside the standalone 20-module consumer (`tests/sdk_19mod`). |
+| v0.9.0 (verified byte-identical at v1.0.0 GA) | `nuski-v0.9.0.json.gz` and `consumer-v0.9.0.cpp.in` cover the 20-module freeze (`Nuski::editing`, `gfx::EditorRow`, `richtext::BlockViewport`, presentation clock/refresh queries, and version checks). Verified byte-identical at `v1.0.0` GA via `scripts/check_api_compat.py --exact v0.9.0`, alongside the standalone all-module consumer (`tests/sdk_19mod`, 20 modules at `v0.9.0`/`v1.0.0` and 22 modules in `v1.2.0`). |
+| v1.1.0 | `frozen_v110` (`nuski-v1.1.0.json.gz` and `consumer-v1.1.0.cpp.in`) checks `dock::DockWorkspace::setPanelTabStripVisible`, `window::Window::setAlwaysOnTop` and `setIdleInhibit`, `window::CursorShape::Hidden`, `window::MouseButton::X1`/`X2`, media/volume `window::Key` codes, and version parity. |
 
 ## Moving a 0.4 application to 0.5
 
@@ -108,6 +109,13 @@ Rebuild the application and any static dependents with the same SDK. Version 0.7
 The `v0.6.0` public API snapshot (`tests/fixtures/nuski-v0.6.0.json.gz`), empty reviewed-change list (`tests/fixtures/api-reviewed-v0.6.0.json`), and standalone frozen consumer (`frozen_v060`) are registered alongside `v0.2.2`–`v0.5.0` in `scripts/check_api_compat.py` and `tests/sdk/CMakeLists.txt`.
 
 See the [desktop roadmap](roadmap.md) for subsequent milestones.
+
+## Moving a 1.1 application to 1.2
+
+Rebuild static dependents with the `v1.2.0` SDK. Existing `1.0` and `1.1` applications remain source-compatible without code changes; `find_package(Nuski 1.0 CONFIG REQUIRED ...)` continues to match `1.2.0` via `SameMajorVersion`, and projects adopting `1.2`-only APIs can require `1.2` or guard on `NUSKI_VERSION_AT_LEAST(1, 2, 0)`.
+
+- **Opt-in modules (`Nuski::audio`, `Nuski::holo`):** Request `audio` and/or `holo` in `find_package(Nuski 1.2 CONFIG REQUIRED COMPONENTS ...)` (or check `if(TARGET Nuski::audio)` / `if(TARGET Nuski::holo)` in source builds). `Nuski::audio` depends on `Nuski::core` (plus platform audio backends); `Nuski::holo` depends on `Nuski::ui` and `Nuski::gfx`.
+- **Additive rendering, motion & session APIs:** `gfx::PrimFlag` adds `Rotated`, `TileRepeat`, and `RoundedSprite`; `gfx::SkylineAtlas` adds streaming slot allocation and read-fence helpers; `ui::Spring2D` and additional `ui::Easing` values expand motion support; `app::WindowSession` adds `onTick` / `wakeTick()`; and `ui::UiContext` adds `setCursorOverride(...)`.
 
 ## Candidate checklist
 

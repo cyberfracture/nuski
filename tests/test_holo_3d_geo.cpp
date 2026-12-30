@@ -8,11 +8,13 @@
 #include <nuski/holo/postfx.h>
 #include <nuski/holo/stage25d.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -654,6 +656,192 @@ void testDraftingAntimeridianAndLoupe() {
     drawGeoContours(emptyFb, GeoCamera{}, nullptr, 0u, 0u, {}, pal);
 }
 
+int rgbMaxDelta(Rgb8 a, Rgb8 b) noexcept {
+    return std::max({std::abs(static_cast<int>(a.r) - b.r),
+                     std::abs(static_cast<int>(a.g) - b.g),
+                     std::abs(static_cast<int>(a.b) - b.b)});
+}
+
+void testPolarHemisphereAcceptReject() {
+    GeoCamera north{};
+    north.proj = GeoProjection::PolarNorth;
+    north.centerLat = 90.0;
+    north.centerLon = 0.0;
+    north.zoom = 1.0;
+    float x = 0.0f, y = 0.0f, d = 0.0f;
+    const float scale = std::min(400.0f, 300.0f) * 0.44f;
+    require(projectGeo(north, 35.0f, 0.0f, 400.0f, 300.0f, x, y, &d),
+            "PolarNorth should accept +35N");
+    require(near(std::hypot(x - 200.0f, y - 150.0f) / scale, 55.0f / 90.0f, 1e-3f),
+            "PolarNorth +35N rho mismatch");
+    require(!projectGeo(north, -10.0f, 0.0f, 400.0f, 300.0f, x, y, &d),
+            "PolarNorth must reject southern hemisphere");
+
+    GeoCamera south{};
+    south.proj = GeoProjection::PolarSouth;
+    south.centerLat = -90.0;
+    south.centerLon = 0.0;
+    south.zoom = 1.0;
+    require(projectGeo(south, -55.0f, 0.0f, 400.0f, 300.0f, x, y, &d),
+            "PolarSouth should accept -55S");
+    require(near(std::hypot(x - 200.0f, y - 150.0f) / scale, 35.0f / 90.0f, 1e-3f),
+            "PolarSouth -55S rho mismatch");
+    require(!projectGeo(south, 10.0f, 0.0f, 400.0f, 300.0f, x, y, &d),
+            "PolarSouth must reject northern hemisphere");
+
+    float rLat = 0.0f, rLon = 0.0f;
+    require(!unprojectGeo(north, 200.0f + scale * 1.05f, 150.0f, 400.0f, 300.0f, rLat, rLon),
+            "unprojectPolar must reject rho > 1");
+    require(unprojectGeo(north, 200.0f, 150.0f + scale, 400.0f, 300.0f, rLat, rLon),
+            "unprojectPolar should accept equator rim");
+    require(near(rLat, 0.0f, 0.05f), "PolarNorth rim must unproject to lat=0");
+}
+
+void probeLandOceanProjection(GeoProjection proj, double cLat, double cLon,
+                              float landLat, float landLon, float lakeLat, float lakeLon,
+                              float oceanLat, float oceanLon, const DraftingPalette& pal) {
+    const std::array<GeoPoint, 5> landPts{{
+        {landLat - 18.0f, landLon - 18.0f}, {landLat - 18.0f, landLon + 18.0f},
+        {landLat + 18.0f, landLon + 18.0f}, {landLat + 18.0f, landLon - 18.0f},
+        {landLat - 18.0f, landLon - 18.0f},
+    }};
+    const std::array<GeoPoint, 5> lakePts{{
+        {lakeLat - 5.0f, lakeLon - 5.0f}, {lakeLat - 5.0f, lakeLon + 5.0f},
+        {lakeLat + 5.0f, lakeLon + 5.0f}, {lakeLat + 5.0f, lakeLon - 5.0f},
+        {lakeLat - 5.0f, lakeLon - 5.0f},
+    }};
+    const std::array<GeoPolyline, 2> coasts{{makeGeoPolyline(landPts), makeGeoPolyline(lakePts)}};
+    GeoCamera cam{};
+    cam.proj = proj;
+    cam.centerLat = cLat;
+    cam.centerLon = cLon;
+    cam.zoom = 1.0;
+    HoloFb fb;
+    fb.resizeFillBg(360u, 220u, pal.paper);
+    renderGeoDraftingBackdrop(fb, cam, coasts, {}, {}, 0.0, 0.0, pal, false, false);
+    float lx = 0.0f, ly = 0.0f, kx = 0.0f, ky = 0.0f, ox = 0.0f, oy = 0.0f;
+    require(projectGeo(cam, landLat + 10.0f, landLon, 360.0f, 220.0f, lx, ly), "land probe proj");
+    require(projectGeo(cam, lakeLat, lakeLon, 360.0f, 220.0f, kx, ky), "lake probe proj");
+    require(projectGeo(cam, oceanLat, oceanLon, 360.0f, 220.0f, ox, oy), "ocean probe proj");
+    const Rgb8 landPx = pxRgbAt(fb, static_cast<unsigned>(lx), static_cast<unsigned>(ly));
+    const Rgb8 lakePx = pxRgbAt(fb, static_cast<unsigned>(kx), static_cast<unsigned>(ky));
+    const Rgb8 oceanPx = pxRgbAt(fb, static_cast<unsigned>(ox), static_cast<unsigned>(oy));
+    require(landPx == pal.paper, "closed land interior must fill with crisp paper");
+    require(rgbMaxDelta(landPx, oceanPx) >= 8, "ocean/land RGB delta must be >= 8");
+    require(lakePx == oceanPx, "even-odd lake hole must stay ocean");
+}
+
+void testLandOceanAcrossProjections() {
+    const DraftingPalette india = draftingPaletteIndiaInk();
+    probeLandOceanProjection(GeoProjection::Equirectangular, 0.0, 0.0, 35.0f, 0.0f, 35.0f, 0.0f, -35.0f, 0.0f, india);
+    probeLandOceanProjection(GeoProjection::Mercator, 0.0, 0.0, 35.0f, 0.0f, 35.0f, 0.0f, -35.0f, 0.0f, india);
+    probeLandOceanProjection(GeoProjection::OrthographicGlobe, 35.0, 0.0, 35.0f, 0.0f, 35.0f, 0.0f, 0.0f, 25.0f, india);
+    probeLandOceanProjection(GeoProjection::PolarNorth, 90.0, 0.0, 45.0f, 0.0f, 45.0f, 0.0f, 20.0f, 90.0f, india);
+    probeLandOceanProjection(GeoProjection::PolarSouth, -90.0, 0.0, -45.0f, 0.0f, -45.0f, 0.0f, -20.0f, 90.0f, india);
+
+    const std::array<GeoPoint, 5> antPts{{
+        {-72.0f, 180.0f}, {-72.0f, 60.0f}, {-72.0f, -60.0f}, {-72.0f, -180.0f}, {-72.0f, 180.0f},
+    }};
+    const std::array<GeoPolyline, 1> ant{{makeGeoPolyline(antPts)}};
+    for (GeoProjection proj : {GeoProjection::Equirectangular, GeoProjection::Mercator, GeoProjection::PolarSouth}) {
+        GeoCamera cam{};
+        cam.proj = proj;
+        cam.centerLat = (proj == GeoProjection::PolarSouth) ? -90.0 : 0.0;
+        cam.centerLon = 0.0;
+        HoloFb fb;
+        fb.resizeFillBg(360u, 220u, india.paper);
+        renderGeoDraftingBackdrop(fb, cam, ant, {}, {}, 0.0, 0.0, india, false, false);
+        float px = 0.0f, py = 0.0f;
+        const float probeLat = (proj == GeoProjection::Mercator) ? -80.0f : -84.0f;
+        require(projectGeo(cam, probeLat, 10.0f, 360.0f, 220.0f, px, py), "antarctica probe proj");
+        require(pxRgbAt(fb, static_cast<unsigned>(px), static_cast<unsigned>(py)) == india.paper,
+                "Antarctica interior must fill cleanly with paper");
+    }
+}
+
+void verifyZeroPixelsOutsideDisc(const HoloFb& fb, float cx, float cy, float radius,
+                                 Rgb8 bg, const char* msg) {
+    for (unsigned y = 0u; y < fb.height(); ++y) {
+        const float dy = static_cast<float>(y) + 0.5f - cy;
+        for (unsigned x = 0u; x < fb.width(); ++x) {
+            const float dx = static_cast<float>(x) + 0.5f - cx;
+            if (dx * dx + dy * dy > (radius + 0.5f) * (radius + 0.5f)) {
+                require(pxRgbAt(fb, x, y) == bg, msg);
+            }
+        }
+    }
+}
+
+void testSlerpAndSphereClippedGeoHelpers() {
+    float lat = 0.0f, lon = 0.0f;
+    require(slerpGeoPoint(0.0f, 0.0f, 0.0f, 90.0f, 0.5f, lat, lon), "slerp equatorial");
+    require(near(lat, 0.0f, 0.05f) && near(lon, 45.0f, 0.05f), "slerp eq midpoint mismatch");
+    require(slerpGeoPoint(0.0f, 0.0f, 90.0f, 0.0f, 0.5f, lat, lon), "slerp meridian");
+    require(near(lat, 45.0f, 0.05f), "slerp meridian midpoint mismatch");
+    require(!slerpGeoPoint(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f, 0.5f, lat, lon),
+            "slerp must reject NaN");
+
+    const DraftingPalette pal = draftingPaletteFromTheme(nuski::themeTokens(nuski::Theme::Daylight));
+    GeoCamera cam{};
+    cam.proj = GeoProjection::OrthographicGlobe;
+    cam.centerLat = 0.0;
+    cam.centerLon = 0.0;
+    float cx = 0.0f, cy = 0.0f, rad = 0.0f;
+    require(orthoGlobeDisc(cam, 260.0f, 200.0f, cx, cy, rad), "orthoGlobeDisc should succeed");
+    require(!orthoGlobeDisc(GeoCamera{GeoProjection::Mercator}, 260.0f, 200.0f, cx, cy, rad),
+            "orthoGlobeDisc must reject non-ortho");
+
+    HoloFb fb;
+    fb.resizeFillBg(260u, 200u, pal.paper);
+    drawGeoRadarSweepPen(fb, cam, 0.0f, 78.0f, 26.0f, 0.4f, pal);
+    require(countChangedPixels(fb, pal.paper) > 120u, "near-limb radar sweep drew too little");
+    verifyZeroPixelsOutsideDisc(fb, cx, cy, rad, pal.paper,
+                                "drawGeoRadarSweepPen bled outside globe limb");
+
+    fb.resizeFillBg(260u, 200u, pal.paper);
+    drawGeoRangeCirclePen(fb, cam, 0.0f, 82.0f, 22.0f, pal.accent, PenNib::Medium);
+    require(countChangedPixels(fb, pal.paper) > 40u, "near-limb range circle drew too little");
+    verifyZeroPixelsOutsideDisc(fb, cx, cy, rad, pal.paper,
+                                "drawGeoRangeCirclePen bled outside globe limb");
+
+    fb.resizeFillBg(260u, 200u, pal.paper);
+    drawGreatCircleCorridorPen(fb, cam, 0.0f, 0.0f, 0.0f, 175.0f, pal.accent, PenNib::Medium);
+    require(countChangedPixels(fb, pal.paper) == 0u, "antipodal corridor must be culled");
+    drawGreatCircleCorridorPen(fb, cam, 10.0f, 160.0f, 10.0f, 175.0f, pal.accent, PenNib::Medium);
+    require(countChangedPixels(fb, pal.paper) == 0u, "back-hemisphere corridor must be culled");
+    drawGreatCircleCorridorPen(fb, cam, 10.0f, -20.0f, 25.0f, 25.0f, pal.accent, PenNib::Medium,
+                               DashPattern::solid(), 0.90f, true);
+    require(countChangedPixels(fb, pal.paper) > 80u, "visible corridor with arrowhead drew too little");
+    verifyZeroPixelsOutsideDisc(fb, cx, cy, rad, pal.paper,
+                                "drawGreatCircleCorridorPen bled outside globe limb");
+}
+
+void verifyTrefoilMargins(unsigned w, unsigned h, const DraftingPalette& pal) {
+    HoloFb fb;
+    fb.resizeFillBg(w, h, pal.paper);
+    renderMeshDrafting3D(fb, ParametricMesh::Trefoil, OrbitCamera{}, 0.0f, pal);
+    const unsigned minDim = std::min(w, h);
+    const unsigned margin = static_cast<unsigned>(std::floor(0.055f * static_cast<float>(minDim)));
+    for (unsigned y = 0u; y < margin; ++y) {
+        for (unsigned x = 0u; x < w; ++x) {
+            require(pxRgbAt(fb, x, y) == pal.paper, "Trefoil clipped top margin");
+            require(pxRgbAt(fb, x, h - 1u - y) == pal.paper, "Trefoil clipped bottom margin");
+        }
+    }
+    for (unsigned x = 0u; x < margin; ++x) {
+        for (unsigned y = 0u; y < h; ++y) {
+            require(pxRgbAt(fb, x, y) == pal.paper, "Trefoil clipped left margin");
+            require(pxRgbAt(fb, w - 1u - x, y) == pal.paper, "Trefoil clipped right margin");
+        }
+    }
+}
+
+void testTrefoilAutoFitMargins() {
+    const DraftingPalette pal = draftingPaletteBlueprint();
+    verifyTrefoilMargins(280u, 220u, pal);
+    verifyTrefoilMargins(220u, 280u, pal);
+}
+
 } // namespace
 
 int main() {
@@ -674,6 +862,10 @@ int main() {
         testDraftingPlanetsAndRings();
         testDraftingGeoAndContours();
         testDraftingAntimeridianAndLoupe();
+        testPolarHemisphereAcceptReject();
+        testLandOceanAcrossProjections();
+        testSlerpAndSphereClippedGeoHelpers();
+        testTrefoilAutoFitMargins();
         std::cout << "test_holo_3d_geo: ALL PASSED\n";
         return 0;
     } catch (const std::exception& ex) {

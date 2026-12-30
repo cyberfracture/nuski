@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace nuski::holo {
@@ -91,10 +92,41 @@ Vec3d slerpUnitD(Vec3d a, Vec3d b, double t) noexcept {
     return Vec3d{a.x * s0 + b.x * s1, a.y * s0 + b.y * s1, a.z * s0 + b.z * s1};
 }
 
+Vec3d clipPlaneMid(Vec3d a, double da, Vec3d b, double db) noexcept {
+    const double denom = da - db;
+    const double t = (std::fabs(denom) > 1e-12) ? std::clamp(da / denom, 0.0, 1.0) : 0.5;
+    return normalizeD(Vec3d{a.x + (b.x - a.x) * t,
+                            a.y + (b.y - a.y) * t,
+                            a.z + (b.z - a.z) * t});
+}
+
+bool isPlanarProj(GeoProjection proj) noexcept {
+    return proj == GeoProjection::Equirectangular || proj == GeoProjection::Mercator ||
+           proj == GeoProjection::Mollweide;
+}
+
+bool isDiscProj(GeoProjection proj) noexcept {
+    return proj == GeoProjection::OrthographicGlobe || proj == GeoProjection::PolarNorth ||
+           proj == GeoProjection::PolarSouth;
+}
+
+Rgb8 oceanColor(const DraftingPalette& pal) noexcept {
+    Rgb8 oc = lerpRgb(pal.waterWash, pal.inkMuted, 0.07f);
+    const int dr = std::abs(static_cast<int>(pal.paper.r) - oc.r);
+    const int dg = std::abs(static_cast<int>(pal.paper.g) - oc.g);
+    const int db = std::abs(static_cast<int>(pal.paper.b) - oc.b);
+    if (std::max({dr, dg, db}) < 8) {
+        const auto ch = [](std::uint8_t v) noexcept {
+            return static_cast<std::uint8_t>(std::max(0, static_cast<int>(v) - 10));
+        };
+        oc = Rgb8{ch(pal.paper.r), ch(pal.paper.g), ch(pal.paper.b)};
+    }
+    return oc;
+}
+
 bool crossesMapSeam(const GeoCamera& cam, float lonA, float lonB,
                     float x0, float y0, float x1, float y1, float w, float h) noexcept {
-    if (cam.proj == GeoProjection::Equirectangular || cam.proj == GeoProjection::Mercator ||
-        cam.proj == GeoProjection::Mollweide) {
+    if (isPlanarProj(cam.proj)) {
         const double da = wrapLonD(static_cast<double>(lonA) - cam.centerLon);
         const double db = wrapLonD(static_cast<double>(lonB) - cam.centerLon);
         if (std::fabs(da - db) > 170.0) {
@@ -116,6 +148,14 @@ bool polyVisibleOnOrtho(const GeoPolyline& poly, const GeoCamera& cam) noexcept 
     return d >= -static_cast<double>(sinA) - 0.02;
 }
 
+bool projectClampedGeo(const GeoCamera& cam, float lat, float lon,
+                       float wf, float hf, float& outX, float& outY) noexcept {
+    const float clLat = (cam.proj == GeoProjection::Mercator)
+                            ? std::clamp(lat, -85.0f, 85.0f)
+                            : lat;
+    return projectGeo(cam, clLat, lon, wf, hf, outX, outY);
+}
+
 void flushPenRun(HoloFb& fb, std::vector<float>& xy, Rgb8 ink, PenNib nib,
                  const DashPattern& pattern, float alpha, float dpi) {
     if (xy.size() >= 4u) {
@@ -128,9 +168,204 @@ void flushPenRun(HoloFb& fb, std::vector<float>& xy, Rgb8 ink, PenNib nib,
     xy.clear();
 }
 
+struct TrackRunCtx {
+    HoloFb& fb;
+    const GeoCamera& cam;
+    std::vector<float>& run;
+    Rgb8 ink{};
+    PenNib nib{PenNib::Fine};
+    const DashPattern& pattern;
+    float alpha{};
+    float dpi{};
+    float wf{};
+    float hf{};
+    float px{};
+    float py{};
+
+    void pushPt(float x, float y, bool force = false) {
+        if (run.empty() || force || (std::fabs(x - px) + std::fabs(y - py)) >= 1.15f) {
+            run.push_back(x);
+            run.push_back(y);
+            px = x;
+            py = y;
+        }
+    }
+
+    void flush() {
+        flushPenRun(fb, run, ink, nib, pattern, alpha, dpi);
+    }
+};
+
+float discEdgeInsetMinZ(const GeoCamera& cam, float wf, float hf, float insetPx) noexcept {
+    if (insetPx <= 0.0f) {
+        return 0.0f;
+    }
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float rad = 0.0f;
+    if (!orthoGlobeDisc(cam, wf, hf, cx, cy, rad) || rad <= insetPx + 1.0f) {
+        return 0.0f;
+    }
+    const float rNorm = std::max(0.0f, (rad - insetPx) / rad);
+    return std::sqrt(std::max(0.0f, 1.0f - rNorm * rNorm));
+}
+
+float polarEdgeInsetLat(const GeoCamera& cam, float wf, float hf, float insetPx) noexcept {
+    if (insetPx <= 0.0f) {
+        return 0.0f;
+    }
+    const float zoom = static_cast<float>(std::clamp(cam.zoom, 0.25, 32.0));
+    const float rad = std::min(wf, hf) * 0.44f * zoom;
+    if (rad <= insetPx + 1.0f) {
+        return 0.0f;
+    }
+    return std::clamp(90.0f * (insetPx / rad), 0.0f, 89.0f);
+}
+
+bool projectOrthoDir(const GeoCamera& cam, Vec3d v, Vec3d front, float wf, float hf,
+                     float& outX, float& outY) noexcept {
+    float lat = 0.0f;
+    float lon = 0.0f;
+    latLonFromDirD(v, lat, lon);
+    const Vec3d east = dirFromLatLonD(0.0, wrapLonD(cam.centerLon) + 90.0);
+    const Vec3d north = crossD(front, east);
+    const float scale = std::min(wf, hf) * 0.44f * static_cast<float>(std::clamp(cam.zoom, 0.25, 32.0));
+    outX = wf * 0.5f + static_cast<float>(dotD(v, east)) * scale;
+    outY = hf * 0.5f - static_cast<float>(dotD(v, north)) * scale;
+    return true;
+}
+
+void stepOrthoTrack(TrackRunCtx& ctx, GeoPoint a, GeoPoint b, Vec3d front, float minZ) {
+    const Vec3d va = dirFromLatLonD(a.lat, a.lon);
+    const Vec3d vb = dirFromLatLonD(b.lat, b.lon);
+    const double da = dotD(va, front) - static_cast<double>(minZ);
+    const double db = dotD(vb, front) - static_cast<double>(minZ);
+    float x = 0.0f;
+    float y = 0.0f;
+    if (da < 0.0 && db < 0.0) {
+        return;
+    }
+    if (da >= 0.0 && db < 0.0) {
+        projectOrthoDir(ctx.cam, clipPlaneMid(va, da, vb, db), front, ctx.wf, ctx.hf, x, y);
+        ctx.pushPt(x, y, true);
+        ctx.flush();
+        return;
+    }
+    if (da < 0.0 && db >= 0.0) {
+        ctx.flush();
+        projectOrthoDir(ctx.cam, clipPlaneMid(va, da, vb, db), front, ctx.wf, ctx.hf, x, y);
+        ctx.pushPt(x, y, true);
+    }
+    projectOrthoDir(ctx.cam, vb, front, ctx.wf, ctx.hf, x, y);
+    ctx.pushPt(x, y);
+}
+
+void stepPolarTrack(TrackRunCtx& ctx, GeoPoint a, GeoPoint b, bool north, float minAbsLat) {
+    const double sgn = north ? 1.0 : -1.0;
+    const double da = sgn * static_cast<double>(a.lat) - static_cast<double>(minAbsLat);
+    const double db = sgn * static_cast<double>(b.lat) - static_cast<double>(minAbsLat);
+    if (da < 0.0 && db < 0.0) {
+        return;
+    }
+    const double bLatBound = sgn * static_cast<double>(minAbsLat);
+    float x = 0.0f;
+    float y = 0.0f;
+    if ((da >= 0.0 && db < 0.0) || (da < 0.0 && db >= 0.0)) {
+        const double t = std::clamp(da / (da - db), 0.0, 1.0);
+        const double midLon = static_cast<double>(a.lon) + wrapLonD(static_cast<double>(b.lon) - a.lon) * t;
+        projectGeo(ctx.cam, static_cast<float>(bLatBound), static_cast<float>(midLon), ctx.wf, ctx.hf, x, y);
+        if (da >= 0.0) {
+            ctx.pushPt(x, y, true);
+            ctx.flush();
+            return;
+        }
+        ctx.flush();
+        ctx.pushPt(x, y, true);
+    }
+    if (projectGeo(ctx.cam, b.lat, b.lon, ctx.wf, ctx.hf, x, y)) {
+        ctx.pushPt(x, y);
+    }
+}
+
+bool isSpuriousPolarChord(GeoPoint a, GeoPoint b) noexcept {
+    return a.lat < -83.5f && b.lat < -83.5f &&
+           std::fabs(wrapLonD(static_cast<double>(b.lon) - a.lon)) > 60.0;
+}
+
+void splitPlanarSeam(TrackRunCtx& ctx, GeoPoint a, GeoPoint b, double ra, double rb) {
+    const bool exitEast = ra >= 0.0;
+    const double denom = exitEast ? ((rb + 360.0) - ra) : ((rb - 360.0) - ra);
+    const double t = (std::fabs(denom) > 1e-9)
+                         ? std::clamp(((exitEast ? 180.0 : -180.0) - ra) / denom, 0.0, 1.0)
+                         : 0.5;
+    const float latC = static_cast<float>(a.lat + (b.lat - a.lat) * t);
+    const double edge = exitEast ? 179.999 : -179.999;
+    float x = 0.0f;
+    float y = 0.0f;
+    if (projectClampedGeo(ctx.cam, latC, static_cast<float>(wrapLonD(ctx.cam.centerLon + edge)),
+                          ctx.wf, ctx.hf, x, y)) {
+        ctx.pushPt(x, y, true);
+    }
+    ctx.flush();
+    if (projectClampedGeo(ctx.cam, latC, static_cast<float>(wrapLonD(ctx.cam.centerLon - edge)),
+                          ctx.wf, ctx.hf, x, y)) {
+        ctx.pushPt(x, y, true);
+    }
+    if (projectClampedGeo(ctx.cam, b.lat, b.lon, ctx.wf, ctx.hf, x, y)) {
+        ctx.pushPt(x, y);
+    }
+}
+
+void stepPlanarTrack(TrackRunCtx& ctx, GeoPoint a, GeoPoint b) {
+    if (isSpuriousPolarChord(a, b)) {
+        ctx.flush();
+        float x = 0.0f;
+        float y = 0.0f;
+        if (projectClampedGeo(ctx.cam, b.lat, b.lon, ctx.wf, ctx.hf, x, y)) {
+            ctx.pushPt(x, y, true);
+        }
+        return;
+    }
+    const double ra = wrapLonD(static_cast<double>(a.lon) - ctx.cam.centerLon);
+    const double rb = wrapLonD(static_cast<double>(b.lon) - ctx.cam.centerLon);
+    if (std::fabs(rb - ra) > 180.0) {
+        splitPlanarSeam(ctx, a, b, ra, rb);
+        return;
+    }
+    float x = 0.0f;
+    float y = 0.0f;
+    if (projectClampedGeo(ctx.cam, b.lat, b.lon, ctx.wf, ctx.hf, x, y)) {
+        ctx.pushPt(x, y);
+    }
+}
+
+void seedTrackStart(TrackRunCtx& ctx, GeoPoint p0, Vec3d front, float discGate) {
+    float x = 0.0f;
+    float y = 0.0f;
+    if (ctx.cam.proj == GeoProjection::OrthographicGlobe) {
+        const Vec3d v = dirFromLatLonD(p0.lat, p0.lon);
+        if (dotD(v, front) >= static_cast<double>(discGate)) {
+            projectOrthoDir(ctx.cam, v, front, ctx.wf, ctx.hf, x, y);
+            ctx.pushPt(x, y, true);
+        }
+        return;
+    }
+    if (ctx.cam.proj == GeoProjection::PolarNorth || ctx.cam.proj == GeoProjection::PolarSouth) {
+        const bool north = (ctx.cam.proj == GeoProjection::PolarNorth);
+        if ((north ? p0.lat : -p0.lat) >= discGate &&
+            projectGeo(ctx.cam, p0.lat, p0.lon, ctx.wf, ctx.hf, x, y)) {
+            ctx.pushPt(x, y, true);
+        }
+        return;
+    }
+    if (projectClampedGeo(ctx.cam, p0.lat, p0.lon, ctx.wf, ctx.hf, x, y)) {
+        ctx.pushPt(x, y, true);
+    }
+}
+
 void strokeGeoTrackPen(HoloFb& fb, const GeoCamera& cam, std::span<const GeoPoint> pts,
                        Rgb8 ink, PenNib nib, const DashPattern& pattern,
-                       float alpha, float dpi) {
+                       float alpha, float dpi, float edgeInsetPx = 0.0f) {
     if (pts.size() < 2u) {
         return;
     }
@@ -138,28 +373,22 @@ void strokeGeoTrackPen(HoloFb& fb, const GeoCamera& cam, std::span<const GeoPoin
     const float hf = static_cast<float>(fb.height());
     std::vector<float> run;
     run.reserve(pts.size() * 2u);
-    float px = 0.0f;
-    float py = 0.0f;
-    float pLon = 0.0f;
-    for (const GeoPoint& pt : pts) {
-        float x = 0.0f;
-        float y = 0.0f;
-        if (!projectGeo(cam, pt.lat, pt.lon, wf, hf, x, y)) {
-            flushPenRun(fb, run, ink, nib, pattern, alpha, dpi);
-            continue;
-        }
-        if (!run.empty() && crossesMapSeam(cam, pLon, pt.lon, px, py, x, y, wf, hf)) {
-            flushPenRun(fb, run, ink, nib, pattern, alpha, dpi);
-        }
-        if (run.empty() || (std::fabs(x - px) + std::fabs(y - py)) >= 1.15f) {
-            run.push_back(x);
-            run.push_back(y);
-            px = x;
-            py = y;
-            pLon = pt.lon;
+    TrackRunCtx ctx{fb, cam, run, ink, nib, pattern, alpha, dpi, wf, hf, 0.0f, 0.0f};
+    const Vec3d front = dirFromLatLonD(cam.centerLat, cam.centerLon);
+    const float gate = (cam.proj == GeoProjection::OrthographicGlobe)
+                           ? discEdgeInsetMinZ(cam, wf, hf, edgeInsetPx)
+                           : (isDiscProj(cam.proj) ? polarEdgeInsetLat(cam, wf, hf, edgeInsetPx) : 0.0f);
+    seedTrackStart(ctx, pts[0], front, gate);
+    for (std::size_t i = 1u; i < pts.size(); ++i) {
+        if (cam.proj == GeoProjection::OrthographicGlobe) {
+            stepOrthoTrack(ctx, pts[i - 1u], pts[i], front, gate);
+        } else if (cam.proj == GeoProjection::PolarNorth || cam.proj == GeoProjection::PolarSouth) {
+            stepPolarTrack(ctx, pts[i - 1u], pts[i], cam.proj == GeoProjection::PolarNorth, gate);
+        } else {
+            stepPlanarTrack(ctx, pts[i - 1u], pts[i]);
         }
     }
-    flushPenRun(fb, run, ink, nib, pattern, alpha, dpi);
+    ctx.flush();
 }
 
 void strokeGeoLayerPen(HoloFb& fb, const GeoCamera& cam, std::span<const GeoPolyline> polys,
@@ -169,90 +398,6 @@ void strokeGeoLayerPen(HoloFb& fb, const GeoCamera& cam, std::span<const GeoPoly
         if (polyVisibleOnOrtho(poly, cam)) {
             strokeGeoTrackPen(fb, cam, poly.pts, ink, nib, pattern, alpha, dpi);
         }
-    }
-}
-
-void fillMollweideOcean(HoloFb& fb, const GeoCamera& cam, Rgb8 waterWash, Rgb8 borderInk,
-                        float dpi) {
-    const float wf = static_cast<float>(fb.width());
-    const float hf = static_cast<float>(fb.height());
-    float topX = 0.0f;
-    float topY = 0.0f;
-    float botX = 0.0f;
-    float botY = 0.0f;
-    float eqLx = 0.0f;
-    float eqLy = 0.0f;
-    float eqRx = 0.0f;
-    float eqRy = 0.0f;
-    const float lonL = static_cast<float>(wrapLonD(cam.centerLon - 179.95));
-    const float lonR = static_cast<float>(wrapLonD(cam.centerLon + 179.95));
-    projectGeo(cam, 89.9f, static_cast<float>(cam.centerLon), wf, hf, topX, topY);
-    projectGeo(cam, -89.9f, static_cast<float>(cam.centerLon), wf, hf, botX, botY);
-    projectGeo(cam, 0.0f, lonL, wf, hf, eqLx, eqLy);
-    projectGeo(cam, 0.0f, lonR, wf, hf, eqRx, eqRy);
-    const float cx = wf * 0.5f;
-    const float cy = 0.5f * (topY + botY);
-    const float rx = std::max(1.0f, 0.5f * std::fabs(eqRx - eqLx));
-    const float ry = std::max(1.0f, 0.5f * std::fabs(botY - topY));
-    const int y0 = std::max(0, static_cast<int>(std::floor(cy - ry)));
-    const int y1 = std::min(static_cast<int>(fb.height()) - 1, static_cast<int>(std::ceil(cy + ry)));
-    for (int y = y0; y <= y1; ++y) {
-        const float ny = (static_cast<float>(y) + 0.5f - cy) / ry;
-        if (ny * ny < 1.0f) {
-            const float dx = rx * std::sqrt(1.0f - ny * ny);
-            const auto sx0 = static_cast<unsigned>(std::max(0, static_cast<int>(std::ceil(cx - dx))));
-            const auto sx1 = static_cast<unsigned>(std::clamp(
-                static_cast<int>(std::floor(cx + dx)) + 1, 0, static_cast<int>(fb.width())));
-            fb.blendSpanOver(static_cast<unsigned>(y), sx0, sx1, waterWash, 256u);
-        }
-    }
-    std::array<float, 144> rim{};
-    for (std::size_t i = 0; i < 72u; ++i) {
-        const double a = kTwoPi * static_cast<double>(i) / 72.0;
-        rim[i * 2u] = cx + static_cast<float>(std::cos(a)) * rx;
-        rim[i * 2u + 1u] = cy - static_cast<float>(std::sin(a)) * ry;
-    }
-    penPolylineAA(fb, rim, borderInk, PenNib::Fine, 0.72f, true, dpi);
-}
-
-void fillRectOcean(HoloFb& fb, const GeoCamera& cam, float maxLat, Rgb8 waterWash,
-                   Rgb8 borderInk, float dpi) {
-    const float wf = static_cast<float>(fb.width());
-    const float hf = static_cast<float>(fb.height());
-    const float lonL = static_cast<float>(wrapLonD(cam.centerLon - 179.98));
-    const float lonR = static_cast<float>(wrapLonD(cam.centerLon + 179.98));
-    float x0 = 0.0f;
-    float y0 = 0.0f;
-    float x1 = 0.0f;
-    float y1 = 0.0f;
-    projectGeo(cam, maxLat, lonL, wf, hf, x0, y0);
-    projectGeo(cam, -maxLat, lonR, wf, hf, x1, y1);
-    const int rx0 = static_cast<int>(std::floor(std::min(x0, x1)));
-    const int ry0 = static_cast<int>(std::floor(std::min(y0, y1)));
-    const int rw = static_cast<int>(std::ceil(std::max(x0, x1))) - rx0;
-    const int rh = static_cast<int>(std::ceil(std::max(y0, y1))) - ry0;
-    fb.fillRect(rx0, ry0, rw, rh, waterWash, 1.0f);
-    const std::array<float, 8> box{
-        std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::min(y0, y1),
-        std::max(x0, x1), std::max(y0, y1), std::min(x0, x1), std::max(y0, y1),
-    };
-    penPolylineAA(fb, box, borderInk, PenNib::Fine, 0.68f, true, dpi);
-}
-
-void fillGeoOceanRegion(HoloFb& fb, const GeoCamera& cam, const DraftingPalette& pal, float dpi) {
-    const float wf = static_cast<float>(fb.width());
-    const float hf = static_cast<float>(fb.height());
-    const float zoom = static_cast<float>(std::clamp(cam.zoom, 0.25, 32.0));
-    if (cam.proj == GeoProjection::OrthographicGlobe || cam.proj == GeoProjection::PolarNorth ||
-        cam.proj == GeoProjection::PolarSouth) {
-        const float r = std::min(wf, hf) * 0.44f * zoom;
-        penDiscAA(fb, wf * 0.5f, hf * 0.5f, r, pal.waterWash, 1.0f);
-    } else if (cam.proj == GeoProjection::Mollweide) {
-        fillMollweideOcean(fb, cam, pal.waterWash, pal.inkSecondary, dpi);
-    } else if (cam.proj == GeoProjection::Mercator) {
-        fillRectOcean(fb, cam, 85.0f, pal.waterWash, pal.inkSecondary, dpi);
-    } else {
-        fillRectOcean(fb, cam, 90.0f, pal.waterWash, pal.inkSecondary, dpi);
     }
 }
 
@@ -266,20 +411,13 @@ struct MapRowBounds {
 
 MapRowBounds computeMapBounds(const GeoCamera& cam, float wf, float hf) noexcept {
     const float zoom = static_cast<float>(std::clamp(cam.zoom, 0.25, 32.0));
-    if (cam.proj == GeoProjection::OrthographicGlobe || cam.proj == GeoProjection::PolarNorth ||
-        cam.proj == GeoProjection::PolarSouth) {
+    if (isDiscProj(cam.proj)) {
         const float r = std::min(wf, hf) * 0.44f * zoom;
         return {wf * 0.5f, hf * 0.5f, r, r, true};
     }
     if (cam.proj == GeoProjection::Mollweide) {
-        float topX = 0.0f;
-        float topY = 0.0f;
-        float botX = 0.0f;
-        float botY = 0.0f;
-        float eqLx = 0.0f;
-        float eqLy = 0.0f;
-        float eqRx = 0.0f;
-        float eqRy = 0.0f;
+        float topX = 0.0f, topY = 0.0f, botX = 0.0f, botY = 0.0f;
+        float eqLx = 0.0f, eqLy = 0.0f, eqRx = 0.0f, eqRy = 0.0f;
         const float lonL = static_cast<float>(wrapLonD(cam.centerLon - 179.95));
         const float lonR = static_cast<float>(wrapLonD(cam.centerLon + 179.95));
         projectGeo(cam, 89.9f, static_cast<float>(cam.centerLon), wf, hf, topX, topY);
@@ -293,10 +431,7 @@ MapRowBounds computeMapBounds(const GeoCamera& cam, float wf, float hf) noexcept
     const float maxLat = (cam.proj == GeoProjection::Mercator) ? 85.0f : 90.0f;
     const float lonL = static_cast<float>(wrapLonD(cam.centerLon - 179.98));
     const float lonR = static_cast<float>(wrapLonD(cam.centerLon + 179.98));
-    float x0 = 0.0f;
-    float y0 = 0.0f;
-    float x1 = 0.0f;
-    float y1 = 0.0f;
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
     projectGeo(cam, maxLat, lonL, wf, hf, x0, y0);
     projectGeo(cam, -maxLat, lonR, wf, hf, x1, y1);
     return {0.5f * (x0 + x1), 0.5f * (y0 + y1),
@@ -319,6 +454,504 @@ bool rowClipSpan(const MapRowBounds& mb, unsigned y, unsigned w,
     outX0 = static_cast<unsigned>(x0);
     outX1 = static_cast<unsigned>(x1);
     return true;
+}
+
+// --- Closed Land Ring Fill (CCW Canonicalization + Hemisphere/Seam Clip + Even-Odd AET) ---
+
+struct ScanEdge {
+    float x0{};
+    float y0{};
+    float x1{};
+    float y1{};
+};
+
+struct ActiveEdge {
+    int endY{};
+    float curX{};
+    float dxDy{};
+};
+
+bool isClosedRing(std::span<const GeoPoint> pts) noexcept {
+    if (pts.size() < 4u) {
+        return false;
+    }
+    const GeoPoint& a = pts.front();
+    const GeoPoint& b = pts.back();
+    return std::fabs(a.lat - b.lat) < 0.35f &&
+           std::fabs(wrapLonD(static_cast<double>(a.lon) - b.lon)) < 0.35;
+}
+
+void ringWindingStats(std::span<const GeoPoint> pts, double& outArea,
+                      double& outTotalDlon, double& outMeanLat) noexcept {
+    double uLon = pts[0].lon;
+    double pLon = pts[0].lon;
+    double pLat = pts[0].lat;
+    double area = 0.0;
+    double sumLat = pts[0].lat;
+    for (std::size_t i = 1u; i < pts.size(); ++i) {
+        const double d = wrapLonD(static_cast<double>(pts[i].lon) - pLon);
+        const double nLon = uLon + d;
+        const double nLat = pts[i].lat;
+        area += uLon * nLat - nLon * pLat;
+        uLon = nLon;
+        pLon = pts[i].lon;
+        pLat = nLat;
+        sumLat += nLat;
+    }
+    outArea = 0.5 * area;
+    outTotalDlon = uLon - pts[0].lon;
+    outMeanLat = sumLat / static_cast<double>(pts.size());
+}
+
+void canonicalizeRingCCW(std::span<const GeoPoint> pts, std::vector<GeoPoint>& out,
+                         double& outTotalDlon, double& outMeanLat) {
+    out.assign(pts.begin(), pts.end());
+    double area = 0.0;
+    ringWindingStats(out, area, outTotalDlon, outMeanLat);
+    const bool flipPolar = std::fabs(outTotalDlon) > 180.0 &&
+                           ((outMeanLat < 0.0 && outTotalDlon > 0.0) ||
+                            (outMeanLat >= 0.0 && outTotalDlon < 0.0));
+    const bool flipLocal = std::fabs(outTotalDlon) <= 180.0 && area < 0.0;
+    if (flipPolar || flipLocal) {
+        std::reverse(out.begin(), out.end());
+        outTotalDlon = -outTotalDlon;
+    }
+}
+
+struct HemiVert {
+    Vec3d v{};
+    bool isExit{false};
+    bool isEnter{false};
+};
+
+Vec3d hemiPlaneNormal(const GeoCamera& cam) noexcept {
+    if (cam.proj == GeoProjection::PolarNorth) {
+        return Vec3d{0.0, 0.0, 1.0};
+    }
+    if (cam.proj == GeoProjection::PolarSouth) {
+        return Vec3d{0.0, 0.0, -1.0};
+    }
+    return dirFromLatLonD(cam.centerLat, cam.centerLon);
+}
+
+void clipRingToHemisphere(std::span<const GeoPoint> ring, Vec3d planeN,
+                          std::vector<HemiVert>& out) {
+    out.clear();
+    const std::size_t n = ring.size();
+    if (n < 3u) {
+        return;
+    }
+    out.reserve(n + 8u);
+    Vec3d prev = dirFromLatLonD(ring[n - 1u].lat, ring[n - 1u].lon);
+    double dp = dotD(prev, planeN);
+    for (const GeoPoint& pt : ring) {
+        const Vec3d cur = dirFromLatLonD(pt.lat, pt.lon);
+        const double dc = dotD(cur, planeN);
+        if (dp >= 0.0 && dc >= 0.0) {
+            out.push_back(HemiVert{cur, false, false});
+        } else if (dp >= 0.0 && dc < 0.0) {
+            out.push_back(HemiVert{clipPlaneMid(prev, dp, cur, dc), true, false});
+        } else if (dp < 0.0 && dc >= 0.0) {
+            out.push_back(HemiVert{clipPlaneMid(prev, dp, cur, dc), false, true});
+            out.push_back(HemiVert{cur, false, false});
+        }
+        prev = cur;
+        dp = dc;
+    }
+}
+
+void projectDiscVec(const GeoCamera& cam, Vec3d v, Vec3d front, float wf, float hf,
+                    float& outX, float& outY) noexcept {
+    if (cam.proj == GeoProjection::OrthographicGlobe) {
+        projectOrthoDir(cam, v, front, wf, hf, outX, outY);
+        return;
+    }
+    float lat = 0.0f;
+    float lon = 0.0f;
+    latLonFromDirD(v, lat, lon);
+    lat = (cam.proj == GeoProjection::PolarNorth) ? std::max(0.0f, lat) : std::min(0.0f, lat);
+    projectGeo(cam, lat, lon, wf, hf, outX, outY);
+}
+
+void appendLimbArcCCW(std::vector<float>& xy, float cx, float cy, float r,
+                      float x0, float y0, float x1, float y1) {
+    const double a0 = std::atan2(static_cast<double>(cy - y0), static_cast<double>(x0 - cx));
+    const double a1 = std::atan2(static_cast<double>(cy - y1), static_cast<double>(x1 - cx));
+    double delta = a1 - a0;
+    while (delta <= 0.0) {
+        delta += kTwoPi;
+    }
+    if (delta >= kTwoPi - 1e-4) {
+        return;
+    }
+    const int steps = std::max(1, static_cast<int>(std::ceil(delta / (4.0 * kDeg2Rad))));
+    for (int s = 1; s < steps; ++s) {
+        const double a = a0 + delta * (static_cast<double>(s) / static_cast<double>(steps));
+        xy.push_back(cx + static_cast<float>(std::cos(a)) * r);
+        xy.push_back(cy - static_cast<float>(std::sin(a)) * r);
+    }
+}
+
+void appendPolyScanEdges(std::vector<ScanEdge>& edges, std::span<const float> xy) {
+    const std::size_t n = xy.size() / 2u;
+    if (n < 3u) {
+        return;
+    }
+    for (std::size_t i = 0u; i < n; ++i) {
+        const std::size_t j = (i + 1u) % n;
+        const float y0 = xy[i * 2u + 1u];
+        const float y1 = xy[j * 2u + 1u];
+        if (std::fabs(y1 - y0) > 1e-4f) {
+            edges.push_back(ScanEdge{xy[i * 2u], y0, xy[j * 2u], y1});
+        }
+    }
+}
+
+void emitDiscRingEdges(std::vector<ScanEdge>& edges, const GeoCamera& cam,
+                       std::span<const GeoPoint> ccw, const MapRowBounds& mb,
+                       float wf, float hf, std::vector<HemiVert>& hv, std::vector<float>& xy) {
+    const Vec3d planeN = hemiPlaneNormal(cam);
+    clipRingToHemisphere(ccw, planeN, hv);
+    if (hv.size() < 3u) {
+        return;
+    }
+    xy.clear();
+    xy.reserve(hv.size() * 2u + 180u);
+    for (std::size_t i = 0u; i < hv.size(); ++i) {
+        float x0 = 0.0f;
+        float y0 = 0.0f;
+        projectDiscVec(cam, hv[i].v, planeN, wf, hf, x0, y0);
+        xy.push_back(x0);
+        xy.push_back(y0);
+        const HemiVert& nxt = hv[(i + 1u) % hv.size()];
+        if (hv[i].isExit && nxt.isEnter) {
+            float x1 = 0.0f;
+            float y1 = 0.0f;
+            projectDiscVec(cam, nxt.v, planeN, wf, hf, x1, y1);
+            appendLimbArcCCW(xy, mb.cx, mb.cy, mb.rx, x0, y0, x1, y1);
+        }
+    }
+    appendPolyScanEdges(edges, xy);
+}
+
+using LonLatD = std::pair<double, double>;
+
+void clipLonHalfPlane(std::span<const LonLatD> in, double bound, bool keepGreater,
+                      std::vector<LonLatD>& out) {
+    out.clear();
+    if (in.empty()) {
+        return;
+    }
+    out.reserve(in.size() + 4u);
+    LonLatD prev = in.back();
+    const auto side = [bound, keepGreater](double lon) noexcept {
+        return keepGreater ? (lon - bound) : (bound - lon);
+    };
+    double dp = side(prev.first);
+    for (const LonLatD& cur : in) {
+        const double dc = side(cur.first);
+        if (dc >= 0.0) {
+            if (dp < 0.0) {
+                const double t = std::clamp(dp / (dp - dc), 0.0, 1.0);
+                out.emplace_back(bound, prev.second + (cur.second - prev.second) * t);
+            }
+            out.push_back(cur);
+        } else if (dp >= 0.0) {
+            const double t = std::clamp(dp / (dp - dc), 0.0, 1.0);
+            out.emplace_back(bound, prev.second + (cur.second - prev.second) * t);
+        }
+        prev = cur;
+        dp = dc;
+    }
+}
+
+void pushGeoEdge(std::vector<ScanEdge>& edges, const GeoCamera& cam,
+                 float lat0, float lon0, float lat1, float lon1, float wf, float hf) {
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    if (projectClampedGeo(cam, lat0, lon0, wf, hf, x0, y0) &&
+        projectClampedGeo(cam, lat1, lon1, wf, hf, x1, y1) &&
+        std::fabs(y1 - y0) > 1e-4f) {
+        edges.push_back(ScanEdge{x0, y0, x1, y1});
+    }
+}
+
+void emitVerticalEdge(std::vector<ScanEdge>& edges, float x, float y0, float y1) {
+    if (std::fabs(y1 - y0) > 1e-4f) {
+        edges.push_back(ScanEdge{x, y0, x, y1});
+    }
+}
+
+void emitPlanarNormalRing(std::vector<ScanEdge>& edges, const GeoCamera& cam,
+                          std::span<const GeoPoint> ccw, float wf, float hf,
+                          std::vector<LonLatD>& unwrapped, std::vector<LonLatD>& shifted,
+                          std::vector<LonLatD>& tmp) {
+    unwrapped.clear();
+    unwrapped.reserve(ccw.size());
+    double uLon = wrapLonD(static_cast<double>(ccw[0].lon) - cam.centerLon);
+    double pLon = ccw[0].lon;
+    double minL = uLon;
+    double maxL = uLon;
+    unwrapped.emplace_back(uLon, ccw[0].lat);
+    for (std::size_t i = 1u; i < ccw.size(); ++i) {
+        uLon += wrapLonD(static_cast<double>(ccw[i].lon) - pLon);
+        pLon = ccw[i].lon;
+        minL = std::min(minL, uLon);
+        maxL = std::max(maxL, uLon);
+        unwrapped.emplace_back(uLon, ccw[i].lat);
+    }
+    for (int k = -1; k <= 1; ++k) {
+        const double off = 360.0 * static_cast<double>(k);
+        if (maxL + off < -180.0 || minL + off > 180.0) {
+            continue;
+        }
+        shifted.clear();
+        for (const LonLatD& p : unwrapped) {
+            shifted.emplace_back(p.first + off, p.second);
+        }
+        clipLonHalfPlane(shifted, -180.0, true, tmp);
+        clipLonHalfPlane(tmp, 180.0, false, shifted);
+        for (std::size_t i = 0u; i < shifted.size(); ++i) {
+            const LonLatD& a = shifted[i];
+            const LonLatD& b = shifted[(i + 1u) % shifted.size()];
+            pushGeoEdge(edges, cam, static_cast<float>(a.second),
+                        static_cast<float>(wrapLonD(cam.centerLon + a.first)),
+                        static_cast<float>(b.second),
+                        static_cast<float>(wrapLonD(cam.centerLon + b.first)), wf, hf);
+        }
+    }
+}
+
+void emitMollweideDrop(std::vector<ScanEdge>& edges, const GeoCamera& cam,
+                       float latFrom, double sideEdge, float southLat, float wf, float hf) {
+    const int steps = std::max(1, static_cast<int>(std::ceil(std::fabs(latFrom - southLat) / 6.0f)));
+    float pLat = latFrom;
+    const float lonEdge = static_cast<float>(wrapLonD(cam.centerLon + sideEdge));
+    for (int s = 1; s <= steps; ++s) {
+        const float nLat = latFrom + (southLat - latFrom) * (static_cast<float>(s) / static_cast<float>(steps));
+        pushGeoEdge(edges, cam, pLat, lonEdge, nLat, lonEdge, wf, hf);
+        pLat = nLat;
+    }
+}
+
+void emitPolarCapDrop(std::vector<ScanEdge>& edges, const GeoCamera& cam,
+                      float latC, double sideEdge, float southLat, float southY,
+                      float wf, float hf) {
+    if (cam.proj == GeoProjection::Mollweide) {
+        emitMollweideDrop(edges, cam, latC, sideEdge, southLat, wf, hf);
+        return;
+    }
+    float x = 0.0f;
+    float y = 0.0f;
+    if (projectClampedGeo(cam, latC, static_cast<float>(wrapLonD(cam.centerLon + sideEdge)),
+                          wf, hf, x, y)) {
+        emitVerticalEdge(edges, x, y, southY);
+    }
+}
+
+void emitPlanarAntarcticaRing(std::vector<ScanEdge>& edges, const GeoCamera& cam,
+                              std::span<const GeoPoint> ccw, float wf, float hf) {
+    const float southLat = (cam.proj == GeoProjection::Mercator) ? -85.0f : -90.0f;
+    float dummyX = 0.0f;
+    float southY = hf;
+    projectClampedGeo(cam, southLat, static_cast<float>(cam.centerLon), wf, hf, dummyX, southY);
+    const std::size_t n = ccw.size();
+    for (std::size_t i = 0u; i < n; ++i) {
+        const GeoPoint& a = ccw[i];
+        const GeoPoint& b = ccw[(i + 1u) % n];
+        if (isSpuriousPolarChord(a, b)) {
+            float xa = 0.0f, ya = 0.0f, xb = 0.0f, yb = 0.0f;
+            if (projectClampedGeo(cam, a.lat, a.lon, wf, hf, xa, ya)) emitVerticalEdge(edges, xa, ya, southY);
+            if (projectClampedGeo(cam, b.lat, b.lon, wf, hf, xb, yb)) emitVerticalEdge(edges, xb, yb, southY);
+            continue;
+        }
+        const double ra = wrapLonD(static_cast<double>(a.lon) - cam.centerLon);
+        const double rb = wrapLonD(static_cast<double>(b.lon) - cam.centerLon);
+        if (std::fabs(rb - ra) <= 180.0) {
+            pushGeoEdge(edges, cam, a.lat, a.lon, b.lat, b.lon, wf, hf);
+            continue;
+        }
+        const bool exitEast = ra >= 0.0;
+        const double denom = exitEast ? ((rb + 360.0) - ra) : ((rb - 360.0) - ra);
+        const double t = std::clamp(((exitEast ? 180.0 : -180.0) - ra) / denom, 0.0, 1.0);
+        const float latC = static_cast<float>(a.lat + (b.lat - a.lat) * t);
+        const double edge = exitEast ? 179.999 : -179.999;
+        pushGeoEdge(edges, cam, a.lat, a.lon, latC, static_cast<float>(wrapLonD(cam.centerLon + edge)), wf, hf);
+        emitPolarCapDrop(edges, cam, latC, edge, southLat, southY, wf, hf);
+        emitPolarCapDrop(edges, cam, latC, -edge, southLat, southY, wf, hf);
+        pushGeoEdge(edges, cam, latC, static_cast<float>(wrapLonD(cam.centerLon - edge)), b.lat, b.lon, wf, hf);
+    }
+}
+
+void buildScanEdgeBuckets(std::span<const ScanEdge> edges, unsigned h,
+                          std::vector<ActiveEdge>& pool,
+                          std::vector<std::vector<std::size_t>>& buckets,
+                          unsigned& outMinY, unsigned& outMaxY) {
+    buckets.assign(h, {});
+    pool.clear();
+    pool.reserve(edges.size());
+    outMinY = h;
+    outMaxY = 0u;
+    const auto ih = static_cast<int>(h);
+    for (const ScanEdge& e : edges) {
+        const float yLo = (e.y0 < e.y1) ? e.y0 : e.y1;
+        const float yHi = (e.y0 < e.y1) ? e.y1 : e.y0;
+        const float xLo = (e.y0 < e.y1) ? e.x0 : e.x1;
+        const float xHi = (e.y0 < e.y1) ? e.x1 : e.x0;
+        const int y0 = std::max(0, static_cast<int>(std::ceil(yLo - 0.5f)));
+        const int y1 = std::min(ih, static_cast<int>(std::ceil(yHi - 0.5f)));
+        if (y0 >= y1) {
+            continue;
+        }
+        const float dxDy = (xHi - xLo) / (yHi - yLo);
+        const float curX = xLo + (static_cast<float>(y0) + 0.5f - yLo) * dxDy;
+        const std::size_t id = pool.size();
+        pool.push_back(ActiveEdge{y1, curX, dxDy});
+        buckets[static_cast<std::size_t>(y0)].push_back(id);
+        outMinY = std::min(outMinY, static_cast<unsigned>(y0));
+        outMaxY = std::max(outMaxY, static_cast<unsigned>(y1));
+    }
+}
+
+void paintEvenOddRow(HoloFb& fb, unsigned y, unsigned clipX0, unsigned clipX1,
+                     Rgb8 fill, std::vector<float>& xs) {
+    std::sort(xs.begin(), xs.end());
+    for (std::size_t k = 0u; k + 1u < xs.size(); k += 2u) {
+        const int sx0 = std::max(static_cast<int>(clipX0), static_cast<int>(std::ceil(xs[k] - 0.5f)));
+        const int sx1 = std::min(static_cast<int>(clipX1), static_cast<int>(std::floor(xs[k + 1u] - 0.5f)) + 1);
+        if (sx0 < sx1) {
+            fb.blendSpanOver(y, static_cast<unsigned>(sx0), static_cast<unsigned>(sx1), fill, 256u);
+        }
+    }
+}
+
+void fillScanEdgesEvenOdd(HoloFb& fb, std::span<const ScanEdge> edges,
+                          const MapRowBounds& mb, Rgb8 fill) {
+    if (edges.empty()) {
+        return;
+    }
+    std::vector<ActiveEdge> pool;
+    std::vector<std::vector<std::size_t>> buckets;
+    unsigned minY = 0u;
+    unsigned maxY = 0u;
+    buildScanEdgeBuckets(edges, fb.height(), pool, buckets, minY, maxY);
+    if (minY >= maxY) {
+        return;
+    }
+    std::vector<std::size_t> active;
+    std::vector<float> xs;
+    for (unsigned y = minY; y < maxY; ++y) {
+        const auto& b = buckets[y];
+        active.insert(active.end(), b.begin(), b.end());
+        xs.clear();
+        std::size_t writeIdx = 0u;
+        for (std::size_t id : active) {
+            ActiveEdge& ae = pool[id];
+            if (static_cast<int>(y) < ae.endY) {
+                xs.push_back(ae.curX);
+                ae.curX += ae.dxDy;
+                active[writeIdx++] = id;
+            }
+        }
+        active.resize(writeIdx);
+        unsigned cx0 = 0u;
+        unsigned cx1 = 0u;
+        if (xs.size() >= 2u && rowClipSpan(mb, y, fb.width(), cx0, cx1)) {
+            paintEvenOddRow(fb, y, cx0, cx1, fill, xs);
+        }
+    }
+}
+
+void fillGeoLandRings(HoloFb& fb, const GeoCamera& cam,
+                      std::span<const GeoPolyline> coasts, Rgb8 landFill) {
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    const MapRowBounds mb = computeMapBounds(cam, wf, hf);
+    std::vector<ScanEdge> edges;
+    std::vector<GeoPoint> ccw;
+    std::vector<HemiVert> hv;
+    std::vector<float> xy;
+    std::vector<LonLatD> unwrapped;
+    std::vector<LonLatD> shifted;
+    std::vector<LonLatD> tmp;
+    for (const GeoPolyline& poly : coasts) {
+        if (!isClosedRing(poly.pts) || !polyVisibleOnOrtho(poly, cam)) {
+            continue;
+        }
+        double totalDlon = 0.0;
+        double meanLat = 0.0;
+        canonicalizeRingCCW(poly.pts, ccw, totalDlon, meanLat);
+        if (isDiscProj(cam.proj)) {
+            emitDiscRingEdges(edges, cam, ccw, mb, wf, hf, hv, xy);
+        } else if (std::fabs(totalDlon) > 180.0 && meanLat < -55.0) {
+            emitPlanarAntarcticaRing(edges, cam, ccw, wf, hf);
+        } else if (std::fabs(totalDlon) <= 180.0) {
+            emitPlanarNormalRing(edges, cam, ccw, wf, hf, unwrapped, shifted, tmp);
+        }
+    }
+    fillScanEdgesEvenOdd(fb, edges, mb, landFill);
+}
+
+void fillMollweideOcean(HoloFb& fb, const GeoCamera& cam, Rgb8 ocean, Rgb8 borderInk, float dpi) {
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    const MapRowBounds mb = computeMapBounds(cam, wf, hf);
+    const int y0 = std::max(0, static_cast<int>(std::floor(mb.cy - mb.ry)));
+    const int y1 = std::min(static_cast<int>(fb.height()) - 1, static_cast<int>(std::ceil(mb.cy + mb.ry)));
+    for (int y = y0; y <= y1; ++y) {
+        const float ny = (static_cast<float>(y) + 0.5f - mb.cy) / mb.ry;
+        if (ny * ny < 1.0f) {
+            const float dx = mb.rx * std::sqrt(1.0f - ny * ny);
+            const auto sx0 = static_cast<unsigned>(std::max(0, static_cast<int>(std::ceil(mb.cx - dx))));
+            const auto sx1 = static_cast<unsigned>(std::clamp(
+                static_cast<int>(std::floor(mb.cx + dx)) + 1, 0, static_cast<int>(fb.width())));
+            fb.blendSpanOver(static_cast<unsigned>(y), sx0, sx1, ocean, 256u);
+        }
+    }
+    std::array<float, 144> rim{};
+    for (std::size_t i = 0; i < 72u; ++i) {
+        const double a = kTwoPi * static_cast<double>(i) / 72.0;
+        rim[i * 2u] = mb.cx + static_cast<float>(std::cos(a)) * mb.rx;
+        rim[i * 2u + 1u] = mb.cy - static_cast<float>(std::sin(a)) * mb.ry;
+    }
+    penPolylineAA(fb, rim, borderInk, PenNib::Fine, 0.72f, true, dpi);
+}
+
+void fillRectOcean(HoloFb& fb, const GeoCamera& cam, float maxLat, Rgb8 ocean,
+                   Rgb8 borderInk, float dpi) {
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    const float lonL = static_cast<float>(wrapLonD(cam.centerLon - 179.98));
+    const float lonR = static_cast<float>(wrapLonD(cam.centerLon + 179.98));
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    projectGeo(cam, maxLat, lonL, wf, hf, x0, y0);
+    projectGeo(cam, -maxLat, lonR, wf, hf, x1, y1);
+    const int rx0 = static_cast<int>(std::floor(std::min(x0, x1)));
+    const int ry0 = static_cast<int>(std::floor(std::min(y0, y1)));
+    const int rw = static_cast<int>(std::ceil(std::max(x0, x1))) - rx0;
+    const int rh = static_cast<int>(std::ceil(std::max(y0, y1))) - ry0;
+    fb.fillRect(rx0, ry0, rw, rh, ocean, 1.0f);
+    const std::array<float, 8> box{
+        std::min(x0, x1), std::min(y0, y1), std::max(x0, x1), std::min(y0, y1),
+        std::max(x0, x1), std::max(y0, y1), std::min(x0, x1), std::max(y0, y1),
+    };
+    penPolylineAA(fb, box, borderInk, PenNib::Fine, 0.68f, true, dpi);
+}
+
+void fillGeoOceanRegion(HoloFb& fb, const GeoCamera& cam, const DraftingPalette& pal, float dpi) {
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    const float zoom = static_cast<float>(std::clamp(cam.zoom, 0.25, 32.0));
+    const Rgb8 ocean = oceanColor(pal);
+    if (isDiscProj(cam.proj)) {
+        const float r = std::min(wf, hf) * 0.44f * zoom;
+        penDiscAA(fb, wf * 0.5f, hf * 0.5f, r, ocean, 1.0f);
+    } else if (cam.proj == GeoProjection::Mollweide) {
+        fillMollweideOcean(fb, cam, ocean, pal.inkSecondary, dpi);
+    } else if (cam.proj == GeoProjection::Mercator) {
+        fillRectOcean(fb, cam, 85.0f, ocean, pal.inkSecondary, dpi);
+    } else {
+        fillRectOcean(fb, cam, 90.0f, ocean, pal.inkSecondary, dpi);
+    }
 }
 
 float interpSunDotCell(float d00, float d01, float d10, float d11,
@@ -402,9 +1035,9 @@ void strokeTerminatorBoundaryCurve(HoloFb& fb, const GeoCamera& cam, Vec3d sun,
     std::array<GeoPoint, 145> ring{};
     for (std::size_t i = 0; i < ring.size(); ++i) {
         const double th = kTwoPi * static_cast<double>(i) / 144.0;
-        const double c = std::cos(th);
-        const double s = std::sin(th);
-        const Vec3d v{u1.x * c + u2.x * s, u1.y * c + u2.y * s, u1.z * c + u2.z * s};
+        const Vec3d v{u1.x * std::cos(th) + u2.x * std::sin(th),
+                      u1.y * std::cos(th) + u2.y * std::sin(th),
+                      u1.z * std::cos(th) + u2.z * std::sin(th)};
         latLonFromDirD(v, ring[i].lat, ring[i].lon);
     }
     strokeGeoTrackPen(fb, cam, ring, ink, PenNib::Fine, DashPattern::dashShort(), 0.72f, dpi);
@@ -459,12 +1092,148 @@ void drawGeoGraticulePen(HoloFb& fb, const GeoCamera& cam, const DraftingPalette
 }
 
 void drawGlobeOuterRim(HoloFb& fb, const GeoCamera& cam, const DraftingPalette& pal, float dpi) {
-    if (cam.proj == GeoProjection::OrthographicGlobe || cam.proj == GeoProjection::PolarNorth ||
-        cam.proj == GeoProjection::PolarSouth) {
+    if (isDiscProj(cam.proj)) {
         const float wf = static_cast<float>(fb.width());
         const float hf = static_cast<float>(fb.height());
         const float r = std::min(wf, hf) * 0.44f * static_cast<float>(std::clamp(cam.zoom, 0.25, 32.0));
         penRingAA(fb, wf * 0.5f, hf * 0.5f, r, pal.ink, PenNib::Medium, 0.94f, dpi);
+    }
+}
+
+// --- Geodesic Tangent Basis Helpers ---
+
+void makeTangentBasis(Vec3d center, Vec3d& outU, Vec3d& outV) noexcept {
+    const Vec3d ref = (std::fabs(center.z) < 0.9) ? Vec3d{0.0, 0.0, 1.0} : Vec3d{1.0, 0.0, 0.0};
+    outU = normalizeD(crossD(ref, center));
+    outV = crossD(center, outU);
+}
+
+Vec3d geodesicOffsetDir(Vec3d center, Vec3d u, Vec3d v, double rRad, double angRad) noexcept {
+    const double sr = std::sin(rRad);
+    const double cr = std::cos(rRad);
+    const double ca = std::cos(angRad) * sr;
+    const double sa = std::sin(angRad) * sr;
+    return normalizeD(Vec3d{center.x * cr + u.x * ca + v.x * sa,
+                            center.y * cr + u.y * ca + v.y * sa,
+                            center.z * cr + u.z * ca + v.z * sa});
+}
+
+bool clipRadarVertexToDisc(const GeoCamera& cam, Vec3d center, Vec3d edge,
+                           Vec3d front, float minZ, float wf, float hf,
+                           float& outX, float& outY) noexcept {
+    if (cam.proj == GeoProjection::OrthographicGlobe) {
+        const double dc = dotD(center, front) - static_cast<double>(minZ);
+        if (dc < 0.0) {
+            return false;
+        }
+        const double de = dotD(edge, front) - static_cast<double>(minZ);
+        const Vec3d p = (de < 0.0) ? clipPlaneMid(center, dc, edge, de) : edge;
+        return projectOrthoDir(cam, p, front, wf, hf, outX, outY);
+    }
+    float lat = 0.0f;
+    float lon = 0.0f;
+    latLonFromDirD(edge, lat, lon);
+    if (cam.proj == GeoProjection::PolarNorth || cam.proj == GeoProjection::PolarSouth) {
+        const bool north = (cam.proj == GeoProjection::PolarNorth);
+        const double sgn = north ? 1.0 : -1.0;
+        const float minLat = polarEdgeInsetLat(cam, wf, hf, 0.9f);
+        float cLat = 0.0f;
+        float cLon = 0.0f;
+        latLonFromDirD(center, cLat, cLon);
+        const double dc = sgn * static_cast<double>(cLat) - static_cast<double>(minLat);
+        if (dc < 0.0) {
+            return false;
+        }
+        const double de = sgn * static_cast<double>(lat) - static_cast<double>(minLat);
+        if (de < 0.0) {
+            const double t = std::clamp(dc / (dc - de), 0.0, 1.0);
+            lat = static_cast<float>(sgn * static_cast<double>(minLat));
+            lon = static_cast<float>(cLon + wrapLonD(static_cast<double>(lon) - cLon) * t);
+        }
+    }
+    return projectGeo(cam, lat, lon, wf, hf, outX, outY);
+}
+
+void drawGeoSweepWedge(HoloFb& fb, const GeoCamera& cam, Vec3d center, Vec3d u, Vec3d v,
+                       double rRad, float sweepRad, Rgb8 accent) {
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    const Vec3d front = dirFromLatLonD(cam.centerLat, cam.centerLon);
+    const float minZ = discEdgeInsetMinZ(cam, wf, hf, 0.9f);
+    float cx = 0.0f;
+    float cy = 0.0f;
+    if (!clipRadarVertexToDisc(cam, center, center, front, minZ, wf, hf, cx, cy)) {
+        return;
+    }
+    constexpr int kSlices = 10;
+    constexpr float kWedgeSpan = 0.68f;
+    for (int s = 0; s < kSlices; ++s) {
+        const float t0 = static_cast<float>(s) / static_cast<float>(kSlices);
+        const float t1 = static_cast<float>(s + 1) / static_cast<float>(kSlices);
+        const double a0 = static_cast<double>(sweepRad - kWedgeSpan * (1.0f - t0));
+        const double a1 = static_cast<double>(sweepRad - kWedgeSpan * (1.0f - t1));
+        float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        if (!clipRadarVertexToDisc(cam, center, geodesicOffsetDir(center, u, v, rRad, a0), front, minZ, wf, hf, x0, y0) ||
+            !clipRadarVertexToDisc(cam, center, geodesicOffsetDir(center, u, v, rRad, a1), front, minZ, wf, hf, x1, y1)) {
+            continue;
+        }
+        if (!isDiscProj(cam.proj) &&
+            (std::hypot(x0 - cx, y0 - cy) > wf * 0.4f || std::hypot(x1 - x0, y1 - y0) > wf * 0.4f)) {
+            continue;
+        }
+        const float mid = 0.5f * (t0 + t1);
+        fb.fillTriangle(cx, cy, x0, y0, x1, y1, accent, 0.015f + 0.095f * (mid * mid));
+    }
+}
+
+bool insideDiscSafe(const GeoCamera& cam, float wf, float hf, float x, float y, float inset) noexcept {
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float rad = 0.0f;
+    if (!orthoGlobeDisc(cam, wf, hf, cx, cy, rad)) {
+        return true;
+    }
+    return std::hypot(x - cx, y - cy) <= std::max(0.0f, rad - inset);
+}
+
+void drawCorridorArrow(HoloFb& fb, const GeoCamera& cam, Vec3d va, Vec3d vb,
+                       Rgb8 ink, PenNib nib, float alpha, float dpi) {
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    float laA = 0.0f, loA = 0.0f, laM = 0.0f, loM = 0.0f, laB = 0.0f, loB = 0.0f;
+    latLonFromDirD(slerpUnitD(va, vb, 0.675), laA, loA);
+    latLonFromDirD(slerpUnitD(va, vb, 0.700), laM, loM);
+    latLonFromDirD(slerpUnitD(va, vb, 0.725), laB, loB);
+    float xA = 0.0f, yA = 0.0f, xM = 0.0f, yM = 0.0f, xB = 0.0f, yB = 0.0f;
+    if (!projectClampedGeo(cam, laA, loA, wf, hf, xA, yA) ||
+        !projectClampedGeo(cam, laM, loM, wf, hf, xM, yM) ||
+        !projectClampedGeo(cam, laB, loB, wf, hf, xB, yB)) {
+        return;
+    }
+    if (crossesMapSeam(cam, loA, loB, xA, yA, xB, yB, wf, hf)) {
+        return;
+    }
+    const float dx = xB - xA;
+    const float dy = yB - yA;
+    const float len = std::hypot(dx, dy);
+    if (len < 2.0f) {
+        return;
+    }
+    const float tx = dx / len;
+    const float ty = dy / len;
+    const float wing = 6.5f * dpi;
+    const float c = std::cos(static_cast<float>(28.0 * kDeg2Rad));
+    const float s = std::sin(static_cast<float>(28.0 * kDeg2Rad));
+    const float w1x = xM - wing * (tx * c - ty * s);
+    const float w1y = yM - wing * (ty * c + tx * s);
+    const float w2x = xM - wing * (tx * c + ty * s);
+    const float w2y = yM - wing * (ty * c - tx * s);
+    const float inset = penHalfWidth(nib, dpi) + 0.75f;
+    if (insideDiscSafe(cam, wf, hf, xM, yM, inset) &&
+        insideDiscSafe(cam, wf, hf, w1x, w1y, inset) &&
+        insideDiscSafe(cam, wf, hf, w2x, w2y, inset)) {
+        penLineAA(fb, xM, yM, w1x, w1y, ink, nib, alpha, dpi);
+        penLineAA(fb, xM, yM, w2x, w2y, ink, nib, alpha, dpi);
     }
 }
 
@@ -599,6 +1368,166 @@ float projectViewportScalarGrid(const HoloFb& fb, const GeoCamera& cam,
 
 } // namespace
 
+bool orthoGlobeDisc(const GeoCamera& cam, float fbW, float fbH,
+                    float& outCx, float& outCy, float& outRadius) noexcept {
+    if (cam.proj != GeoProjection::OrthographicGlobe ||
+        !std::isfinite(fbW) || !std::isfinite(fbH) || fbW <= 0.0f || fbH <= 0.0f) {
+        return false;
+    }
+    const float zoom = static_cast<float>(std::clamp(cam.zoom, 0.25, 32.0));
+    outCx = fbW * 0.5f;
+    outCy = fbH * 0.5f;
+    outRadius = std::min(fbW, fbH) * 0.44f * zoom;
+    return true;
+}
+
+bool slerpGeoPoint(float lat0, float lon0, float lat1, float lon1, float t,
+                   float& outLat, float& outLon) noexcept {
+    if (!std::isfinite(lat0) || !std::isfinite(lon0) ||
+        !std::isfinite(lat1) || !std::isfinite(lon1) || !std::isfinite(t)) {
+        return false;
+    }
+    const Vec3d va = dirFromLatLonD(lat0, lon0);
+    const Vec3d vb = dirFromLatLonD(lat1, lon1);
+    const Vec3d p = slerpUnitD(va, vb, std::clamp(static_cast<double>(t), 0.0, 1.0));
+    latLonFromDirD(p, outLat, outLon);
+    return true;
+}
+
+void drawGeoRangeCirclePen(HoloFb& fb, const GeoCamera& cam,
+                           float lat, float lon, float radiusDeg,
+                           Rgb8 ink, PenNib nib,
+                           const DashPattern& pattern,
+                           float alpha, float dpiScale) {
+    if (fb.empty() || !std::isfinite(lat) || !std::isfinite(lon) ||
+        !std::isfinite(radiusDeg) || radiusDeg <= 0.0f ||
+        !std::isfinite(alpha) || alpha <= 0.005f) {
+        return;
+    }
+    const float dpi = std::clamp(dpiScale, 0.75f, 4.0f);
+    const Vec3d center = dirFromLatLonD(lat, lon);
+    Vec3d u{};
+    Vec3d v{};
+    makeTangentBasis(center, u, v);
+    const double rRad = std::clamp(static_cast<double>(radiusDeg), 0.05, 179.0) * kDeg2Rad;
+    std::array<GeoPoint, 49> ring{};
+    for (std::size_t i = 0u; i < ring.size(); ++i) {
+        const double ang = kTwoPi * static_cast<double>(i) / 48.0;
+        latLonFromDirD(geodesicOffsetDir(center, u, v, rRad, ang), ring[i].lat, ring[i].lon);
+    }
+    const float inset = penHalfWidth(nib, dpi) + 0.65f;
+    strokeGeoTrackPen(fb, cam, ring, ink, nib, pattern, alpha, dpi, inset);
+}
+
+bool validRadarArgs(const HoloFb& fb, float lat, float lon, float radiusDeg,
+                    float sweepRad) noexcept {
+    if (fb.empty() || !std::isfinite(lat) || !std::isfinite(lon)) {
+        return false;
+    }
+    return std::isfinite(radiusDeg) && std::isfinite(sweepRad) && radiusDeg > 0.0f;
+}
+
+void strokeGeodesicSpoke(HoloFb& fb, const GeoCamera& cam, Vec3d center, Vec3d u, Vec3d v,
+                         double rRad, double ang, Rgb8 ink, PenNib nib, float alpha, float dpi) {
+    std::array<GeoPoint, 17> spoke{};
+    for (std::size_t s = 0u; s < spoke.size(); ++s) {
+        const double sr = rRad * (static_cast<double>(s) / 16.0);
+        latLonFromDirD(geodesicOffsetDir(center, u, v, sr, ang), spoke[s].lat, spoke[s].lon);
+    }
+    strokeGeoTrackPen(fb, cam, spoke, ink, nib, DashPattern::solid(), alpha, dpi,
+                      penHalfWidth(nib, dpi) + 0.65f);
+}
+
+void drawGeoRadarRings(HoloFb& fb, const GeoCamera& cam, float lat, float lon,
+                       float radiusDeg, const DraftingPalette& pal, float dpi) {
+    constexpr std::array<float, 3> kRingFracs{0.34f, 0.67f, 1.0f};
+    for (std::size_t i = 0u; i < kRingFracs.size(); ++i) {
+        const bool outer = (i == 2u);
+        drawGeoRangeCirclePen(fb, cam, lat, lon, radiusDeg * kRingFracs[i],
+                              outer ? pal.inkSecondary : pal.inkMuted,
+                              outer ? PenNib::Fine : PenNib::Hairline,
+                              outer ? DashPattern::dashLong() : DashPattern::dashShort(),
+                              outer ? 0.78f : 0.55f, dpi);
+    }
+}
+
+void drawGeoRadarSweepPen(HoloFb& fb, const GeoCamera& cam,
+                          float lat, float lon, float radiusDeg,
+                          float sweepRad, const DraftingPalette& pal,
+                          float dpiScale) {
+    if (!validRadarArgs(fb, lat, lon, radiusDeg, sweepRad)) {
+        return;
+    }
+    const float dpi = std::clamp(dpiScale, 0.75f, 4.0f);
+    const Vec3d center = dirFromLatLonD(lat, lon);
+    Vec3d u{};
+    Vec3d v{};
+    makeTangentBasis(center, u, v);
+    const double rRad = std::clamp(static_cast<double>(radiusDeg), 0.1, 179.0) * kDeg2Rad;
+    drawGeoSweepWedge(fb, cam, center, u, v, rRad, sweepRad, pal.accent);
+    drawGeoRadarRings(fb, cam, lat, lon, radiusDeg, pal, dpi);
+    for (int k = 0; k < 10; ++k) {
+        strokeGeodesicSpoke(fb, cam, center, u, v, rRad, kTwoPi * static_cast<double>(k) / 10.0,
+                            pal.rule, PenNib::Hairline, 0.52f, dpi);
+    }
+    strokeGeodesicSpoke(fb, cam, center, u, v, rRad, sweepRad, pal.accent, PenNib::Medium, 0.94f, dpi);
+    float cx = 0.0f;
+    float cy = 0.0f;
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    if (projectClampedGeo(cam, lat, lon, wf, hf, cx, cy) &&
+        insideDiscSafe(cam, wf, hf, cx, cy, 3.2f * dpi)) {
+        penMarker(fb, cx, cy, 2.5f * dpi, MarkerShape::HollowCircle, pal.accent, pal.paper, 1.0f, dpi);
+    }
+}
+
+bool validCorridorInputs(const HoloFb& fb, float lat0, float lon0,
+                         float lat1, float lon1, float alpha) noexcept {
+    if (fb.empty() || !std::isfinite(alpha) || alpha <= 0.005f) {
+        return false;
+    }
+    return std::isfinite(lat0) && std::isfinite(lon0) &&
+           std::isfinite(lat1) && std::isfinite(lon1);
+}
+
+bool corridorVisible(const GeoCamera& cam, Vec3d va, Vec3d vb) noexcept {
+    if (dotD(va, vb) < -0.82) {
+        return false;
+    }
+    if (cam.proj == GeoProjection::OrthographicGlobe) {
+        const Vec3d front = dirFromLatLonD(cam.centerLat, cam.centerLon);
+        if (dotD(va, front) < -0.05 && dotD(vb, front) < -0.05) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void drawGreatCircleCorridorPen(HoloFb& fb, const GeoCamera& cam,
+                                float lat0, float lon0, float lat1, float lon1,
+                                Rgb8 ink, PenNib nib,
+                                const DashPattern& pattern,
+                                float alpha, bool drawArrow,
+                                float dpiScale) {
+    if (!validCorridorInputs(fb, lat0, lon0, lat1, lon1, alpha)) {
+        return;
+    }
+    const Vec3d va = dirFromLatLonD(lat0, lon0);
+    const Vec3d vb = dirFromLatLonD(lat1, lon1);
+    if (!corridorVisible(cam, va, vb)) {
+        return;
+    }
+    const float dpi = std::clamp(dpiScale, 0.75f, 4.0f);
+    std::array<GeoPoint, 65> arcPts{};
+    for (std::size_t i = 0u; i < arcPts.size(); ++i) {
+        latLonFromDirD(slerpUnitD(va, vb, static_cast<double>(i) / 64.0), arcPts[i].lat, arcPts[i].lon);
+    }
+    strokeGeoTrackPen(fb, cam, arcPts, ink, nib, pattern, alpha, dpi, penHalfWidth(nib, dpi) + 0.65f);
+    if (drawArrow) {
+        drawCorridorArrow(fb, cam, va, vb, ink, nib, alpha, dpi);
+    }
+}
+
 void renderGeoDraftingBackdrop(HoloFb& fb, const GeoCamera& cam,
                                std::span<const GeoPolyline> coasts,
                                std::span<const GeoPolyline> borders,
@@ -613,6 +1542,7 @@ void renderGeoDraftingBackdrop(HoloFb& fb, const GeoCamera& cam,
     }
     const float dpi = std::clamp(dpiScale, 0.75f, 4.0f);
     fillGeoOceanRegion(fb, cam, pal, dpi);
+    fillGeoLandRings(fb, cam, coasts, pal.paper);
     if (drawGraticule) {
         drawGeoGraticulePen(fb, cam, pal, dpi);
     }

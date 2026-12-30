@@ -80,6 +80,30 @@ void drawRadarSweepPen(HoloFb& fb, float cx, float cy, float radius,
                        float angleRad, const DraftingPalette& pal,
                        float dpiScale = 1.0f);
 
+bool orthoGlobeDisc(const GeoCamera& cam, float fbW, float fbH,
+                    float& outCx, float& outCy, float& outRadius) noexcept;
+
+bool slerpGeoPoint(float lat0, float lon0, float lat1, float lon1, float t,
+                   float& outLat, float& outLon) noexcept;
+
+void drawGeoRangeCirclePen(HoloFb& fb, const GeoCamera& cam,
+                           float lat, float lon, float radiusDeg,
+                           Rgb8 ink, PenNib nib = PenNib::Fine,
+                           const DashPattern& pattern = DashPattern::solid(),
+                           float alpha = 0.85f, float dpiScale = 1.0f);
+
+void drawGeoRadarSweepPen(HoloFb& fb, const GeoCamera& cam,
+                          float lat, float lon, float radiusDeg,
+                          float sweepRad, const DraftingPalette& pal,
+                          float dpiScale = 1.0f);
+
+void drawGreatCircleCorridorPen(HoloFb& fb, const GeoCamera& cam,
+                                float lat0, float lon0, float lat1, float lon1,
+                                Rgb8 ink, PenNib nib = PenNib::Fine,
+                                const DashPattern& pattern = DashPattern::solid(),
+                                float alpha = 0.90f, bool drawArrow = true,
+                                float dpiScale = 1.0f);
+
 void drawGeoContours(HoloFb& fb, const GeoCamera& cam,
                      const float* grid, unsigned rows, unsigned cols,
                      std::span<const float> levels,

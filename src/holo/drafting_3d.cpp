@@ -18,8 +18,8 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 6.28318530717958647692f;
-constexpr std::size_t kParamRings = 48u;
-constexpr std::size_t kParamSides = 14u;
+constexpr std::size_t kParamRings = 64u;
+constexpr std::size_t kParamSides = 20u;
 constexpr std::size_t kParamStride = kParamSides + 1u;
 
 // 16-entry marching-squares segment lookup table (edge pairs 0..3, terminated by -1).
@@ -882,17 +882,58 @@ void strokeClassifiedEdge(HoloFb& fb, std::span<const ProjectedPt> proj,
     }
 }
 
+bool projBounds2D(const OrthoCam25& base, std::span<const Vec3> verts,
+                  float& minX, float& maxX, float& minY, float& maxY) noexcept {
+    minX = std::numeric_limits<float>::infinity();
+    maxX = -std::numeric_limits<float>::infinity();
+    minY = std::numeric_limits<float>::infinity();
+    maxY = -std::numeric_limits<float>::infinity();
+    for (const Vec3& v : verts) {
+        const ProjectedPt p = base.project(v);
+        if (std::isfinite(p.sx) && std::isfinite(p.sy)) {
+            minX = std::min(minX, p.sx);
+            maxX = std::max(maxX, p.sx);
+            minY = std::min(minY, p.sy);
+            maxY = std::max(maxY, p.sy);
+        }
+    }
+    return std::isfinite(maxX - minX) && std::isfinite(maxY - minY);
+}
+
+OrthoCam25 fitCamToVerts(const OrthoCam25& base, std::span<const Vec3> verts,
+                         float fbW, float fbH, float fovScale = 1.0f) noexcept {
+    float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
+    if (verts.empty() || !projBounds2D(base, verts, minX, maxX, minY, maxY)) {
+        return base;
+    }
+    const float spanX = maxX - minX;
+    const float spanY = maxY - minY;
+    if (spanX < 1e-3f && spanY < 1e-3f) {
+        return base;
+    }
+    const float target = 0.84f * std::min(fbW, fbH) * std::clamp(fovScale, 0.25f, 4.0f);
+    const float k = target / std::max(spanX, spanY);
+    const float newCx = base.cx() + (base.cx() - 0.5f * (minX + maxX)) * k;
+    const float newCy = base.cy() + (base.cy() - 0.5f * (minY + maxY)) * k;
+    if (!std::isfinite(newCx) || !std::isfinite(newCy)) {
+        return base;
+    }
+    return OrthoCam25(base.yaw(), base.pitch(), newCx, newCy, base.scale() * k, base.perspD());
+}
+
 void renderHiddenLineMeshCore(HoloFb& fb, std::span<const Vec3> verts,
                               std::span<const std::uint32_t> indices,
                               std::span<const std::uint8_t> triUvMask,
                               const OrbitCamera& cam, const DraftingPalette& pal,
-                              Rgb8 featureInk, float dpiScale) {
+                              Rgb8 featureInk, float dpiScale, bool autoFit = false) {
     if (fb.empty() || verts.empty() || indices.size() < 3u) {
         return;
     }
     const float dpi = std::clamp(dpiScale, 0.75f, 4.0f);
-    const OrthoCam25 cam25 =
-        OrthoCam25::fromOrbit(cam, static_cast<float>(fb.width()), static_cast<float>(fb.height()));
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    const OrthoCam25 base25 = OrthoCam25::fromOrbit(cam, wf, hf);
+    const OrthoCam25 cam25 = autoFit ? fitCamToVerts(base25, verts, wf, hf, cam.fovScale) : base25;
     std::vector<Vec3> camVerts(verts.size());
     std::vector<ProjectedPt> proj(verts.size());
     for (std::size_t i = 0; i < verts.size(); ++i) {
@@ -956,7 +997,7 @@ void renderParamSurfaceDrafting(HoloFb& fb, ParametricMesh mesh, const OrbitCame
     std::vector<std::uint32_t> indices;
     std::vector<std::uint8_t> uvMask;
     buildParamGridTopo(mesh != ParametricMesh::Mobius, isClosedVSurface(mesh), indices, uvMask);
-    renderHiddenLineMeshCore(fb, verts, indices, uvMask, cam, pal, pal.ink, dpiScale);
+    renderHiddenLineMeshCore(fb, verts, indices, uvMask, cam, pal, pal.ink, dpiScale, true);
 }
 
 Vec3 lorenzStepRk4(Vec3 p, float dt) noexcept {
@@ -988,14 +1029,16 @@ const std::vector<Vec3>& cachedLorenzPts() {
 
 void renderLorenzDrafting(HoloFb& fb, const OrbitCamera& cam, float timeSec,
                           const DraftingPalette& pal, float dpi) {
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
+    const std::vector<Vec3>& curve = cachedLorenzPts();
     const OrthoCam25 cam25 =
-        OrthoCam25::fromOrbit(cam, static_cast<float>(fb.width()), static_cast<float>(fb.height()));
+        fitCamToVerts(OrthoCam25::fromOrbit(cam, wf, hf), curve, wf, hf, cam.fovScale);
     const ProjectedPt origin = cam25.project(Vec3{0.0f, 0.0f, 0.0f});
     for (Vec3 axis : {Vec3{1.3f, 0.0f, 0.0f}, Vec3{0.0f, 1.3f, 0.0f}, Vec3{0.0f, 0.0f, 1.3f}}) {
         const ProjectedPt tip = cam25.project(axis);
         penLineAA(fb, origin.sx, origin.sy, tip.sx, tip.sy, pal.rule, PenNib::Hairline, 0.65f, dpi);
     }
-    const std::vector<Vec3>& curve = cachedLorenzPts();
     const std::size_t n = curve.size();
     const std::size_t head =
         (std::isfinite(timeSec) && timeSec > 0.0f)
@@ -1021,9 +1064,17 @@ Vec3 helixWorldPt(float frac, float strand, float spin) noexcept {
 
 void renderHelixDrafting(HoloFb& fb, const OrbitCamera& cam, float timeSec,
                          const DraftingPalette& pal, float dpi) {
-    const OrthoCam25 cam25 =
-        OrthoCam25::fromOrbit(cam, static_cast<float>(fb.width()), static_cast<float>(fb.height()));
+    const float wf = static_cast<float>(fb.width());
+    const float hf = static_cast<float>(fb.height());
     const float spin = std::isfinite(timeSec) ? (timeSec * 0.75f) : 0.0f;
+    std::array<Vec3, 8> bounds{{
+        {-0.72f, -1.125f, -0.72f}, {0.72f, -1.125f, -0.72f},
+        {-0.72f, 1.125f, -0.72f},  {0.72f, 1.125f, -0.72f},
+        {-0.72f, -1.125f, 0.72f},  {0.72f, -1.125f, 0.72f},
+        {-0.72f, 1.125f, 0.72f},   {0.72f, 1.125f, 0.72f},
+    }};
+    const OrthoCam25 cam25 =
+        fitCamToVerts(OrthoCam25::fromOrbit(cam, wf, hf), bounds, wf, hf, cam.fovScale);
     for (int i = 0; i < 18; ++i) {
         const float f = (static_cast<float>(i) + 0.5f) / 18.0f;
         const ProjectedPt pa = cam25.project(helixWorldPt(f, 0.0f, spin));
@@ -1201,8 +1252,44 @@ Vec3 cleanSunDir(Vec3 raw) noexcept {
     return (length(s) >= 0.5f) ? s : normalized(Vec3{0.58f, 0.34f, 0.74f});
 }
 
+constexpr float kInvSqrt2 = 0.70710678118654752440f;
+
+float centeredDiagDist(float coord, float spacing) noexcept {
+    float f = coord / spacing;
+    f -= std::floor(f);
+    return std::min(f, 1.0f - f) * spacing;
+}
+
+void applyLunarCopperplatePixel(HoloFb& fb, unsigned x, unsigned y, float ndotl,
+                                float cov, float spacing, float hw,
+                                const DraftingPalette& pal) noexcept {
+    const float lit = std::clamp(ndotl * 0.5f + 0.5f, 0.0f, 1.0f);
+    const Rgb8 base = clampPaperShift(
+        pal.paper, lerpRgb(pal.paper, pal.shadeCool, (1.0f - lit) * 0.52f), 28);
+    fb.blendOver(x, y, base, cov);
+    if (ndotl > 0.04f) {
+        return;
+    }
+    const float fx = static_cast<float>(x) + 0.5f;
+    const float fy = static_cast<float>(y) + 0.5f;
+    const float d45 = centeredDiagDist((fx + fy) * kInvSqrt2, spacing);
+    if (d45 <= hw + 0.5f) {
+        const float ramp = std::clamp((0.04f - ndotl) * 2.5f, 0.0f, 1.0f);
+        const float a = cov * (0.08f + 0.22f * ramp) * std::clamp(hw + 0.5f - d45, 0.0f, 1.0f);
+        fb.blendOver(x, y, pal.inkSecondary, a);
+    }
+    if (ndotl < -0.25f) {
+        const float d135 = centeredDiagDist((fx - fy) * kInvSqrt2, spacing);
+        if (d135 <= hw + 0.5f) {
+            const float ramp = std::clamp((-0.25f - ndotl) * 2.0f, 0.0f, 1.0f);
+            const float a = cov * (0.08f + 0.20f * ramp) * std::clamp(hw + 0.5f - d135, 0.0f, 1.0f);
+            fb.blendOver(x, y, pal.ink, a);
+        }
+    }
+}
+
 void fillPlanetPaperDisc(HoloFb& fb, const PlanetGeom& g, const PlanetDesc& desc,
-                         const DraftingPalette& pal) {
+                         Vec3 sun, const DraftingPalette& pal, float dpi) {
     const unsigned x0 = clampToDim(std::floor(g.cx - g.rEq - 1.5f), fb.width());
     const unsigned x1 = clampToDim(std::ceil(g.cx + g.rEq + 1.5f), fb.width());
     const unsigned y0 = clampToDim(std::floor(g.cy - g.rPol - 1.5f), fb.height());
@@ -1211,6 +1298,8 @@ void fillPlanetPaperDisc(HoloFb& fb, const PlanetGeom& g, const PlanetDesc& desc
     const float invRy = 1.0f / g.rPol;
     const float edgeScale = std::min(g.rEq, g.rPol);
     const Vec3 nwLight = normalized(Vec3{-0.52f, 0.58f, 0.62f});
+    const float spacing = 4.2f * dpi;
+    const float hw = penHalfWidth(PenNib::Hairline, dpi);
     for (unsigned y = y0; y < y1; ++y) {
         const float ny = (static_cast<float>(y) + 0.5f - g.cy) * invRy;
         if (ny * ny > 1.08f) {
@@ -1224,6 +1313,11 @@ void fillPlanetPaperDisc(HoloFb& fb, const PlanetGeom& g, const PlanetDesc& desc
                 continue;
             }
             const float nz = std::sqrt(std::max(0.0f, 1.0f - std::min(r2, 1.0f)));
+            if (desc.craters) {
+                const float ndotl = nx * sun.x - ny * sun.y + nz * sun.z;
+                applyLunarCopperplatePixel(fb, x, y, ndotl, cov, spacing, hw, pal);
+                continue;
+            }
             const float ndl = std::clamp(nx * nwLight.x - ny * nwLight.y + nz * nwLight.z, 0.0f, 1.0f);
             const float belt = desc.banded ? (0.03f * (0.5f + 0.5f * std::sin(ny * 16.0f))) : 0.0f;
             const Rgb8 col = clampPaperShift(
@@ -1234,11 +1328,11 @@ void fillPlanetPaperDisc(HoloFb& fb, const PlanetGeom& g, const PlanetDesc& desc
 }
 
 void drawPlanetTerminatorHatch(HoloFb& fb, const PlanetGeom& g, Vec3 sun,
-                               const DraftingPalette& pal, float dpi) {
+                               bool hatchFill, const DraftingPalette& pal, float dpi) {
     const float sunXY = std::hypot(sun.x, sun.y);
     std::vector<float> poly;
     if (sunXY < 1e-4f) {
-        if (sun.z >= 0.0f) {
+        if (!hatchFill || sun.z >= 0.0f) {
             return;
         }
         poly.reserve(130u);
@@ -1266,13 +1360,15 @@ void drawPlanetTerminatorHatch(HoloFb& fb, const PlanetGeom& g, Vec3 sun,
         poly.push_back(sx);
         poly.push_back(sy);
     }
-    for (int k = 1; k < 32; ++k) {
-        const float ph = kPi * static_cast<float>(k) / 32.0f;
-        const Vec3 lp = add(scale(u1, -std::cos(ph)), scale(darkLimb, std::sin(ph)));
-        poly.push_back(g.cx + lp.x * g.rEq);
-        poly.push_back(g.cy - lp.y * g.rPol);
+    if (hatchFill) {
+        for (int k = 1; k < 32; ++k) {
+            const float ph = kPi * static_cast<float>(k) / 32.0f;
+            const Vec3 lp = add(scale(u1, -std::cos(ph)), scale(darkLimb, std::sin(ph)));
+            poly.push_back(g.cx + lp.x * g.rEq);
+            poly.push_back(g.cy - lp.y * g.rPol);
+        }
+        fillHatchPoly(fb, poly, HatchStyle::Diag45, 4.5f * dpi, pal.inkSecondary, 0.26f, dpi);
     }
-    fillHatchPoly(fb, poly, HatchStyle::Diag45, 4.5f * dpi, pal.inkSecondary, 0.26f, dpi);
     penPolylineDashedAA(fb, termArc, pal.inkMuted, PenNib::Hairline, DashPattern::dashShort(),
                         0.70f, false, dpi);
 }
@@ -1309,8 +1405,41 @@ void strokeSphereArc(HoloFb& fb, const PlanetGeom& g, std::span<const Vec3> sphe
     }
 }
 
+void strokeCraterRim(HoloFb& fb, const PlanetGeom& g, Vec3 center, float angRad,
+                     Vec3 sun, const DraftingPalette& pal, float dpi) {
+    if (center.z <= 0.08f) {
+        return;
+    }
+    const Vec3 ref = (std::fabs(center.y) < 0.9f) ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
+    const Vec3 t1 = normalized(cross(ref, center));
+    const Vec3 t2 = cross(center, t1);
+    const float cA = std::cos(angRad);
+    const float sA = std::sin(angRad);
+    constexpr int kSegs = 24;
+    std::array<Vec3, kSegs + 1> rim{};
+    for (int i = 0; i <= kSegs; ++i) {
+        const float th = kTwoPi * static_cast<float>(i) / static_cast<float>(kSegs);
+        const Vec3 dir = add(scale(t1, std::cos(th)), scale(t2, std::sin(th)));
+        rim[static_cast<std::size_t>(i)] = normalized(add(scale(center, cA), scale(dir, sA)));
+    }
+    for (int i = 0; i < kSegs; ++i) {
+        const Vec3 a = rim[static_cast<std::size_t>(i)];
+        const Vec3 b = rim[static_cast<std::size_t>(i + 1)];
+        if (a.z < 0.01f || b.z < 0.01f) {
+            continue;
+        }
+        const Vec3 midOut = normalized(sub(scale(add(a, b), 0.5f), center));
+        const bool innerShadow = dot(midOut, sun) < -0.10f;
+        const Rgb8 ink = innerShadow ? pal.inkMuted : pal.inkSecondary;
+        const float alpha = innerShadow ? 0.34f : 0.62f;
+        penLineAA(fb, g.cx + a.x * g.rEq, g.cy - a.y * g.rPol,
+                  g.cx + b.x * g.rEq, g.cy - b.y * g.rPol, ink, PenNib::Hairline, alpha, dpi);
+    }
+}
+
 void drawPlanetGraticuleAndFeatures(HoloFb& fb, const PlanetGeom& g, const OrbitCamera& cam,
-                                    const PlanetDesc& desc, const DraftingPalette& pal, float dpi) {
+                                    const PlanetDesc& desc, Vec3 sun,
+                                    const DraftingPalette& pal, float dpi) {
     std::array<Vec3, 49> pts{};
     for (int lat = -60; lat <= 60; lat += 30) {
         const float latR = static_cast<float>(lat) * (kPi / 180.0f);
@@ -1335,11 +1464,7 @@ void drawPlanetGraticuleAndFeatures(HoloFb& fb, const PlanetGeom& g, const Orbit
         }};
         for (const auto& c : kCr) {
             const Vec3 p = planetSphereRot(c[0], c[1], cam.yaw, desc.axialTiltRad);
-            if (p.z > 0.22f) {
-                penRingAA(fb, g.cx + p.x * g.rEq, g.cy - p.y * g.rPol,
-                          c[2] * g.rEq * std::sqrt(p.z), pal.inkMuted, PenNib::Hairline, 0.50f,
-                          dpi);
-            }
+            strokeCraterRim(fb, g, p, c[2], sun, pal, dpi);
         }
     }
 }
@@ -1631,9 +1756,9 @@ void renderPlanetDrafting3D(HoloFb& fb, const OrbitCamera& cam,
     const float dpi = std::clamp(dpiScale, 0.75f, 4.0f);
     const PlanetGeom g = makeDraftPlanetGeom(fb, cam, desc);
     const Vec3 sun = cleanSunDir(desc.sunDir);
-    fillPlanetPaperDisc(fb, g, desc, pal);
-    drawPlanetTerminatorHatch(fb, g, sun, pal, dpi);
-    drawPlanetGraticuleAndFeatures(fb, g, cam, desc, pal, dpi);
+    fillPlanetPaperDisc(fb, g, desc, sun, pal, dpi);
+    drawPlanetTerminatorHatch(fb, g, sun, !desc.craters, pal, dpi);
+    drawPlanetGraticuleAndFeatures(fb, g, cam, desc, sun, pal, dpi);
     drawPlanetOuterLimb(fb, g, pal.ink, dpi);
 }
 

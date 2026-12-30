@@ -207,15 +207,18 @@ bool projectOrtho(const GeoBasis& b, double lat, double lon,
 bool projectPolar(const GeoBasis& b, bool north, double lat, double lon,
                   float& outX, float& outY, float* outDepth) noexcept {
     const double clLat = std::clamp(lat, -90.0, 90.0);
-    const double rho = (north ? (90.0 - clLat) : (90.0 + clLat)) * kDeg2Rad;
+    const double rho = (north ? (90.0 - clLat) : (90.0 + clLat)) / 90.0;
+    if (outDepth != nullptr) {
+        *outDepth = static_cast<float>(std::cos(rho * kHalfPi));
+    }
+    if ((north && clLat < 0.0) || (!north && clLat > 0.0)) {
+        return false;
+    }
     const double phi = wrapLon(lon - b.lonC) * kDeg2Rad;
-    const double r = (rho / kPi) * b.scale;
+    const double r = rho * b.scale;
     const double ySign = north ? 1.0 : -1.0;
     outX = static_cast<float>(b.w * 0.5 + r * std::sin(phi));
     outY = static_cast<float>(b.h * 0.5 + ySign * r * std::cos(phi));
-    if (outDepth != nullptr) {
-        *outDepth = static_cast<float>(std::cos(rho));
-    }
     return true;
 }
 
@@ -283,12 +286,12 @@ bool unprojectPolar(const GeoBasis& b, bool north, double x, double y,
                     float& outLat, float& outLon) noexcept {
     const double dx = (x - b.w * 0.5) / b.scale;
     const double dy = (north ? (y - b.h * 0.5) : (b.h * 0.5 - y)) / b.scale;
-    const double r = std::hypot(dx, dy);
-    if (r > 1.0) {
+    const double rho = std::hypot(dx, dy);
+    if (rho > 1.0) {
         return false;
     }
-    outLat = static_cast<float>(north ? (90.0 - r * 180.0) : (-90.0 + r * 180.0));
-    const double lon = (r < 1e-9) ? b.lonC : wrapLon(b.lonC + std::atan2(dx, dy) * kRad2Deg);
+    outLat = static_cast<float>(north ? (90.0 - 90.0 * rho) : (-90.0 + 90.0 * rho));
+    const double lon = (rho < 1e-9) ? b.lonC : wrapLon(b.lonC + std::atan2(dx, dy) * kRad2Deg);
     outLon = static_cast<float>(lon);
     return true;
 }

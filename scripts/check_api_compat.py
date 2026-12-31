@@ -20,7 +20,8 @@ BASELINES = {"v0.2.2": "api-reviewed.json", "v0.3.0": "api-reviewed-v0.3.0.json"
              "v0.9.0": "api-reviewed-v0.9.0.json",
              "v1.0.0": "api-reviewed-v1.0.0.json",
              "v1.1.0": "api-reviewed-v1.1.0.json",
-             "v1.2.0": "api-reviewed-v1.2.0.json"}
+             "v1.2.0": "api-reviewed-v1.2.0.json",
+             "v1.3.0": "api-reviewed-v1.3.0.json"}
 CURRENT = ROOT / "docs/nuski_api_spec.json"
 GROUPS = ("classes", "structs", "functions", "aliases", "concepts", "enums")
 

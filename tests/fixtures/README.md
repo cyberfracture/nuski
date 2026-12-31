@@ -25,6 +25,7 @@ The v0.6.0 release follows the same convention with `nuski-v0.6.0.json.gz` (from
 | v1.0.0 | `nuski-v1.0.0.json.gz` | `api-reviewed-v1.0.0.json` (empty) | `consumer-v1.0.0.cpp.in` anchors the permanent 1.x GA baseline (`NUSKI_VERSION_AT_LEAST(1, 0, 0)`, runtime/header version parity, `Nuski::editing`, `Nuski::gfx::EditorRow`, `Nuski::richtext::BlockViewport`, headless DSL + passive audit, and `Nuski::window::Window` presentation queries). |
 | v1.1.0 | `nuski-v1.1.0.json.gz` | `api-reviewed-v1.1.0.json` (empty) | `consumer-v1.1.0.cpp.in` covers `NUSKI_VERSION_AT_LEAST(1, 1, 0)`, header/runtime version parity, `DockWorkspace::setPanelTabStripVisible`, headless `Window::setAlwaysOnTop`/`setIdleInhibit`, `CursorShape::Hidden`, `MouseButton::X1`/`X2`, and media/volume `Key` values. |
 | v1.2.0 | `nuski-v1.2.0.json.gz` | `api-reviewed-v1.2.0.json` (empty) | `consumer-v1.2.0.cpp.in` covers `NUSKI_VERSION_AT_LEAST(1, 2, 0)`, header/runtime version parity, synthetic WAV decoding and `AudioMixer` playback/rendering, `HoloFb` drafting primitives, annotated `HoloViewport` two-stage rendering, `ui::Spring2D`, sprite `PrimFlag` values, and `UiContext::setCursorOverride`. |
+| v1.3.0 | `nuski-v1.3.0.json.gz` | `api-reviewed-v1.3.0.json` (empty) | `consumer-v1.3.0.cpp.in` checks version parity, globe bounds, spherical interpolation and the three new cartographic drawing helpers. |
 
 ## Release freeze
 

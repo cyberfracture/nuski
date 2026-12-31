@@ -72,6 +72,7 @@ The [release fixtures](../tests/fixtures/README.md) preserve API snapshots begin
 | v0.9.0 (verified byte-identical at v1.0.0 GA) | `nuski-v0.9.0.json.gz` and `consumer-v0.9.0.cpp.in` cover the 20-module freeze (`Nuski::editing`, `gfx::EditorRow`, `richtext::BlockViewport`, presentation clock/refresh queries, and version checks). Verified byte-identical at `v1.0.0` GA via `scripts/check_api_compat.py --exact v0.9.0`, alongside the standalone all-module consumer (`tests/sdk_19mod`, 20 modules at `v0.9.0`/`v1.0.0` and 22 modules in `v1.2.0`). |
 | v1.1.0 | `frozen_v110` (`nuski-v1.1.0.json.gz` and `consumer-v1.1.0.cpp.in`) checks `dock::DockWorkspace::setPanelTabStripVisible`, `window::Window::setAlwaysOnTop` and `setIdleInhibit`, `window::CursorShape::Hidden`, `window::MouseButton::X1`/`X2`, media/volume `window::Key` codes, and version parity. |
 | v1.2.0 | `frozen_v120` (`nuski-v1.2.0.json.gz` and `consumer-v1.2.0.cpp.in`) checks `NUSKI_VERSION_AT_LEAST(1, 2, 0)` and header/runtime version parity, `Nuski::audio` WAV decoding and mixer playback, `Nuski::holo` framebuffer/drafting/annotated viewport APIs, `ui::Spring2D`, the added `gfx::PrimFlag` values, and `ui::UiContext::setCursorOverride`. |
+| v1.3.0 | `frozen_v130` checks header and runtime versions, orthographic disc bounds, spherical interpolation, range rings, radar sweeps and great-circle corridors through installed `Nuski::holo` headers. |
 
 ## Moving a 0.4 application to 0.5
 

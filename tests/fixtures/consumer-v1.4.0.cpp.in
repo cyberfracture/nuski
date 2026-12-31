@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+// SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+// Standalone v1.4.0 consumer using only the installed SDK.
+#include <nuski/core/version.h>
+#include <nuski/window/presenter.h>
+#include <nuski/window/window.h>
+
+static_assert(NUSKI_VERSION_AT_LEAST(1, 4, 0));
+
+int main() {
+    using namespace nuski::window;
+    if (nuski::core::version() != nuski::core::runtimeVersion()) return 1;
+    if (nuski::core::versionString() != nuski::core::runtimeVersionString()) return 2;
+    WindowConfig config;
+    if (config.renderer != RendererPolicy::GpuFirst || !config.lowLatencyMetal) return 3;
+    config.lowLatencyMetal = false;
+    const PresentResult result{};
+    return result.drawableWaitNs == 0 ? 0 : 4;
+}

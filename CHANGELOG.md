@@ -1,5 +1,12 @@
 # Nuski changelog
 
+## [1.4.1] — 2026-12-31
+
+- Fixed one-byte color differences along fractional rectangle edges on Microsoft's D3D12 Basic Render Driver. Tiles and bars on this adapter now use the same fixed-function blending as the general shader. Intel and NVIDIA keep the optimized paths.
+- Added a Windows WARP regression test covering 17 disjoint tile scenes and 19 column scenes with exact pixel comparisons, including on machines with a hardware GPU.
+- Preserved the v1.4.0 public API and added an installed SDK consumer for the GPU-first window and Metal pacing defaults.
+- Built the Windows release SDK with MSVC 19.44 for Visual Studio 2022 users. The MSVC 19.52 candidate required standard-library symbols missing from 19.44.
+
 ## [1.4.0] — 2026-12-31
 
 - Added a [Qt Widgets migration guide](docs/qt-migration.md) covering form inventory, widget mapping, stable selection and release checks.

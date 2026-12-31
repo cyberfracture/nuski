@@ -58,9 +58,18 @@ struct Hardware {
     ComPtr<IDXGIFactory4> factory;
     ComPtr<ID3D12Device> device;
     GpuInfo info;
+    bool canPreblend{};
 
     Hardware() {
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+#ifdef NUSKI_D3D12_PARITY_TEST
+        if (detail::forceWarpForParity) {
+            ComPtr<IDXGIAdapter1> warp;
+            check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)));
+            if (!select(warp.Get(), true)) throw std::runtime_error("D3D12 WARP unavailable");
+            return;
+        }
+#endif
         ComPtr<IDXGIFactory6> modern;
         factory.As(&modern);
         const auto preference = gpuPreference();
@@ -76,16 +85,20 @@ struct Hardware {
         throw std::runtime_error("no D3D12 hardware");
     }
 
-    bool select(IDXGIAdapter1* adapter) {
+    bool select(IDXGIAdapter1* adapter, bool allowSoftware = false) {
         DXGI_ADAPTER_DESC1 desc{};
         check(adapter->GetDesc1(&desc));
-        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) return false;
+        if (!allowSoftware && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) return false;
         if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return false;
         D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
         check(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture)));
         char name[512]{};
         WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), nullptr, nullptr);
         info = {true, name, bool(architecture.UMA)};
+        // Virtual displays can expose the Basic Render Driver without the software flag.
+        const bool warp = (desc.VendorId == 0x1414 && desc.DeviceId == 0x008c) ||
+                          info.deviceName == "Microsoft Basic Render Driver";
+        canPreblend = !warp && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
         return true;
     }
 
@@ -438,6 +451,9 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         // Continue with the general shader if the optional pipeline is unavailable.
         if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&rectPipeline))))
             rectPipeline.Reset();
+        // WARP's UNORM blend can differ by one byte from the precomposited
+        // cells and columns. Keep its fixed-function blend for fractional edges.
+        if (!canPreblend) return;
         blend.BlendEnable = FALSE;
         desc.VS = {nuski_cell_vs, sizeof(nuski_cell_vs)};
         desc.PS = {nuski_cell_ps, sizeof(nuski_cell_ps)};

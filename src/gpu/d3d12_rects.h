@@ -13,6 +13,11 @@
 
 namespace nuski::gpu::detail {
 
+#ifdef NUSKI_D3D12_PARITY_TEST
+// Only the dedicated offscreen test process opts into a software adapter.
+inline thread_local bool forceWarpForParity{};
+#endif
+
 // Ranges refer to the original stream. Only an opaque, unclipped cover can
 // discard preceding primitives. Every other draw remains in painter order.
 struct D3dDraw {

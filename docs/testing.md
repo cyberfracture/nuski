@@ -78,6 +78,8 @@ The [text input guide](text-input.md) describes the behavior under test. `test_t
 
 ### Native desktop qualification
 
+On Windows, `test_gpu_warp` explicitly creates a D3D12 WARP presenter in a test-only build. It compares all RGBA bytes against the general shader for 36 tile and bar scenes, including fractional edges. The normal `test_gpu_parity` continues to exercise the selected adapter. Run both with `ctest --test-dir build/quality/portable -R 'test_gpu_(warp|parity)' --output-on-failure`.
+
 The normal suites drive two native accessibility windows on each platform. `test_atspi_desktop` starts a private X server, D-Bus and AT-SPI registry. `test_win32_accessibility` exercises UI Automation. `test_cocoa_accessibility` calls the native accessibility objects. The tests verify action results, protected fields and the surviving window after either close order.
 
 On Windows and macOS, `native_peer` exchanges text, HTML, PNG and two Unicode file paths with a standalone platform client that links no Nuski code. It uses a private, noninteractive Windows station or a named macOS pasteboard. The Windows test also obtains the OS data object for OLE drop callbacks. `test_cocoa_drop` presents a simulated sender to a real Cocoa destination view. Both checks avoid moving the desktop pointer. Keep a hands-on check of outbound system drag sessions on the [release checklist](compatibility.md#candidate-checklist).
@@ -147,7 +149,7 @@ build/sanitize/test_foundations soak
 
 ## Release artifact checks
 
-Nuski `v1.4.0` ships all 22 exported modules. Run these checks for every `1.x` release artifact from `v1.2.0` onward. Use the [compiler matrix](compatibility.md#compiler--distribution-compatibility-matrix) and retain the results with the [candidate checklist](compatibility.md#candidate-checklist).
+Nuski `v1.4.1` ships all 22 exported modules. Run these checks for every `1.x` release artifact from `v1.2.0` onward. Use the [compiler matrix](compatibility.md#compiler--distribution-compatibility-matrix) and retain the results with the [candidate checklist](compatibility.md#candidate-checklist).
 
 1. [Package](compatibility.md#distribution-builds) the SDK, reference applications and source from the same revision. On the offline signing machine, maintainers use `scripts/sign_sdk.py` with `--write-sums SHA256SUMS` and `--verify-with release/allowed_signers` to sign all three archives and the manifest in one invocation.
 2. Follow [Release Artifact Verification](../SECURITY.md#release-artifact-verification) for each archive on a clean host. For the SDK, add `--json` to the standalone `verify_sdk.py` command. Keep the report and check `consumers.starterPrefixA`, `consumers.relocatedToPrefixB`, `consumers.settingsPrefixB` and `consumers.sdk19ModPrefixB` (which verifies the 22-module standalone consumer in `tests/sdk_19mod`). A false consumer flag means that check did not pass or the example was absent. Require all four for GA and `1.x` release artifacts.

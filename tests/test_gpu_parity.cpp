@@ -8,6 +8,10 @@
 #include "../src/gpu/frame_ring.h"
 #include "../src/gpu/submission.h"
 
+#ifdef NUSKI_D3D12_PARITY_TEST
+#include "../src/gpu/d3d12_rects.h"
+#endif
+
 #ifdef NUSKI_VULKAN_PARITY_TEST
 #include "nuski/core/fs.h"
 #include <fstream>
@@ -886,13 +890,25 @@ DrawList disjointLayer(unsigned step, bool reference) {
     return list;
 }
 
+void checkLayer(const std::vector<std::uint8_t>& expected, const std::vector<std::uint8_t>& actual,
+                const char* layer, unsigned step) {
+    require(expected.size() == actual.size(), "layer readback size changed");
+    const auto diff = std::ranges::mismatch(expected, actual);
+    if (diff.in1 == expected.end()) return;
+    const auto offset = std::size_t(diff.in1 - expected.begin());
+    std::fprintf(stderr, "%s step %u pixel (%zu, %zu) channel %zu expected %u, got %u\n",
+                 layer, step, offset / 4 % width, offset / 4 / width, offset % 4,
+                 unsigned(*diff.in1), unsigned(*diff.in2));
+    std::exit(1);
+}
+
 void testDisjointLayer(window::Presenter& presenter) {
     AtlasScene atlas;
     for (unsigned step = 0; step < 17; ++step) {
         Rgba8 bg{std::uint8_t(step * 15), std::uint8_t(255 - step), std::uint8_t(37 * step), 255};
         auto expected = renderGpu(presenter, disjointLayer(step, true), atlas, bg);
         auto actual = renderGpu(presenter, disjointLayer(step, false), atlas, bg);
-        require(actual == expected, "disjoint layer changed an edge, corner or background");
+        checkLayer(expected, actual, "disjoint layer", step);
     }
 }
 
@@ -919,9 +935,19 @@ void testColumns(window::Presenter& presenter) {
         Rgba8 bg{std::uint8_t(13 * step), std::uint8_t(255 - step), std::uint8_t(37 * step), 255};
         auto expected = renderGpu(presenter, columnLayer(step, true), atlas, bg);
         auto actual = renderGpu(presenter, columnLayer(step, false), atlas, bg);
-        require(actual == expected, "column shader changed a corner, edge or gap");
+        checkLayer(expected, actual, "column layer", step);
     }
 }
+
+#ifdef NUSKI_D3D12_PARITY_TEST
+void testWarpBlend() {
+    gpu::detail::forceWarpForParity = true;
+    auto presenter = gpu::createGpuPresenter(headless(), true);
+    require(presenter && presenter->isGpu(), "WARP presenter creation failed");
+    testDisjointLayer(*presenter);
+    testColumns(*presenter);
+}
+#endif
 
 void testAtlasCopyReuse(window::Presenter& presenter) {
     AtlasScene scene;
@@ -1605,6 +1631,12 @@ int hardware(Scene& scene) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef NUSKI_D3D12_PARITY_TEST
+    if (argc == 2 && std::string_view(argv[1]) == "--warp") {
+        testWarpBlend();
+        return 0;
+    }
+#endif
     Scene scene;
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid") {
         testFrameRing();

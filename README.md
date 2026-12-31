@@ -2,7 +2,7 @@
 
 **Build native desktop applications in C++20 for Linux, macOS and Windows.** Nuski combines a retained widget tree, GPU rendering, an in-tree software renderer and headless UI automation. Its 22 static CMake modules use the standard library and platform APIs. Applications need no bundled third-party C/C++ framework libraries, meta-object compiler, QML engine or JavaScript runtime.
 
-[Release 1.4.0](CHANGELOG.md) · [Build an app](#build-an-application) · [Compare frameworks](#nuski-vs-qt-slint-dear-imgui-and-tauri) · [Benchmark results](#measured-results) · [API guide](docs/agent-quickstart.md) · [License](#licensing-and-support)
+[Release 1.4.1](CHANGELOG.md) · [Build an app](#build-an-application) · [Compare frameworks](#nuski-vs-qt-slint-dear-imgui-and-tauri) · [Benchmark results](#measured-results) · [API guide](docs/agent-quickstart.md) · [License](#licensing-and-support)
 
 ![Nuski Benchmark Workbench displaying a five-framework comparison with desktop intervals and interactive sample history](docs/assets/benchmark-workbench.png)
 
@@ -330,7 +330,7 @@ project(Counter LANGUAGES C CXX)
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
-  GIT_TAG v1.4.0)
+  GIT_TAG v1.4.1)
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(Nuski)

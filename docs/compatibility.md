@@ -73,6 +73,7 @@ The [release fixtures](../tests/fixtures/README.md) preserve API snapshots begin
 | v1.1.0 | `frozen_v110` (`nuski-v1.1.0.json.gz` and `consumer-v1.1.0.cpp.in`) checks `dock::DockWorkspace::setPanelTabStripVisible`, `window::Window::setAlwaysOnTop` and `setIdleInhibit`, `window::CursorShape::Hidden`, `window::MouseButton::X1`/`X2`, media/volume `window::Key` codes, and version parity. |
 | v1.2.0 | `frozen_v120` (`nuski-v1.2.0.json.gz` and `consumer-v1.2.0.cpp.in`) checks `NUSKI_VERSION_AT_LEAST(1, 2, 0)` and header/runtime version parity, `Nuski::audio` WAV decoding and mixer playback, `Nuski::holo` framebuffer/drafting/annotated viewport APIs, `ui::Spring2D`, the added `gfx::PrimFlag` values, and `ui::UiContext::setCursorOverride`. |
 | v1.3.0 | `frozen_v130` checks header and runtime versions, orthographic disc bounds, spherical interpolation, range rings, radar sweeps and great-circle corridors through installed `Nuski::holo` headers. |
+| v1.4.0 | `frozen_v140` checks header and linked version parity, GPU-first windows, Metal pacing and drawable wait reporting. |
 
 ## Moving a 0.4 application to 0.5
 
@@ -134,6 +135,10 @@ Rebuild the application and its static dependencies together. Use `find_package(
 - On macOS, `window::WindowConfig::lowLatencyMetal` controls two-drawable presentation and adaptive pacing. Set it to false for the previous behavior. `window::PresentResult::drawableWaitNs` measures time waiting for a Metal drawable and is zero when unavailable. Update structured bindings that unpack these aggregates by field count.
 - On Windows, managed windows can process input and timers during frame-slot waits. See [Windows adapter selection](application.md#choosing-a-windows-gpu) before overriding the minimum-power preference.
 - The [benchmark workbench](benchmarks.md) builds from the source checkout. The SDK still exports 22 modules.
+
+## Moving a 1.4.0 application to 1.4.1
+
+The public API declarations are unchanged. Rebuild static dependents to pick up the Direct3D 12 fix. For Windows Release builds with the dynamic CRT, use the MSVC 19.44 SDK or build Nuski with your own toolchain. Linking libraries built by MSVC 19.52 into a 19.44 application can fail with unresolved standard-library symbols.
 
 ## Candidate checklist
 

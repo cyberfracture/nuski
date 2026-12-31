@@ -31,6 +31,8 @@ struct PresentResult {
     bool usedGpu = false;
     std::uint64_t frameDigest = 0; // Populated by software/readback backends
     PresentStatus status = ok ? PresentStatus::Ok : PresentStatus::Failed;
+    // Blocking time in nextDrawable for a submitted Metal window frame. Zero if unavailable.
+    std::uint64_t drawableWaitNs{};
 };
 
 class Presenter {

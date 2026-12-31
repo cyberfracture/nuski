@@ -400,6 +400,8 @@ DrawPrim Painter::makePrim(PrimKind kind, RectF box, Rgba8 color) const {
 
 void Painter::fillRoundedRect(RectF box, CornerRadii radii, Rgba8 color) {
     if (box.empty() || color.a == 0) return;
+    if (!sink_ && radii.tl == 0 && radii.tr == 0 && radii.br == 0 && radii.bl == 0)
+        return list_.appendFill(box, color, semanticId_);
     auto prim = makePrim(PrimKind::RoundedRect, box, color);
     setRadii(prim, box, radii);
     if (sink_) recordFill(*sink_, box, radii, color);

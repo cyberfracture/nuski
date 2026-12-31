@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/app/application.h>
+#include "redraw_pacer.h"
 #include <nuski/a11y/platform_a11y.h>
 #include <nuski/core/thread_pool.h>
 #include <nuski/gpu/gpu_presenter.h>
@@ -45,6 +46,12 @@ bool dispatchAction(const std::weak_ptr<WindowSession>& weak, const ui::Semantic
 }
 } // namespace
 
+struct WindowSession::Redraw {
+    app::detail::RedrawPacer pacer;
+    EventLoop::TimerId timer{};
+    bool notifying{}, requested{};
+};
+
 WindowConfig defaultWindowConfig() {
     WindowConfig config;
     config.renderer = RendererPolicy::GpuFirst;
@@ -53,9 +60,9 @@ WindowConfig defaultWindowConfig() {
 
 WindowSession::WindowSession(Window& window, std::unique_ptr<ui::Widget> root,
                              std::shared_ptr<ui::TextResources> resources, EventLoop& loop,
-                             RendererPolicy renderer, bool headless)
+                             const WindowConfig& config, bool headless)
     : context_(std::move(resources), headless ? themeTokens() : systemTheme(), &loop),
-      root_(std::move(root)), presenter_(gpu::createPresenter(window.surfaceHandle(), renderer, &window)),
+      root_(std::move(root)), presenter_(gpu::createPresenter(window.surfaceHandle(), config.renderer, &window)),
       loop_(loop), headless_(headless) {
     // A failed presenter never acquires callback slots or dispatches a close to the root.
     if (!presenter_) return;
@@ -63,6 +70,8 @@ WindowSession::WindowSession(Window& window, std::unique_ptr<ui::Widget> root,
     context_.window = &window;
     context_.presenter = presenter_.get();
     context_.scale = window.scale();
+    if (config.lowLatencyMetal && !config.externalPresent && window.surfaceHandle().kind == window::SurfaceKind::Cocoa)
+        redraw_ = std::make_unique<Redraw>();
 }
 
 void WindowSession::attachAccessibility(EventLoop& loop, const std::weak_ptr<WindowSession>& weak) {
@@ -81,6 +90,7 @@ void WindowSession::attachAccessibility(EventLoop& loop, const std::weak_ptr<Win
 WindowSession::~WindowSession() { detach(); }
 
 void WindowSession::detach() {
+    cancelRedraw();
     cancelTickTimer();
     tickAwake_ = false;
     hasLastTick_ = false;
@@ -104,12 +114,23 @@ void WindowSession::show() {
 }
 
 void WindowSession::hide() {
+    cancelRedraw();
     cancelTickTimer();
     hasLastTick_ = false;
     if (context_.window) context_.window->hide();
 }
 
+void WindowSession::cancelRedraw() noexcept {
+    if (!redraw_) return;
+    if (redraw_->timer) loop_.cancelTimer(redraw_->timer);
+    *redraw_ = {};
+}
+
 void WindowSession::requestFrame() {
+    if (redraw_ && redraw_->notifying) {
+        redraw_->requested = true;
+        return;
+    }
     if (context_.window) context_.window->requestFrame();
 }
 
@@ -222,14 +243,45 @@ void WindowSession::paint() {
     painting_ = true;
     runTick();
     if (!canPaint()) return;
-    const auto report = render();
-    if (auto notify = onFrame) notify(report);
+    // Input, exposure or a tick may have overtaken a scheduled redraw.
+    if (redraw_ && redraw_->timer) cancelRedraw();
+    notifyFrame(render());
+}
+
+void WindowSession::notifyFrame(const FrameReport& report) {
+    auto notify = onFrame;
+    if (!notify) return cancelRedraw();
+    if (!redraw_ || !report.result.drawableWaitNs) {
+        cancelRedraw();
+        return notify(report);
+    }
+    auto& r = *redraw_;
+    r.pacer.observe(SteadyClock::now(), report.result.drawableWaitNs);
+    r.notifying = true;
+    r.requested = false;
+    try {
+        notify(report);
+    } catch (...) {
+        cancelRedraw();
+        throw;
+    }
+    r.notifying = false;
+    if (!r.requested || !canPaint()) return cancelRedraw();
+    const int ms = r.pacer.remainingMs(SteadyClock::now());
+    if (!ms) return requestFrame();
+    r.timer = loop_.addTimer(ms, false, [weak = self_] {
+        if (auto s = weak.lock()) {
+            s->redraw_->timer = 0;
+            if (s->canPaint()) s->requestFrame();
+        }
+    });
 }
 
 void WindowSession::input(const InputEvent& event) {
     if (context_.window->isClosed()) return;
     if (std::holds_alternative<PaintEvent>(event)) return paint();
     if (const auto* resize = std::get_if<ResizeEvent>(&event)) {
+        cancelRedraw();
         context_.scale = resize->scale;
         return requestFrame();
     }
@@ -310,7 +362,7 @@ WindowHandle Application::create(std::unique_ptr<ui::Widget> root, WindowConfig 
         return {};
     }
     auto s = std::shared_ptr<WindowSession>(new WindowSession(
-        *win, std::move(root), resources_, loop_, config.renderer, headless));
+        *win, std::move(root), resources_, loop_, config, headless));
     if (!s->presenter_) {
         error_ = "Presenter creation failed";
         windows_.close(h);

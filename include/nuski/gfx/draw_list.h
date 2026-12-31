@@ -74,6 +74,7 @@ public:
 private:
     friend class Painter;
     friend struct detail::DrawReplay;
+    void appendFill(RectF, Rgba8, std::uint32_t semanticId);
     void growClipTable(std::size_t minEntries);
     std::uint16_t internClip(ClipRect clip, RectF bounds, std::uint16_t parent);
 

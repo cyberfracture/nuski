@@ -1,5 +1,16 @@
 # Nuski changelog
 
+## Unreleased
+
+- Accelerated opaque pixel-aligned fills on Metal with packed instances, clipped batches and full-cover clears. Kept the general shader for complex primitives.
+- Added two-drawable Metal presentation and adaptive timing for redraws requested inside `onFrame`. Set `WindowConfig::lowLatencyMetal` to false to disable both. Added `PresentResult::drawableWaitNs`.
+- Added a [Metal comparison](docs/benchmarks.md#metal-on-macos) with the official Dear ImGui Metal backend. The workbench charts GPU time, host time, drawable wait and frame age and exports individual measurements.
+- Added a [native benchmark workbench](docs/benchmarks.md) with interactive charts, report import, local measurements and CSV export. Five separate programs compare visible desktop cadence across Nuski, Qt Quick, Slint, Dear ImGui and Tauri. An optional offscreen suite verifies CPU-readable pixels.
+- Changed the raw `WindowConfig` renderer default from `HybridAuto` to `GpuFirst`, matching managed windows. Explicit lazy initialization and software rendering remain available.
+- Fixed initial redraw after Cocoa window exposure and a D3D12 presentation stall on Windows. Windowed D3D12 now allows the compositor to take the latest frame with tearing disabled.
+- Accelerated software rendering of opaque, pixel-aligned rectangles, including clipped one- and two-pixel bars.
+- Serialized Xvfb display allocation for the two parallel Linux window tests.
+
 ## [1.3.0] — 2026-12-29
 
 - Added five `Nuski::holo` cartographic drafting helpers in `<nuski/holo/drafting_3d.h>`: `holo::orthoGlobeDisc`, `holo::slerpGeoPoint`, `holo::drawGeoRangeCirclePen`, `holo::drawGeoRadarSweepPen`, and `holo::drawGreatCircleCorridorPen` for orthographic globe bounds, spherical interpolation, sphere-clipped range rings and radar sweeps, and arrowed great-circle corridors.

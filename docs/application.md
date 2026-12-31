@@ -36,11 +36,21 @@ A close request calls `onCloseRequested` synchronously. For asynchronous confirm
 
 ## Rendering and testing
 
-The managed default selects `GpuFirst` and uses the hybrid presenter's software fallback. An explicitly supplied `WindowConfig` retains its renderer policy, including the low-level `HybridAuto` default. System title bars remain enabled by default. The session never draws a second title bar.
+Both `window::WindowConfig{}` and `app::defaultWindowConfig()` select `RendererPolicy::GpuFirst`. For native windows, the hybrid presenter tries GPU initialization immediately and falls back to software if needed. Set `config.renderer` to `RendererPolicy::Software` for software only. Explicit `RendererPolicy::HybridAuto` starts in software and attempts GPU initialization only when you call `HybridPresenter::upgradeToGpu()`.
 
-Use `requestFrame()` to invalidate the window. Paint runs when exposed and requests coalesce. `onFrame` reports the actual presentation result and render and presentation durations. Native windows follow system theme changes unless `context().followSystemTheme` is false.
+System title bars remain enabled by default. The session never draws a second title bar.
 
-For deterministic tests, borrow a `HeadlessEventLoop`, supply a fixed font and pass the same widget factory to `createHeadless`. It uses a software presenter and skips the platform accessibility bridge. Semantic snapshots remain available. Use the starter's `--headless-audit` as a working example.
+Use `requestFrame()` to invalidate the window. Paint runs when exposed and requests coalesce. `onFrame` reports the actual presentation result and render and presentation durations. Inspect `FrameReport::result.usedGpu` when diagnosing a fallback. `renderUs` and `presentUs` are host-side durations. A successful presenter call can skip work while a window is hidden. Submission and display completion can occur at different times. The [desktop probe](benchmarks.md#desktop-cadence) also checks for an actual GPU submission.
+
+On macOS, `WindowConfig::lowLatencyMetal` defaults to `true` for Nuski-owned Metal windows. It limits the layer to two drawables. Managed sessions also track time spent acquiring each drawable in `FrameReport::result.drawableWaitNs` (zero when unavailable). If `onFrame` keeps calling `session.requestFrame()`, Nuski can schedule the next redraw with a one-shot event-loop timer. It credits time spent in the callback and leaves the loop free for input. An independent redraw can run sooner. Hiding, resizing or closing cancels the pending timer. The animation tick policy stays separate.
+
+Set `config.lowLatencyMetal = false` before creating the window to keep the layer’s default buffering and turn off adaptive redraw scheduling. Both settings use the optimized Metal renderer. External presentation keeps its own policy. See the [Metal comparison](benchmarks.md#metal-on-macos) for timing definitions.
+
+On Windows, the windowed D3D12 presenter keeps two buffers and lets the compositor select the latest frame. It does not request tearing. Newer work can replace an older queued frame. On macOS, a newly exposed Cocoa window requests a redraw even when its initial paint arrived while occluded.
+
+Native windows follow system theme changes unless `context().followSystemTheme` is false.
+
+For deterministic tests, borrow a `HeadlessEventLoop`, supply a fixed font and pass the same widget factory to `Application::createHeadless`. It forces software rendering even when you request `GpuFirst` and skips the platform accessibility bridge. Semantic snapshots remain available. Use the starter's `--headless-audit` as a working example.
 
 ## Input and system frames
 

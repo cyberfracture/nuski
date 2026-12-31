@@ -266,3 +266,23 @@ fragment float4 psMain(Varying input [[stage_in]], device const DrawPrim* prims 
     }
     return quantize(quantize(color) * coverage(cov));
 }
+
+// Opaque, pixel-aligned, CPU-clipped fills need no per-fragment SDF or texture reads.
+struct SolidRect {
+    ushort2 lo, hi;
+    uint color;
+};
+static_assert(sizeof(SolidRect) == 12, "SolidRect ABI");
+struct SolidVertex {
+    float4 position [[position]];
+    half4 color [[flat]];
+};
+vertex SolidVertex vsSolid(uint vid [[vertex_id]], uint iid [[instance_id]],
+                           device const SolidRect* rects [[buffer(0)]],
+                           constant Push& pc [[buffer(4)]]) {
+    SolidRect r = rects[iid];
+    float2 pos = float2((vid & 1u) ? r.hi.x : r.lo.x, (vid & 2u) ? r.hi.y : r.lo.y);
+    float2 ndc = pos / pc.viewport * float2(2, -2) + float2(-1, 1);
+    return {float4(ndc, 0, 1), half4(unpackColor(r.color))};
+}
+fragment half4 psSolid(SolidVertex v [[stage_in]]) { return v.color; }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gpu/gpu_presenter.h"
+#include "submission.h"
 #include "nuski/gfx/software_backend.h"
 #include "nuski/window/window.h"
 
@@ -91,14 +92,14 @@ static void pinImagePage(const gfx::DrawPrim& p, AtlasLayout& layout, std::uint6
         throw FrameUnsupportedError("atlas read pin failed");
 }
 
-static void pinUsedPages(Frame& frame) {
-    for (const auto& p : frame.prims) {
+static void pinUsedPages(FrameResources& frame, std::span<const gfx::DrawPrim> prims) {
+    for (const auto& p : prims) {
         if (p.kind == unsigned(gfx::PrimKind::GlyphMask)) pinImagePage(p, frame.masks, frame.token);
         if (p.kind == unsigned(gfx::PrimKind::SpriteRgba)) pinImagePage(p, frame.sprites, frame.token);
     }
 }
 
-static void packClips(Frame& frame, const gfx::DrawList& list) {
+static void packClips(FrameResources& frame, const gfx::DrawList& list) {
     frame.clips.reserve(list.clips().size());
     std::vector<unsigned> depths(list.clips().size());
     for (std::size_t i = 0; i < list.clips().size(); ++i) {
@@ -111,14 +112,17 @@ static void packClips(Frame& frame, const gfx::DrawList& list) {
 }
 
 Frame::Frame(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s)
-    : masks(m), sprites(s), prims(list.prims().begin(), list.prims().end()) {
+    : FrameResources(list, m, s), prims(list.prims().begin(), list.prims().end()) {}
+
+FrameResources::FrameResources(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s)
+    : masks(m), sprites(s) {
     if (m.format() != gfx::AtlasFormat::R8 || s.format() != gfx::AtlasFormat::RGBA8)
         throw FrameUnsupportedError("invalid atlas format");
     packClips(*this, list);
     static std::atomic<std::uint64_t> next{1ull << 63};
     token = next++;
     try {
-        pinUsedPages(*this);
+        pinUsedPages(*this, list.prims());
     } catch (...) {
         m.releaseFrameFence(token);
         s.releaseFrameFence(token);
@@ -127,13 +131,13 @@ Frame::Frame(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas&
     }
 }
 
-Frame::~Frame() {
+FrameResources::~FrameResources() {
     if (!token) return;
     masks.atlas.releaseFrameFence(token);
     sprites.atlas.releaseFrameFence(token);
 }
 
-void Frame::uploaded() {
+void FrameResources::uploaded() {
     for (auto* a : {&masks.atlas, &sprites.atlas}) {
         for (unsigned i = 0; i < a->pageCount(); ++i) {
             if (a->dirtyRect(i).empty()) continue;
@@ -142,7 +146,7 @@ void Frame::uploaded() {
     }
 }
 
-Push Frame::push(unsigned width, unsigned height) const {
+Push FrameResources::push(unsigned width, unsigned height) const {
     return {float(width), float(height), masks.scale(), sprites.scale()};
 }
 } // namespace detail
@@ -255,7 +259,6 @@ public:
     std::optional<PresentResult> tryPresentGpu(const gfx::DrawList& list, gfx::SkylineAtlas& masks,
                                                gfx::SkylineAtlas& sprites, gfx::Rgba8 clear) {
         if (!gpu) return std::nullopt;
-        detail::beginGpuFrameSubmissionTracking();
         auto result = gpu->present(list, masks, sprites, clear);
         if (result.ok) {
             noteGpuPresented();
@@ -267,6 +270,7 @@ public:
 
     PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& masks,
                           gfx::SkylineAtlas& sprites, gfx::Rgba8 clear) override {
+        detail::beginGpuFrameSubmissionTracking();
         digest.reset();
         if (paused || handle.widthPx == 0 || handle.heightPx == 0) {
             return {true, isGpu(), 0, PresentStatus::Ok};

@@ -2,11 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #ifdef __APPLE__
 #include "nuski/gpu/gpu_presenter.h"
+#include "submission.h"
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include "ui_sdf_metallib.h"
 #include "frame_ring.h"
+#include "metal_rects.h"
+#ifdef NUSKI_METAL_PROBE
+#include "metal_probe.h"
+#endif
+#include <chrono>
 
 #include <atomic>
 #include <cmath>
@@ -14,10 +20,6 @@
 #include <stdexcept>
 
 namespace nuski::gpu {
-namespace detail {
-void beginGpuFrameSubmissionTracking() noexcept;
-void markGpuFrameSubmitted() noexcept;
-} // namespace detail
 
 namespace {
 bool isIntegratedDevice(id<MTLDevice> candidate) {
@@ -75,6 +77,13 @@ struct FramePermit {
     }
 };
 
+// Only shared Metal buffers survive commit. Borrow the list during encoding.
+struct MetalFrame : detail::FrameResources {
+    std::span<const gfx::DrawPrim> prims;
+    MetalFrame(const gfx::DrawList& list, gfx::SkylineAtlas& masks, gfx::SkylineAtlas& sprites)
+        : FrameResources(list, masks, sprites), prims(list.prims()) {}
+};
+
 struct UploadBuffer {
     id<MTLBuffer> buffer = nil;
     size_t capacity{};
@@ -87,8 +96,8 @@ struct UploadBuffer {
         }
     }
 
-    template<class T> id<MTLBuffer> store(id<MTLDevice> device, const std::vector<T>& items) {
-        size_t bytes = items.size() * sizeof(T);
+    template<class Range> id<MTLBuffer> store(id<MTLDevice> device, const Range& items) {
+        size_t bytes = items.size() * sizeof(items[0]);
         reserve(device, std::max<size_t>(64, bytes));
         if (bytes) std::memcpy(buffer.contents, items.data(), bytes);
         return buffer;
@@ -157,7 +166,9 @@ struct Texture {
 struct MetalPresenter final : detail::GpuBackend {
     id<MTLDevice> device = selectDevice();
     id<MTLCommandQueue> queue = nil;
-    id<MTLRenderPipelineState> pipeline = nil;
+    id<MTLRenderPipelineState> pipeline = nil, solidPipeline = nil;
+    detail::MetalDrawPlan plan;
+    UploadBuffer solidBuffers[kBufferSlots];
     CAMetalLayer* layer = nil;
     NSView* view = nil;
     CALayer* previous = nil;
@@ -246,7 +257,13 @@ struct MetalPresenter final : detail::GpuBackend {
         attachment.destinationRGBBlendFactor = attachment.destinationAlphaBlendFactor =
             MTLBlendFactorOneMinusSourceAlpha;
         pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nullptr];
-        return pipeline != nil;
+        if (!pipeline) return false;
+        desc.vertexFunction = [library newFunctionWithName:@"vsSolid"];
+        desc.fragmentFunction = [library newFunctionWithName:@"psSolid"];
+        attachment.blendingEnabled = NO;
+        if (desc.vertexFunction && desc.fragmentFunction)
+            solidPipeline = [device newRenderPipelineStateWithDescriptor:desc error:nullptr];
+        return true;
     }
 
     bool initialize(const NativeSurfaceHandle& h, bool offscreen) {
@@ -313,7 +330,7 @@ struct MetalPresenter final : detail::GpuBackend {
         }
     }
 
-    void uploadAtlases(id<MTLCommandBuffer> cmd, const detail::Frame& frame) {
+    void uploadAtlases(id<MTLCommandBuffer> cmd, const MetalFrame& frame) {
         const auto slot = ring.index();
         bool newMask = masks.ensure(device, frame.masks, MTLPixelFormatR8Unorm, ring);
         bool newSprite = sprites.ensure(device, frame.sprites, MTLPixelFormatRGBA8Unorm, ring);
@@ -327,33 +344,61 @@ struct MetalPresenter final : detail::GpuBackend {
         [encoder endEncoding];
     }
 
-    void draw(id<MTLCommandBuffer> cmd, id<MTLTexture> target, detail::Frame& frame, gfx::Rgba8 clear) {
-        const auto slotIndex = ring.index();
-        auto prims = primBuffers[slotIndex].store(device, frame.prims);
-        auto clips = clipBuffers[slotIndex].store(device, frame.clips);
+    void bindSdf(id<MTLRenderCommandEncoder> encoder, const MetalFrame& frame) {
+        const auto slot = ring.index();
+        auto prims = primBuffers[slot].buffer;
+        auto clips = clipBuffers[slot].buffer;
+        [encoder setVertexBuffer:clips offset:0 atIndex:1];
+        [encoder setFragmentBuffer:prims offset:0 atIndex:0];
+        [encoder setFragmentBuffer:clips offset:0 atIndex:1];
+        [encoder setFragmentTexture:masks.texture atIndex:2];
+        [encoder setFragmentTexture:sprites.texture atIndex:3];
         auto push = frame.push(width, height);
+        [encoder setFragmentBytes:&push length:sizeof(push) atIndex:4];
+    }
+
+    void encodeBatches(id<MTLRenderCommandEncoder> encoder, const MetalFrame& frame) {
+        const auto slot = ring.index();
+        if (plan.needsSdf) bindSdf(encoder, frame);
+        auto push = frame.push(width, height);
+        [encoder setVertexBytes:&push length:sizeof(push) atIndex:4];
+        for (const auto& batch : plan.draws) {
+            auto buffer = batch.solid ? solidBuffers[slot].buffer : primBuffers[slot].buffer;
+            [encoder setRenderPipelineState:(batch.solid ? solidPipeline : pipeline)];
+            [encoder setVertexBuffer:buffer offset:0 atIndex:0];
+            auto type = batch.solid ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
+            [encoder drawPrimitives:type vertexStart:0 vertexCount:(batch.solid ? 4 : 6)
+                      instanceCount:batch.count baseInstance:batch.first];
+        }
+    }
+
+    // Finish reading the hot draw list before the UI thread can block on a drawable.
+    // The slot permit covers these writes even if drawable acquisition later fails.
+    void prepareGeometry(const MetalFrame& frame, gfx::Rgba8 clear) {
+        bool optimize = solidPipeline != nil;
+#ifdef NUSKI_METAL_PROBE
+        optimize = optimize && !detail::metalProbe.reference;
+#endif
+        plan.build(frame.prims, frame.clips, width, height, clear, optimize);
+        const auto slot = ring.index();
+        if (plan.needsSdf) {
+            primBuffers[slot].store(device, frame.prims);
+            clipBuffers[slot].store(device, frame.clips);
+        }
+        if (!plan.solids.empty()) solidBuffers[slot].store(device, plan.solids);
+    }
+
+    void draw(id<MTLCommandBuffer> cmd, id<MTLTexture> target, const MetalFrame& frame) {
         auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         auto* attachment = pass.colorAttachments[0];
         attachment.texture = target;
         attachment.loadAction = MTLLoadActionClear;
         attachment.storeAction = MTLStoreActionStore;
-        auto c = clear.premultiply();
+        auto c = plan.clear.premultiply();
         attachment.clearColor = MTLClearColorMake(c.r / 255., c.g / 255., c.b / 255., c.a / 255.);
         auto encoder = [cmd renderCommandEncoderWithDescriptor:pass];
         if (!encoder) throw std::runtime_error("Metal encoder unavailable");
-        [encoder setRenderPipelineState:pipeline];
-        [encoder setVertexBuffer:prims offset:0 atIndex:0];
-        [encoder setVertexBuffer:clips offset:0 atIndex:1];
-        [encoder setVertexBytes:&push length:sizeof(push) atIndex:4];
-        [encoder setFragmentBuffer:prims offset:0 atIndex:0];
-        [encoder setFragmentBuffer:clips offset:0 atIndex:1];
-        [encoder setFragmentTexture:masks.texture atIndex:2];
-        [encoder setFragmentTexture:sprites.texture atIndex:3];
-        [encoder setFragmentBytes:&push length:sizeof(push) atIndex:4];
-        if (!frame.prims.empty()) {
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6
-                      instanceCount:frame.prims.size()];
-        }
+        encodeBatches(encoder, frame);
         [encoder endEncoding];
     }
 
@@ -373,7 +418,7 @@ struct MetalPresenter final : detail::GpuBackend {
             std::memcpy(pixels.data() + y * width * 4, bytes + y * pitch, width * 4);
     }
 
-    PresentResult finalizeFrame(id<MTLCommandBuffer> cmd, detail::Frame& frame) {
+    PresentResult finalizeFrame(id<MTLCommandBuffer> cmd, MetalFrame& frame) {
         if (!layer) {
             [cmd waitUntilCompleted];
             if (cmd.status != MTLCommandBufferStatusCompleted) {
@@ -404,36 +449,46 @@ struct MetalPresenter final : detail::GpuBackend {
         return layer ? drawable.texture : color;
     }
 
-    void encodeFrame(id<MTLCommandBuffer> cmd, id<MTLTexture> target, detail::Frame& frame,
-                     gfx::Rgba8 clear, id<CAMetalDrawable> drawable) {
+    void encodeFrame(id<MTLCommandBuffer> cmd, id<MTLTexture> target, MetalFrame& frame,
+                     id<CAMetalDrawable> drawable) {
         uploadAtlases(cmd, frame);
-        draw(cmd, target, frame, clear);
+        draw(cmd, target, frame);
         if (drawable) [cmd presentDrawable:drawable];
         else copy(cmd);
     }
 
-    PresentResult submitFrame(detail::Frame& frame, gfx::Rgba8 clear, id<MTLTexture> target,
+    PresentResult submitFrame(MetalFrame& frame, id<MTLTexture> target,
                               id<CAMetalDrawable> drawable, FramePermit& permit) {
         auto submission = ring.acquire();
         auto cmd = [queue commandBuffer];
         if (!cmd) throw std::runtime_error("Metal command buffer unavailable");
-        encodeFrame(cmd, target, frame, clear, drawable);
+        encodeFrame(cmd, target, frame, drawable);
+#ifdef NUSKI_METAL_PROBE
+        if (drawable && detail::metalProbe.submit)
+            detail::metalProbe.submit(drawable, cmd, unsigned(plan.solids.size()), unsigned(plan.draws.size()));
+#endif
         permit.commit(cmd, &failed);
         detail::markGpuFrameSubmitted();
         submission.commit(++serial);
         return finalizeFrame(cmd, frame);
     }
 
-    PresentResult render(detail::Frame& frame, gfx::Rgba8 clear) {
+    PresentResult render(MetalFrame& frame, gfx::Rgba8 clear) {
         const auto slot = ring.index();
         FramePermit permit(slotReady[slot]);
         if (failed) return {false, false, 0, PresentStatus::Failed};
+        prepareGeometry(frame, clear);
         bool skipped = false;
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
         id<CAMetalDrawable> drawable = acquireDrawable(skipped);
+        const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
         if (skipped) return {true, true, 0, PresentStatus::Ok};
         id<MTLTexture> target = targetForDrawable(drawable);
         if (!target) return {false, false, 0, PresentStatus::Failed};
-        return submitFrame(frame, clear, target, drawable, permit);
+        auto result = submitFrame(frame, target, drawable, permit);
+        if (drawable && result.ok) result.drawableWaitNs = std::uint64_t(wait.count());
+        return result;
     }
 
     PresentResult present(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s,
@@ -443,7 +498,7 @@ struct MetalPresenter final : detail::GpuBackend {
         if (paused || width == 0 || height == 0) return {true, true, 0, PresentStatus::Ok};
         @autoreleasepool {
             try {
-                detail::Frame frame(list, m, s);
+                MetalFrame frame(list, m, s);
                 return render(frame, clear);
             } catch (const detail::FrameUnsupportedError&) {
                 if (layer) layer.hidden = YES;

@@ -48,7 +48,7 @@ public:
 private:
     friend class Application;
     WindowSession(window::Window&, std::unique_ptr<ui::Widget>, std::shared_ptr<ui::TextResources>,
-                  EventLoop&, window::RendererPolicy, bool headless);
+                  EventLoop&, const window::WindowConfig&, bool headless);
     void attachAccessibility(EventLoop&, const std::weak_ptr<WindowSession>&);
     void input(const window::InputEvent&);
     void platform(const window::PlatformEvent&);
@@ -63,6 +63,10 @@ private:
     void scheduleTick();
     void cancelTickTimer() noexcept;
     void onTickTimer();
+    struct Redraw;
+    std::unique_ptr<Redraw> redraw_;
+    void cancelRedraw() noexcept;
+    void notifyFrame(const FrameReport&);
 
     ui::UiContext context_;
     std::unique_ptr<ui::Widget> root_;

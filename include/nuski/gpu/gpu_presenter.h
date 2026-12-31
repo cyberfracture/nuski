@@ -98,17 +98,23 @@ struct AtlasUploadTracker {
     void markUploaded(const AtlasLayout& layout);
 };
 
-struct Frame {
+// Resource validation and atlas pins are shared between presenters. Only a
+// backend retaining the primitive stream needs to materialize an owned copy.
+struct FrameResources {
     AtlasLayout masks, sprites;
-    std::vector<gfx::DrawPrim> prims;
     std::vector<ClipGpu> clips;
     std::uint64_t token{};
 
-    Frame(const gfx::DrawList&, gfx::SkylineAtlas&, gfx::SkylineAtlas&);
-    Frame(const Frame&) = delete;
-    ~Frame();
+    FrameResources(const gfx::DrawList&, gfx::SkylineAtlas&, gfx::SkylineAtlas&);
+    FrameResources(const FrameResources&) = delete;
+    ~FrameResources();
     Push push(unsigned width, unsigned height) const;
     void uploaded();
+};
+
+struct Frame : FrameResources {
+    std::vector<gfx::DrawPrim> prims;
+    Frame(const gfx::DrawList&, gfx::SkylineAtlas&, gfx::SkylineAtlas&);
 };
 
 std::uint64_t digest(std::span<const std::uint8_t> pixels);

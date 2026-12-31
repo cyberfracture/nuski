@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
+# SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
+[package]
+name = "compare-slint"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "renderer-software", "compat-1-2"] }
+
+[features]
+desktop = ["slint/backend-winit", "slint/renderer-femtovg"]

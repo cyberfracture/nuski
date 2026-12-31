@@ -1,0 +1,42 @@
+{
+  "machine": "x86_64",
+  "compiler": "GNU-16.2.1",
+  "binaries": {
+    "nuski_minimal": {
+      "bytes": 1384552,
+      "strippedBytes": 1159304
+    },
+    "nuski_managed_minimal": {
+      "bytes": 2426528,
+      "strippedBytes": 2011728
+    },
+    "source_consumer": {
+      "bytes": 3315200,
+      "strippedBytes": 2761096
+    },
+    "nuski_bench": {
+      "bytes": 3617568,
+      "strippedBytes": 2966424
+    },
+    "compare-nuski": {
+      "bytes": 133152,
+      "strippedBytes": 105280
+    },
+    "desktop-nuski": {
+      "bytes": 2373208,
+      "strippedBytes": 1966736
+    },
+    "nuski_gallery": {
+      "bytes": 4181760,
+      "strippedBytes": 3437496
+    },
+    "nuski_gallery_apex": {
+      "bytes": 3987672,
+      "strippedBytes": 3302512
+    },
+    "nuski_settings": {
+      "bytes": 3984184,
+      "strippedBytes": 3257176
+    }
+  }
+}

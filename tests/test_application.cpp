@@ -30,7 +30,7 @@ struct Fixture {
         application.setFont(std::move(*font));
     }
     WindowHandle open(float scale = 1) {
-        auto cfg = app::defaultWindowConfig();
+        WindowConfig cfg{};
         cfg.scale = scale;
         cfg.width = 320;
         cfg.height = 200;
@@ -52,7 +52,8 @@ void lifecycle() {
     auto generation = s.context().windowGeneration;
     check(other.windowGeneration != generation, "distinct accessibility generations");
     check(other.scale == 1.5f && s.context().scale == 1, "independent scale");
-    check(!other.presenter->isGpu(), "headless forced software");
+    check(other.presenter != nullptr, "headless presenter exists");
+    check(!other.presenter->isGpu(), "headless overrides GPU first with software");
     int closed = 0;
     s.onClosing = [&] {
         check(s.context().presenter != nullptr, "presenter still valid during teardown");
@@ -413,7 +414,8 @@ void windowSessionOnTickTeardown() {
 } // namespace
 
 int main() {
-    check(app::defaultWindowConfig().renderer == RendererPolicy::GpuFirst, "GPU first");
+    check(WindowConfig{}.renderer == RendererPolicy::GpuFirst, "raw window defaults to GPU first");
+    check(app::defaultWindowConfig().renderer == RendererPolicy::GpuFirst, "managed window defaults to GPU first");
     lifecycle();
     hiddenResizeAndClose();
     frames();

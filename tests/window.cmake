@@ -83,6 +83,11 @@ if(Python3_FOUND AND (APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test(NAME native_transfer COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_SOURCE_DIR}/tests/test_native_transfer.py" "$<TARGET_FILE:test_native_transfer>")
     set_tests_properties(native_transfer PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      # Both wrappers ask xvfb-run -a for a display. Simultaneous starts can
+      # select the same free number before either X server has acquired it.
+      set_tests_properties(native_transfer x11_decorations PROPERTIES RESOURCE_LOCK nuski_xvfb)
+    endif()
   endif()
 endif()
 

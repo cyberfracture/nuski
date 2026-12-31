@@ -5,3 +5,5 @@ __pycache__/
 *.swo
 .DS_Store
 compile_commands.json
+benchmarks/target/
+benchmarks/tauri/gen/

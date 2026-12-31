@@ -170,6 +170,25 @@ void DrawList::popClip() {
     if (stack_.size() > 1) stack_.pop_back();
 }
 
+void DrawList::appendFill(RectF box, Rgba8 color, std::uint32_t semanticId) {
+    const auto clip = stack_.back();
+    if (clip == emptyClip) return;
+    // Use the same reconstructed bounds as append(), including subpixel collapse.
+    const float right = box.right(), bottom = box.bottom();
+    const RectF raw{box.x, box.y, right - box.x, bottom - box.y};
+    if (!finiteBox(raw) || raw.empty() || raw.intersected(clipBounds(clip)).empty()) return;
+    // All parameters and flags of a plain fill are zero. Construct once in place.
+    auto& p = prims_.emplace_back();
+    p.x0 = box.x;
+    p.y0 = box.y;
+    p.x1 = right;
+    p.y1 = bottom;
+    p.fill_rgba = color.a == 255 ? color.pack() : color.premultiply().pack();
+    p.clip_id = clip;
+    p.kind = std::uint8_t(PrimKind::RoundedRect);
+    p.semantic_id = semanticId;
+}
+
 void DrawList::append(DrawPrim prim) {
     const auto clip = stack_.back();
     if (clip == emptyClip) return;

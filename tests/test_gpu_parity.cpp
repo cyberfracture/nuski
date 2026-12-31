@@ -6,6 +6,7 @@
 #include "nuski/ui/overlays.h"
 #include "nuski/window/window.h"
 #include "../src/gpu/frame_ring.h"
+#include "../src/gpu/submission.h"
 
 #ifdef NUSKI_VULKAN_PARITY_TEST
 #include "nuski/core/fs.h"
@@ -252,6 +253,17 @@ void hybrid(window::RendererPolicy policy, Scene& scene) {
     require(reference.resize(19, 11), "digest resize failed");
     reference.render({}, scene.masks, scene.sprites, clear);
     require(reference.frameDigest() == presenter->frameDigest(), "stale hybrid digest");
+}
+
+void testSubmissionTracking(Scene& scene) {
+    auto presenter = gpu::createPresenter(headless(), window::RendererPolicy::Software);
+    gpu::detail::markGpuFrameSubmitted();
+    require(presenter->present(scene.list, scene.masks, scene.sprites, clear).ok, "software draw failed");
+    require(!gpu::detail::gpuFrameSubmitted(), "software inherited stale GPU submission");
+    require(presenter->resize(0, 0, 1), "pause failed");
+    gpu::detail::markGpuFrameSubmitted();
+    require(presenter->present({}, scene.masks, scene.sprites, clear).ok, "paused draw failed");
+    require(!gpu::detail::gpuFrameSubmitted(), "paused frame inherited stale GPU submission");
 }
 
 void testReentrantDrain() {
@@ -764,6 +776,23 @@ std::vector<std::uint8_t> renderGpu(window::Presenter& presenter, const DrawList
     return pixels;
 }
 
+void testMixedSolidRuns(window::Presenter& presenter, Scene& scene) {
+    DrawList list;
+    Painter p(list);
+    p.fillRoundedRect({1, 1, 120, 90}, CornerRadii::uniform(8), {13, 22, 31, 128});
+    p.fillRoundedRect({-10, -8, 280, 220}, {}, {18, 43, 78, 255});
+    list.pushClip({4, 10, 190, 154});
+    for (int i = 0; i < 36; ++i)
+        p.fillRoundedRect({float(i * 6), 0, 7, 82}, {}, {std::uint8_t(i * 7), 140, 13, 255});
+    p.fillVerticalGradient({8, 24, 199, 92}, CornerRadii::uniform(6),
+                           {30, 155, 140, 178}, {205, 71, 62, 76});
+    for (int i = 0; i < 25; ++i)
+        p.fillRoundedRect({float(i * 7), 67, 4, 120}, {}, {22, 15, std::uint8_t(i * 10), 255});
+    list.popClip();
+    p.fillRoundedRect({.5f, 80, 96, 54}, {}, {24, 31, 243, 147});
+    parityAt(presenter, list, scene.masks, scene.sprites, width, height);
+}
+
 void testQuantizedShading(window::Presenter& presenter) {
     AtlasScene scene;
     auto glyph = scene.masks.allocate(256, 1).value();
@@ -974,6 +1003,7 @@ void testClipFallbackRecovery(Scene& scene) {
 
     require(lazy->upgradeToGpu() && lazy->isGpu(), "hybrid upgrade failed");
     auto pixels = parityAt(*lazy, scene.list, scene.masks, scene.sprites, width, height);
+    require(gpu::detail::gpuFrameSubmitted(), "GPU submission went unrecorded");
     require(lazy->frameDigest() == gpu::detail::digest(pixels), "hybrid GPU digest mismatch");
     std::fill(sink.framebuffer.begin(), sink.framebuffer.end(), std::uint8_t{0xAA});
 
@@ -1374,6 +1404,7 @@ int hardware(Scene& scene) {
     scene.textures(64);
     parityAt(*presenter, scene.list, scene.masks, scene.sprites, width, height);
 
+    testMixedSolidRuns(*presenter, scene);
     testQuantizedShading(*presenter);
     testIncrementalReadback(*presenter);
     testDistantDamage(*presenter);
@@ -1403,6 +1434,7 @@ int main(int argc, char** argv) {
         testFrameRing();
         testClippedQuads(nullptr, scene);
         testPresentResultStatus();
+        testSubmissionTracking(scene);
         hybrid(window::RendererPolicy::Software, scene);
         hybrid(window::RendererPolicy::HybridAuto, scene);
         testFrameValidation(scene);

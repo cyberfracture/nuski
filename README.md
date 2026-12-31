@@ -1,326 +1,299 @@
-<div align="center">
+# Nuski
 
-<img src="docs/assets/nuski-icon.jpg" alt="Nuski Icon" width="128" height="128" />
+**Build native desktop applications in C++20 for Linux, macOS and Windows.** Nuski combines a retained widget tree, GPU rendering, an in-tree software renderer and headless UI automation. Its 22 static CMake modules use the standard library and platform APIs. Applications need no bundled third-party C/C++ framework libraries, meta-object compiler, QML engine or JavaScript runtime.
 
-# NUSKI
+[Release 1.3.0](CHANGELOG.md) · [Build an app](#build-an-application) · [Compare frameworks](#nuski-vs-qt-slint-dear-imgui-and-tauri) · [Benchmark results](#measured-results) · [API guide](docs/agent-quickstart.md) · [License](#licensing-and-support)
 
-**The Zero-Dependency, GPU-First C++20 Native Desktop Application & UI Framework**
+![Nuski Benchmark Workbench displaying a five-framework comparison with desktop intervals and interactive sample history](docs/assets/benchmark-workbench.png)
 
-*Sub-millisecond 1080p microbenchmarks · Single-binary deployment · Zero MOC · Zero QML/JS VM · Zero 3rd-party C/C++ libraries*
+The [Benchmark Workbench](src/workbench/main.cpp) is a Nuski application. Its bars use Nuski's painter and its sample traces use `Nuski::canvas`. **Use this checkout to reproduce the measurements.** It adds the workbench, comparison suite and faster Metal and software paths for opaque, pixel-aligned rectangles to the [v1.3.0 release](https://github.com/kuzkicom/nuski/tree/v1.3.0).
 
-<p align="center">
-  <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++20" />
-  <img src="https://img.shields.io/badge/3rd--Party%20C%2FC%2B%2B-0%20Libraries-00E5FF?style=for-the-badge&labelColor=0F172A" alt="Zero 3rd-Party C/C++ Libraries" />
-  <img src="https://img.shields.io/badge/Probe%20budget-1.5%20MiB-10B981?style=for-the-badge&labelColor=0F172A" alt="Stripped minimal probe budget 1.5 MiB" />
-  <img src="https://img.shields.io/badge/CMake%20targets-22-06B6D4?style=for-the-badge&labelColor=0F172A" alt="22 CMake targets" />
-</p>
+## What you can build
 
-<p align="center">
-  <img src="https://img.shields.io/badge/1080p%20CPU-2%2C097%20FPS-8B5CF6?style=flat-square&labelColor=0F172A" alt="1080p CPU 2097 FPS" />
-  <img src="https://img.shields.io/badge/5%25%20Damage-10%2C872%20FPS-0EA5E9?style=flat-square&labelColor=0F172A" alt="5% Damage 10872 FPS" />
-  <img src="https://img.shields.io/badge/100K%20List-41%2C380%20FPS-10B981?style=flat-square&labelColor=0F172A" alt="100K List 41380 FPS" />
-  <a href="https://github.com/kuzkicom/nuski/actions/workflows/quality.yml"><img src="https://github.com/kuzkicom/nuski/actions/workflows/quality.yml/badge.svg" alt="Nuski quality checks" /></a>
-  <img src="https://img.shields.io/badge/Complexity-Max%20CCN%2010-3B82F6?style=flat-square&labelColor=0F172A" alt="Max CCN 10" />
-  <img src="https://img.shields.io/badge/Platforms-Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-334155?style=flat-square&labelColor=0F172A" alt="Linux Windows macOS" />
-  <img src="https://img.shields.io/badge/License-GPLv3%20%7C%20Commercial-22C55E?style=flat-square&labelColor=0F172A" alt="GPLv3 or Commercial License" />
-</p>
+- **Editors and desktop utilities.** The [settings example](examples/settings/main.cpp) manages a document, an independent preview window, commands, undo, persistent state and close confirmation. See [desktop controls](docs/buttons.md), [text input](docs/text-input.md) and [background tasks](docs/desktop-foundations.md).
+- **Engineering tools and dashboards.** Combine docking, virtual lists and tables, real-time charts and PDF export. The [workbench](src/workbench/plots.h) demonstrates interactive charting. The [holo module](include/nuski/holo) adds meshes, heightfields, cartography and technical drafting.
+- **Testable interfaces.** Run the same widget tree in a native window or headlessly. Stable semantic IDs let tests drive controls, compare snapshots and capture frames. The Gallery and Apex suites each exercise 432 layout configurations. See [testing](docs/testing.md).
 
-<sub>*Measurements and badges below reflect recorded Linux x86_64 `-O3 -flto` development builds and synthetic microbenchmarks (`bench_nuski`); results vary by hardware, OS, drivers, and workload and are not contractual warranties.*</sub>
+| Platform | Native window | GPU path | Accessibility |
+| --- | --- | --- | --- |
+| Linux | Wayland or X11 via XCB | Vulkan | AT-SPI2 |
+| macOS | Cocoa | Metal | NSAccessibility |
+| Windows | Win32 | Direct3D 12 | UI Automation |
 
-<br />
+Both raw and managed windows default to GPU-first rendering with software fallback. [Choose software explicitly](docs/application.md) for deterministic headless testing or CPU-readable images. System integration uses native APIs, including Objective-C++ glue on macOS. The [Linux runtime checks](scripts/check_contracts.py) restrict linked libraries to libstdc++, libm, libgcc_s and libc. Optional runtime loads cover Wayland, XCB, xkbcommon, Vulkan, PulseAudio and ALSA. See [data and platform notices](THIRD_PARTY_NOTICES.md).
 
-<img src="docs/assets/nuski-hero.jpg" alt="Nuski — Zero-Dependency C++20 Native UI Framework" width="100%" />
+## Try the workbench
 
-</div>
+From the repository root, use CMake 3.24+, Ninja, Python 3.10+ and a C++20 toolchain. On Windows use an x64 Visual Studio developer prompt, `python` and `build\compare\nuski_bench.exe`. On macOS install the Xcode command-line tools.
 
----
+```sh
+# Build the native viewer and Nuski probe. No peer frameworks required.
+python3 scripts/benchmark.py --build-only
+./build/compare/nuski_bench
+```
 
-**[Release status](CHANGELOG.md)** · **Nuski v1.3.0** is the current `1.x` release across all 22 exported CMake modules with active `1.x` source compatibility. See the [migration guide](docs/compatibility.md#migration-from-07-to-10) for upgrading from `0.x`.
+Choose a machine and scene. **Cadence** shows the median, P95 and P99 with a trace of every measured interval. Select a framework in the trace menu to see where it was timed. Scroll to zoom, drag to pan and reset to fit. **Process** compares startup, active CPU and resident memory for the main process. It excludes helpers such as WebView renderers. **Open report** adds a run and **Export CSV** saves all its samples.
 
-## Why Nuski?
+Install the [optional prerequisites](docs/benchmarks.md#prerequisites) to compare other toolkits. Each runs as a separate program. Keep the windows visible on the same display throughout the run.
 
-Modern desktop frameworks force an ugly compromise: ship **50–150+ MB** of Qt/Electron runtimes, meta-object preprocessors (`moc`), embedded JavaScript engines, and dozens of third-party C libraries (`ICU`, `HarfBuzz`, `FreeType`, `Skia`, `OpenSSL`, `SQLite`, `libdbus`) — or give up rich layout, complex scripts, accessibility, vector export, and developer ergonomics.
+```sh
+# Build once. Leave out --all for Nuski alone, or use --with qt imgui for a subset.
+python3 scripts/benchmark.py --all --internal --build-only
 
-**Nuski refuses that trade-off.** Every core subsystem — from the 1-draw-call Vulkan/Metal/D3D12 SDF renderer and AVX2 software rasterizer to the OpenType/BiDi text shaper, pure C++20 D-Bus AT-SPI2/UIA/Cocoa accessibility bridges, recursive IDE docking workspace, 2D CSS Grid, spring/FLIP animation engine, Canvas2D/charts/vector PDF 1.4 writer, durable CRC32C WAL store, non-blocking HTTP/WebSocket stack (with pluggable TLS transport), and built-in F12 DevTools HUD — is written in **standard C++20** with **zero bundled third-party C/C++ framework libraries** (using platform OS APIs/runtime loaders and derived Unicode/CLDR data documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+# Run when the machine is idle. Supply the actual refresh rate or omit --refresh-hz.
+python3 scripts/benchmark.py --all --run-only --refresh-hz 60
+python3 scripts/benchmark.py --suite offscreen --all --internal --run-only
+./build/compare/nuski_bench
+```
 
-- **[Binary sizes](#binary-size-reference-release-lto-stripped)** are measured separately for a low-level headless probe, a minimal managed application, the two-window settings application and both galleries. The Linux CI report includes compiler and architecture details.
-- **Tested rendering parity across CPU & GPU paths**: shared 256-entry stem-darkening LUT and SDF coverage math tested across scalar, SSE2, AVX2, NEON, Vulkan 1.1, Metal, and Direct3D 12 configurations.
-- **Built for both humans and autonomous agents**: native F12 live inspector HUD, read-only passive audits, and deterministic NDJSON-RPC 2.0 automation with headless virtual clocks.
-- **[Browse the documentation offline](docs/reading-offline.md)** with [Shadow Wiki](https://github.com/kuzkicom/shadow-wiki). Open the checkout, search by topic and follow links straight to the source.
-- **[Application guide](docs/application.md)** shows how to open a GPU-first window, share resources across windows, and run the same widget tree headlessly. The [settings example](examples/settings/main.cpp) demonstrates keyboard navigation, live previews and close confirmation.
-- **[Desktop state and background work](docs/desktop-foundations.md)** covers shared selection, asynchronous loading, scoped commands and undo history.
-- **[Text input](docs/text-input.md)** explains composition, undo, privacy and native range handling for plain and rich editors.
-- **[Quality checks](docs/testing.md)** treat compiler warnings as errors, run ASan, UBSan and LSan, compare GPU and CPU rendering, and exercise 432 Gallery and 432 Apex configurations. The complexity limit is 10 per function.
+**Run desktop** and **Offscreen** launch the available probes from the workbench. The default output is `build/compare/desktop.json`. The pixel diagnostic writes `build/compare/comparison.json`. An explicit `--all` requires all five programs to complete the chosen protocol. [Reproduction guide and raw data](docs/benchmarks.md).
 
----
+To compare the two Metal renderers, select **M4 Metal** in the machine menu. On a Mac, choose **Run Metal** or run `python3 scripts/benchmark_metal.py --jobs 8`. The first build fetches the optional peer sources. [Metal protocol and charts](docs/benchmarks.md#metal-on-macos).
 
-## 5-Minute Quickstart (Human & AI-Agent Friendly)
+## Nuski vs Qt, Slint, Dear ImGui and Tauri
 
-### 1. Consume via CMake `FetchContent` or Installed SDK
+| Toolkit | How you build the UI | Where it fits | Visible benchmark |
+| --- | --- | --- | --- |
+| **Nuski** | Link C++20 modules and use retained widgets, reactive values and an optional C++ builder API. | Native editors and engineering tools that need custom rendering, accessibility and programmatic inspection of the same tree. | [A managed window and custom widget](benchmarks/desktop/nuski.cpp) submit through the platform GPU presenter. |
+| **Qt** | Use [C++ Widgets](https://doc.qt.io/qt-6/qtwidgets-index.html) or [Qt Quick](https://doc.qt.io/qt-6/qtquick-index.html). Package the modules and plugins the app uses. | Conventional desktop controls, existing Qt code or a QML application. | [Qt Quick](benchmarks/peers/desktop_qt.cpp) updates reusable scene graph rectangles in C++. |
+| **Slint** | Compile declarative [components](https://docs.rs/slint/latest/slint/) and connect them to application code. | Desktop and embedded interfaces that share a declarative design. | [Rust and Slint](benchmarks/slint/src/desktop.rs) update a rectangle repeater with Winit and FemtoVG. |
+| **Dear ImGui** | Issue immediate-mode C++ calls every frame and integrate [platform and renderer backends](https://github.com/ocornut/imgui/blob/master/docs/BACKENDS.md). | [Tools and debug panels](https://github.com/ocornut/imgui) inside an existing rendering loop. | [ImGui draw lists](benchmarks/peers/desktop_imgui.cpp) use the official GLFW and OpenGL 3 backends. The [macOS probe](benchmarks/metal/imgui.mm) uses GLFW and Metal. |
+| **Tauri** | Connect a web frontend to a [Rust host](https://v2.tauri.app/concept/architecture/) through commands and events. | Reuse HTML, CSS and JavaScript with the [platform WebView](https://v2.tauri.app/reference/webview-versions/). | [Canvas 2D](benchmarks/tauri/ui/probe.js) animates on `requestAnimationFrame` without pixel readback. |
+
+See the [application comparison guide](docs/benchmarks.md#comparing-desktop-applications) for a shared table-view scenario, automation options and deployment considerations.
+
+## Measured results
+
+### Metal on Apple M4
+
+The optimized path packs opaque, pixel-aligned fills into 12-byte instances. The general shader row uses the same Nuski build with that path disabled. These scenes isolate rectangle rendering. Text, rounded corners, shadows and complex clips can take other paths.
+
+The first three numeric columns give **median GPU time in µs**. The remaining columns cover scrolling only. The number after each configuration gives the drawable limit. Each cell summarizes 600 frames across five launches. All 9,000 measured frames had presentation timestamps.
+
+<!-- metal-results:start -->
+
+With **three drawables and no adaptive pacing**, Nuski used **13.4%, 23.3% and 36.7% less median GPU time** relative to Dear ImGui 1.93.1 for tiles, bars and scrolling. With **two drawables** and Nuski pacing enabled, Nuski used **20.3%, 18.5% and 23.1% less median GPU time** relative to two-drawable ImGui.
+
+**[Raw frames](benchmarks/results/metal/macos-arm64.json)** macOS 27.3.1 · Apple M4 · 960 × 600 physical px · 2026-12-31 UTC
+
+| Metal configuration | 60 tiles | 320 bars | 960 scrolling tiles | Host (µs) | Drawable wait (ms) | Age P50 / P99 (ms) | Shown (Hz) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nuski general · 3 | 282.12 | 299.21 | 302.00 | 131.65 | 16.36 | 65.38 / 65.44 | 60.00 |
+| Nuski optimized · 3 | 35.50 | 54.73 | 43.58 | 162.46 | 16.33 | 65.38 / 65.45 | 60.00 |
+| Dear ImGui · 3 | 41.00 | 71.31 | 68.83 | 185.58 | 16.40 | 65.38 / 65.43 | 60.00 |
+| Nuski optimized + pacing · 2 | 35.25 | 36.98 | 37.83 | 162.00 | 2.70 | 35.09 / 39.44 | 60.00 |
+| Dear ImGui · 2 | 44.25 | 45.38 | 49.19 | 185.56 | 16.39 | 48.70 / 48.76 | 60.00 |
+
+<!-- metal-results:end -->
+
+With two drawables and adaptive pacing, Nuski started work closer to presentation. It moved most of the wait ahead of frame construction, leaving the event loop free. **Age** runs from frame construction through presentation and excludes that earlier delay. Measuring input latency would require an input event and a display endpoint. All configurations sustained 60 Hz. The optimized path also increased median host work for scrolling versus Nuski’s general shader. [Explore the workbench](docs/assets/metal-benchmark.png) or [reproduce the comparison](docs/benchmarks.md#metal-on-macos).
+
+### Visible desktop windows
+
+The five-framework desktop and offscreen runs below predate the Metal changes. They retain their original source fingerprints. The desktop ImGui row uses OpenGL. Use the dedicated experiment above for Metal GPU times.
+
+**Each scene shows median / P95 / P99 callback intervals in milliseconds.** Five rotated rounds give 600 individual intervals per framework per scene after warmup. Each scene occupies 960 × 600 logical pixels. The machine names link to raw data, including startup times, CPU and memory samples. **First** is median elapsed time from process launch to the first reported callback. **Long gaps** counts intervals above 1.5 refresh periods across all 1,800 observations.
+
+The clock stops at different points, from a WebView drawing callback to return from a buffer swap. Display pacing, buffering and scheduling affect the result. A callback can arrive before a frame reaches the screen. Use the [timing points](docs/benchmarks.md#measurement-protocol) to interpret each row. These intervals cannot establish GPU execution time, input latency or displayed FPS.
+
+<!-- desktop-results:start -->
+
+**[macOS](benchmarks/results/desktop/macos-arm64.json)** 27.3.1 · Apple M4 · 960 × 600 physical px · 60 Hz · 2026-12-31 UTC
+
+| Framework | API | 60 tiles | 320 bars | 960 scrolling tiles | Long gaps | First (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Nuski 1.3.0 | Metal | 16.66 / 16.83 / 16.92 | 16.67 / 16.77 / 16.97 | 16.66 / 16.81 / 16.91 | 0 | 160.6 |
+| Qt 6.12.1 | Metal | 16.66 / 18.57 / 18.69 | 16.67 / 18.58 / 18.70 | 16.66 / 18.35 / 18.67 | 0 | 162.3 |
+| Slint 1.19.1 | OpenGL | 16.67 / 16.73 / 16.90 | 16.67 / 16.74 / 16.79 | 16.66 / 16.92 / 17.54 | 0 | 219.4 |
+| Dear ImGui 1.93.1 | OpenGL | 13.31 / 16.76 / 16.84 | 12.95 / 13.80 / 16.59 | 8.31 / 13.80 / 13.85 | 0 | 176.0 |
+| Tauri 2.13.1 | Canvas2D | 17.00 / 19.00 / 19.00 | 17.00 / 19.00 / 19.00 | 17.00 / 19.00 / 19.00 | 0 | 261.9 |
+
+**[Windows](benchmarks/results/desktop/windows-x64.json)** 10.0.26300 · 12th Gen Intel(R) Core(TM) i5-12500H · 1200 × 750 physical px · 165 Hz · 2026-12-31 UTC
+
+| Framework | API | 60 tiles | 320 bars | 960 scrolling tiles | Long gaps | First (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Nuski 1.3.0 | D3D12 | 6.33 / 6.64 / 8.03 | 6.79 / 7.03 / 7.30 | 6.48 / 6.66 / 6.80 | 6 | 78.9 |
+| Qt 6.12.1 | D3D11 | 1.43 / 1.86 / 2.63 | 1.69 / 2.05 / 2.39 | 1.89 / 2.29 / 2.46 | 0 | 100.7 |
+| Slint 1.19.1 | OpenGL | 15.96 / 16.27 / 16.36 | 16.04 / 16.23 / 16.30 | 15.94 / 16.22 / 16.40 | 1789 | 722.9 |
+| Dear ImGui 1.93.1 | OpenGL | 16.01 / 16.28 / 16.36 | 15.87 / 16.27 / 16.40 | 15.86 / 16.29 / 16.37 | 1764 | 282.6 |
+| Tauri 2.13.1 | Canvas2D | 7.60 / 8.40 / 8.70 | 7.60 / 8.40 / 8.60 | 7.50 / 8.30 / 8.50 | 1 | 251.2 |
+
+Qt Quick used `QSG_NO_VSYNC=1` after its default configuration timed out twice. Nuski used DXGI interval zero. See [Windows reproduction](docs/benchmarks.md#run-a-comparison).
+
+
+<!-- desktop-results:end -->
+
+**Reading these runs.** On the M4, Nuski, Qt Quick and Slint all had median scrolling intervals near 16.66 ms. Their P99 values were 16.91, 18.67 and 17.54 ms respectively. On Windows, Nuski reported 6.48 ms median and 6.80 ms P99 for scrolling. The display period was about 6.06 ms. Qt often returned before a display period elapsed. Slint and Dear ImGui ran close to 16 ms per callback, which explains their large counts above the 9.09 ms threshold. Those counts are not dropped-frame totals.
+
+**Linux timing awaits an idle run.** The [provisional Linux samples](benchmarks/results/provisional/linux-x64.json) came from a busy workstation and stay out of the comparison tables and default charts.
+
+### Offscreen pixel diagnostics
+
+**Median / P95 in µs per frame, lower is faster for this task.** Each program produces a CPU-readable 960 × 600 RGBA image. Two reference frames per scene must match the expected checksums. The 125 samples are means of 16 frames each, so these percentiles smooth over individual stalls.
+
+This suite exercises Nuski's software fallback, QPainter on QImage, Slint's software renderer, a specialized ImGui CPU backend and Tauri Canvas 2D with readback. Use it for headless rendering and readback costs. Hardware-accelerated desktop applications take the paths above.
+
+<!-- benchmark-results:start -->
+
+**[macOS](benchmarks/results/macos-arm64.json)** 27.3.1 · Apple M4 · arm64 · AppleClang-21.0.0.21000503 · WebView 22626.1.17.11.7 · 2026-12-31 UTC
+
+| Framework | 60 tiles | 320 bars | 960 tiles |
+| --- | ---: | ---: | ---: |
+| Nuski 1.3.0 | 86.7 / 148.0 | 143.4 / 154.3 | 113.0 / 118.6 |
+| Qt 6.12.1 | 59.5 / 72.6 | 152.5 / 154.4 | 70.6 / 72.1 |
+| Slint 1.19.1 | 75.1 / 77.0 | 207.8 / 210.6 | 352.0 / 356.8 |
+| Dear ImGui 1.93.1 | 178.9 / 182.5 | 207.9 / 225.3 | 165.2 / 179.8 |
+| Tauri 2.13.1 | 250.0 / 250.0 | 687.5 / 687.5 | 437.5 / 500.0 |
+
+**[Windows](benchmarks/results/windows-x64.json)** 10.0.26300 · 12th Gen Intel(R) Core(TM) i5-12500H · AMD64 · MSVC-19.44.35230.0 · WebView 159.0.4402.78 · 2026-12-31 UTC
+
+| Framework | 60 tiles | 320 bars | 960 tiles |
+| --- | ---: | ---: | ---: |
+| Nuski 1.3.0 | 145.1 / 211.7 | 254.4 / 262.1 | 321.0 / 342.5 |
+| Qt 6.12.1 | 141.8 / 144.7 | 641.9 / 661.9 | 289.5 / 309.1 |
+| Slint 1.19.1 | 169.4 / 174.2 | 448.7 / 469.7 | 984.1 / 1,001.4 |
+| Dear ImGui 1.93.1 | 153.2 / 161.1 | 236.4 / 242.0 | 312.4 / 320.5 |
+| Tauri 2.13.1 | 793.8 / 1,556.3 | 950.0 / 2,393.8 | 1,056.2 / 3,275.0 |
+
+#### What changed in the software renderer
+
+For one- and two-pixel spans Nuski now stores the pixels directly. A single-threaded full redraw of opaque, pixel-aligned rectangles also skips tile binning. The table shows earlier → current median µs per frame. These are separate runs on the same hosts. Changes in system load can affect the difference.
+
+| Earlier report | 60 tiles | 320 bars | 960 tiles |
+| --- | ---: | ---: | ---: |
+| [macOS](benchmarks/results/baseline/macos-arm64.json) | 121.9 → 86.7 | 344.0 → 143.4 | 181.3 → 113.0 |
+| [Windows](benchmarks/results/baseline/windows-x64.json) | 228.9 → 145.1 | 1,214.6 → 254.4 | 472.2 → 321.0 |
+
+### Nuski application workloads
+
+Median µs per operation across 25 iterations of [bench_nuski](tests/bench_nuski.cpp). These are separate Nuski-only tests. The list, table and chart timings stop at draw-list generation. The 1080p tests render pixels and verify matching full and incremental output.
+
+| Operation | macOS | Windows |
+| --- | ---: | ---: |
+| 1080p software redraw, 8 workers | 176.1 | 651.5 |
+| 1080p incremental hover update, 8 workers | 40.7 | 85.2 |
+| Warm 1,000-widget frame | 26.6 | 81.3 |
+| Change one label in that tree | 322.9 | 555.5 |
+| Scroll a 100,000-item list | 8.5 | 24.2 |
+| Scroll a 100,000-row table | 27.8 | 85.6 |
+| 100,000-point chart, M4 and LTTB reductions | 1,355.0 | 2,294.3 |
+| Audit 500 labels | 98.5 | 226.3 |
+
+<!-- benchmark-results:end -->
+
+### Linux executable sizes
+
+The [Release LTO size report](docs/assets/linux-binary-sizes.json) records GCC 16.2.1 on x86-64 before and after GNU `strip`. The 1.5 MiB limit applies only to the stripped `nuski_minimal` headless probe. Executable sizes exclude assets, system runtimes, Python and all peer programs. They do not measure installed application size.
+
+<!-- binary-sizes:start -->
+
+| Linux executable | Before strip | Stripped |
+| --- | ---: | ---: |
+| `nuski_minimal` | 1.32 MiB | 1.11 MiB |
+| `nuski_managed_minimal` | 2.31 MiB | 1.92 MiB |
+| `nuski_settings` | 3.80 MiB | 3.11 MiB |
+| `desktop-nuski` | 2.26 MiB | 1.88 MiB |
+| `compare-nuski` | 0.13 MiB | 0.10 MiB |
+| `nuski_bench` | 3.45 MiB | 2.83 MiB |
+| `nuski_gallery` | 3.99 MiB | 3.28 MiB |
+| `nuski_gallery_apex` | 3.80 MiB | 3.15 MiB |
+
+<!-- binary-sizes:end -->
+
+## Build an application
+
+Create `main.cpp` with a reactive counter. The state outlives the application and its widget callbacks. Each button click updates the label through a binding.
+
+```cpp
+#include <nuski/app/application.h>
+#include <nuski/core/reactive.h>
+#include <nuski/ui/dsl.h>
+#include <string>
+
+int main() {
+    using namespace nuski;
+    using namespace nuski::ui;
+    Observable<int> count(0);
+    auto caption = makeComputed([&] { return "Count " + std::to_string(count.get()); }, count);
+
+    app::Application application;
+    auto root = dsl::col(
+        dsl::label().id("counter/value").bind(caption),
+        dsl::button("Increment", ButtonVariant::Primary).id("counter/add")
+            .onClick([&] { count.set(count.get() + 1); })
+    ).gap(12.f).padding(20.f).build();
+    if (!application.createWindow(std::move(root))) return 1;
+    application.run();
+}
+```
+
+Use this `CMakeLists.txt` for the released libraries. With an installed SDK, replace the block from `include(FetchContent)` through `FetchContent_MakeAvailable` with `find_package(Nuski 1.3 CONFIG REQUIRED COMPONENTS app)`.
 
 ```cmake
+cmake_minimum_required(VERSION 3.24)
+project(Counter LANGUAGES C CXX)
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
-  GIT_TAG        v1.3.0
-)
+  GIT_TAG v1.3.0)
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(Nuski)
-
-add_executable(my_app main.cpp)
-target_link_libraries(my_app PRIVATE Nuski::app Nuski::agent)
+add_executable(counter main.cpp)
+target_compile_features(counter PRIVATE cxx_std_20)
+target_link_libraries(counter PRIVATE Nuski::app)
 ```
-
-The starter links `Nuski::app` for managed windows and `Nuski::agent` for headless audits. With an installed SDK, use `find_package(Nuski 1.0 CONFIG REQUIRED COMPONENTS app agent)` and the same link line. Apps that manage their own event loop and presenter can still link `Nuski::ui` and `Nuski::gpu` directly.
-
-For a prebuilt SDK, choose a [matching toolchain](docs/compatibility.md#compiler--distribution-compatibility-matrix) and [verify the signed ZIP offline](SECURITY.md#release-artifact-verification) with `verify_sdk.py` before extraction. Build the [standalone `examples/settings` project](docs/agent-quickstart.md#build-the-standalone-settings-example) without a checkout. Use `<nuski/core/version.h>` to compare the header and linked library versions.
-
-### 2. Scaffold an App, Query Exact APIs, or Drive via MCP
 
 ```sh
-# Scaffold a clean MIT-0 starter app or custom Widget subclass
-python3 scripts/nuski_scaffold.py new-app my_app --out ./my_app
-python3 scripts/nuski_scaffold.py new-widget StatusCard --out ./my_app/widgets
-
-# Zero-hallucination API symbol lookup (used by coding agents)
-python3 scripts/nuski_api.py --symbol dsl::col
-python3 scripts/nuski_api.py --signals ToggleSwitch
-
-# Launch the 5-tool pure-stdlib MCP server for headless visual & accessibility QA
-python3 scripts/nuski_mcp.py --binary ./build/sanitize/nuski_gallery_apex
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+./build/counter
 ```
 
-For AI coding assistants (Cursor, Claude Code, Codex, Antigravity, Copilot), point your agent at [llms.txt](llms.txt) and [docs/agent-quickstart.md](docs/agent-quickstart.md).
+For multiple windows, dialogs and headless audits, follow the [application guide](docs/application.md) or [standalone settings project](docs/agent-quickstart.md#build-the-standalone-settings-example). Check the [compiler matrix and migration notes](docs/compatibility.md) and [verify downloaded SDKs](SECURITY.md#release-artifact-verification).
 
----
+## Modules
 
-## Nuski vs Qt 6 — Speed, Footprint & Capabilities
+Link the highest-level targets your application uses. CMake supplies their public dependencies. The [API specification](docs/nuski_api_spec.json) records declarations and owning headers for the 22 exported modules.
 
-<p align="center">
-  <img src="docs/assets/nuski-vs-qt-performance.jpg" alt="Nuski vs Qt 6 — Speed, Binary Footprint & Zero Dependencies" width="100%" />
-</p>
-
-<br />
-
-<p align="center">
-  <img src="docs/assets/nuski-vs-qt-architecture.jpg" alt="Nuski vs Qt 6 — Architecture & Capabilities Comparison" width="100%" />
-</p>
-
-### Head-to-Head Comparison
-
-| Dimension | **Nuski** | **Qt 6 (Widgets / Quick)** |
-| --- | --- | --- |
-| **Minimal Probe Footprint (Stripped)** | **1.01 MiB** Linux x86_64 headless probe (`nuski_minimal`) | Typically **50–150+ MiB** in bundled deployments with Qt shared libs, plugins & ICU data |
-| **Full Workbench Footprint (Stripped)** | **2.94 MiB** Linux x86_64 (`nuski_gallery_apex`) | Typically **120–250+ MiB** with bundled Widgets/Quick + Charts + PDF + WebSockets + SQL |
-| **Bundled 3rd-Party C/C++ Libraries** | **0** (`DT_NEEDED`: `libstdc++`, `libm`, `libgcc_s`, `libc` only; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) | Commonly bundles external libs (`ICU`, `HarfBuzz`, `FreeType`, `OpenSSL`, `PCRE2`, `SQLite`, `libdbus`, ...) |
-| **Language & Build Pipeline** | **Pure standard C++20** — zero `moc`, zero QML/JS VM, zero custom codegen | Requires `moc` / `rcc` / `uic` codegen + QML/JS runtime for modern UIs |
-| **Declarative UI Ergonomics** | Macro-free **`nuski::ui::dsl`** (`dsl::col`, `dsl::grid`, `dsl::forEach` keyed reconciliation, lifetime-safe two-way reactive bindings) | Separate QML scripting language + C++/JS bridge boundary |
-| **Reactive Dataflow** | O(n + D) depth-bucket `thread_local` `ReactiveScheduler` + `Observable<T>` / `Computed<T>` / `ReactiveBatch` (10k diamond nodes in **6.4 ms**) | Dynamic meta-object signals/slots or QML property bindings |
-| **GPU Rendering Pipeline** | **Single-draw-call SDF + atlas** across Vulkan 1.1 (with scissor damage & validated pipeline cache), Metal, and Direct3D 12 | Multi-pass RHI / Qt Quick Scene Graph or QPainter backing store |
-| **CPU Fallback & Determinism** | Tile-binned 64×64 dirty-damage **AVX2 / SSE2 / NEON** rasterizer — **2,097 FPS** full 1080p, **10,872 FPS** at 5% dirty-tile incremental (**11,221 FPS** at 5.9% dirty area in microbenchmarks), tested parity across SIMD tiers | `QRasterPaintEngine` (single-threaded CPU rasterizer) |
-| **Typography & World Scripts** | Built-in TTF/TTC/CFF/Variable (`fvar`/`avar`/`gvar`) & Color (`COLRv0`/`CBDT`/`sbix`) fonts, UAX #9 BiDi, UAX #14 line break, UAX #29 graphemes, OpenType GSUB/GPOS, Arabic/Indic/Thai shaping | Delegates to external `HarfBuzz` + `FreeType` + `ICU` |
-| **Internationalization (`i18n`)** | Opt-in `Nuski::i18n` with **82 CLDR plural rule locales**, exact `DecimalOperand` parsing, and JSON catalogs — **0 ICU dependency** | External `lupdate`/`lrelease` `.qm` workflow + ICU runtime |
-| **Native Accessibility** | Opt-in `Nuski::a11y`: **pure C++20 Unix-socket D-Bus wire codec + Linux AT-SPI2 (zero `libdbus`)**, hand-written Win32 UIA COM providers, macOS `NSAccessibilityElement` | External `libdbus` + platform accessibility plugin DLLs |
-| **Layout & Motion** | Full **2D CSS Grid** (`MinMax`, spans, named areas, RTL), non-cyclic **Container Queries**, analytical **3-regime Springs**, and reentrancy-safe **FLIP** transitions | `QGridLayout` / `QBoxLayout` or QML anchors + basic easing animations |
-| **IDE Docking & Multi-Window** | Opt-in `Nuski::dock` recursive `Split`/`Tabs` `DockWorkspace` with live drag-drop & versioned JSON persistence; native `xdg_popup`/XCB/Win32/Cocoa popups | `QDockWidget` (outer dock areas; add-ons such as KDDockWidgets or Qt-ADS needed for full IDE docking) |
-| **2D Vector, Charts & PDF** | Opt-in `Nuski::canvas` (`Canvas2D`, TinySVG `<clipPath>`, 100k-pt M4/LTTB `ChartView` at **478 FPS**, QOI & Baseline JPEG) + `Nuski::pdf` (**Vector PDF 1.4**) | Separate add-on modules (`QtCharts`/`QtGraphs`, `QtSvg`, `QtPdf`) |
-| **Embedded Store & Networking** | Opt-in `Nuski::store` (durable **CRC32C WAL + COW MVCC + reactive live queries**) + `Nuski::net` (non-blocking HTTP/1.1, full-duplex WebSocket, pluggable TLS stream transport) | `QtSql` (requires SQLite/DB drivers) + `QtNetwork` (OpenSSL plugin) |
-| **Live DevTools & Automated QA** | Built-in **F12 `DevToolsInspector` HUD** (Tree/Contrast/Perf), **strictly read-only `auditPassive()`**, WCAG rendered-pixel contrast auditor, headless virtual-clock **NDJSON-RPC 2.0** | External GammaRay / Squish / manual screenshot tests |
-| **Code Quality & Maintainability** | [Automated suites](docs/testing.md) enforce a maximum cyclomatic complexity of 10, sanitizers and Release budgets | Broad, mature C++ framework with meta-object tooling & extensive ecosystem |
-
-<sub>*Qt is a registered trademark of The Qt Company Ltd. Nuski figures reflect stripped Linux x86_64 Release LTO builds (`bench_nuski`, `nuski_minimal`, `nuski_gallery_apex`) and are provided for informational comparison only, not as guaranteed specifications or warranties.*</sub>
-
----
-
-## Verified Release LTO Benchmarks
-
-> **Measurement Note:** The figures below come from synthetic development microbenchmarks (`./build/release/bench_nuski`, Linux x86_64 `-O3 -flto`, 8-thread `ThreadPool` where noted, 25 iterations p50). Throughput ("FPS") is calculated directly from measured per-operation times and does not represent sustained display refresh rates. Actual performance varies by hardware, drivers, compiler, OS, and application workload; no minimum performance is guaranteed.
-
-| Benchmark | Measured p50 | Effective Throughput / Details |
-| --- | ---: | --- |
-| **`sw_present_1080p`** (8T full CPU render) | **476.9 µs** | **2,097 FPS** full 1920×1080 frame on CPU · `digestMatch = 1` |
-| **`sw_present_1080p`** (8T 5% dirty-tile incremental) | **92.0 µs** | **10,872 FPS** incremental present · bit-exact parity |
-| **`sw_1080p_full_vs_5pct_damage`** (8T / 1T incremental) | **89.1 µs / 149.9 µs** | **11,221 FPS** (8T) · **6,672 FPS** (1T) at 5.9% dirty area |
-| **`widget_tree_1k_build`** (warm retained) | **52.5 µs** | **19,065 FPS** · 6,779 prims · 0 warm shape/ellipsize/raster misses |
-| **`virtual_list_100k_scroll`** | **24.2 µs** | **41,380 FPS** scrolling 100,000 virtual items |
-| **`table_view_100k_scroll`** | **61.5 µs** | **16,252 FPS** scrolling a 100,000-row multi-column table |
-| **`glyph_raster_cold_vs_warm`** | **11.4 µs** warm | 0 warm rasterizations · 2.83 ms cold (191 glyphs) |
-| **`audit_500_labels`** | **117.3 µs** | Rendered-background WCAG contrast + layout audit · 0 violations |
-| **`event_loop_10k_burst`** | **770.3 µs** | 11,000 callbacks (**~14.3M callbacks/s**) |
-| **`reactive_10k_fanout`** | **6.40 ms** | 10,000 `Computed<int>` diamond nodes · 10,000 notifications/batch |
-| **`canvas_chart_100k_m4`** | **2.09 ms** | **478 FPS** M4+LTTB decimation of 100,000 points + `Canvas2D` paths |
-| **`atspi_1k_getchildren`** | **891.2 µs** | 1,000-node AT-SPI2 D-Bus query over real Linux socketpair (**484.6 µs** wire) |
-| **`store_wal_1k_tx`** (1k durable commits / recovery) | **56.7 ms / 927.3 µs** | ~56.7 µs/tx CRC32C WAL commit · sub-millisecond full recovery |
-| **`bidi_shaping_1k_words`** | **19.93 ms** | 1,000 mixed Latin + Hebrew RTL words · 7,036 non-zero glyphs · 125 lines |
-
----
-
-## Modular Architecture (`Nuski::*`)
-
-<p align="center">
-  <img src="docs/assets/nuski-architecture.jpg" alt="Nuski Engine Architecture — Acyclic Modular CMake Libraries" width="100%" />
-</p>
-
-Nuski provides **22 acyclic static CMake libraries**. Applications link the modules they use. The Linux CI size budget applies only to the low-level rendering probe.
-
-```mermaid
-flowchart TB
-    subgraph OptIn["Opt-In Power Modules"]
-        dock["Nuski::dock"]
-        canvas["Nuski::canvas"]
-        pdf["Nuski::pdf"]
-        devtools["Nuski::devtools"]
-        i18n["Nuski::i18n"]
-        a11y["Nuski::a11y"]
-        store["Nuski::store"]
-        net["Nuski::net"]
-        desktop["Nuski::desktop"]
-        editing["Nuski::editing"]
-        richtext["Nuski::richtext"]
-        html["Nuski::html"]
-        dialogs["Nuski::dialogs"]
-        audio["Nuski::audio"]
-        holo["Nuski::holo"]
-        app["Nuski::app"]
-    end
-
-    subgraph CoreUI["UI & Agent Automation"]
-        ui["Nuski::ui"]
-        agent["Nuski::agent"]
-    end
-
-    subgraph Engine["Rendering & Platform Engine"]
-        gfx["Nuski::gfx"]
-        gpu["Nuski::gpu"]
-        win["Nuski::window"]
-    end
-
-    core["Nuski::core"]
-
-    app --> ui
-    app --> gpu
-    app --> a11y
-    html --> richtext
-    html --> core
-    editing --> core
-    richtext --> ui
-    richtext --> gfx
-    richtext --> pdf
-    dialogs --> ui
-    desktop --> core
-    desktop --> gfx
-    devtools --> agent
-    devtools --> ui
-    dock --> ui
-    dock --> win
-    canvas --> ui
-    canvas --> gfx
-    pdf --> gfx
-    pdf --> core
-    a11y --> ui
-    a11y --> core
-    i18n --> core
-    store --> core
-    net --> core
-    audio --> core
-    holo --> ui
-    holo --> gfx
-    agent --> ui
-    agent --> gfx
-    ui --> gfx
-    ui --> win
-    gpu --> gfx
-    gpu --> win
-    gfx --> core
-    win --> core
-    win --> gfx
-```
-
-### Core Modules
 | Target | Responsibilities |
 | --- | --- |
-| **`Nuski::core`** | `Signal`/`WeakRef`, O(n+D) `thread_local` `ReactiveScheduler` (`Observable`/`Computed`/`ReactiveBatch`), `EventLoop` + `ReadinessSource`, `ThreadPool`, sorted-key `JsonValue`, `Url`, NFA `Regex`, durable `AtomicFile`/`fsyncDir`/`FileLock`/`FileWatcher`, IPC, `Process`, `CliParser`, `ThemeTokens` |
-| **`Nuski::gfx`** | 64-byte `DrawPrim` + `ClipRect` POD scene, `DamageTracker`, isolated AVX2/SSE2/NEON `SoftwareBackend`, shared `sdf_common.h`, TTF/TTC/CFF/Variable/Color fonts, UAX #9 BiDi, UAX #14 line break, UAX #29 graphemes, OpenType GSUB/GPOS/Arabic/Indic/Thai shaper, Skyline atlas, PNG/TinySVG, `VectorSink` |
-| **`Nuski::window`** | Shared per-loop Display/Session (`Wayland` + `xdg_popup`, `XCB`, `Win32`, `Cocoa`, `Headless`), generation-checked `WindowManager`, IME, clipboard, `SoftwarePresenter` |
-| **`Nuski::desktop`** | Optional system tray, notifications, desktop URL/file opening, and asynchronous D-Bus sessions |
-| **`Nuski::gpu`** | Single-draw-call SDF+atlas presenters (`Vulkan` 1.1 with scissor damage & validated pipeline cache, `Metal`, `D3D12`, `HybridPresenter`) with precompiled offline SPIR-V/MSL/HLSL shaders |
-| **`Nuski::ui`** | Retained `Widget` tree, collision-free 64-bit `NodeId`, immutable `SemanticSnapshot`/`SemanticDelta`, `FlexBox`, 2D CSS `GridBox`, `ContainerQueryBox`, `OverlayStack`, 3-regime `SpringSolver`, `FlipAnimator`, macro-free `nuski::ui::dsl`, `VirtualList`, `TableView`, `TreeView`, desktop/rich/text RTL controls |
-| **`Nuski::agent`** | Headless `AgentClock`, NDJSON-RPC 2.0 semantic tree & actionability driver, active `runAudits()` + strictly read-only `auditPassive()` (layout, occlusion, min target size, silent truncation, scroll ownership, WCAG rendered contrast, `perf.counters`) |
+| `Nuski::app` | Managed windows, event dispatch, shared fonts, presentation and shutdown |
+| `Nuski::core` | Signals, reactive data, tasks, event loops, files, processes, IPC, JSON and URLs |
+| `Nuski::gfx` | Draw lists, text layout and shaping, fonts, atlases, image codecs, damage tracking and CPU rendering |
+| `Nuski::window` | Native and headless surfaces, input, IME, clipboard, transfers and software presentation |
+| `Nuski::gpu` | Vulkan, Metal and Direct3D 12 presenters with software fallback |
+| `Nuski::ui` | Retained controls, flex and grid layout, virtual lists, tables, trees, animations and semantic snapshots |
+| `Nuski::desktop` | Tray icons, notifications, external opening and D-Bus sessions |
+| `Nuski::agent` | Semantic inspection, actions, screenshots, audits, visual diffs and trace replay |
+| `Nuski::devtools` | Live inspector and frame profiler |
+| `Nuski::a11y` | AT-SPI2, UI Automation and macOS accessibility bridges |
+| `Nuski::i18n` | Translation catalogs, plural rules, message formatting and text direction |
+| `Nuski::dock` | Split and tab workspaces, drag zones, transfers and saved layouts |
+| `Nuski::canvas` | Canvas2D, ChartView, M4 and LTTB downsampling, QOI and JPEG |
+| `Nuski::holo` | Scientific and geospatial views, 3D meshes, heightfields and drafting |
+| `Nuski::editing` | UTF-8 selections, multi-caret edits, piece buffers, paging and checkpoints |
+| `Nuski::richtext` | Document layout, editing, variable-height viewports and pagination |
+| `Nuski::html` | HTML parsing and document views |
+| `Nuski::pdf` | Vector PDF writing, metadata and compression |
+| `Nuski::dialogs` | Color and font pickers |
+| `Nuski::store` | Transactions, snapshots, reactive prefix queries and a write-ahead log |
+| `Nuski::net` | Nonblocking HTTP/1.1 and WebSocket clients with pluggable TLS transport |
+| `Nuski::audio` | WAV decoding, mixing, native output and a headless backend |
 
-### Opt-In Modules
-| Target | Responsibilities |
-| --- | --- |
-| **`Nuski::app`** | Managed windows, shared fonts, event dispatch, accessibility, rendering and shutdown |
-| **`Nuski::editing`** | UTF-8 byte selections, multi-caret edits, incremental line indexes, paged text and recoverable checkpoints |
-| **`Nuski::richtext`** | Document model, layout, rich text editing, variable-height block viewports and pagination |
-| **`Nuski::html`** | HTML parsing and document views |
-| **`Nuski::dialogs`** | Color and font pickers |
-| **`Nuski::i18n`** | 82 CLDR plural rule locales, exact `DecimalOperand` parsing, JSON translation catalogs, locale RTL detection |
-| **`Nuski::a11y`** | Pure C++20 Unix-socket D-Bus wire codec + Linux AT-SPI2 bridge (zero `libdbus`), XDG Portal color scheme, Win32 UIA COM providers, macOS `NSAccessibilityElement` |
-| **`Nuski::dock`** | Recursive `Split`/`Tabs` `DockWorkspace`, live drag-drop zones, transactional `Widget::take()` transfers, tear-off hooks, versioned JSON persistence |
-| **`Nuski::canvas`** | `Canvas2D` vector paths/gradients/clips, M4/LTTB real-time `ChartView`, pure C++20 QOI & Baseline JPEG codecs |
-| **`Nuski::pdf`** | Pure C++20 Vector PDF 1.4 export (`PdfWriter` implementing `gfx::VectorSink`, vector paths, gradients, text, Flate streams) |
-| **`Nuski::devtools`** | Live F12 `DevToolsInspector` overlay HUD (Semantic Tree, Contrast Audits, Live Perf Counters) ignored by host layout/hit-testing |
-| **`Nuski::store`** | Durable CRC32C write-ahead log (WAL), copy-on-write MVCC snapshots, prefix scans, reactive cross-loop `watchPrefix` live queries |
-| **`Nuski::net`** | Non-blocking `EventLoop`-integrated HTTP/1.1 client, full-duplex RFC 6455 WebSocket client, pluggable TLS stream transport |
-| **`Nuski::audio`** | Pure C++20 WAV decoder, 32-voice 4-bus lock-free SPSC software mixer with pitch/pan/anti-click ramps/soft limiter, deterministic headless `renderFrames()`, and runtime-loaded Linux Pulse/ALSA, Win32, and macOS CoreAudio backends |
-| **`Nuski::holo`** | Pure C++20 SIMD-accelerated (AVX2/NEON/SWAR) scientific & 3D/2.5D/geospatial instrument engine (`HoloFb` + half-res Z-buffer, analytical SDF/AA primitives, 3D parametric meshes, geological cutaway heightfields, planetary spheres & translucent rings, 6-projection `HoloGeo`, 12 MiB LRU `BackdropCache`, P31 afterglow + 2.5× optical loupe, and read-fence-safe streaming `HoloViewport`) |
+## Build and verify this checkout
 
-### Strict Runtime Dependency Contract (Linux)
-
-```text
-DT_NEEDED (readelf -d):   libstdc++.so.6 · libm.so.6 · libgcc_s.so.1 · libc.so.6
-Runtime dlopen allowlist: libwayland-client.so.0 · libxcb.so.1 · libxkbcommon.so.0 · libvulkan.so.1 · libpulse-simple.so.0 · libasound.so.2
+```sh
+cmake --preset release
+cmake --build --preset release --parallel 6
+./build/release/nuski_settings
+./build/release/nuski_gallery
+./build/release/nuski_gallery_apex --headless-audit --export-pdf build/nuski_apex.pdf
+./build/release/nuski_bench
+./build/release/bench_nuski
 ```
 
-Zero `libdbus`, zero `libxkbcommon-x11`, zero `HarfBuzz`, zero `FreeType`, zero `ICU`, zero `Skia`, zero `SQLite`, zero `OpenSSL`.
-
----
-
-## Pure C++20 Declarative UI (Zero MOC, Zero QML)
-
-Build reactive, accessible, GPU-accelerated interfaces with standard C++20 — full IDE autocompletion, compile-time type checking, and lifetime-safe bindings:
-
-```cpp
-#include <nuski/core/reactive.h>
-#include <nuski/ui/dsl.h>
-
-using namespace nuski;
-using namespace nuski::ui;
-
-Observable<int> count(0);
-Observable<bool> liveMode(true);
-auto status = makeComputed([&] {
-    return "Frames processed: " + std::to_string(count.get());
-}, count);
-
-auto root = dsl::col(
-    dsl::label("Nuski Control Deck", 20.0f).id("deck/title"),
-    dsl::label().id("deck/status").bind(status),
-    dsl::grid(
-        {GridTrack::fr(1.0f), GridTrack::minMax(140.0f, 1.0f, true)},
-        dsl::toggle("Live Telemetry").id("deck/live").bind(liveMode),
-        dsl::button("Step Frame", ButtonVariant::Primary)
-            .id("deck/step")
-            .onClick([&] { count.set(count.get() + 1); })
-    ).gap(12.0f)
-).id("deck/root").gap(10.0f).padding(16.0f).build();
-```
-
----
-
-## Desktop buttons
-
-Use `dsl::button("Save", ButtonVariant::Primary)` for the main action and `dsl::button("Cancel")` for the default tonal style. Chain `.buttonSize(ButtonSize::Compact)` for a 30 px toolbar or settings row. The [button guide](docs/buttons.md) covers all six styles, tool buttons, toggles, menus, split actions, loading and destructive confirmations.
-
-## Build, Showcase & Verification
-
-Presets are defined in [CMakePresets.json](CMakePresets.json) (`debug`, `release`, `native`, `sanitize`).
-
-### Run the quality checks
-
-The [testing guide](docs/testing.md) covers prerequisites, focused CTest runs, the local pre-push hook and the GitHub check.
+Run Apex without flags for the interactive showcase and press F12 to inspect a live frame. The last two executables are the comparison GUI and the Nuski-only JSON microbenchmarks, respectively. See [presets](CMakePresets.json) and [test prerequisites](docs/testing.md) for the sanitizer, native and Release profiles.
 
 ```sh
 python3 -m venv build/lint-venv
@@ -330,69 +303,24 @@ python3 scripts/quality.py smoke
 python3 scripts/quality.py all
 ```
 
-Release maintainers use `scripts/sign_sdk.py` for detached signatures and `scripts/run_clean_machine_verify.py` to test SDK relocation and consumer builds in an isolated Linux container. See [release artifact checks](docs/testing.md#release-artifact-checks).
-
-### Release LTO Build, Showcase & Benchmarks
+### Scaffolding and automation
 
 ```sh
-cmake --preset release
-cmake --build --preset release --parallel 6
-
-# Launch the settings app or run its keyboard, preview and close checks
-./build/release/nuski_settings
-./build/release/nuski_settings --headless-audit
-
-# Launch the Apex workbench (press F12 for live DevTools HUD)
-./build/release/nuski_gallery_apex
-
-# Headless audit + Vector PDF 1.4 export verification
-./build/release/nuski_gallery_apex --headless-audit --export-pdf build/nuski_apex.pdf
-
-# Open the Buttons tab in the core Gallery or run its 432-case audit matrix
-./build/release/nuski_gallery
-./build/release/nuski_gallery --audit-matrix
-
-# Run the full Release LTO benchmark suite (JSON output)
-./build/release/bench_nuski
+python3 scripts/nuski_scaffold.py new-app my_app --out ./my_app
+python3 scripts/nuski_scaffold.py new-widget StatusCard --out ./my_app/widgets
+python3 scripts/nuski_api.py --symbol dsl::col
+python3 scripts/nuski_api.py --signals ToggleSwitch
+python3 scripts/nuski_mcp.py --binary ./build/release/nuski_gallery_apex
 ```
 
-### Binary Size Reference (Release LTO, Stripped)
+The standard-library Python MCP server exposes observation, actions, audits, frame capture and session control. See [llms.txt](llms.txt), [the agent quickstart](docs/agent-quickstart.md) and [offline documentation](docs/reading-offline.md).
 
-These measurements use Linux x86_64 with GCC 16.2.1, Release LTO and GNU `strip`. The figures cover executables only. Compiler versions and build flags affect sizes. The [Linux runtime check](docs/testing.md) records raw byte counts in `binary-sizes.json`. Only the first row has a hard ceiling of 1.5 MiB.
+## Licensing and support
 
-| Executable | Linked Scope | Unstripped | Stripped |
-| --- | --- | ---: | ---: |
-| **`nuski_minimal`** | Headless label and button using `Nuski::ui` and `Nuski::gpu` | 1.21 MiB | **1.01 MiB** |
-| **`nuski_managed_minimal`** | Label and button using `Nuski::app` with a native entry point and a headless test mode | 2.08 MiB | **1.73 MiB** |
-| **`nuski_settings`** | Managed windows, native accessibility, dialogs, preview and headless auditing | 2.45 MiB | **2.05 MiB** |
-| **`nuski_gallery`** | Widget gallery, GPU presentation and auditing | 3.70 MiB | **3.04 MiB** |
-| **`nuski_gallery_apex`** | Workbench with docking, canvas, PDF, storage, networking and developer tools | 3.55 MiB | **2.94 MiB** |
+Copyright (c) 2026 Cyber System Technologies LLC.
 
----
-
-## Licensing & Pricing
-
-**Copyright (c) 2026 Cyber System Technologies LLC**
-
-Nuski is **dual-licensed** under **GNU GPLv3 (`GPL-3.0-only`)** and the **Nuski Commercial License (`LicenseRef-Nuski-Commercial`)**. *This section is a non-binding summary; all commercial orders are governed strictly by [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md).*
-
-- **Open-Source Track (`GPL-3.0-only`) — $0:** Evaluate Nuski privately or distribute GPLv3-compliant applications (free or paid) with full access to all modules. See [LICENSE](LICENSE).
-- **Commercial Track (`LicenseRef-Nuski-Commercial`):** Distribute closed-source / proprietary applications incorporating `Nuski::*` without GPLv3 copyleft obligations — zero known runtime DRM or telemetry, zero royalties, explicit narrow patent license (EULA §3) across all paid tiers, and AI assistants / CI runners never consume Developer seats. Annual tiers are **1-year prepaid terms that do not auto-renew by default**.
-
-| Tier | Price (USD) | Eligibility | Covered Versions & Deliverables |
-| --- | ---: | --- | --- |
-| **Community** | **$0** | GPLv3-compliant use & distribution | All modules (`GPL-3.0-only`) |
-| **Founding Indie** | **$100** one-time | 1 natural person (or their 1-person LLC), `< $200k` business revenue (unrelated W-2 excluded) | Perpetual for **all generally available `0.x` & `1.x` releases** (non-assignable) |
-| **Studio** | **$700 / year** | 1 named legal entity, up to 5 Developers, `< $2M` revenue | Releases **on/before purchase + during paid term**, with perpetual fallback |
-| **Business** | **$2,500 / year** | 1 named legal entity, up to 20 Developers, `< $10M` revenue | Studio + formal B2B invoice & **Commercial License Entitlement Certificate** |
-| **Enterprise** | **From $10,000 / year** | Larger orgs, Affiliates, or OEM/SDK scope | Custom MSA, PO/wire, W-9/notice packet, optional capped indemnity & LTS/SLA |
-
-- **Self-serve checkout (Stripe):** [https://kuzki.com/nuski/license](https://kuzki.com/nuski/license)
-- **Commercial summary & binding EULA:** [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) · [legal/COMMERCIAL-EULA.md](legal/COMMERCIAL-EULA.md) · Enterprise inquiries: `licensing@kuzki.com`
-- **Starter & DX carve-outs:** `examples/minimal_starter/**` and README/doc code snippets are `MIT-0`, and standalone DX tooling (`scripts/nuski_api.py`, `scripts/nuski_mcp.py`, `scripts/nuski_scaffold.py`, `scripts/verify_sdk.py`) is `MIT`. See [LICENSING.md](LICENSING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-> **As-Is & No Active Support Commitment:** Community and self-serve Commercial licenses (Founding Indie, Studio, Business) are provided **"AS IS"**, without warranty of any kind and with no guaranteed support, response time, or SLA (subject to mandatory consumer law where applicable). Optional paid maintenance and SLAs are contracted separately for Enterprise customers — see [SUPPORT.md](SUPPORT.md).
+Nuski is dual-licensed under [GPL-3.0-only](LICENSE) or [LicenseRef-Nuski-Commercial](legal/COMMERCIAL-EULA.md). See [commercial pricing and eligibility](COMMERCIAL-LICENSE.md), [checkout](https://kuzki.com/nuski/license), [support terms](SUPPORT.md) and the [per-path licensing map](LICENSING.md). The starter templates and documentation code snippets are MIT-0. The standalone API, MCP, scaffold and SDK verification scripts are MIT. Third-party data and optional benchmark dependencies retain their own terms.
 
 ## Contributing
 
-External pull requests are **welcome**! Because Nuski is dual-licensed, PRs require signing [ICLA v1.0](CLA.md) (plus [CCLA v1.0](CORPORATE-CLA.md) for employer-owned work). You retain copyright, and Section 5 of the CLA commits Cyber System Technologies LLC to publish accepted framework contributions included in general releases under `GPL-3.0-only`. At the Company's sole discretion, eligible individual contributors landing non-trivial technical PRs may be awarded a complimentary personal Founding Indie license. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for testing, AI disclosure and the [individual](CLA.md) and [corporate](CORPORATE-CLA.md) contributor agreements. See [SECURITY.md](SECURITY.md) to report a security issue.

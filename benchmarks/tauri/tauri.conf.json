@@ -1,0 +1,12 @@
+{
+  "productName": "Offscreen benchmark",
+  "version": "0.1.0",
+  "identifier": "com.kuzki.offscreenbench",
+  "build": {"frontendDist": "ui"},
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [{"visible": false, "width": 960, "height": 600}],
+    "security": {"csp": "default-src 'self'; connect-src ipc: http://ipc.localhost"}
+  },
+  "bundle": {"active": false}
+}

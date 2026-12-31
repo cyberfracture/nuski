@@ -12,9 +12,9 @@ Nuski is written in standard C++20 and links or vendors **zero third-party C/C++
 
 ### Platform Runtime & OS System Dependencies
 - **Linux `DT_NEEDED` allowlist (`readelf -d`):** `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1`, `libc.so.6`
-- **Linux runtime `dlopen` allowlist:** `libwayland-client.so.0`, `libxcb.so.1`, `libxkbcommon.so.0`, `libvulkan.so.1`
-- **Windows OS SDK libraries:** `ws2_32`, `advapi32`, `bcrypt`, `shell32`, `user32`, `gdi32`, `imm32`, `comdlg32`, `dwmapi`, `ole32`, `oleaut32`, `uiautomationcore`, `d3d12`, `dxgi`
-- **macOS OS frameworks:** `CoreFoundation`, `Foundation`, `AppKit`, `QuartzCore`, `CoreGraphics`, `Metal`
+- **Linux runtime `dlopen` allowlist:** `libwayland-client.so.0`, `libxcb.so.1`, `libxkbcommon.so.0`, `libvulkan.so.1`, `libpulse-simple.so.0`, `libasound.so.2`
+- **Windows OS SDK libraries:** `ws2_32`, `advapi32`, `bcrypt`, `shell32`, `user32`, `gdi32`, `imm32`, `comdlg32`, `dwmapi`, `ole32`, `oleaut32`, `uiautomationcore`, `d3d12`, `dxgi`, `winmm`
+- **macOS OS frameworks:** `CoreFoundation`, `Foundation`, `AppKit`, `QuartzCore`, `CoreGraphics`, `Metal`, `AudioToolbox`
 - **ABI declarations:** `src/gpu/vk_abi.h` and `src/window/xkb_helper.h` declare minimal OS C ABI subsets directly without vendoring Khronos Vulkan SDK or libxkbcommon headers.
 
 ---
@@ -47,6 +47,7 @@ The compressed [Unicode 17.0.0 test data](https://www.unicode.org/Public/17.0.0/
 ## 4. Development & Build Tools (Not Bundled or Distributed)
 
 - **`lizard==1.24.1`** (`requirements-lint.txt`): MIT-licensed static complexity analyzer invoked solely by the optional `complexity-lint` target during development/CI. Not bundled, linked, or distributed with Nuski.
+- The optional [comparison programs](docs/benchmarks.md) use Qt, Slint, Dear ImGui, GLFW, Tauri and system WebViews. These are separate executables. Nuski and the workbench do not link them. The [peer CMake project](benchmarks/peers/CMakeLists.txt) specifies the C++ downloads and checksums, and the [Cargo lockfile](benchmarks/Cargo.lock) lists Rust dependencies.
 - **Shader compilers (`glslc`, `spirv-val`, `xcrun metal`, `fxc`):** Invoked offline via `scripts/compile_shaders.py` or OS SDK build rules. Editable shader sources (`src/shaders/ui_sdf.vert`, `ui_sdf.frag`, `ui_sdf.metal`, `ui_sdf.hlsl`) are maintained in-tree alongside generated SPIR-V headers (`ui_sdf_vert.spv.h`, `ui_sdf_frag.spv.h`) to support Corresponding Source distribution under GPLv3 (distributors remain responsible for full GPLv3 §1/§6 Corresponding Source compliance for their combined applications).
 
 ---

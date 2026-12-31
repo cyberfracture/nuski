@@ -24,3 +24,7 @@ add_test(NAME test_os_edge_cases_gfx COMMAND test_os_edge_cases_gfx)
 add_executable(test_external_vulkan_renderer tests/test_external_vulkan_renderer.cpp)
 target_link_libraries(test_external_vulkan_renderer PRIVATE Nuski::gpu nuski_warnings)
 add_test(NAME test_external_vulkan_renderer COMMAND test_external_vulkan_renderer)
+
+add_executable(test_render_paths tests/test_render_paths.cpp)
+target_link_libraries(test_render_paths PRIVATE Nuski::gpu nuski_warnings)
+add_test(NAME test_render_paths COMMAND test_render_paths)

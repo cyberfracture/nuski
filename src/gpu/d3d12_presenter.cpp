@@ -3,6 +3,7 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include "nuski/gpu/gpu_presenter.h"
+#include "submission.h"
 #include "frame_ring.h"
 #include <windows.h>
 #include <d3d12.h>
@@ -15,10 +16,6 @@
 #include <stdexcept>
 
 namespace nuski::gpu {
-namespace detail {
-void beginGpuFrameSubmissionTracking() noexcept;
-void markGpuFrameSubmitted() noexcept;
-} // namespace detail
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -507,10 +504,13 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         check(cmd->Close());
         ID3D12CommandList* commands[]{cmd.Get()};
         queue->ExecuteCommandLists(1, commands);
-        const HRESULT presented = chain ? chain->Present(1, 0) : S_OK;
+        // Let the window compositor take the latest frame. Waiting for a vblank
+        // here stalled the following queue fence for ~250 ms on a hybrid laptop.
+        // Keep tearing disabled and bound outstanding work with the frame ring.
+        const HRESULT presented = chain ? chain->Present(0, 0) : S_OK;
         check(queue->Signal(fence.Get(), ++serial));
-        detail::markGpuFrameSubmitted();
         submission.commit(serial);
+        if (presented == S_OK) detail::markGpuFrameSubmitted();
         if (presented == DXGI_STATUS_OCCLUDED) {
             occluded = true;
         } else {

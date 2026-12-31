@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gpu/gpu_presenter.h"
+#include "submission.h"
 #include "nuski/core/fs.h"
 #include "nuski/gfx/sdf_common.h"
 #include "vk_abi.h"
@@ -16,10 +17,6 @@
 #include <utility>
 
 namespace nuski::gpu {
-namespace detail {
-void beginGpuFrameSubmissionTracking() noexcept;
-void markGpuFrameSubmitted() noexcept;
-} // namespace detail
 
 #ifdef NUSKI_VULKAN_PARITY_TEST
 static thread_local bool allowCpuIcd{};

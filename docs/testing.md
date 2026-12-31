@@ -4,6 +4,8 @@ Run `python3 scripts/quality.py quick` while editing, then `python3 scripts/qual
 
 Set `NUSKI_JOBS=2` to limit the main build and CTest runs launched by the pre-push hook too. An explicit `--jobs` overrides that default. The standalone SDK and source consumer tests each use their own two-job build. Reserve timing comparisons for idle physical hosts.
 
+For the [benchmark workbench](benchmarks.md), use a separate Release build. The normal suites exercise the native viewer, raw sample validation, pixel checks and CSV export without fetching any other toolkit. The optional five-toolkit suite defaults to visible windows. Run `python3 scripts/benchmark.py --all --internal --build-only` to stage both suites, then follow the [idle run instructions](benchmarks.md#run-a-comparison). Pass `--suite offscreen` to time CPU-readable images.
+
 ## One-time setup
 
 Use Git, Python 3.10 or later, CMake 3.24 or later, Ninja and a C++20 toolchain. Install the pinned complexity linter into a local virtual environment. Nuski's Python tools otherwise use the standard library.

@@ -72,7 +72,7 @@ struct WindowConfig {
     bool resizable = true;
     bool decorated = true;  // Prefer a system title bar. Set false for a frameless window.
     bool visible = true;
-    RendererPolicy renderer = RendererPolicy::HybridAuto;
+    RendererPolicy renderer = RendererPolicy::GpuFirst;
     WindowRole role = WindowRole::TopLevel;
     ToastAnchor toastAnchor = ToastAnchor::BottomRight;
     std::uint32_t toastMarginX = 16;
@@ -81,6 +81,8 @@ struct WindowConfig {
     // After Nuski's bufferless initial and remap commits, the external presenter
     // owns all Wayland buffer attachments and commits, including null-buffer unmap.
     bool externalPresent = false;
+    // For Nuski-owned Cocoa layers. Limit queued drawables and pace continuous onFrame redraws.
+    bool lowLatencyMetal = true;
 };
 
 struct PopupConfig {

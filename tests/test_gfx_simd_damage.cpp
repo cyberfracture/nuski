@@ -304,6 +304,195 @@ void testBackendSimdAndScanlineParity() {
     verifyFormatParity(assets, FramebufferFormat::BGRA8);
 }
 
+void testAlignedBarClipping() {
+    TestAssets assets;
+    DrawList list;
+    Painter painter(list);
+    painter.pushClip({3, 1, 64, 67});
+    painter.fillRoundedRect({-2, 2, 6, 72}, {}, {30, 70, 140, 255});
+    painter.fillRoundedRect({63, -4, 2, 71}, {}, {30, 70, 140, 255});
+    painter.fillRoundedRect({67, 1, 1, 64}, {}, {30, 70, 140, 255});
+    painter.popClip();
+    SoftwareBackend sw;
+    require(sw.resize(72, 72, FramebufferFormat::RGBA8), "bar framebuffer");
+    sw.renderIncremental(list, assets.masks, assets.sprites, {0, 0, 0, 255});
+    for (int y = 0; y < 72; ++y) {
+        for (int x = 0; x < 72; ++x) {
+            const bool left = x == 3 && y >= 2 && y < 68;
+            const bool right = (x == 63 || x == 64) && y >= 1 && y < 67;
+            const auto px = sw.pixels().subspan(4 * (y * 72 + x), 4);
+            require(px[2] == (left || right ? 140 : 0), "clipped opaque bar edge");
+        }
+    }
+}
+
+constexpr int kNarrowFillWidth = 132;
+constexpr int kNarrowFillHeight = 70;
+constexpr int kNarrowClipX0 = 1;
+constexpr int kNarrowClipY0 = 2;
+constexpr int kNarrowClipX1 = 131;
+constexpr int kNarrowClipY1 = 67;
+
+struct NarrowRectCase {
+    int x0{}, y0{}, x1{}, y1{};
+    Rgba8 color{};
+    bool clipped{};
+};
+
+std::vector<NarrowRectCase> narrowRectCases() {
+    return {
+        {4, -3, 5, 67, {201, 34, 76, 255}, true},
+        {63, 1, 65, 67, {12, 222, 98, 255}, true},
+        {62, 62, 65, 69, {231, 105, 7, 255}, true},
+        {126, 8, 134, 14, {44, 88, 233, 255}, true},
+        {0, 4, 1, 12, {250, 250, 20, 255}, true},
+        {20, 66, 23, 72, {120, 24, 220, 255}, true},
+        {60, 62, 61, 68, {19, 190, 230, 255}, false},
+        {63, 0, 65, 2, {230, 60, 120, 255}, false},
+        {127, 1, 132, 7, {80, 220, 40, 255}, false},
+        {-2, 10, 3, 18, {190, 140, 30, 255}, false},
+        {31, 68, 34, 75, {35, 75, 185, 255}, false},
+        {40, 69, 41, 75, {5, 160, 240, 255}, false},
+        {43, 69, 45, 75, {170, 45, 210, 255}, false},
+    };
+}
+
+void appendNarrowRect(Painter& painter, const NarrowRectCase& rect) {
+    painter.fillRoundedRect({float(rect.x0), float(rect.y0), float(rect.x1 - rect.x0),
+                             float(rect.y1 - rect.y0)}, {}, rect.color);
+}
+
+DrawList buildNarrowRectScene(const std::vector<NarrowRectCase>& cases) {
+    DrawList list;
+    Painter painter(list);
+    painter.pushClip({float(kNarrowClipX0), float(kNarrowClipY0),
+                      float(kNarrowClipX1 - kNarrowClipX0),
+                      float(kNarrowClipY1 - kNarrowClipY0)});
+    for (const auto& rect : cases) {
+        if (rect.clipped) appendNarrowRect(painter, rect);
+    }
+    painter.popClip();
+    for (const auto& rect : cases) {
+        if (!rect.clipped) appendNarrowRect(painter, rect);
+    }
+    return list;
+}
+
+std::array<std::uint8_t, 4> narrowFramebufferBytes(Rgba8 color, FramebufferFormat fmt) {
+    if (fmt == FramebufferFormat::BGRA8) return {color.b, color.g, color.r, color.a};
+    return {color.r, color.g, color.b, color.a};
+}
+
+void fillExpectedNarrowRect(std::vector<std::uint8_t>& pixels, FramebufferFormat fmt,
+                            const NarrowRectCase& rect) {
+    int left = std::max(0, rect.x0);
+    int right = std::min(kNarrowFillWidth, rect.x1);
+    int top = std::max(0, rect.y0);
+    int bottom = std::min(kNarrowFillHeight, rect.y1);
+    if (rect.clipped) {
+        left = std::max(left, kNarrowClipX0);
+        right = std::min(right, kNarrowClipX1);
+        top = std::max(top, kNarrowClipY0);
+        bottom = std::min(bottom, kNarrowClipY1);
+    }
+    const auto bytes = narrowFramebufferBytes(rect.color, fmt);
+    for (int y = top; y < bottom; ++y) {
+        for (int x = left; x < right; ++x) {
+            auto* px = pixels.data() + 4 * (y * kNarrowFillWidth + x);
+            px[0] = bytes[0];
+            px[1] = bytes[1];
+            px[2] = bytes[2];
+            px[3] = bytes[3];
+        }
+    }
+}
+
+std::vector<std::uint8_t> makeExpectedNarrowFrame(const std::vector<NarrowRectCase>& cases,
+                                                  FramebufferFormat fmt, Rgba8 clear) {
+    std::vector<std::uint8_t> pixels(std::size_t(kNarrowFillWidth) * kNarrowFillHeight * 4);
+    const auto clearBytes = narrowFramebufferBytes(clear, fmt);
+    for (std::size_t off = 0; off < pixels.size(); off += 4) {
+        pixels[off] = clearBytes[0];
+        pixels[off + 1] = clearBytes[1];
+        pixels[off + 2] = clearBytes[2];
+        pixels[off + 3] = clearBytes[3];
+    }
+    for (const auto& rect : cases) fillExpectedNarrowRect(pixels, fmt, rect);
+    return pixels;
+}
+
+void requireFramebufferPixel(std::span<const std::uint8_t> pixels, int x, int y,
+                             std::array<std::uint8_t, 4> bytes, const char* msg) {
+    const auto px = pixels.subspan(std::size_t(4 * (y * kNarrowFillWidth + x)), 4);
+    require(px[0] == bytes[0] && px[1] == bytes[1] && px[2] == bytes[2] && px[3] == bytes[3], msg);
+}
+
+void requireNarrowRectGuardPixels(std::span<const std::uint8_t> pixels,
+                                  std::array<std::uint8_t, 4> clearBytes) {
+    requireFramebufferPixel(pixels, 3, 20, clearBytes, "width-1 left guard pixel");
+    requireFramebufferPixel(pixels, 5, 20, clearBytes, "width-1 right guard pixel");
+    requireFramebufferPixel(pixels, 62, 1, clearBytes, "width-2 left guard pixel");
+    requireFramebufferPixel(pixels, 65, 1, clearBytes, "width-2 right guard pixel");
+    requireFramebufferPixel(pixels, 61, 63, clearBytes, "width-3 left guard pixel");
+    requireFramebufferPixel(pixels, 65, 63, clearBytes, "width-3 right guard pixel");
+    requireFramebufferPixel(pixels, 0, 4, clearBytes, "clip-excluded guard pixel");
+    requireFramebufferPixel(pixels, 4, 67, clearBytes, "clip-bottom guard pixel");
+    requireFramebufferPixel(pixels, 39, 69, clearBytes, "bottom width-1 left guard pixel");
+    requireFramebufferPixel(pixels, 41, 69, clearBytes, "bottom width-1 right guard pixel");
+    requireFramebufferPixel(pixels, 42, 69, clearBytes, "bottom width-2 left guard pixel");
+    requireFramebufferPixel(pixels, 45, 69, clearBytes, "bottom width-2 right guard pixel");
+}
+
+void requireNarrowFrameExact(const SoftwareBackend& backend,
+                             const std::vector<std::uint8_t>& expected,
+                             std::array<std::uint8_t, 4> clearBytes, const char* msg) {
+    require(backend.pixels().size() == expected.size(), msg);
+    require(std::ranges::equal(backend.pixels(), expected), msg);
+    requireNarrowRectGuardPixels(backend.pixels(), clearBytes);
+}
+
+void verifyNarrowRectFormat(FramebufferFormat fmt) {
+    TestAssets assets;
+    const Rgba8 clear{9, 18, 27, 255};
+    const auto clearBytes = narrowFramebufferBytes(clear, fmt);
+    const auto cases = narrowRectCases();
+    const DrawList scene = buildNarrowRectScene(cases);
+    const auto expected = makeExpectedNarrowFrame(cases, fmt, clear);
+
+    SoftwareBackend serial;
+    require(serial.resize(kNarrowFillWidth, kNarrowFillHeight, fmt), "resize narrow serial");
+    serial.render(scene, assets.masks, assets.sprites, clear);
+    requireNarrowFrameExact(serial, expected, clearBytes, "serial narrow fills byte-exact");
+
+    nuski::ThreadPool pool(2);
+    SoftwareBackend tiled;
+    require(tiled.resize(kNarrowFillWidth, kNarrowFillHeight, fmt), "resize narrow tiled");
+    tiled.setThreadPool(&pool);
+    tiled.render(scene, assets.masks, assets.sprites, clear);
+    requireNarrowFrameExact(tiled, expected, clearBytes, "tiled narrow fills byte-exact");
+
+    SoftwareBackend incremental;
+    require(incremental.resize(kNarrowFillWidth, kNarrowFillHeight, fmt), "resize narrow incremental");
+    incremental.renderIncremental(scene, assets.masks, assets.sprites, clear);
+    requireNarrowFrameExact(incremental, expected, clearBytes, "initial incremental narrow fills byte-exact");
+
+    auto changedCases = cases;
+    changedCases.push_back({40, 30, 43, 34, {215, 90, 15, 255}, false});
+    const DrawList changedScene = buildNarrowRectScene(changedCases);
+    const auto changedExpected = makeExpectedNarrowFrame(changedCases, fmt, clear);
+    incremental.renderIncremental(changedScene, assets.masks, assets.sprites, clear);
+    const auto dirty = incremental.damagedRects();
+    require(dirty.size() == 1 && dirty.front().width == 64 && dirty.front().height == 64,
+            "small update damages just the affected tile");
+    requireNarrowFrameExact(incremental, changedExpected, clearBytes,
+                            "dirty-tile narrow fills byte-exact");
+}
+
+void testPlainOpaqueNarrowRectFillsByteExact() {
+    verifyNarrowRectFormat(FramebufferFormat::RGBA8);
+    verifyNarrowRectFormat(FramebufferFormat::BGRA8);
+}
+
 bool rectCoversTile(RectI r, unsigned tx, unsigned ty, unsigned w, unsigned h) noexcept {
     const std::int32_t x0 = static_cast<std::int32_t>(tx * DamageTracker::kTileSize);
     const std::int32_t y0 = static_cast<std::int32_t>(ty * DamageTracker::kTileSize);
@@ -778,6 +967,8 @@ int main() {
     testSimdLevelSwitching();
     testDirectSpanKernelsBitExact();
     testBackendSimdAndScanlineParity();
+    testAlignedBarClipping();
+    testPlainOpaqueNarrowRectFillsByteExact();
     testDamageTrackerOrderAndClip();
     testDamageTrackerFullRedrawTriggers();
     testDamageTrackerCoalescingAndCommit();

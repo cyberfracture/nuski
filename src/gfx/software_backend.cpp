@@ -307,10 +307,29 @@ void applyConstantSpan(std::uint8_t* dst, std::size_t count, Rgba8 color,
 }
 
 void fillBoxPacked(FrameTarget target, PixelBox box, std::uint32_t packed) noexcept {
+    if (box.empty()) return;
     const std::size_t count = static_cast<std::size_t>(box.right - box.left);
+    const std::size_t rowStride = std::size_t(target.width) * 4;
+    std::size_t offset = (std::size_t(box.top) * target.width + std::size_t(box.left)) * 4;
+    if (count == 1) {
+        for (int y = box.top; y < box.bottom; ++y) {
+            std::memcpy(target.pixels + offset, &packed, sizeof(packed));
+            offset += rowStride;
+        }
+        return;
+    }
+    if (count == 2) {
+        const std::array<std::uint32_t, 2> pair{packed, packed};
+        for (int y = box.top; y < box.bottom; ++y) {
+            std::memcpy(target.pixels + offset, pair.data(), sizeof(pair));
+            offset += rowStride;
+        }
+        return;
+    }
+    const auto fill = simd::activeSpanOps().fillSpan;
     for (int y = box.top; y < box.bottom; ++y) {
-        auto* row = target.pixels + (std::size_t(y) * target.width + std::size_t(box.left)) * 4;
-        fillSpan(row, count, packed);
+        fill(target.pixels + offset, count, packed);
+        offset += rowStride;
     }
 }
 
@@ -761,6 +780,34 @@ void drawRoundedRectInteriorBand(FrameTarget target, const DrawPrim& p, PixelBox
     }
 }
 
+// Pixel centers on either side of an integer edge have exactly 0 or 1
+// coverage. Discard the conservative AA fringe, even for one-pixel lines.
+bool isPlainPixelRect(const DrawPrim& p, RectInteriorKind kind) {
+    return kind == RectInteriorKind::SolidOpaque && p.param_8_8 == 0 &&
+           p.p0 == 0 && p.p1 == 0 && p.p2 == 0 && p.p3 == 0 &&
+           allInteger(p.x0, p.y0, p.x1, p.y1);
+}
+
+bool isPlainOpaquePixelRectPrim(const DrawList& list, const DrawPrim& p,
+                                unsigned width, unsigned height) {
+    if (p.kind != std::uint8_t(PrimKind::RoundedRect) ||
+        (p.flags & kExtendedPrimFlags) != 0) {
+        return false;
+    }
+    const auto bounds = detail::rasterBounds(list, p, width, height);
+    if (!bounds.fastClip || !safeRoundedInterior(p) || p.x1 <= p.x0 || p.y1 <= p.y0) {
+        return false;
+    }
+    return isPlainPixelRect(p, classifyRectInterior(p));
+}
+
+bool containsOnlyPlainOpaquePixelRects(const DrawList& list, unsigned width, unsigned height) {
+    for (const auto& prim : list.prims()) {
+        if (!isPlainOpaquePixelRectPrim(list, prim, width, height)) return false;
+    }
+    return true;
+}
+
 void drawRoundedRectFast(FrameTarget target, const DrawPrim& p, PixelBox box) {
     if ((p.flags & kExtendedPrimFlags) != 0 || !safeRoundedInterior(p) ||
         p.x1 <= p.x0 || p.y1 <= p.y0) {
@@ -772,6 +819,11 @@ void drawRoundedRectFast(FrameTarget target, const DrawPrim& p, PixelBox box) {
     const RectInteriorKind kind = classifyRectInterior(p);
     const Rgba8 fill = Rgba8::unpack(p.fill_rgba);
     const std::uint32_t packedFill = packFramebufferColor(fill, target.format);
+    if (isPlainPixelRect(p, kind)) {
+        const auto visible = box.intersected({int(p.x0), int(p.x1), int(p.y0), int(p.y1)});
+        if (!visible.empty()) fillBoxPacked(target, visible, packedFill);
+        return;
+    }
     const Rgba8 fbFill = toFramebufferColor(fill, target.format);
     const PixelBox inner = computeRectInterior(p, target.width, target.height, box);
     if (coversFullBoxWidth(inner, box)) {
@@ -1413,6 +1465,8 @@ void SoftwareBackend::renderFullFrame(const DrawList& list, const SkylineAtlas& 
     const Rgba8 clearPremul = clearColor.premultiply();
     if (list.prims().empty()) {
         clearBox({0, int(width_), 0, int(height_)}, clearPremul);
+    } else if (!pool_ && containsOnlyPlainOpaquePixelRects(list, width_, height_)) {
+        renderFullFrameSerial(list, masks, sprites, clearPremul);
     } else if (buildTileBins(list, false)) {
         const unsigned tileCount = static_cast<unsigned>(std::size_t(tilesX_) * tilesY_);
         executeTileBands(list, masks, sprites, packFramebufferColor(clearPremul, format_),

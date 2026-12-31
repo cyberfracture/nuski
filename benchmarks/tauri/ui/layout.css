@@ -1,0 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial */
+/* SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC */
+body { margin: 0; overflow: hidden; background: #0f1721; }
+canvas { display: block; width: 960px; height: 600px; }

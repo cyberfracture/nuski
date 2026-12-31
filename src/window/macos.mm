@@ -681,6 +681,13 @@ public:
                                                  NSMaxY(content) - popupRect_->y)];
         [parent addChildWindow:window ordered:NSWindowAbove];
     }
+    CAMetalLayer* makeLayer() const {
+        auto* layer = [CAMetalLayer layer];
+        if (config_.lowLatencyMetal && !config_.externalPresent) layer.maximumDrawableCount = 2;
+        layer.opaque = config_.externalPresent ? YES : NO;
+        return layer;
+    }
+
     bool init(NSWindow* parent = nil, const PopupConfig* popup = nullptr) {
         session_ = sessionFor<CocoaSession>(*loop_);
         NSWindowStyleMask style = config_.decorated ?
@@ -703,8 +710,7 @@ public:
         view = [[NuskiView alloc] initWithFrame:bounds];
         view.owner = this;
         view.wantsLayer = YES;
-        view.metal = [CAMetalLayer layer];
-        view.metal.opaque = config_.externalPresent ? YES : NO;
+        view.metal = makeLayer();
         [view.layer addSublayer:view.metal];
         [view registerForDraggedTypes:nativeTypes()];
         board_ = [NSPasteboard generalPasteboard];
@@ -1139,6 +1145,11 @@ void selectTestPasteboard(Window& window, std::string_view name, bool release) {
     (void)sender;
     if (_owner) _owner->close();
     return NO;
+}
+- (void)windowDidChangeOcclusionState:(NSNotification*)notification {
+    (void)notification;
+    // The initial paint can arrive before AppKit reports a visible surface.
+    if (_owner && _owner->isExposed()) _owner->requestFrame();
 }
 - (void)windowDidBecomeKey:(NSNotification*)notification {
     (void)notification;

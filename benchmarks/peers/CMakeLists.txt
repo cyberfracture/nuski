@@ -41,6 +41,7 @@ if(DESKTOP AND WITH_QT)
   add_executable(desktop-qt desktop_qt.cpp)
   target_link_libraries(desktop-qt PRIVATE Qt6::Quick)
   if(WIN32)
+    target_link_libraries(desktop-qt PRIVATE dxgi)
     add_custom_command(TARGET desktop-qt POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:desktop-qt>
         $<TARGET_FILE_DIR:desktop-qt>

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "../src/app/redraw_pacer.h"
 #include "../src/gpu/metal_rects.h"
+#include "../src/gpu/d3d12_rects.h"
 #include <nuski/gfx/painter.h>
 
 #include <cstdio>
@@ -135,6 +136,145 @@ void testBoundedSwitches() {
     check(count == list.size() && plan.draws.size() <= 66, "unbounded switches or lost tail");
 }
 
+DrawPrim rect(float x, float y, float w, float h) {
+    auto p = solid(x);
+    p.y0 = y;
+    p.x1 = x + w;
+    p.y1 = y + h;
+    return p;
+}
+
+void checkD3dBatch(D3dDraw d, bool rects, std::size_t first, std::size_t count) {
+    check(d.rects == rects && d.first == first && d.count == count, "D3D mixed batch offsets");
+}
+
+void testD3dBatches() {
+    D3dDrawPlan plan;
+    auto full = rect(0, 0, 100, 100);
+    auto complex = full;
+    complex.flags = VerticalGradient;
+    std::vector<DrawPrim> list{complex, full, full};
+    list.insert(list.end(), 10, solid(1.25f));
+    list.push_back(complex);
+    list.insert(list.end(), 20, solid(14.5f));
+    plan.build(list, {}, 100, 100, translucent);
+    const auto draws = plan.draws();
+    check(plan.clear == ink && draws.size() == 3, "D3D cover or batch count");
+    checkD3dBatch(draws[0], true, 3, 10);
+    checkD3dBatch(draws[1], false, 13, 1);
+    checkD3dBatch(draws[2], true, 14, 20);
+    plan.build(list, {}, 100, 100, translucent, false);
+    check(plan.clear == translucent && !plan.draws().front().rects &&
+          plan.draws().front().count == list.size(), "D3D missing pipeline fallback");
+    plan.build({&full, 1}, {}, 100, 100, {});
+    check(plan.clear == ink && plan.draws().empty(), "D3D clear-only frame");
+    plan.build({}, {}, 100, 100, translucent);
+    check(plan.clear == translucent && plan.draws().empty(), "D3D stale frame");
+}
+
+void testD3dFallbacks() {
+    D3dDrawPlan plan;
+    const auto full = rect(0, 0, 100, 100);
+    std::vector<DrawPrim> list(9, full);
+    list[0].p1 = 1;
+    list[1].flags = Rotated;
+    list[2].kind = unsigned(PrimKind::SpriteRgba);
+    list[3].param_8_8 = 256;
+    list[4].clip_id = 1;
+    list[5].clip_id = 2;
+    list[6].clip_id = 3;
+    list[7].clip_id = 4;
+    list[8].x0 = -1e10f;
+    std::vector<ClipGpu> clips(4, ClipGpu{{0, 0, 100, 100}, 0, {}});
+    clips[1].rect.x0 = 0.75f;
+    clips[2].rect.r_bl = 4;
+    clips[3].parent = 1;
+    for (const auto& p : list) {
+        plan.build({&p, 1}, clips, 100, 100, {});
+        check(plan.draws().size() == 1 && !plan.draws()[0].rects, "D3D unsafe fast path");
+    }
+    clips[1].rect.x0 = 0;
+    plan.build({&list[4], 1}, clips, 100, 100, {});
+    check(plan.draws().empty() && plan.clear == ink, "D3D viewport clip");
+    auto alpha = full;
+    alpha.fill_rgba = translucent.premultiply().pack();
+    plan.build({&alpha, 1}, {}, 100, 100, ink);
+    check(plan.draws().size() == 1 && plan.clear == ink, "D3D translucent cover");
+}
+
+void testD3dBatchLimit() {
+    D3dDrawPlan plan;
+    std::vector<DrawPrim> list;
+    for (unsigned i = 0; i < 200; ++i) {
+        list.insert(list.end(), 9, solid(1.5f));
+        list.back().p0 = 3;
+    }
+    plan.build(list, {}, 100, 100, {});
+    std::size_t next{};
+    for (const auto& batch : plan.draws()) {
+        check(batch.first == next, "D3D batch offset gap");
+        next += batch.count;
+    }
+    check(next == list.size() && plan.draws().size() <= 65, "D3D batch cap or lost tail");
+}
+
+void testD3dCells() {
+    D3dDrawPlan plan;
+    D3dCells cells;
+    std::vector<DrawPrim> list{rect(1, 17, 14, 15), rect(17.25f, 17, 15, 16),
+                               rect(-1, 1, 16, 14), rect(17.25f, 1, 14, 14)};
+    auto build = [&](Rgba8 clear) {
+        plan.build(list, {}, 32, 32, clear);
+        return cells.build(plan, list, 32, 32);
+    };
+    auto layer = build(ink);
+    check(layer.size() == 4 && list[0].p2 == 0 && list[0].y0 == 17, "D3D layer modified source");
+    check(layer[0].p0 == 0 && layer[0].p1 == 0 && layer[0].p2 == 17 && layer[0].p3 == 17,
+          "D3D integer cell partition");
+    check(layer[3].p0 == 17 && layer[3].p1 == 17 && layer[3].p2 == 32 && layer[3].p3 == 32,
+          "D3D layer viewport extent");
+    check(build(translucent).empty(), "D3D alpha background");
+    list[0].x1 = 17.125f;
+    check(build(ink).empty(), "D3D shared horizontal edge pixel");
+    list[0].x1 = 16;
+    list[2].y1 = 17.25f;
+    check(build(ink).empty(), "D3D vertical overlap");
+    list[2].y1 = 16;
+    list[3].fill_rgba = translucent.premultiply().pack();
+    check(build(ink).empty(), "D3D alpha layer");
+}
+
+void testD3dColumns() {
+    D3dDrawPlan plan;
+    D3dColumns columns;
+    std::vector<DrawPrim> list;
+    for (int i = 0; i < 8; ++i)
+        list.push_back(rect(float(4 * i) + .5f, 1.5f, 2.5f, 29.75f));
+    auto build = [&](Rgba8 paper) {
+        plan.build(list, {}, 32, 32, paper);
+        return columns.build(plan, list, 32, 32);
+    };
+    constexpr Rgba8 black{0, 0, 0, 255};
+    auto layer = build(black);
+    check(layer.size() == 32 && list.front().x0 == .5f, "D3D column selection or source mutation");
+    check(layer[1].rows == (31u << 16 | 1u) && layer[1].body == ink.pack(), "D3D column span");
+    check(layer[0].body == Rgba8{22, 64, 110, 255}.pack() && layer[1].top == layer[0].body,
+          "D3D column coverage");
+    check(layer[3].rows == 0xffff && layer[31].rows == 0xffff, "D3D column background");
+    check(build(translucent).empty(), "D3D translucent paper");
+    list[0].fill_rgba = translucent.premultiply().pack();
+    check(build(black).empty(), "D3D translucent column");
+    list[0] = rect(0, 0, 4.25f, 32);
+    check(build(black).empty(), "D3D shared AA column");
+    list[0] = rect(-.1f, 0, 2, 32);
+    check(build(black).empty(), "D3D negative column");
+    list[0] = rect(0, 0, 2, 1.25f);
+    check(build(black).empty(), "D3D overlapping vertical fringes");
+    list[0] = rect(1, 0, 2, 32);
+    layer = build(black);
+    check(layer.size() == 32 && layer[0].rows == 0xffff, "D3D stale columns after fallback");
+}
+
 void testPacing() {
     using namespace std::chrono_literals;
     app::detail::RedrawPacer pacer;
@@ -164,5 +304,10 @@ int main() {
     testIneligible();
     testOrdering();
     testBoundedSwitches();
+    testD3dBatches();
+    testD3dFallbacks();
+    testD3dBatchLimit();
+    testD3dCells();
+    testD3dColumns();
     testPacing();
 }

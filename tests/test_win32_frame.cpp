@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/text_controls.h>
 #include "../src/window/win32_ime.h"
+#include "../src/window/win32_frame_wait.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -21,6 +22,127 @@ void require(bool ok, const char* message) {
     if (ok) return;
     std::cerr << "Win32 frame test failed at " << message << '\n';
     std::exit(1);
+}
+
+using FrameWait = nuski::window::detail::WinFrameWait;
+using WaitResult = FrameWait::Result;
+
+struct FrameProbe {
+    EventLoop loop;
+    std::unique_ptr<Window> window = Window::createNative(WindowConfig{}, loop);
+    HANDLE permit = CreateSemaphoreW(nullptr, 0, 2, nullptr);
+    HANDLE fence = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    FrameWait latency, slot;
+    bool key{}, posted{}, timer{}, held{};
+    unsigned frames{};
+
+    FrameProbe() {
+        require(window && permit && fence, "frame wait fixture");
+        require(latency.arm(*window, permit, 5000), "arm latency");
+        require(!slot.arm(*window, permit, 5000), "reject duplicate handle");
+        require(!latency.arm(*window, fence, 5000), "single pending wake");
+        window->setEventCallback([this](const InputEvent& e) {
+            if (std::holds_alternative<KeyEvent>(e)) key = true;
+            if (std::holds_alternative<PaintEvent>(e)) paint();
+        });
+    }
+
+    ~FrameProbe() {
+        window.reset();
+        CloseHandle(fence);
+        CloseHandle(permit);
+    }
+
+    void paint() {
+        if (latency.take() == WaitResult::Signaled) {
+            require(!held, "acquire one permit");
+            held = true;
+            require(slot.arm(*window, fence, 5000), "arm fence");
+        }
+        if (held && slot.take() == WaitResult::Signaled) ++frames;
+    }
+
+    void checkProgress() {
+        const auto hwnd = static_cast<HWND>(window->surfaceHandle().surface);
+        require(loop.post([this] { posted = true; }), "queue work");
+        loop.addTimer(2, false, [this] { timer = true; });
+        require(PostMessageW(hwnd, WM_KEYDOWN, 'K', 1) != FALSE, "queue input");
+        for (int i = 0; i < 100 && !timer; ++i) loop.runOnce(20);
+        require(timer && posted && key && !frames && latency.pending(), "UI progress during wait");
+    }
+
+    void checkResume() {
+        require(ReleaseSemaphore(permit, 2, nullptr) != FALSE, "release permits");
+        for (int i = 0; i < 8; ++i) {
+            window->requestFrame();
+            loop.pumpNonBlocking();
+        }
+        require(held && slot.pending() && !frames, "fence blocks only paint");
+        require(WaitForSingleObject(permit, 0) == WAIT_OBJECT_0, "second permit preserved");
+        require(WaitForSingleObject(permit, 0) == WAIT_TIMEOUT, "one permit consumed");
+        SetEvent(fence);
+        loop.runOnce(50);
+        loop.pumpNonBlocking();
+        require(frames == 1 && !slot.pending(), "one resumed frame");
+    }
+};
+
+void frameWaitProgress() {
+    FrameProbe probe;
+    probe.checkProgress();
+    probe.checkResume();
+}
+
+void frameWaitLifetime() {
+    EventLoop loop;
+    auto window = Window::createNative(WindowConfig{}, loop);
+    const auto event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    require(window && event, "wait lifetime fixture");
+    FrameWait wait;
+    require(wait.arm(*window, nullptr, 0), "arm retry deadline");
+    loop.pumpNonBlocking();
+    require(wait.take() == WaitResult::Timeout && wait.take() == WaitResult::Idle, "one deadline");
+    {
+        FrameWait retiring;
+        require(retiring.arm(*window, event, 1000), "arm retiring presenter");
+    }
+    require(wait.arm(*window, event, 1000), "unlinked before handle reuse");
+    window->hide();
+    require(!wait.pending(), "hidden window disarms");
+    window->show();
+    require(wait.arm(*window, event, 1000), "restore and rearm");
+    window.reset();
+    require(!wait.pending(), "destroyed window disarms");
+    SetEvent(event);
+    loop.pumpNonBlocking();
+    require(WaitForSingleObject(event, 0) == WAIT_OBJECT_0, "no stale consumer");
+    CloseHandle(event);
+}
+
+void frameWaitSharedLoop() {
+    EventLoop loop;
+    auto first = Window::createNative(WindowConfig{}, loop);
+    auto second = Window::createNative(WindowConfig{}, loop);
+    const auto a = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const auto b = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    require(first && second && a && b, "shared frame loop fixture");
+    FrameWait one, two;
+    require(one.arm(*first, a, 5000) && two.arm(*second, b, 5000), "two waiting windows");
+    SetEvent(b);
+    loop.pumpNonBlocking();
+    require(one.pending() && two.take() == WaitResult::Signaled, "independent window progress");
+    require(two.arm(*second, b, 5000), "rearm on the next frame");
+    SetEvent(a);
+    SetEvent(b);
+    loop.pumpNonBlocking();
+    require(one.take() == WaitResult::Signaled && two.take() == WaitResult::Signaled,
+            "collect simultaneous signals");
+    require(one.arm(*first, a, 5000), "wait before close");
+    first->close();
+    loop.pumpNonBlocking();
+    require(!one.pending(), "closed window unlinked before destroying handle");
+    CloseHandle(a);
+    CloseHandle(b);
 }
 
 void dibFallback() {
@@ -409,6 +531,9 @@ void checkFullscreenRoundTrip(bool decorated) {
 } // namespace
 
 int main() {
+    frameWaitProgress();
+    frameWaitLifetime();
+    frameWaitSharedLoop();
     resultEchoes();
     checkMinimum(true);
     checkMinimum(false);

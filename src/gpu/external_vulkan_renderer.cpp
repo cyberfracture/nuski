@@ -131,6 +131,7 @@ struct Texture {
     Device& dev;
     H image{}, memory{}, view{};
     Extent extent{};
+    U layers{};
     detail::AtlasUploadTracker tracker;
     bool fresh{true};
 
@@ -142,8 +143,9 @@ struct Texture {
         if (memory) dev.FreeMemory(dev.device, memory, nullptr);
     }
     void init(const detail::AtlasLayout& atlas, U format) {
-        extent = {atlas.size, atlas.height()};
+        extent = {atlas.size, atlas.size};
         ImageInfo info;
+        info.layers = layers = atlas.pages;
         info.extent = {extent.width, extent.height, 1};
         info.format = format;
         info.usage = 2 | 4; // TRANSFER_DST | SAMPLED
@@ -155,11 +157,14 @@ struct Texture {
         ViewInfo desc;
         desc.image = image;
         desc.format = format;
+        desc.viewType = 5; // VK_IMAGE_VIEW_TYPE_2D_ARRAY
+        desc.range.layers = layers;
         view = dev.create(dev.CreateImageView, desc);
     }
     void transition(D cmd, U before, U after, U src, U dst, U from, U to) const {
         ImageBarrier barrier;
         barrier.image = image;
+        barrier.range.layers = layers;
         barrier.before = before;
         barrier.after = after;
         barrier.src = src;
@@ -177,7 +182,7 @@ struct Upload {
     explicit Upload(Device& d) : staging(d) {}
 
     void stage(const detail::AtlasLayout& atlas, U format, std::shared_ptr<Texture>& current) {
-        if (!current || current->extent.width != atlas.size || current->extent.height != atlas.height()) {
+        if (!current || current->extent.width != atlas.size || current->layers != atlas.pages) {
             auto next = std::make_shared<Texture>(staging.dev);
             next->init(atlas, format);
             current = std::move(next);
@@ -190,8 +195,9 @@ struct Upload {
             if (rect.empty()) continue;
             BufferImageCopy copy;
             copy.offset = bytes;
+            copy.baseLayer = page;
             copy.x = rect.x;
-            copy.y = I(page * atlas.size + rect.y);
+            copy.y = rect.y;
             copy.extent = {rect.width, rect.height, 1};
             copies.push_back(copy);
             bytes += (H(rect.width) * rect.height * U(atlas.atlas.format()) + 3) & ~H(3);
@@ -201,8 +207,8 @@ struct Upload {
     }
 
     void copyRows(const detail::AtlasLayout& atlas, const BufferImageCopy& copy) {
-        const U page = U(copy.y) / atlas.size;
-        const gfx::AtlasRect rect{std::uint16_t(copy.x), std::uint16_t(U(copy.y) % atlas.size),
+        const U page = copy.baseLayer;
+        const gfx::AtlasRect rect{std::uint16_t(copy.x), std::uint16_t(copy.y),
                                   std::uint16_t(copy.extent.width), std::uint16_t(copy.extent.height)};
         auto* dst = staging.bytes + copy.offset;
         const auto* src = atlas.source(page, rect);

@@ -331,6 +331,7 @@ struct Buffer {
 struct Image {
     H image{}, allocation{}, view{};
     Extent extent{};
+    U layers{1};
 
     Image() = default;
     Image(const Image&) = delete;
@@ -346,6 +347,7 @@ struct Image {
         allocation = std::exchange(other.allocation, H{});
         view = std::exchange(other.view, H{});
         extent = std::exchange(other.extent, Extent{});
+        layers = std::exchange(other.layers, 1u);
         return *this;
     }
 
@@ -356,18 +358,23 @@ struct Image {
         *this = {};
     }
 
-    static H makeView(Context& c, H target, U format) {
+    static H makeView(Context& c, H target, U format, U arrayLayers = 0) {
         ViewInfo desc;
         desc.image = target;
         desc.format = format;
+        if (arrayLayers) {
+            desc.viewType = 5; // VK_IMAGE_VIEW_TYPE_2D_ARRAY, even for one atlas page.
+            desc.range.layers = arrayLayers;
+        }
         H result{};
         check(c.api.CreateImageView(c.device, &desc, nullptr, &result));
         return result;
     }
 
-    void create(Context& c, Extent size, U format, U usage) {
+    void create(Context& c, Extent size, U format, U usage, U arrayLayers = 0) {
         ImageInfo desc;
         desc.extent = {size.width, size.height, 1};
+        desc.layers = layers = std::max(1u, arrayLayers);
         desc.format = format;
         desc.usage = usage;
         check(c.api.CreateImage(c.device, &desc, nullptr, &image));
@@ -375,13 +382,14 @@ struct Image {
         c.api.GetImageMemoryRequirements(c.device, image, &req);
         allocation = c.allocate(req, 1); // DEVICE_LOCAL
         check(c.api.BindImageMemory(c.device, image, allocation, 0));
-        view = makeView(c, image, format);
+        view = makeView(c, image, format, arrayLayers);
         extent = size;
     }
 
     void transition(Context& c, D cmd, U before, U after, U src, U dst, U from, U to) const {
         ImageBarrier barrier;
         barrier.image = image;
+        barrier.range.layers = layers;
         barrier.before = before;
         barrier.after = after;
         barrier.src = src;
@@ -425,26 +433,27 @@ struct Texture {
             if (r.empty()) continue;
             BufferImageCopy copy;
             copy.offset = bytes;
+            copy.baseLayer = i;
             copy.x = r.x;
-            copy.y = I(i * layout.size + r.y);
+            copy.y = r.y;
             copy.extent = {r.width, r.height, 1};
             copies.push_back(copy);
             bytes += (H(r.width) * r.height * U(layout.atlas.format()) + 3) & ~H(3);
         }
         if (bytes) staging.reserve(c, bytes, 1);
         for (auto& copy : copies) {
-            gfx::AtlasRect r{std::uint16_t(copy.x), std::uint16_t(U(copy.y) % layout.size),
+            gfx::AtlasRect r{std::uint16_t(copy.x), std::uint16_t(copy.y),
                              std::uint16_t(copy.extent.width), std::uint16_t(copy.extent.height)};
-            copyRows(layout, U(copy.y) / layout.size, r, staging.bytes + copy.offset);
+            copyRows(layout, copy.baseLayer, r, staging.bytes + copy.offset);
         }
         return copies;
     }
 
     bool ensureImage(Context& c, std::vector<Image>& retired, const detail::AtlasLayout& layout,
                      U format) {
-        if (image.extent.width == layout.size && image.extent.height == layout.height()) return false;
+        if (image.extent.width == layout.size && image.layers == layout.pages) return false;
         if (image.image) retired.push_back(std::move(image));
-        image.create(c, {layout.size, layout.height()}, format, 2 | 4); // TRANSFER_DST | SAMPLED
+        image.create(c, {layout.size, layout.size}, format, 2 | 4, layout.pages); // TRANSFER_DST | SAMPLED
         return true;
     }
 

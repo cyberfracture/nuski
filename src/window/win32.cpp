@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include "win32_ole.h"
 #include "win32_ime.h"
+#include "win32_frame_wait.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -24,6 +26,104 @@
 #include <mutex>
 #include <optional>
 #include <utility>
+#include <vector>
+
+namespace nuski::window::detail {
+
+// WinWindow and the presenter both unlink their entries before destruction.
+// No native wait survives a message dispatch and no application callback runs
+// inside the wait. The normal WindowBase post coalesces simultaneous damage.
+class WinFrameQueue {
+    using Clock = std::chrono::steady_clock;
+    using Result = WinFrameWait::Result;
+    struct Entry {
+        WinFrameWait* wait;
+        WindowBase* window;
+        HANDLE handle;
+        Clock::time_point deadline;
+    };
+    std::vector<Entry> entries_;
+
+    struct Handles {
+        // Reserve one wake event and one message queue. Extra windows are
+        // checked on every dispatch, even on a continuous stream of posts.
+        HANDLE handles[MAXIMUM_WAIT_OBJECTS - 1];
+        DWORD count{};
+        DWORD timeout;
+
+        explicit Handles(DWORD ms) : timeout(ms) {}
+        void add(const Entry& entry, Clock::time_point now) {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(entry.deadline - now).count();
+            timeout = std::min(timeout, left > 0 ? DWORD(left) : 0ul);
+            if (!entry.handle) return;
+            if (count == MAXIMUM_WAIT_OBJECTS - 2) timeout = std::min(timeout, 1ul);
+            else handles[count++] = entry.handle;
+        }
+        HANDLE wait(HANDLE wake) {
+            const DWORD frames = count;
+            if (wake) handles[count++] = wake;
+            const auto index = MsgWaitForMultipleObjectsEx(count, handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            return index < frames ? handles[index] : nullptr;
+        }
+    };
+
+    static Result poll(const Entry& entry, HANDLE acquired, Clock::time_point now) {
+        if (entry.handle) {
+            // MsgWait already decremented this semaphore or reset this event.
+            if (entry.handle == acquired) return Result::Signaled;
+            const auto status = WaitForSingleObject(entry.handle, 0);
+            if (status == WAIT_OBJECT_0) return Result::Signaled;
+            if (status != WAIT_TIMEOUT) return Result::Failed;
+        }
+        return now >= entry.deadline ? Result::Timeout : Result::Idle;
+    }
+
+public:
+    bool empty() const noexcept { return entries_.empty(); }
+    bool arm(WinFrameWait& wait, WindowBase& window, HANDLE handle, std::uint32_t ms) {
+        if (wait.pending() || wait.result_ != Result::Idle) return false;
+        for (const auto& entry : entries_)
+            if (handle && handle == entry.handle) return false;
+        entries_.push_back({&wait, &window, handle, Clock::now() + std::chrono::milliseconds(ms)});
+        wait.queue_ = this;
+        return true;
+    }
+
+    void cancel(WinFrameWait& wait) noexcept {
+        std::erase_if(entries_, [&](const Entry& e) { return e.wait == &wait; });
+        wait.queue_ = nullptr;
+    }
+
+    void cancel(WindowBase& window) noexcept {
+        std::erase_if(entries_, [&](const Entry& e) {
+            if (e.window != &window) return false;
+            e.wait->queue_ = nullptr;
+            return true;
+        });
+    }
+
+    void dispatch(HANDLE wake, DWORD timeout) {
+        Handles set(timeout);
+        const auto start = Clock::now();
+        for (const auto& entry : entries_) set.add(entry, start);
+        const auto acquired = set.wait(wake);
+        const auto now = Clock::now();
+        for (auto i = entries_.size(); i > 0; --i) {
+            const auto entry = entries_[i - 1];
+            const auto result = poll(entry, acquired, now);
+            if (result == Result::Idle) continue;
+            entry.wait->result_ = result;
+            entry.wait->queue_ = nullptr;
+            entries_.erase(entries_.begin() + std::ptrdiff_t(i - 1));
+            entry.window->WindowBase::requestFrame();
+        }
+    }
+};
+
+void WinFrameWait::cancel() noexcept {
+    if (queue_) queue_->cancel(*this);
+}
+} // namespace nuski::window::detail
 
 namespace nuski::window {
 namespace {
@@ -631,6 +731,7 @@ void pumpMessages() {
 }
 
 struct WinWakeState {
+    detail::WinFrameQueue frames;
     HANDLE wakeEvent{};
     WakeCoalescer coalescer;
     std::mutex mutex;
@@ -667,13 +768,10 @@ struct WinWakeState {
 void win32WaitHook(WinWakeState& state, int timeoutMs, std::function<bool()> hasPending) {
     pumpMessages();
     state.coalescer.consume();
-    if (hasPending() || timeoutMs == 0) return;
+    if (hasPending()) timeoutMs = 0;
+    if (!timeoutMs && state.frames.empty()) return;
     const DWORD waitMs = timeoutMs < 0 ? INFINITE : DWORD(timeoutMs);
-    if (HANDLE wakeEvent = state.eventHandle()) {
-        MsgWaitForMultipleObjectsEx(1, &wakeEvent, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-    } else {
-        MsgWaitForMultipleObjectsEx(0, nullptr, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-    }
+    state.frames.dispatch(state.eventHandle(), waitMs);
     state.coalescer.consume();
     pumpMessages();
 }
@@ -981,6 +1079,7 @@ class WinWindow final : public detail::MimeWindow {
         placement.length = sizeof placement;
         const bool placed = GetWindowPlacement(hwnd, &placement) != FALSE;
         const bool iconic = IsIconic(hwnd) != FALSE;
+        if (iconic) frameQueue().cancel(*this);
         if (applyPendingRestore(iconic)) return;
         const bool maximized = maximizedState(iconic, placed, placement);
         // The borderless fullscreen frame has its own native restore rectangle.
@@ -1001,6 +1100,7 @@ class WinWindow final : public detail::MimeWindow {
         const unsigned w = area.right > 0 ? unsigned(area.right) : 0u;
         const unsigned h = area.bottom > 0 ? unsigned(area.bottom) : 0u;
         if (!w || !h) return;
+        frameQueue().cancel(*this); // Recheck the target and its last fence on the next paint.
         resizedDuringDpi_ = true;
         const float dpi = detail::validScale(float(safeWindowDpi(hwnd)) / 96.f);
         injectEvent(ResizeEvent{detail::logicalFromPhysical(w, dpi),
@@ -1314,7 +1414,9 @@ public:
     WinWindow(const WindowConfig& c, EventLoop& loop) : MimeWindow(c, &loop) {}
     void* accessibilityHost() const noexcept override { return hwnd; }
     void setAccessibilityQuery(AccessibilityQuery query) override { accessibility_ = std::move(query); }
+    detail::WinFrameQueue& frameQueue() { return session_->wake->frames; }
     ~WinWindow() override {
+        if (session_) frameQueue().cancel(*this);
         restoreIdleInhibit();
         if (registeredDrop_) RevokeDragDrop(hwnd);
         cancelDrag();
@@ -1538,6 +1640,7 @@ public:
                w == physicalWidth() && h == physicalHeight();
     }
     void hide() override {
+        frameQueue().cancel(*this);
         if (isClosed()) restoreIdleInhibit();
         WindowBase::hide();
         if (hwnd) ShowWindow(hwnd, SW_HIDE);
@@ -1758,6 +1861,11 @@ public:
     }
 };
 } // namespace
+
+bool detail::WinFrameWait::arm(Window& window, void* handle, std::uint32_t timeoutMs) {
+    auto* win = dynamic_cast<WinWindow*>(&window);
+    return win && !win->isClosed() && win->frameQueue().arm(*this, *win, handle, timeoutMs);
+}
 
 std::unique_ptr<Window> Window::createNative(const WindowConfig& config, EventLoop& loop) {
     auto window = std::make_unique<WinWindow>(config, loop);

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added a [sustained Windows test](docs/benchmarks.md#sustained-windows-runs) to capture rare stalls across eight cycles in one window. NuskiBench can locate the launch, cycle and callback of the peak and export the entire run in chronological order.
+- Fixed a Metal crash when the combined height of glyph or sprite pages exceeded the device texture limit. Metal, D3D12 and both Vulkan paths now use texture arrays. Added pixel tests for page selection and updates.
+- Added per-launch median, P95 and P99 charts to NuskiBench. The sample view retains outliers and reports peak intervals. Added two separate Qt basic render loop comparisons on the RTX 3060.
+- Reduced D3D12 work for dense disjoint tiles and narrow bars. Reused a bounded upload buffer per frame slot for small glyph and sprite edits.
+- Added a Windows GPU preference for apps and benchmarks. NuskiBench can switch between Iris Xe and RTX 3060 recordings. Comparisons check the actual Direct3D adapter used by each framework.
+- Added D3D12 rectangle and clear optimizations, with shader parity tests for fractional edges. Managed Win32 windows can process input and timers while waiting for a DXGI slot or a GPU fence.
+- Added [Windows Qt Quick comparisons and a reproducible D3D12 trace](docs/benchmarks.md#windows-d3d12-vs-qt-quick). The workbench can zoom to peak samples and show the corresponding GPU, DXGI, presentation and interval measurements.
 - Accelerated opaque pixel-aligned fills on Metal with packed instances, clipped batches and full-cover clears. Kept the general shader for complex primitives.
 - Added two-drawable Metal presentation and adaptive timing for redraws requested inside `onFrame`. Set `WindowConfig::lowLatencyMetal` to false to disable both. Added `PresentResult::drawableWaitNs`.
 - Added a [Metal comparison](docs/benchmarks.md#metal-on-macos) with the official Dear ImGui Metal backend. The workbench charts GPU time, host time, drawable wait and frame age and exports individual measurements.

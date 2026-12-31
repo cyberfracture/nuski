@@ -4,10 +4,13 @@
 """Regenerate only the measured tables in the README from published JSON."""
 import argparse
 import json
+import math
 import statistics
 from pathlib import Path
 
 import benchmark
+import benchmark_continuous as continuous
+import benchmark_d3d12 as d3d
 import benchmark_desktop as desktop
 import benchmark_metal as metal
 
@@ -92,8 +95,11 @@ def verify_desktop(data, offscreen):
         raise ValueError("Desktop and offscreen reports must use the same source and machine")
     if list(data["rows"]) != data["order"] or not 1 <= data["refreshHz"] <= 1000:
         raise ValueError("Unexpected desktop order or missing display rate")
+    if "gpuPreference" in data and data["rows"]["qt"]["api"] in ("D3D11", "D3D12"):
+        verify_adapter(data)
     for key, values in data["rows"].items():
-        verify_probe(key, values, data, offscreen["rows"][key])
+        verify_identity(key, values, offscreen["rows"][key])
+        verify_probe(key, values, data)
 
 
 def verify_identity(key, values, reference):
@@ -103,6 +109,11 @@ def verify_identity(key, values, reference):
         raise ValueError("Missing offscreen executable fingerprint")
     if key in {"tauri", "slint"} and values["binarySha256"] != reference["binarySha256"]:
         raise ValueError("Expected shared Rust executable")
+    if values["version"] != reference["version"]:
+        raise ValueError("Desktop and offscreen version mismatch")
+
+
+def verify_pacing(key, values):
     if values["requestedPacing"] == "QSG_NO_VSYNC=1" and key == "qt":
         return
     expected = "toolkit default" if key == "qt" else desktop.requested_pacing(key, values["api"])
@@ -110,11 +121,11 @@ def verify_identity(key, values, reference):
         raise ValueError("Unexpected presentation policy")
 
 
-def verify_probe(key, values, data, reference):
-    verify_identity(key, values, reference)
+def verify_probe(key, values, data):
+    verify_pacing(key, values)
     if values["endpoint"] != desktop.ENDPOINTS[key] or values["api"] not in desktop.APIS[key]:
         raise ValueError("Unexpected callback or graphics API")
-    if values["size"] != data["size"] or values["version"] != reference["version"]:
+    if values["size"] != data["size"] or not values["version"]:
         raise ValueError("Frame size or version mismatch")
     if len(bytes.fromhex(values["binarySha256"])) != 32 or len(values["process"]) != data["rounds"]:
         raise ValueError("Missing executable fingerprint or round")
@@ -122,13 +133,13 @@ def verify_probe(key, values, data, reference):
         raise ValueError("Invalid first callback")
     for scene in desktop.KEYS:
         entry = values["samples"][scene]
-        verify_series(entry, data["refreshHz"])
+        verify_series(entry, data["refreshHz"], data["rounds"])
 
 
-def verify_series(entry, hz):
+def verify_series(entry, hz, rounds=5):
     samples = entry["us"]
-    if len(samples) != 600 or any(type(x) not in (float, int) or not 0 < x < 75e6 for x in samples):
-        raise ValueError("Expected 600 desktop intervals")
+    if len(samples) != rounds * desktop.COUNT or any(type(x) not in (float, int) or not 0 < x < 75e6 for x in samples):
+        raise ValueError("Incomplete desktop intervals")
     if desktop.summarize(samples, hz) != entry:
         raise ValueError("Stale desktop summary")
 
@@ -136,10 +147,308 @@ def verify_series(entry, hz):
 def desktop_row(key, values):
     samples = values["samples"]
     latency = statistics.median(p["firstCallbackMs"] for p in values["process"])
+    peak_ms = max(samples[k]["maxUs"] for k in desktop.KEYS) / 1000
     gaps = sum(samples[k]["longIntervals"] for k in desktop.KEYS)
     times = [" / ".join(f'{samples[k][p] / 1000:.2f}' for p in ("p50", "p95", "p99"))
              for k in desktop.KEYS]
-    return row(LABELS[key] + " " + values["version"], values["api"], *times, str(gaps), f"{latency:.1f}")
+    return row(LABELS[key] + " " + values["version"], values["api"], *times,
+               f"{peak_ms:.2f}", str(gaps), f"{latency:.1f}")
+
+
+def verify_windows_protocol(data):
+    protocol = (data["schema"], data["logicalSize"], data["warmupFrames"], data["framesPerScene"],
+                data["rounds"], data["verifiedBuild"], data["order"], list(data["rows"]))
+    if protocol != (desktop.SCHEMA, [960, 600], 24, 120, 6, True, ["nuski", "qt"], ["nuski", "qt"]):
+        raise ValueError("Expected six alternating Nuski and Qt rounds")
+    desktop.validate_size(data["size"])
+    if data["host"]["system"] != "Windows" or not 1 <= data["refreshHz"] <= 1000:
+        raise ValueError("Expected Windows display metadata")
+    if len(bytes.fromhex(data["sourceSha256"])) != 32 or data["host"]["nuskiLto"] != "ON":
+        raise ValueError("Expected a source fingerprint and LTO")
+
+
+def verify_windows_pair(data, api):
+    verify_windows_protocol(data)
+    for key, expected in (("nuski", "D3D12"), ("qt", api)):
+        values = data["rows"][key]
+        if values["api"] != expected:
+            raise ValueError("Unexpected graphics API or framework version")
+        if key == "qt" and values["requestedPacing"] != "QSG_NO_VSYNC=1":
+            raise ValueError("Expected the Qt interval override")
+        verify_probe(key, values, data)
+    verify_adapter(data)
+
+
+def verify_adapter(data):
+    if desktop.direct3d_device(data["rows"]["nuski"]) != desktop.direct3d_device(data["rows"]["qt"]):
+        raise ValueError("Nuski and Qt must use the same adapter")
+
+
+def windows_identity(data):
+    probes = [(v["version"], v["binarySha256"]) for v in data["rows"].values()]
+    return data["host"], data["size"], data["refreshHz"], data["sourceSha256"], probes
+
+
+def launch_stats(row, scene):
+    samples = row["samples"][scene]["us"]
+    return [desktop.summarize(samples[i:i + desktop.COUNT], None) for i in range(0, len(samples), desktop.COUNT)]
+
+
+def windows_summary(data):
+    nuski, qt = [data["rows"][key] for key in ("nuski", "qt")]
+    pairs = [(a, b) for scene in desktop.KEYS
+             for a, b in zip(launch_stats(nuski, scene), launch_stats(qt, scene), strict=True)]
+    changes = [100 * (1 - nuski["samples"][key]["p50"] / qt["samples"][key]["p50"]) for key in desktop.KEYS]
+    if min(changes) > 0:
+        comparison = f"**{min(changes):.1f}–{max(changes):.1f}% shorter**"
+    else:
+        comparison = f"**{100 - max(changes):.1f}–{100 - min(changes):.1f}% of Qt’s**"
+    wins, tails, peaks = (sum(a[k] < b[k] for a, b in pairs) for k in ("p50", "p99", "maxUs"))
+    return (f"Against **Qt {qt['api']}**, Nuski’s median callback intervals were {comparison} across the three "
+            f"scenes. Nuski had the lower median in {wins} of {len(pairs)} paired scene runs, "
+            f"the lower P99 in {tails} of {len(pairs)} and the lower maximum in {peaks} of {len(pairs)}.")
+
+
+def windows_tails(reports):
+    labels = ("tiles", "bars", "scrolling")
+    comparisons = []
+    for report in reports:
+        a, b = [report["rows"][key] for key in ("nuski", "qt")]
+        for key, label in zip(desktop.KEYS, labels, strict=True):
+            comparisons.append((a["samples"][key], b["samples"][key], label + " on " + b["api"]))
+    counts = [sum(a[p] < b[p] for a, b, _ in comparisons) for p in ("p95", "p99")]
+    exceptions = [label for a, b, label in comparisons if b["p99"] < a["p99"]]
+    result = (f"Nuski recorded the shorter P95 interval in {counts[0]} of 6 comparisons "
+              f"and the shorter P99 in {counts[1]} of 6.")
+    if exceptions:
+        items = ", ".join(exceptions[:-1]) + " and " + exceptions[-1] if len(exceptions) > 1 else exceptions[0]
+        result += " Qt had a lower P99 for " + items + "."
+    return result
+
+
+def verify_windows_support(pair, stable, trace):
+    for key in ("host", "logicalSize", "size", "warmupFrames", "framesPerScene"):
+        if pair[key] != stable[key] or pair[key] != trace[key]:
+            raise ValueError("Inconsistent Windows trace or stability metadata")
+    if pair["sourceSha256"] != stable["sourceSha256"] or pair["sourceSha256"] != trace["baseSourceSha256"]:
+        raise ValueError("Use the same source revision for the Windows reports")
+    settings = (stable["schema"], stable["rounds"], stable["order"], list(stable["rows"]),
+                stable["verifiedBuild"], stable["refreshHz"])
+    if settings != (desktop.SCHEMA, 20, ["nuski"], ["nuski"], True, pair["refreshHz"]):
+        raise ValueError("Expected a verified 20-launch stability run")
+    probe = stable["rows"]["nuski"]
+    verify_probe("nuski", probe, stable)
+    if probe["binarySha256"] != pair["rows"]["nuski"]["binarySha256"] or probe["api"] != "D3D12":
+        raise ValueError("Stability run must use the paired D3D12 executable")
+    verify_windows_hardware(pair, stable, trace)
+    verify_windows_trace(trace, probe["binarySha256"])
+
+
+def verify_windows_hardware(pair, stable, trace):
+    hardware = desktop.direct3d_device(pair["rows"]["nuski"])
+    for support, device in ((stable, stable["rows"]["nuski"]), (trace, trace)):
+        if support["gpuPreference"] != pair["gpuPreference"] or desktop.direct3d_device(device) != hardware:
+            raise ValueError("Trace, stability and comparison must use the same adapter")
+
+
+def verify_windows_trace(trace, ordinary_binary):
+    if trace["schema"] != "nuski.d3d12.v1" or not trace["instrumented"] or trace["rounds"] != 3:
+        raise ValueError("Expected a separate three-round D3D12 trace")
+    if len(bytes.fromhex(trace["binarySha256"])) != 32 or trace["binarySha256"] == ordinary_binary:
+        raise ValueError("Use a separate executable for the instrumented trace")
+    if not trace["device"] or tuple(trace["columns"]) != d3d.COLUMNS or set(trace["frames"]) != set(d3d.MODES):
+        raise ValueError("Unexpected D3D12 trace layout")
+    for scenes in trace["frames"].values():
+        verify_trace_scenes(scenes, trace["rounds"] * desktop.COUNT)
+
+
+def verify_trace_scenes(scenes, expected):
+    if set(scenes) != set(desktop.KEYS):
+        raise ValueError("Missing D3D12 scene")
+    for frames in scenes.values():
+        verify_trace_frames(frames, expected)
+
+
+def verify_trace_frames(frames, expected):
+    if len(frames) != expected:
+        raise ValueError("Incomplete D3D12 trace")
+    for frame in frames:
+        if len(frame) != len(d3d.COLUMNS) or not all(type(x) in (int, float) and 0 <= x < 75e6 for x in frame):
+            raise ValueError("Invalid D3D12 timing")
+        if not frame[0] or not frame[3]:
+            raise ValueError("Missing GPU draw or callback interval")
+
+
+def stability_summary(pair, stem):
+    folder = ROOT / "benchmarks/results/d3d12"
+    stable = json.loads((folder / f"{stem}-stability.json").read_bytes())
+    trace = json.loads((folder / f"{stem}-gpu.json").read_bytes())
+    verify_windows_support(pair, stable, trace)
+    series = stable["rows"]["nuski"]["samples"]
+    samples = [us for key in desktop.KEYS for us in series[key]["us"]]
+    period = 1e6 / stable["refreshHz"]
+    over = sum(us > period for us in samples)
+    return (f"In the [20-launch stability run](benchmarks/results/d3d12/{stem}-stability.json), "
+            f"{over:,} of {len(samples):,} measured callback intervals exceeded one refresh period "
+            f"({period / 1000:.2f} ms). The longest interval was {max(samples) / 1000:.2f} ms.")
+
+
+def windows_pairs(stem, preference):
+    pairs = []
+    for api in ("D3D12", "D3D11"):
+        file = ROOT / "benchmarks/results/desktop" / f"{stem}-qt-{api.lower()}.json"
+        data = json.loads(file.read_bytes())
+        verify_windows_pair(data, api)
+        if data["gpuPreference"] != preference:
+            raise ValueError("Wrong Windows GPU preference")
+        if pairs and windows_identity(pairs[0]) != windows_identity(data):
+            raise ValueError("Use the same Windows machine and binaries for both Qt backends")
+        if pairs and desktop.direct3d_device(pairs[0]["rows"]["nuski"]) != desktop.direct3d_device(data["rows"]["nuski"]):
+            raise ValueError("Qt backends must use the same adapter")
+        pairs.append(data)
+    return pairs
+
+
+def windows_pair_rows(pairs, stem):
+    yield row("Qt backend", "Framework", "API", "60 tiles", "320 bars", "960 scrolling tiles",
+              "Max (ms)", "Long gaps", "First (ms)")
+    yield row("---", "---", "---", "---:", "---:", "---:", "---:", "---:", "---:")
+    for data in pairs:
+        api = data["rows"]["qt"]["api"]
+        link = f"[{api}](benchmarks/results/desktop/{stem}-qt-{api.lower()}.json)"
+        for key, values in data["rows"].items():
+            yield f"| {link} " + desktop_row(key, values)
+
+
+def windows_section(pairs, stem):
+    first = pairs[0]
+    width, height = first["size"]
+    yield f'#### {first["rows"]["nuski"]["device"]}'
+    yield ""
+    yield (f'Windows {first["host"]["osVersion"]} · {first["host"]["cpu"]} · '
+           f'{width} × {height} physical px · {first["refreshHz"]:g} Hz · {first["utc"][:10]} UTC')
+    yield ""
+    yield from windows_pair_rows(pairs, stem)
+    yield ""
+    for data in pairs:
+        yield "- " + windows_summary(data)
+    yield ""
+    yield windows_tails(pairs)
+    yield ""
+    yield stability_summary(first, stem)
+
+
+def windows_controls(discrete):
+    controls = windows_pairs("basic-windows-rtx", "high-performance")
+    if (windows_identity(discrete[0]) != windows_identity(controls[0]) or
+            desktop.direct3d_device(discrete[0]["rows"]["nuski"]) !=
+            desktop.direct3d_device(controls[0]["rows"]["nuski"])):
+        raise ValueError("Use the same RTX adapter, machine and binaries for the Qt render loop controls")
+    yield "#### RTX 3060 with the Qt basic render loop"
+    yield ""
+    yield ("The default Qt loop produced several gaps near half a second on this laptop. "
+           "These separate pairs requested `QSG_RENDER_LOOP=basic` with the same adapter, "
+           "binaries and interval settings. All gaps remain in the samples. "
+           "[Reproduce the control runs](docs/benchmarks.md#qt-render-loop-check).")
+    yield ""
+    yield from windows_pair_rows(controls, "basic-windows-rtx")
+    yield ""
+    yield windows_tails(controls)
+
+
+def process_metrics(sample):
+    cpu, wall, rss = (sample.get(key) for key in ("activeCpuMs", "activeWallMs", "rssBytes"))
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in (cpu, wall, rss)):
+        raise ValueError("Missing process counters")
+    if cpu < 0 or wall <= 0 or rss <= 0:
+        raise ValueError("Invalid process counters")
+    return cpu, wall, 100 * cpu / wall, rss / 2**20
+
+
+def process_row(device, framework, samples):
+    # Match the workbench. Long stalls can skew the ratio of pooled totals.
+    columns = zip(*(process_metrics(p) for p in samples), strict=True)
+    return row(device, LABELS[framework], *(f"{statistics.median(c):.1f}" for c in columns))
+
+
+def windows_resources(integrated, discrete):
+    yield "#### Process costs in the primary D3D12 pairs"
+    yield ""
+    yield ("Both programs performed the same number of callbacks. Each column shows the median "
+           "across six launches. CPU % measures the share of one logical core during each active "
+           "interval. A long wait lowers this percentage. CPU time shows how much processor time "
+           "the main process used. The working set is sampled at the end of animation.")
+    yield ""
+    yield row("GPU", "Framework", "CPU time (ms)", "Elapsed (ms)", "CPU %", "Working set (MiB)")
+    yield row("---", "---", "---:", "---:", "---:", "---:")
+    for report in (integrated, discrete):
+        for key, probe in report["rows"].items():
+            yield process_row(probe["device"], key, probe["process"])
+
+
+def continuous_report(pair, stem):
+    file = f"benchmarks/results/d3d12/{stem}-continuous.json"
+    data = json.loads((ROOT / file).read_bytes())
+    continuous.verify(data)
+    for field in ("host", "logicalSize", "size", "refreshHz", "gpuPreference"):
+        if pair[field] != data[field]:
+            raise ValueError(f"Continuous run has a different {field}")
+    probe = pair["rows"]["nuski"]
+    if pair["sourceSha256"] != data["baseSourceSha256"] or data["binarySha256"] == probe["binarySha256"]:
+        raise ValueError("Expected the continuous probe on the paired source revision")
+    if desktop.direct3d_device(data) != desktop.direct3d_device(probe):
+        raise ValueError("Continuous run used a different adapter")
+    return file, data
+
+
+def continuous_table(integrated, discrete):
+    yield "#### Sustained rendering"
+    yield ""
+    yield ("Each Nuski window ran eight cycles of all three scenes. These intervals include the "
+           "initial frames and scene changes. **Total** sums the time between the first and last "
+           "callback of each launch. The last column counts launches with at least one "
+           "interval over 400 ms. Choose **All reports → Sustained** in NuskiBench to "
+           "[inspect and reproduce the spikes](docs/benchmarks.md#sustained-windows-runs).")
+    yield ""
+    yield row("GPU", "Intervals", "Total (s)", "Median (ms)", "P99 (ms)", "Max (ms)", "Over one period",
+              "Over 400 ms", "Launches affected")
+    yield row("---", "---:", "---:", "---:", "---:", "---:", "---:", "---:", "---:")
+    binary = None
+    for pair, stem in ((integrated, "windows"), (discrete, "windows-rtx")):
+        file, data = continuous_report(pair, stem)
+        if binary and binary != data["binarySha256"]:
+            raise ValueError("Expected one continuous executable across both GPUs")
+        binary = data["binarySha256"]
+        yield continuous_row(file, data)
+
+
+def continuous_row(file, data):
+    runs = [entry["intervalsUs"] for entry in data["launches"]]
+    intervals = [us for launch in runs for us in launch]
+    stats = desktop.summarize(intervals, data["refreshHz"])
+    times = [f"{stats[key] / 1000:.3f}" for key in ("p50", "p99", "maxUs")]
+    return row(f'[{data["device"]}]({file})', f"{len(intervals):,}", f"{sum(intervals) / 1e6:.2f}", *times,
+               str(sum(us > 1e6 / data["refreshHz"] for us in intervals)),
+               str(sum(us > 400000 for us in intervals)),
+               f"{sum(max(run) > 400000 for run in runs)} of {len(runs)}")
+
+
+def windows_tables():
+    integrated = windows_pairs("windows", "minimum-power")
+    discrete = windows_pairs("windows-rtx", "high-performance")
+    if windows_identity(integrated[0]) != windows_identity(discrete[0]):
+        raise ValueError("Expected the same Windows machine and executables across adapters")
+    if integrated[0]["rows"]["nuski"]["adapterId"] == discrete[0]["rows"]["nuski"]["adapterId"]:
+        raise ValueError("The Windows reference set requires two distinct physical adapters")
+    yield from windows_section(integrated, "windows")
+    yield ""
+    yield from windows_section(discrete, "windows-rtx")
+    yield ""
+    yield from windows_resources(integrated[0], discrete[0])
+    yield ""
+    yield from windows_controls(discrete)
+    yield ""
+    yield from continuous_table(integrated[0], discrete[0])
 
 
 def desktop_tables():
@@ -153,8 +462,8 @@ def desktop_tables():
         yield (f'**{link}** {host["osVersion"]} · {host["cpu"]} · {width} × {height} physical px · '
                f'{data["refreshHz"]:g} Hz · {data["utc"][:10]} UTC')
         yield ""
-        yield row("Framework", "API", "60 tiles", "320 bars", "960 scrolling tiles", "Long gaps", "First (ms)")
-        yield row("---", "---", "---:", "---:", "---:", "---:", "---:")
+        yield row("Framework", "API", "60 tiles", "320 bars", "960 scrolling tiles", "Max (ms)", "Long gaps", "First (ms)")
+        yield row("---", "---", "---:", "---:", "---:", "---:", "---:", "---:")
         for key, values in data["rows"].items():
             yield desktop_row(key, values)
         yield ""
@@ -209,6 +518,10 @@ def gpu_comparison(data, case, peer):
     return "{:+.1f}%, {:+.1f}% and {:+.1f}%".format(*changes)
 
 
+def median_and_tail(values):
+    return f'{values["p50"]:.2f} / {values["p99"]:.2f}'
+
+
 def metal_tables():
     path = "benchmarks/results/metal/macos-arm64.json"
     data = json.loads((ROOT / path).read_bytes())
@@ -231,11 +544,11 @@ def metal_tables():
               "combined": "Nuski optimized + pacing · 2", "two": "Dear ImGui · 2"}
     for key, label in labels.items():
         samples = data["summary"][key]
-        gpu = [f'{samples[name]["gpuUs"]["p50"]:.2f}' for name in metal.SCENES]
+        gpu = [median_and_tail(samples[name]["gpuUs"]) for name in metal.SCENES]
         dense = samples["dense"]
-        age = " / ".join(f'{dense["ageMs"][p]:.2f}' for p in ("p50", "p99"))
         hz = f'{dense["hz"]:.2f}' if dense["hz"] else "n/a"
-        yield row(label, *gpu, f'{dense["hostUs"]["p50"]:.2f}', f'{dense["waitMs"]["p50"]:.2f}', age, hz)
+        yield row(label, *gpu, median_and_tail(dense["hostUs"]), f'{dense["waitMs"]["p50"]:.2f}',
+                  median_and_tail(dense["ageMs"]), hz)
 
 
 def baseline_rows(published):
@@ -308,7 +621,8 @@ def main():
     args = parser.parse_args()
     path = ROOT / "README.md"
     current = path.read_text(encoding="utf-8")
-    updated = replace_table(current, "metal-results", metal_tables())
+    updated = replace_table(current, "windows-results", windows_tables())
+    updated = replace_table(updated, "metal-results", metal_tables())
     updated = replace_table(updated, "desktop-results", desktop_tables())
     updated = replace_table(updated, "benchmark-results", tables())
     updated = replace_table(updated, "binary-sizes", binary_sizes())

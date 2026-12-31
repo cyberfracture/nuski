@@ -117,9 +117,11 @@ struct Texture {
 
     bool ensure(id<MTLDevice> device, const detail::AtlasLayout& layout, MTLPixelFormat format,
                 FrameRing<kBufferSlots>& ring) {
-        if (texture && texture.width == layout.size && texture.height == layout.height()) return false;
+        if (texture && texture.width == layout.size && texture.arrayLength == layout.pages) return false;
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                      width:layout.size height:layout.height() mipmapped:NO];
+                      width:layout.size height:layout.size mipmapped:NO];
+        desc.textureType = MTLTextureType2DArray;
+        desc.arrayLength = layout.pages;
         desc.usage = MTLTextureUsageShaderRead;
         desc.storageMode = MTLStorageModePrivate;
         auto next = [device newTextureWithDescriptor:desc];
@@ -157,8 +159,8 @@ struct Texture {
             const auto r = c.rect;
             [encoder copyFromBuffer:staging sourceOffset:c.offset sourceBytesPerRow:c.pitch
                       sourceBytesPerImage:c.pitch * r.height sourceSize:MTLSizeMake(r.width, r.height, 1)
-                      toTexture:texture destinationSlice:0 destinationLevel:0
-                      destinationOrigin:MTLOriginMake(r.x, c.page * texture.width + r.y, 0)];
+                      toTexture:texture destinationSlice:c.page destinationLevel:0
+                      destinationOrigin:MTLOriginMake(r.x, r.y, 0)];
         }
     }
 };

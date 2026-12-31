@@ -148,40 +148,38 @@ float4 rectangle(DrawPrim p, float2 pos, float param, uint flags) {
     return fill * outer;
 }
 
-float4 atlasTexel(texture2d<float> tex, int2 coord) {
-    return tex.read(uint2(coord));
+float4 atlasTexel(texture2d_array<float> tex, uint page, int2 coord) {
+    return tex.read(uint2(coord), page);
 }
 
-float4 sampleAtlas(texture2d<float> tex, float2 uv, float scale, uint page, uint flags) {
+float4 sampleAtlas(texture2d_array<float> tex, float2 uv, float scale, uint page, uint flags) {
     int side = int(tex.get_width());
     float2 localTex = uv * scale * float(side);
-    int2 base = int2(0, int(page) * side);
     int2 last = int2(side - 1, side - 1);
     if ((flags & 2u) == 0u)
-        return atlasTexel(tex, base + clamp(int2(floor(localTex)), int2(0, 0), last));
+        return atlasTexel(tex, page, clamp(int2(floor(localTex)), int2(0, 0), last));
 
     // Software rounds the two horizontal samples before vertical interpolation.
     float2 xy = clamp(localTex - 0.5f, float2(0.0f, 0.0f), float2(last));
     int2 lo = int2(xy);
     int2 hi = min(lo + int2(1, 1), last);
     float2 f = xy - float2(lo);
-    float4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + int2(hi.x, lo.y)), f.x);
-    float4 b = byteLerp(atlasTexel(tex, base + int2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+    float4 a = byteLerp(atlasTexel(tex, page, lo), atlasTexel(tex, page, int2(hi.x, lo.y)), f.x);
+    float4 b = byteLerp(atlasTexel(tex, page, int2(lo.x, hi.y)), atlasTexel(tex, page, hi), f.x);
     return byteLerp(a, b, f.y);
 }
 
-float4 sampleAtlasTiled(texture2d<float> tex, float4 uvRect, float2 tilePhase, float scale, uint page, uint flags) {
+float4 sampleAtlasTiled(texture2d_array<float> tex, float4 uvRect, float2 tilePhase, float scale, uint page, uint flags) {
     int side = int(tex.get_width());
     float atlasScale = scale * float(side);
     int2 subOrigin = clamp(int2(floor(uvRect.xy * atlasScale + 0.5f)), int2(0), int2(side - 1));
     int2 subEnd = clamp(int2(floor(uvRect.zw * atlasScale + 0.5f)), subOrigin + int2(1), int2(side));
     int2 subSize = subEnd - subOrigin;
-    int2 base = int2(subOrigin.x, int(page) * side + subOrigin.y);
     float2 localTex = tilePhase * float2(subSize);
     if ((flags & 2u) == 0u) {
         int2 nearest = int2(floor(localTex));
         int2 wrapped = int2(sdfWrapTexel(nearest.x, subSize.x), sdfWrapTexel(nearest.y, subSize.y));
-        return atlasTexel(tex, base + wrapped);
+        return atlasTexel(tex, page, subOrigin + wrapped);
     }
     float2 xy = localTex - 0.5f;
     float2 fl = floor(xy);
@@ -189,14 +187,14 @@ float4 sampleAtlasTiled(texture2d<float> tex, float4 uvRect, float2 tilePhase, f
     int2 lo = int2(sdfWrapTexel(loRaw.x, subSize.x), sdfWrapTexel(loRaw.y, subSize.y));
     int2 hi = int2(sdfWrapTexel(loRaw.x + 1, subSize.x), sdfWrapTexel(loRaw.y + 1, subSize.y));
     float2 f = xy - fl;
-    float4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + int2(hi.x, lo.y)), f.x);
-    float4 b = byteLerp(atlasTexel(tex, base + int2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+    float4 a = byteLerp(atlasTexel(tex, page, subOrigin + lo), atlasTexel(tex, page, subOrigin + int2(hi.x, lo.y)), f.x);
+    float4 b = byteLerp(atlasTexel(tex, page, subOrigin + int2(lo.x, hi.y)), atlasTexel(tex, page, subOrigin + hi), f.x);
     return byteLerp(a, b, f.y);
 }
 
 fragment float4 psMain(Varying input [[stage_in]], device const DrawPrim* prims [[buffer(0)]],
-                       device const ClipGpu* clips [[buffer(1)]], texture2d<float> masks [[texture(2)]],
-                       texture2d<float> sprites [[texture(3)]], constant Push& pc [[buffer(4)]]) {
+                       device const ClipGpu* clips [[buffer(1)]], texture2d_array<float> masks [[texture(2)]],
+                       texture2d_array<float> sprites [[texture(3)]], constant Push& pc [[buffer(4)]]) {
     DrawPrim p = prims[input.index];
     float2 pos = input.position.xy;
     float cov = clipCoverage(p.clipFlags & 65535, pos, clips);

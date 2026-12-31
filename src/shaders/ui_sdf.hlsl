@@ -16,13 +16,14 @@ struct ClipGpu {
 
 StructuredBuffer<DrawPrim> prims : register(t0);
 StructuredBuffer<ClipGpu> clips : register(t1);
-Texture2D<float4> masks : register(t2);
-Texture2D<float4> sprites : register(t3);
+Texture2DArray<float4> masks : register(t2);
+Texture2DArray<float4> sprites : register(t3);
 SamplerState bilinear : register(s0);
 SamplerState nearest : register(s1);
 cbuffer Push : register(b0) {
     float2 viewport;
     float maskScale, spriteScale;
+    uint columnBackground;
 };
 
 struct Varying {
@@ -164,48 +165,46 @@ float4 rectangle(DrawPrim p, float2 pos, float param, uint flags) {
     return result;
 }
 
-float4 atlasTexel(Texture2D<float4> tex, int2 coord) {
-    return tex.Load(int3(coord, 0));
+float4 atlasTexel(Texture2DArray<float4> tex, uint page, int2 coord) {
+    return tex.Load(int4(coord, int(page), 0));
 }
 
-float4 sampleAtlas(Texture2D<float4> tex, float2 uv, float scale, uint page, uint flags) {
-    uint w, h;
-    tex.GetDimensions(w, h);
+float4 sampleAtlas(Texture2DArray<float4> tex, float2 uv, float scale, uint page, uint flags) {
+    uint w, h, layers;
+    tex.GetDimensions(w, h, layers);
     int side = int(w);
     float2 localTex = uv * scale * float(side);
-    int2 base = int2(0, int(page) * side);
     int2 last = int2(side - 1, side - 1);
     float4 result;
     if ((flags & 2u) == 0u) {
-        result = atlasTexel(tex, base + clamp(int2(floor(localTex)), int2(0, 0), last));
+        result = atlasTexel(tex, page, clamp(int2(floor(localTex)), int2(0, 0), last));
     } else {
         // Software rounds the two horizontal samples before vertical interpolation.
         float2 xy = clamp(localTex - 0.5f, float2(0.0f, 0.0f), float2(last));
         int2 lo = int2(xy);
         int2 hi = min(lo + int2(1, 1), last);
         float2 f = xy - float2(lo);
-        float4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + int2(hi.x, lo.y)), f.x);
-        float4 b = byteLerp(atlasTexel(tex, base + int2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+        float4 a = byteLerp(atlasTexel(tex, page, lo), atlasTexel(tex, page, int2(hi.x, lo.y)), f.x);
+        float4 b = byteLerp(atlasTexel(tex, page, int2(lo.x, hi.y)), atlasTexel(tex, page, hi), f.x);
         result = byteLerp(a, b, f.y);
     }
     return result;
 }
 
-float4 sampleAtlasTiled(Texture2D<float4> tex, float4 uvRect, float2 tilePhase, float scale, uint page, uint flags) {
-    uint w, h;
-    tex.GetDimensions(w, h);
+float4 sampleAtlasTiled(Texture2DArray<float4> tex, float4 uvRect, float2 tilePhase, float scale, uint page, uint flags) {
+    uint w, h, layers;
+    tex.GetDimensions(w, h, layers);
     int side = int(w);
     float atlasScale = scale * float(side);
     int2 subOrigin = clamp(int2(floor(uvRect.xy * atlasScale + 0.5f)), int2(0, 0), int2(side - 1, side - 1));
     int2 subEnd = clamp(int2(floor(uvRect.zw * atlasScale + 0.5f)), subOrigin + int2(1, 1), int2(side, side));
     int2 subSize = subEnd - subOrigin;
-    int2 base = int2(subOrigin.x, int(page) * side + subOrigin.y);
     float2 localTex = tilePhase * float2(subSize);
     float4 result;
     if ((flags & 2u) == 0u) {
         int2 nearest = int2(floor(localTex));
         int2 wrapped = int2(sdfWrapTexel(nearest.x, subSize.x), sdfWrapTexel(nearest.y, subSize.y));
-        result = atlasTexel(tex, base + wrapped);
+        result = atlasTexel(tex, page, subOrigin + wrapped);
     } else {
         float2 xy = localTex - 0.5f;
         float2 fl = floor(xy);
@@ -213,8 +212,8 @@ float4 sampleAtlasTiled(Texture2D<float4> tex, float4 uvRect, float2 tilePhase, 
         int2 lo = int2(sdfWrapTexel(loRaw.x, subSize.x), sdfWrapTexel(loRaw.y, subSize.y));
         int2 hi = int2(sdfWrapTexel(loRaw.x + 1, subSize.x), sdfWrapTexel(loRaw.y + 1, subSize.y));
         float2 f = xy - fl;
-        float4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + int2(hi.x, lo.y)), f.x);
-        float4 b = byteLerp(atlasTexel(tex, base + int2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+        float4 a = byteLerp(atlasTexel(tex, page, subOrigin + lo), atlasTexel(tex, page, subOrigin + int2(hi.x, lo.y)), f.x);
+        float4 b = byteLerp(atlasTexel(tex, page, subOrigin + int2(lo.x, hi.y)), atlasTexel(tex, page, subOrigin + hi), f.x);
         result = byteLerp(a, b, f.y);
     }
     return result;
@@ -289,4 +288,79 @@ float4 psMain(Varying input) : SV_Target {
         }
     }
     return quantize(quantize(color) * coverage(cov));
+}
+
+// Plain fills have no outline, gradient, rotation or effective clip. Fetch the
+// primitive per vertex and keep the original bounds for fractional coverage.
+struct RectVertex {
+    float4 position : SV_Position;
+    nointerpolation float4 bounds : TEXCOORD0;
+    nointerpolation float4 color : TEXCOORD1;
+};
+
+float4 rectPosition(uint vertexId, float2 lo, float2 hi) {
+    uint v = vertexId % 6u;
+    uint corner = v < 3u ? v : 6u - v;
+    float2 pos = float2((corner & 1u) ? hi.x : lo.x, (corner & 2u) ? hi.y : lo.y);
+    return float4(pos / viewport * float2(2,-2) + float2(-1,1), 0, 1);
+}
+
+RectVertex vsRect(uint vertexId : SV_VertexID) {
+    DrawPrim p = prims[vertexId / 6u];
+    RectVertex result;
+    result.position = rectPosition(vertexId, max(floor(p.bounds.xy), 0), min(ceil(p.bounds.zw), viewport));
+    result.bounds = p.bounds;
+    result.color = unpackColor(p.fill);
+    return result;
+}
+
+float4 psRect(RectVertex input) : SV_Target {
+    float d = boxDistance(input.position.xy, input.bounds, float4(0, 0, 0, 0));
+    return quantize(input.color * coverage(sdfCoverage(d)));
+}
+
+struct CellVertex {
+    float4 position : SV_Position;
+    nointerpolation float4 bounds : TEXCOORD0;
+    nointerpolation float4 color : TEXCOORD1;
+    nointerpolation float4 background : TEXCOORD2;
+};
+
+CellVertex vsCell(uint vertexId : SV_VertexID) {
+    DrawPrim p = prims[vertexId / 6u];
+    CellVertex result;
+    result.position = rectPosition(vertexId, p.params.xy, p.params.zw);
+    result.bounds = p.bounds;
+    result.color = unpackColor(p.fill);
+    result.background = unpackColor(p.aux);
+    return result;
+}
+
+float4 psCell(CellVertex input) : SV_Target {
+    float2 h = (input.bounds.zw - input.bounds.xy) * 0.5f;
+    float2 q = abs(input.position.xy - input.bounds.xy - h) - h;
+    float edge = max(q.x, q.y);
+    [branch] if (abs(edge) >= 0.5f) return edge > 0 ? input.background : input.color;
+    // Match sdRoundedBox at radius zero, including diagonal corner samples.
+    float d = all(q > 0) ? length(q) : edge;
+    // Both colors are opaque. Work in bytes, preserving the independent
+    // rounding of the two terms without converting back and forth.
+    float a = floor(saturate(0.5f - d) * 255 + 0.5f);
+    float3 rgb = floor(input.color.rgb * a + 0.5f) +
+                 floor(input.background.rgb * (255 - a) + 0.5f);
+    return float4(rgb / 255.0f, 1);
+}
+
+// This pipeline binds D3dColumn records in place of DrawPrim records.
+StructuredBuffer<uint4> columns : register(t0);
+
+float4 vsColumns(uint id : SV_VertexID) : SV_Position {
+    return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
+}
+
+float4 psColumns(float4 position : SV_Position) : SV_Target {
+    uint4 data = columns[uint(position.x)];
+    uint y = uint(position.y), top = data.x & 65535u, bottom = data.x >> 16;
+    uint color = y == top ? data.y : (y == bottom ? data.w : data.z);
+    return unpackColor(y >= top && y <= bottom ? color : columnBackground);
 }

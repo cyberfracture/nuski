@@ -4,16 +4,30 @@
 #define NOMINMAX
 #include "nuski/gpu/gpu_presenter.h"
 #include "submission.h"
+#include "win32_pacing.h"
+#include "../window/win32_frame_wait.h"
+#include <nuski/window/window.h>
 #include "frame_ring.h"
+#include "d3d12_rects.h"
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#ifdef NUSKI_D3D12_PROBE
+#include "d3d12_probe.h"
+#endif
 #include "ui_sdf_vs.dxbc.h"
 #include "ui_sdf_ps.dxbc.h"
+#include "ui_rect_vs.dxbc.h"
+#include "ui_rect_ps.dxbc.h"
+#include "ui_cell_vs.dxbc.h"
+#include "ui_cell_ps.dxbc.h"
+#include "ui_columns_vs.dxbc.h"
+#include "ui_columns_ps.dxbc.h"
 
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 namespace nuski::gpu {
 
@@ -32,6 +46,14 @@ void check(HRESULT hr) {
     if (FAILED(hr)) throw std::runtime_error("D3D12 error " + std::to_string(hr));
 }
 
+DXGI_GPU_PREFERENCE gpuPreference() {
+    wchar_t value[32]{};
+    const auto length = GetEnvironmentVariableW(L"NUSKI_D3D12_GPU", value, 32);
+    if (length < 32 && std::wstring_view(value, length) == L"high-performance")
+        return DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+    return DXGI_GPU_PREFERENCE_MINIMUM_POWER;
+}
+
 struct Hardware {
     ComPtr<IDXGIFactory4> factory;
     ComPtr<ID3D12Device> device;
@@ -41,9 +63,10 @@ struct Hardware {
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
         ComPtr<IDXGIFactory6> modern;
         factory.As(&modern);
+        const auto preference = gpuPreference();
         for (UINT i = 0; ; ++i) {
             ComPtr<IDXGIAdapter1> adapter;
-            HRESULT hr = modern ? modern->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+            HRESULT hr = modern ? modern->EnumAdapterByGpuPreference(i, preference,
                                                                     IID_PPV_ARGS(&adapter))
                                 : factory->EnumAdapters1(i, &adapter);
             if (hr == DXGI_ERROR_NOT_FOUND) break;
@@ -88,12 +111,13 @@ struct Hardware {
         return allocate(desc, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     }
 
-    Resource texture(UINT w, UINT h, DXGI_FORMAT format, bool target) {
+    Resource texture(UINT w, UINT h, DXGI_FORMAT format, bool target, UINT layers = 1) {
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         desc.Width = w;
         desc.Height = h;
-        desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.DepthOrArraySize = static_cast<UINT16>(layers);
+        desc.MipLevels = 1;
         desc.SampleDesc.Count = 1;
         desc.Format = format;
         if (target) desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -126,44 +150,88 @@ D3D12_TEXTURE_COPY_LOCATION imageLocation(ID3D12Resource* texture) {
     return location;
 }
 
+// A spare flip buffer lets the compositor hold the front buffer without
+// stalling the two reusable command slots.
 constexpr UINT kBufferSlots = 2;
+constexpr UINT kSwapBuffers = kBufferSlots + 1;
 constexpr UINT kMaxTextureDim = 16384;
+
+struct D3dFrame : detail::FrameResources {
+    std::span<const gfx::DrawPrim> prims;
+    D3dFrame(const gfx::DrawList& list, gfx::SkylineAtlas& m, gfx::SkylineAtlas& s)
+        : FrameResources(list, m, s), prims(list.prims()) {}
+};
 
 struct UploadBuffer {
     Resource resource;
     UINT64 capacity{};
+    void* mapped{};
 
-    template<class T> ID3D12Resource* store(Hardware& hw, const std::vector<T>& items) {
-        UINT64 bytes = UINT64(items.size()) * sizeof(T);
-        UINT64 needed = std::max<UINT64>(64, bytes);
-        if (!resource || needed > capacity) {
-            resource = hw.buffer(needed);
-            capacity = needed;
-        }
-        if (bytes) {
-            void* data{};
-            D3D12_RANGE empty{};
-            check(resource->Map(0, &empty, &data));
-            std::memcpy(data, items.data(), size_t(bytes));
-            resource->Unmap(0, nullptr);
-        }
+    void reserve(Hardware& hw, UINT64 bytes) {
+        if (resource && bytes <= capacity) return;
+        // Committed buffers already occupy whole allocation units. Use the
+        // slack so adding a primitive does not force a new allocation.
+        constexpr UINT64 unit = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        capacity = (std::max<UINT64>(1, bytes) + unit - 1) & ~(unit - 1);
+        resource = hw.buffer(capacity);
+        D3D12_RANGE empty{};
+        check(resource->Map(0, &empty, &mapped));
+    }
+
+    template<class T> ID3D12Resource* store(Hardware& hw, std::span<const T> items) {
+        const auto bytes = items.size_bytes();
+        reserve(hw, bytes);
+        if (bytes) std::memcpy(mapped, items.data(), size_t(bytes));
         return resource.Get();
+    }
+};
+
+// Small glyph and sprite edits share one mapped buffer per command slot.
+// Never replace it while recording. Oversize copies use the ordinary
+// per-submission resources, so a full atlas rebuild cannot grow this cache.
+struct AtlasStaging {
+    static constexpr UINT64 limit = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    UploadBuffer storage;
+    UINT64 used{};
+
+    BYTE* allocate(Hardware& hw, D3D12_TEXTURE_COPY_LOCATION& src) {
+        const auto& fp = src.PlacedFootprint.Footprint;
+        const auto bytes = UINT64(fp.RowPitch) * fp.Height;
+        constexpr UINT64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        const auto offset = (used + alignment - 1) & ~(alignment - 1);
+        if (bytes > limit - offset) return nullptr;
+        storage.reserve(hw, limit);
+        used = offset + bytes;
+        src.pResource = storage.resource.Get();
+        src.PlacedFootprint.Offset = offset;
+        return static_cast<BYTE*>(storage.mapped) + offset;
     }
 };
 
 struct Texture {
     Resource image;
     detail::AtlasUploadTracker tracker;
-    UINT width{}, height{};
+    UINT side{}, layers{};
 
     bool ensure(Hardware& hw, const detail::AtlasLayout& layout, DXGI_FORMAT format,
                 std::vector<Resource>& retired) {
-        if (image && width == layout.size && height == layout.height()) return false;
+        if (image && side == layout.size && layers == layout.pages) return false;
         if (image) retired.push_back(std::move(image));
-        width = layout.size;
-        height = layout.height();
-        image = hw.texture(width, height, format, false);
+        side = layout.size;
+        layers = layout.pages;
+        image = hw.texture(side, side, format, false, layers);
         return true;
+    }
+
+    void bind(ID3D12Device* device, DXGI_FORMAT format, D3D12_CPU_DESCRIPTOR_HANDLE view) const {
+        // The shader also expects an array view for an empty or single-page atlas.
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = format;
+        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Texture2DArray.MipLevels = 1;
+        desc.Texture2DArray.ArraySize = layers;
+        device->CreateShaderResourceView(image.Get(), &desc, view);
     }
 };
 
@@ -175,27 +243,49 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
     ComPtr<ID3D12GraphicsCommandList> cmd;
     ComPtr<ID3D12Fence> fence;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pipeline;
+    ComPtr<ID3D12PipelineState> pipeline, rectPipeline, cellPipeline, columnPipeline;
+    detail::D3dDrawPlan plan;
+    detail::D3dCells cells;
+    detail::D3dColumns columns;
     ComPtr<ID3D12DescriptorHeap> rtv, srv;
     ComPtr<IDXGISwapChain3> chain;
-    Resource targets[kBufferSlots], readback;
+    Resource targets[kSwapBuffers], readback;
     Texture masks, sprites;
     UploadBuffer primBuffers[kBufferSlots];
     UploadBuffer clipBuffers[kBufferSlots];
+    AtlasStaging staging[kBufferSlots];
     std::vector<Resource> uploads[kBufferSlots], retired[kBufferSlots];
     UINT rtvStride{}, srvStride{};
     std::vector<std::uint8_t> pixels;
     UINT width{}, height{};
     UINT64 serial{};
     HWND hwnd{};
+    using Wait = window::detail::WinFrameWait;
+    static constexpr DWORD kWatchdogMs = 100;
+    Wait latency, slotReady, retry;
+    HANDLE frameReady{}, slotEvent{};
+    UINT64 armedFence{};
+    bool permitHeld{};
+    UINT chainFlags{};
     bool failed{}, paused{}, occluded{};
+#ifdef NUSKI_D3D12_PROBE
+    detail::D3dProbe probe;
+#endif
 
     ~D3D12Presenter() override {
+        latency.cancel();
+        slotReady.cancel();
+        retry.cancel();
+        if (frameReady) CloseHandle(frameReady);
         if (!fenceEvent) return;
         if (!drainForDestroy()) {
             leakGpuObjects();
             return;
         }
+#ifdef NUSKI_D3D12_PROBE
+        probe.report(info.deviceName.c_str());
+#endif
+        if (slotEvent) CloseHandle(slotEvent);
         CloseHandle(fenceEvent);
     }
 
@@ -242,10 +332,15 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
     }
 
     void leakGpuObjects() noexcept {
+#ifdef NUSKI_D3D12_PROBE
+        leakCom(probe.heap);
+        leakCom(probe.ticks);
+#endif
         for (auto& resources : uploads) leakResources(resources);
         for (auto& resources : retired) leakResources(resources);
         for (auto& buffer : primBuffers) leakCom(buffer.resource);
         for (auto& buffer : clipBuffers) leakCom(buffer.resource);
+        for (auto& arena : staging) leakCom(arena.storage.resource);
         for (auto& target : targets) leakCom(target);
         for (auto& allocator : allocators) leakCom(allocator);
         leakCom(masks.image);
@@ -257,6 +352,9 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         leakCom(queue);
         leakCom(root);
         leakCom(pipeline);
+        leakCom(rectPipeline);
+        leakCom(cellPipeline);
+        leakCom(columnPipeline);
         leakCom(rtv);
         leakCom(srv);
         leakCom(device);
@@ -274,8 +372,8 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
     }
 
     void drainAll() {
-        // Include any queued Present or execution whose normal signal failed.
-        check(queue->Signal(fence.Get(), ++serial));
+        // Every successful submission is signaled after Present. Failed
+        // submissions use drainForDestroy(), which signals a fresh value.
         waitForFence(serial);
         ring.drainAll();
         for (auto& resources : uploads) resources.clear();
@@ -295,7 +393,7 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         params[2].DescriptorTable = {1, &range};
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[3].Constants = {0, 0, 4};
+        params[3].Constants = {0, 0, 5};
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         for (UINT i = 0; i < 2; ++i) {
             auto& s = samplers[i];
@@ -317,8 +415,8 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         signature();
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = root.Get();
-        desc.VS = {nuski_vs, sizeof(nuski_vs)};
-        desc.PS = {nuski_ps, sizeof(nuski_ps)};
+        desc.VS = {nuski_sdf_vs, sizeof(nuski_sdf_vs)};
+        desc.PS = {nuski_sdf_ps, sizeof(nuski_sdf_ps)};
         desc.SampleMask = UINT_MAX;
         desc.SampleDesc.Count = 1;
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -335,6 +433,20 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
         blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+        desc.VS = {nuski_rect_vs, sizeof(nuski_rect_vs)};
+        desc.PS = {nuski_rect_ps, sizeof(nuski_rect_ps)};
+        // Continue with the general shader if the optional pipeline is unavailable.
+        if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&rectPipeline))))
+            rectPipeline.Reset();
+        blend.BlendEnable = FALSE;
+        desc.VS = {nuski_cell_vs, sizeof(nuski_cell_vs)};
+        desc.PS = {nuski_cell_ps, sizeof(nuski_cell_ps)};
+        if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&cellPipeline))))
+            cellPipeline.Reset();
+        desc.VS = {nuski_columns_vs, sizeof(nuski_columns_vs)};
+        desc.PS = {nuski_columns_ps, sizeof(nuski_columns_ps)};
+        if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&columnPipeline))))
+            columnPipeline.Reset();
     }
 
     void initialize(HWND window) {
@@ -348,6 +460,10 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
         fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!fenceEvent) throw std::runtime_error("D3D12 fence event creation failed");
+        if (hwnd) {
+            slotEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!slotEvent) throw std::runtime_error("D3D12 slot event creation failed");
+        }
         D3D12_DESCRIPTOR_HEAP_DESC heap{};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         heap.NumDescriptors = kBufferSlots;
@@ -359,12 +475,15 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         srvStride = device->GetDescriptorHandleIncrementSize(heap.Type);
         check(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv)));
         createPipeline();
+#ifdef NUSKI_D3D12_PROBE
+        probe.init(*this);
+#endif
     }
 
     void swapchain() {
         if (chain) {
             for (auto& target : targets) target.Reset();
-            check(chain->ResizeBuffers(kBufferSlots, width, height, bgra, 0));
+            check(chain->ResizeBuffers(kSwapBuffers, width, height, bgra, chainFlags));
         } else {
             DXGI_SWAP_CHAIN_DESC1 desc{};
             desc.Width = width;
@@ -372,15 +491,26 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
             desc.Format = bgra;
             desc.SampleDesc.Count = 1;
             desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            desc.BufferCount = kBufferSlots;
+            desc.BufferCount = kSwapBuffers;
             desc.Scaling = DXGI_SCALING_NONE;
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
             ComPtr<IDXGISwapChain1> initial;
-            check(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &desc, nullptr, nullptr, &initial));
+            desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            if (FAILED(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &desc, nullptr, nullptr, &initial))) {
+                desc.Flags = 0;
+                check(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &desc, nullptr, nullptr, &initial));
+            }
+            chainFlags = desc.Flags;
             (void)factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             check(initial.As(&chain));
+            if (chainFlags) {
+                // If the driver rejects two, its default latency of one is safe.
+                if (FAILED(chain->SetMaximumFrameLatency(kBufferSlots)))
+                    check(chain->SetMaximumFrameLatency(1));
+                frameReady = chain->GetFrameLatencyWaitableObject();
+            }
         }
-        for (UINT i = 0; i < kBufferSlots; ++i) check(chain->GetBuffer(i, IID_PPV_ARGS(&targets[i])));
+        for (UINT i = 0; i < kSwapBuffers; ++i) check(chain->GetBuffer(i, IID_PPV_ARGS(&targets[i])));
     }
 
     bool recreateTarget(UINT w, UINT h) {
@@ -426,17 +556,21 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         return recreateTarget(w, h);
     }
 
-    ID3D12Resource* upload(const void* src, UINT bytes, UINT rows, UINT stride, UINT pitch) {
-        auto& pending = uploads[ring.index()];
-        pending.push_back(buffer(UINT64(pitch) * rows));
-        auto* resource = pending.back().Get();
-        void* data{};
-        D3D12_RANGE empty{};
-        check(resource->Map(0, &empty, &data));
+    void upload(D3D12_TEXTURE_COPY_LOCATION& copy, const BYTE* src, UINT bytes, UINT stride) {
+        const auto& fp = copy.PlacedFootprint.Footprint;
+        const UINT rows = fp.Height, pitch = fp.RowPitch;
+        void* data = staging[ring.index()].allocate(*this, copy);
+        const bool transient = !data;
+        if (transient) {
+            auto& pending = uploads[ring.index()];
+            pending.push_back(buffer(UINT64(pitch) * rows));
+            copy.pResource = pending.back().Get();
+            D3D12_RANGE empty{};
+            check(copy.pResource->Map(0, &empty, &data));
+        }
         for (UINT i = 0; i < rows; ++i)
-            std::memcpy(static_cast<BYTE*>(data) + i * pitch, static_cast<const BYTE*>(src) + i * stride, bytes);
-        resource->Unmap(0, nullptr);
-        return resource;
+            std::memcpy(static_cast<BYTE*>(data) + i * pitch, src + i * stride, bytes);
+        if (transient) copy.pResource->Unmap(0, nullptr);
     }
 
     void uploadTexture(Texture& tex, const detail::AtlasLayout& layout, DXGI_FORMAT format, UINT slot) {
@@ -450,18 +584,46 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
                                      D3D12_RESOURCE_STATE_COPY_DEST);
             copying = true;
             auto src = footprint(nullptr, format, r.width, r.height);
-            src.pResource = upload(layout.source(i, r), r.width * UINT(layout.atlas.format()), r.height,
-                                   layout.stride(i), src.PlacedFootprint.Footprint.RowPitch);
-            cmd->CopyTextureRegion(&dest, r.x, r.y + i * layout.size, 0, &src, nullptr);
+            upload(src, layout.source(i, r), r.width * UINT(layout.atlas.format()), layout.stride(i));
+            dest.SubresourceIndex = i; // One mip per layer.
+            cmd->CopyTextureRegion(&dest, r.x, r.y, 0, &src, nullptr);
         }
         if (copying) transition(cmd.Get(), tex.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         auto view = srv->GetCPUDescriptorHandleForHeapStart();
         view.ptr += (ring.index() * 2 + slot) * srvStride;
-        device->CreateShaderResourceView(tex.image.Get(), nullptr, view);
+        tex.bind(device.Get(), format, view);
     }
 
-    void draw(ID3D12Resource* target, const detail::Frame& frame, gfx::Rgba8 clear) {
+    void drawBatches(D3D12_GPU_VIRTUAL_ADDRESS base) {
+        for (const auto& batch : plan.draws()) {
+            cmd->SetPipelineState(batch.rects ? rectPipeline.Get() : pipeline.Get());
+            // Rebase the SRV, since shader instance IDs are relative to each draw.
+            cmd->SetGraphicsRootShaderResourceView(0, base + batch.first * sizeof(gfx::DrawPrim));
+#ifdef NUSKI_D3D12_PROBE
+            if (batch.rects) probe.path(1);
+#endif
+            if (batch.rects) cmd->DrawInstanced(6 * UINT(batch.count), 1, 0, 0);
+            else cmd->DrawInstanced(6, UINT(batch.count), 0, 0);
+        }
+    }
+
+    bool drawColumns(const D3dFrame& frame) {
+        if (!columnPipeline) return false;
+        auto layer = columns.build(plan, frame.prims, width, height);
+        if (layer.empty()) return false;
+#ifdef NUSKI_D3D12_PROBE
+        probe.path(3);
+#endif
+        auto* data = primBuffers[ring.index()].store(*this, layer);
+        cmd->SetPipelineState(columnPipeline.Get());
+        cmd->SetGraphicsRootShaderResourceView(0, data->GetGPUVirtualAddress());
+        cmd->SetGraphicsRoot32BitConstant(3, plan.clear.pack(), 4);
+        cmd->DrawInstanced(3, 1, 0, 0);
+        return true;
+    }
+
+    void draw(ID3D12Resource* target, const D3dFrame& frame, gfx::Rgba8 clear) {
         transition(cmd.Get(), target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
         const auto slotIndex = ring.index();
         auto view = rtv->GetCPUDescriptorHandleForHeapStart();
@@ -472,23 +634,37 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         cmd->RSSetViewports(1, &vp);
         cmd->RSSetScissorRects(1, &scissor);
         cmd->OMSetRenderTargets(1, &view, FALSE, nullptr);
-        auto c = clear.premultiply();
-        float values[]{c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f};
-        cmd->ClearRenderTargetView(view, values, 0, nullptr);
+        plan.build(frame.prims, frame.clips, width, height, clear, bool(rectPipeline));
         cmd->SetGraphicsRootSignature(root.Get());
-        ID3D12DescriptorHeap* heap = srv.Get();
-        cmd->SetDescriptorHeaps(1, &heap);
-        cmd->SetGraphicsRootShaderResourceView(
-            0, primBuffers[slotIndex].store(*this, frame.prims)->GetGPUVirtualAddress());
-        cmd->SetGraphicsRootShaderResourceView(
-            1, clipBuffers[slotIndex].store(*this, frame.clips)->GetGPUVirtualAddress());
-        auto table = srv->GetGPUDescriptorHandleForHeapStart();
-        table.ptr += slotIndex * 2 * srvStride;
-        cmd->SetGraphicsRootDescriptorTable(2, table);
         auto push = frame.push(width, height);
         cmd->SetGraphicsRoot32BitConstants(3, 4, &push, 0);
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        if (!frame.prims.empty()) cmd->DrawInstanced(6, UINT(frame.prims.size()), 0, 0);
+        if (drawColumns(frame)) return;
+        if (cellPipeline) {
+            auto layer = cells.build(plan, frame.prims, width, height);
+            if (!layer.empty()) {
+#ifdef NUSKI_D3D12_PROBE
+                probe.path(2);
+#endif
+                auto* data = primBuffers[slotIndex].store(*this, layer);
+                cmd->SetPipelineState(cellPipeline.Get());
+                cmd->SetGraphicsRootShaderResourceView(0, data->GetGPUVirtualAddress());
+                cmd->DrawInstanced(6 * UINT(layer.size()), 1, 0, 0);
+                return;
+            }
+        }
+        auto c = plan.clear.premultiply();
+        float values[]{c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f};
+        cmd->ClearRenderTargetView(view, values, 0, nullptr);
+        if (plan.draws().empty()) return;
+        ID3D12DescriptorHeap* heap = srv.Get();
+        cmd->SetDescriptorHeaps(1, &heap);
+        cmd->SetGraphicsRootShaderResourceView(
+            1, clipBuffers[slotIndex].store(*this, std::span(frame.clips))->GetGPUVirtualAddress());
+        auto table = srv->GetGPUDescriptorHandleForHeapStart();
+        table.ptr += slotIndex * 2 * srvStride;
+        cmd->SetGraphicsRootDescriptorTable(2, table);
+        drawBatches(primBuffers[slotIndex].store(*this, frame.prims)->GetGPUVirtualAddress());
     }
 
     void finish(ID3D12Resource* target, FrameRing<kBufferSlots>::Submission& submission) {
@@ -507,10 +683,19 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         // Let the window compositor take the latest frame. Waiting for a vblank
         // here stalled the following queue fence for ~250 ms on a hybrid laptop.
         // Keep tearing disabled and bound outstanding work with the frame ring.
+#ifdef NUSKI_D3D12_PROBE
+        const auto beforePresent = detail::D3dProbe::Clock::now();
+#endif
         const HRESULT presented = chain ? chain->Present(0, 0) : S_OK;
+#ifdef NUSKI_D3D12_PROBE
+        probe.presented(beforePresent);
+#endif
         check(queue->Signal(fence.Get(), ++serial));
         submission.commit(serial);
-        if (presented == S_OK) detail::markGpuFrameSubmitted();
+        if (presented == S_OK) {
+            permitHeld = false;
+            detail::markGpuFrameSubmitted();
+        }
         if (presented == DXGI_STATUS_OCCLUDED) {
             occluded = true;
         } else {
@@ -537,19 +722,100 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
     bool isOccluded() {
         if (!occluded || !chain) return false;
         const HRESULT status = chain->Present(0, DXGI_PRESENT_TEST);
-        if (status == DXGI_STATUS_OCCLUDED) {
-            Sleep(16);
-            return true;
-        }
+        if (status == DXGI_STATUS_OCCLUDED) return true;
         check(status);
         occluded = false;
         return false;
     }
 
-    PresentResult renderFrame(detail::Frame& frame, gfx::Rgba8 clear) {
+    // DXGI's latency object is consumable. Hold the permit across a deferred
+    // fence, a skipped paint or an unsupported frame until a real submission.
+    bool acquirePermit(Window* window) {
+        if (!frameReady || permitHeld) return false;
+        if (window && latency.pending()) return true;
+        latency.cancel();
+        const auto result = latency.take();
+        if (result == Wait::Result::Signaled) {
+            permitHeld = true;
+            return false;
+        }
+        if (result == Wait::Result::Failed)
+            throw std::runtime_error("DXGI latency wait failed");
+        if (result == Wait::Result::Timeout && deviceRemoved())
+            throw std::runtime_error("device removed");
+        return waitForPermit(window);
+    }
+
+    bool waitForPermit(Window* window) {
+        const DWORD status = WaitForSingleObject(frameReady, window ? 0 : kWatchdogMs);
+        if (status == WAIT_OBJECT_0) {
+            permitHeld = true;
+            return false;
+        }
+        if (window) {
+            if (status == WAIT_TIMEOUT && latency.arm(*window, frameReady, kWatchdogMs)) return true;
+            throw std::runtime_error("Cannot wait for DXGI latency");
+        }
+        // Standalone present() has no event loop. Keep its bounded fallback.
+        if (deviceRemoved()) throw std::runtime_error("device removed");
+        CloseHandle(std::exchange(frameReady, nullptr));
+        return false;
+    }
+
+    bool deferFence(Window& window, UINT64 target) {
+        if (slotReady.pending()) return true;
+        const auto result = slotReady.take();
+        const auto completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX || result == Wait::Result::Failed)
+            throw std::runtime_error("D3D12 slot wait failed");
+        if (completed >= target) return false;
+        // This event is separate from synchronous drains. A wake for an
+        // earlier target after a canceled paint must never free a newer slot.
+        if (armedFence != target) {
+            check(fence->SetEventOnCompletion(target, slotEvent));
+            armedFence = target;
+        }
+        if (!slotReady.arm(window, slotEvent, kWatchdogMs))
+            throw std::runtime_error("Cannot wait for D3D12 slot");
+        return true;
+    }
+
+    bool deferSubmission(Window& window) {
+#ifdef NUSKI_D3D12_PROBE
+        probe.beginWait();
+#endif
+        if (acquirePermit(&window)) return true;
+#ifdef NUSKI_D3D12_PROBE
+        probe.ready(permitHeld);
+#endif
+        return deferFence(window, ring.fence(ring.index()));
+    }
+
+    bool deferFrame(Window& window) {
+        if (failed || !hwnd) return false;
+        if (retry.pending()) return true;
+        retry.take();
+        try {
+            const UINT w = window.physicalWidth(), h = window.physicalHeight();
+            if (!sameTarget(w, h)) {
+                if (deferFence(window, serial)) return true;
+                if (!resize(w, h, window.scale())) return false;
+            }
+            if (isOccluded()) return retry.arm(window, nullptr, 16);
+            return deferSubmission(window);
+        } catch (const std::exception&) {
+            failed = true;
+            return false; // Hybrid retires the failed backend on resize.
+        }
+    }
+
+    PresentResult renderFrame(D3dFrame& frame, gfx::Rgba8 clear) {
         const auto slotIndex = ring.index();
+        acquirePermit(nullptr);
+        slotReady.cancel();
         waitForFence(ring.fence(slotIndex));
         auto submission = ring.acquire();
+        staging[slotIndex].used = 0;
         uploads[slotIndex].clear();
         retired[slotIndex].clear();
         auto& allocator = allocators[slotIndex];
@@ -558,7 +824,13 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         uploadTexture(masks, frame.masks, DXGI_FORMAT_R8_UNORM, 0);
         uploadTexture(sprites, frame.sprites, rgba, 1);
         auto* target = targets[chain ? chain->GetCurrentBackBufferIndex() : 0].Get();
+#ifdef NUSKI_D3D12_PROBE
+        probe.beginDraw(cmd.Get());
+#endif
         draw(target, frame, clear);
+#ifdef NUSKI_D3D12_PROBE
+        probe.endDraw(cmd.Get());
+#endif
         finish(target, submission);
         frame.uploaded();
         masks.tracker.markUploaded(frame.masks);
@@ -574,7 +846,7 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
         if (!targets[0]) return {false, false, 0, PresentStatus::Failed};
         try {
             if (isOccluded()) return {true, true, 0, PresentStatus::Ok};
-            detail::Frame frame(list, m, s);
+            D3dFrame frame(list, m, s);
             return renderFrame(frame, clear);
         } catch (const detail::FrameUnsupportedError&) {
             return {false, false, 0, PresentStatus::FrameUnsupported};
@@ -597,6 +869,18 @@ struct D3D12Presenter final : detail::GpuBackend, Hardware {
     }
 };
 } // namespace
+
+bool detail::deferGpuFrame(GpuBackend& presenter, Window& window) {
+    auto* d3d = dynamic_cast<D3D12Presenter*>(&presenter);
+    return d3d && d3d->deferFrame(window);
+}
+
+std::uint64_t detail::gpuAdapterId(const GpuBackend& presenter) {
+    const auto* d3d = dynamic_cast<const D3D12Presenter*>(&presenter);
+    if (!d3d) return 0;
+    const auto id = d3d->device->GetAdapterLuid();
+    return (std::uint64_t(id.HighPart) << 32) | id.LowPart;
+}
 
 GpuInfo queryGpuInfo() {
     try {

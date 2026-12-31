@@ -46,7 +46,21 @@ On macOS, `WindowConfig::lowLatencyMetal` defaults to `true` for Nuski-owned Met
 
 Set `config.lowLatencyMetal = false` before creating the window to keep the layer’s default buffering and turn off adaptive redraw scheduling. Both settings use the optimized Metal renderer. External presentation keeps its own policy. See the [Metal comparison](benchmarks.md#metal-on-macos) for timing definitions.
 
-On Windows, the windowed D3D12 presenter keeps two buffers and lets the compositor select the latest frame. It does not request tearing. Newer work can replace an older queued frame. On macOS, a newly exposed Cocoa window requests a redraw even when its initial paint arrived while occluded.
+On macOS, a newly exposed Cocoa window requests a redraw even when its initial paint arrived while occluded.
+
+On Windows, the D3D12 presenter uses three flip buffers and two fence-protected command slots. The spare buffer lets the compositor retain a frame while rendering continues. Where available, a [DXGI waitable swap chain](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-getframelatencywaitableobject) limits the queue to at most two frames. Nuski requests interval zero with tearing disabled. Newer work can replace an older queued frame.
+
+For managed windows, the Win32 event loop can process messages, posts and timers while a frame is waiting for a DXGI slot or its command allocator’s fence. It checks readiness before the animation tick, layout and drawing. Multiple invalidations can share the pending paint. A hidden or closed window cancels the pending wait. A resize checks the last submission before replacing buffers. An occluded surface retries after 16 ms without sleeping in the paint callback.
+
+Time spent waiting before a managed paint is outside `FrameReport::renderUs` and `presentUs`. Use intervals between `onFrame` callbacks to include scheduling delays. [GPU trace](benchmarks.md#windows-gpu-trace) shows the elapsed wait beside GPU and presentation timings. Direct calls to `Presenter::present()` remain synchronous. Driver calls including `Present`, buffer replacement and final teardown can still take time on the window thread.
+
+<a id="choosing-a-windows-gpu"></a>
+
+**Choosing a Windows GPU.** On systems with [DXGI GPU preference support](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_6/ne-dxgi1_6-dxgi_gpu_preference), Nuski tries minimum-power hardware first. Set `NUSKI_D3D12_GPU=high-performance` before launching an application to try a faster adapter first. Set it to `minimum-power` or remove it to restore the default. The presenter skips software adapters and devices without D3D12 support. Older systems use the available DXGI enumeration order. Both settings can choose the same GPU.
+
+A discrete GPU can consume more power and can add presentation costs when the integrated GPU drives the panel. Compare both on your workload. The [Windows benchmark](benchmarks.md#windows-d3d12-vs-qt-quick) reports which device actually ran. Check the [sustained test](benchmarks.md#sustained-windows-runs) as well. On the reference laptop, Iris Xe had a higher P99 and a much lower worst interval than the RTX 3060.
+
+**GPU atlas storage.** Metal, Direct3D 12 and both Vulkan renderers store glyph and sprite atlas pages as individual layers of a 2D texture array. Nine 2,048-pixel pages previously required an 18,432-pixel-tall texture, exceeding the 16,384-pixel limit on the test M4. Each layer now fits within one page. Page count still affects total memory. Direct3D 12 reuses up to 64 KiB per in-flight command slot for small edits after the corresponding fence completes.
 
 Native windows follow system theme changes unless `context().followSystemTheme` is false.
 

@@ -4,6 +4,7 @@
 #include "../probe.h"
 #include <array>
 #include <iomanip>
+#include <string>
 
 namespace desktop {
 // Interval i includes the work that advanced the visible scene to state i.
@@ -17,6 +18,8 @@ struct Cadence {
     int frame{};
     Clock::time_point previous{};
     std::array<std::array<double, measured>, 3> samples{};
+    std::uint64_t adapterId{};
+    std::string device;
 
     bool done() const { return frame == 3 * total; }
 
@@ -51,7 +54,11 @@ struct Cadence {
                 std::cout << (j ? "," : "") << samples[i][j];
             std::cout << ']';
         }
-        std::cout << "}}" << std::endl;
+        std::cout << '}';
+        if (adapterId) {
+            std::cout << ",\"adapterId\":\"" << adapterId << "\",\"device\":" << std::quoted(device);
+        }
+        std::cout << '}' << std::endl;
     }
 };
 } // namespace desktop

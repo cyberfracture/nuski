@@ -34,8 +34,8 @@ layout(std430, set = 0, binding = 1) readonly buffer ClipBuf {
     ClipGpu clips[];
 };
 
-layout(set = 0, binding = 2) uniform sampler2D uMaskAtlas;
-layout(set = 0, binding = 3) uniform sampler2D uSpriteAtlas;
+layout(set = 0, binding = 2) uniform sampler2DArray uMaskAtlas;
+layout(set = 0, binding = 3) uniform sampler2DArray uSpriteAtlas;
 
 layout(push_constant) uniform Push {
     vec2 viewport;
@@ -115,40 +115,38 @@ float evalClip(uint id, vec2 p) {
     return cov;
 }
 
-vec4 atlasTexel(sampler2D tex, ivec2 coord) {
-    return texelFetch(tex, coord, 0);
+vec4 atlasTexel(sampler2DArray tex, uint page, ivec2 coord) {
+    return texelFetch(tex, ivec3(coord, int(page)), 0);
 }
 
-vec4 sampleAtlas(sampler2D tex, vec2 uv, float scale, uint page, uint flags) {
+vec4 sampleAtlas(sampler2DArray tex, vec2 uv, float scale, uint page, uint flags) {
     int side = textureSize(tex, 0).x;
     vec2 localTex = uv * scale * float(side);
-    ivec2 base = ivec2(0, int(page) * side);
     ivec2 last = ivec2(side - 1, side - 1);
     if ((flags & 2u) == 0u)
-        return atlasTexel(tex, base + clamp(ivec2(floor(localTex)), ivec2(0, 0), last));
+        return atlasTexel(tex, page, clamp(ivec2(floor(localTex)), ivec2(0, 0), last));
 
     // Software rounds the two horizontal samples before vertical interpolation.
     vec2 xy = clamp(localTex - 0.5f, vec2(0.0f, 0.0f), vec2(last));
     ivec2 lo = ivec2(xy);
     ivec2 hi = min(lo + ivec2(1, 1), last);
     vec2 f = xy - vec2(lo);
-    vec4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + ivec2(hi.x, lo.y)), f.x);
-    vec4 b = byteLerp(atlasTexel(tex, base + ivec2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+    vec4 a = byteLerp(atlasTexel(tex, page, lo), atlasTexel(tex, page, ivec2(hi.x, lo.y)), f.x);
+    vec4 b = byteLerp(atlasTexel(tex, page, ivec2(lo.x, hi.y)), atlasTexel(tex, page, hi), f.x);
     return byteLerp(a, b, f.y);
 }
 
-vec4 sampleAtlasTiled(sampler2D tex, vec4 uvRect, vec2 tilePhase, float scale, uint page, uint flags) {
+vec4 sampleAtlasTiled(sampler2DArray tex, vec4 uvRect, vec2 tilePhase, float scale, uint page, uint flags) {
     int side = textureSize(tex, 0).x;
     float atlasScale = scale * float(side);
     ivec2 subOrigin = clamp(ivec2(floor(uvRect.xy * atlasScale + 0.5f)), ivec2(0), ivec2(side - 1));
     ivec2 subEnd = clamp(ivec2(floor(uvRect.zw * atlasScale + 0.5f)), subOrigin + ivec2(1), ivec2(side));
     ivec2 subSize = subEnd - subOrigin;
-    ivec2 base = ivec2(subOrigin.x, int(page) * side + subOrigin.y);
     vec2 localTex = tilePhase * vec2(subSize);
     if ((flags & 2u) == 0u) {
         ivec2 nearest = ivec2(floor(localTex));
         ivec2 wrapped = ivec2(sdfWrapTexel(nearest.x, subSize.x), sdfWrapTexel(nearest.y, subSize.y));
-        return atlasTexel(tex, base + wrapped);
+        return atlasTexel(tex, page, subOrigin + wrapped);
     }
     vec2 xy = localTex - 0.5f;
     vec2 fl = floor(xy);
@@ -156,8 +154,8 @@ vec4 sampleAtlasTiled(sampler2D tex, vec4 uvRect, vec2 tilePhase, float scale, u
     ivec2 lo = ivec2(sdfWrapTexel(loRaw.x, subSize.x), sdfWrapTexel(loRaw.y, subSize.y));
     ivec2 hi = ivec2(sdfWrapTexel(loRaw.x + 1, subSize.x), sdfWrapTexel(loRaw.y + 1, subSize.y));
     vec2 f = xy - fl;
-    vec4 a = byteLerp(atlasTexel(tex, base + lo), atlasTexel(tex, base + ivec2(hi.x, lo.y)), f.x);
-    vec4 b = byteLerp(atlasTexel(tex, base + ivec2(lo.x, hi.y)), atlasTexel(tex, base + hi), f.x);
+    vec4 a = byteLerp(atlasTexel(tex, page, subOrigin + lo), atlasTexel(tex, page, subOrigin + ivec2(hi.x, lo.y)), f.x);
+    vec4 b = byteLerp(atlasTexel(tex, page, subOrigin + ivec2(lo.x, hi.y)), atlasTexel(tex, page, subOrigin + hi), f.x);
     return byteLerp(a, b, f.y);
 }
 

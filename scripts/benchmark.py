@@ -36,7 +36,7 @@ def build(args, names):
     run = lambda *cmd: subprocess.run(cmd, cwd=ROOT, check=True)
     configure = ("cmake", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release")
     run(*configure, "-S", ROOT, "-B", directory, "-DNUSKI_BUILD_TESTS=ON", "-DNUSKI_INSTALL=ON",
-        "-DNUSKI_SANITIZERS=OFF", "-DNUSKI_NATIVE=OFF", "-DNUSKI_BUILD_GALLERY=ON")
+        "-DNUSKI_SANITIZERS=OFF", "-DNUSKI_NATIVE=OFF", "-DNUSKI_BUILD_GALLERY=ON", "-DNUSKI_D3D12_PROBE=OFF")
     targets = ["compare-nuski", "nuski_bench"]
     if args.internal:
         targets.append("bench_nuski")
@@ -83,7 +83,7 @@ def cpu():
 def source_digest():
     """Include the measured source and lockfile. Ignore generated files and reports."""
     files = [ROOT / "CMakeLists.txt", ROOT / "tests/bench_nuski.cpp", ROOT / "tests/bench_allocations.cpp"]
-    files.extend([ROOT / "scripts" / name for name in ("benchmark.py", "benchmark_desktop.py", "benchmark_metal.py")])
+    files.extend([ROOT / "scripts" / name for name in ("benchmark.py", "benchmark_desktop.py", "benchmark_metal.py", "benchmark_d3d12.py")])
     files.append(ROOT / "tests/bench.cmake")
     extensions = {".h", ".cpp", ".mm", ".toml", ".lock", ".rs", ".html", ".js", ".txt", ".json",
                   ".css", ".metal", ".hlsl", ".frag", ".vert", ".inc", ".in", ".cmake"}
@@ -178,6 +178,8 @@ def desktop_report(args, names):
     verified = check_build(args, files)
     report = desktop.collect(files, args.rounds, args.refresh_hz)
     report["verifiedBuild"] = verified
+    if "adapterId" in report["rows"]["nuski"]:
+        report["gpuPreference"] = os.environ.get("NUSKI_D3D12_GPU", "default")
     return report
 
 
@@ -230,6 +232,8 @@ def parse(argv):
     parser.add_argument("--suite", choices=("desktop", "offscreen"), default="desktop",
                         help="Visible desktop cadence (default) or CPU-readable pixel diagnostics")
     parser.add_argument("--refresh-hz", type=float, help="Fixed monitor rate for the 1.5-period threshold")
+    parser.add_argument("--gpu", choices=desktop.GPU_PREFERENCES,
+                        help="Windows Direct3D adapter preference for Nuski and Qt")
     parser.add_argument("--jobs", type=int, default=min(6, os.cpu_count() or 1))
     parser.add_argument("--rounds", type=int, default=5)
     peers = parser.add_mutually_exclusive_group()
@@ -252,6 +256,12 @@ def validate_options(parser, args):
         parser.error("Expected 1..20 rounds and positive jobs")
     if args.build_only and (args.available or args.run_only):
         parser.error("Cannot combine --build-only and --run-only/--available")
+    validate_display(parser, args)
+
+
+def validate_display(parser, args):
+    if args.gpu and (sys.platform != "win32" or args.suite != "desktop"):
+        parser.error("--gpu requires the Windows desktop suite")
     if args.refresh_hz is not None and (args.suite != "desktop" or not 1 <= args.refresh_hz <= 1000):
         parser.error("--refresh-hz requires desktop and a rate from 1 to 1000")
 
@@ -271,6 +281,8 @@ def available(args):
 
 def main(argv=None):
     args = parse(argv)
+    if args.gpu:
+        os.environ["NUSKI_D3D12_GPU"] = args.gpu
     names = [x for x in NAMES if args.all or x == "nuski" or x in args.peers]
     if args.available:
         names = available(args)

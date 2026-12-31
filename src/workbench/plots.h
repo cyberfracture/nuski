@@ -9,6 +9,7 @@
 #include <nuski/ui/ui_context.h>
 #include <algorithm>
 #include <iomanip>
+#include <optional>
 #include <sstream>
 
 namespace workbench {
@@ -89,9 +90,12 @@ class Ranking final : public Widget {
     std::vector<Bar> bars_;
     std::size_t metric_{};
     double maxTime_{};
-    bool desktop_{}, process_{}, metal_{};
+    bool desktop_{}, process_{}, metal_{}, d3d_{};
     std::size_t view_{};
-    const char* label(std::size_t i) const { return metal_ ? metalNames[i] : names[i]; }
+    const char* label(std::size_t i) const {
+        if (d3d_) return d3dNames[i];
+        return metal_ ? metalNames[i] : names[i];
+    }
     static constexpr std::array percentiles{"MEDIAN", "P95", "P99"};
     static constexpr std::array resources{"FIRST ms", "CPU %", "RSS MiB"};
     const std::array<const char*, 3>& labels() const { return process_ ? resources : percentiles; }
@@ -103,6 +107,10 @@ class Ranking final : public Widget {
     }
 
     const char* unit() const {
+        if (d3d_) {
+            constexpr std::array units{"GPU DRAW   /   µs", "DXGI WAIT   /   µs", "PRESENT   /   µs", "INTERVAL   /   µs"};
+            return units[view_];
+        }
         if (metal_) {
             constexpr std::array units{"GPU TIME   /   µs", "HOST TIME   /   µs", "DRAWABLE WAIT   /   ms", "FRAME AGE   /   ms"};
             return units[view_];
@@ -113,7 +121,8 @@ class Ranking final : public Widget {
 
     void header(gfx::Painter& p, UiContext& c) const {
         auto b = bounds;
-        c.text(p, {b.x + 4, b.y, 194, 20}, "FRAMEWORK", c.theme.textSecondary, 11, false, true, 600);
+        c.text(p, {b.x + 4, b.y, 194, 20}, d3d_ ? "NUSKI RENDER PATH" : "FRAMEWORK",
+               c.theme.textSecondary, 11, false, true, 600);
         c.text(p, {b.x + 270, b.y, b.width - 560, 20}, unit(), c.theme.textSecondary, 11, false, true, 600);
         for (std::size_t i = 0; i < labels().size(); ++i) {
             c.text(p, {b.right() - 272 + float(i) * 92.f, b.y, 88, 20}, labels()[i],
@@ -150,6 +159,7 @@ public:
         metric_ = metric;
         desktop_ = report.milliseconds(view);
         metal_ = report.metal;
+        d3d_ = report.d3d;
         view_ = view;
         maxTime_ = 0;
         bars_.clear();
@@ -161,7 +171,7 @@ public:
             maxTime_ = std::max(maxTime_, values[metric]);
             bars_.push_back({r.id, r.version, r.backend, values});
         }
-        if (!desktop_ && !metal_) {
+        if (!desktop_ && !metal_ && !d3d_) {
             std::stable_sort(bars_.begin(), bars_.end(), [metric](const Bar& a, const Bar& b) {
                 return a.time[metric] < b.time[metric];
             });
@@ -173,7 +183,7 @@ public:
     }
     void describeIntervals(std::size_t metric) {
         if (metric == 0) accessibleName = "Median";
-        if (metal_) { accessibleName += std::string(" ") + unit(); return; }
+        if (metal_ || d3d_) { accessibleName += std::string(" ") + unit(); return; }
         accessibleName += desktop_ ? " desktop interval in milliseconds" : " in microseconds";
     }
     void paint(gfx::Painter& p, UiContext& c) override {
@@ -188,25 +198,42 @@ public:
     }
 };
 
-inline void plot(canvas::ChartView& chart, const Report& report, std::size_t scene, std::size_t selected, std::size_t view) {
+inline auto chartPoints(const Measurements& data, double unit, std::optional<std::size_t> launchMetric) {
+    auto samples = std::make_shared<std::vector<canvas::Sample>>();
+    const auto count = launchMetric ? data.launches.size() : data.samples.size();
+    samples->reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto value = launchMetric ? data.launches[i][*launchMetric] : data.samples[i];
+        samples->push_back({double(i + 1), value / unit});
+    }
+    return samples;
+}
+
+inline void refreshGuide(std::vector<canvas::Series>& series, double refreshHz) {
+    if (!series.empty() && refreshHz > 0) {
+        const double ms = 1000. / refreshHz;
+        auto guide = std::make_shared<std::vector<canvas::Sample>>();
+        guide->push_back({1, ms});
+        guide->push_back({series.front().samples->back().x, ms});
+        series.push_back({"Refresh period", guide, {190, 204, 222, 220}, canvas::ChartType::Line, 1.f});
+    }
+}
+
+inline void plot(canvas::ChartView& chart, const Report& report, std::size_t scene, std::size_t selected,
+                 std::size_t view, std::optional<std::size_t> launchMetric) {
     std::vector<canvas::Series> series;
     for (const auto& row : report.rows) {
         if (selected != ids.size() && selected != row.id) continue;
-        const auto& values = row.samples(scene, view).samples;
-        auto samples = std::make_shared<std::vector<canvas::Sample>>();
         const double unit = report.milliseconds(view) ? 1000. : 1.;
-        for (std::size_t i = 0; i < values.size(); ++i)
-            samples->push_back({double(i + 1), values[i] / unit});
+        auto samples = chartPoints(row.samples(scene, view), unit, launchMetric);
+        if (launchMetric) {
+            chart.accessibleName += std::string(". ") + report.labels()[row.id];
+            for (auto point : *samples) chart.accessibleName += " " + decimal(point.y, 3);
+        }
         auto type = selected == ids.size() ? canvas::ChartType::Line : canvas::ChartType::Area;
         series.push_back({report.labels()[row.id], samples, UiContext::rgba(colors[row.id]), type, 1.8f});
     }
-    if (selected != ids.size() && report.refreshHz > 0) {
-        const double ms = 1000. / report.refreshHz;
-        auto guide = std::make_shared<std::vector<canvas::Sample>>();
-        guide->push_back({1, ms});
-        guide->push_back({double(report.rounds * 120), ms});
-        series.push_back({"Refresh period", guide, {190, 204, 222, 220}, canvas::ChartType::Line, 1.f});
-    }
+    if (selected != ids.size()) refreshGuide(series, report.refreshHz);
     chart.setSeries(std::move(series));
 }
 } // namespace workbench

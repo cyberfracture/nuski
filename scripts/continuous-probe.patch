@@ -1,0 +1,93 @@
+--- a/benchmarks/desktop/cadence.h
++++ b/benchmarks/desktop/cadence.h
+@@ -14,19 +14,36 @@
+ constexpr std::array counts{60, 320, 960};
+ constexpr std::array keys{"tiles", "bars", "dense"};
+
++constexpr int cycles = 8;
++inline int rotation{};
++inline Clock::time_point started, showing;
++
+ struct Cadence {
++    struct Trace { double timeUs, renderUs, presenterUs; };
++    std::array<Trace, 3 * total * cycles> trace{};
++    void capture(double renderUs, double presenterUs) {
++        const auto now = Clock::now();
++        trace[frame] = {std::chrono::duration<double, std::micro>(now - started).count(), renderUs, presenterUs};
++    }
++    void dump() const {
++        const double showUs = std::chrono::duration<double, std::micro>(showing - started).count();
++        std::cout << std::setprecision(13) << "SHOW " << showUs << " " << device << '\n';
++        for (const auto& t : trace)
++            std::cout << "OBS " << t.timeUs << " " << t.renderUs << " " << t.presenterUs << '\n';
++    }
++
+     int frame{};
+     Clock::time_point previous{};
+     std::array<std::array<double, measured>, 3> samples{};
+     std::uint64_t adapterId{};
+     std::string device;
+
+-    bool done() const { return frame == 3 * total; }
++    bool done() const { return frame == 3 * total * cycles; }
+
+     template<class Fill>
+     void draw(Fill fill) const {
+         if (done()) return;
+-        const int index = frame / total, phase = frame % total;
++        const int index = (rotation + frame / total) % 3, phase = frame % total;
+         probe::scene(counts[index], phase, [&](int x, int y, int w, int h, std::uint32_t color) {
+             if (index == 2) y = (y + probe::height - phase * 3) % probe::height;
+             fill(x, y, w, h, color);
+@@ -36,7 +53,7 @@
+     void tick() {
+         const auto now = Clock::now();
+         if (!frame) std::cout << "first" << std::endl;
+-        const auto index = frame / total, phase = frame % total;
++        const auto index = (rotation + frame / total) % 3, phase = frame % total;
+         if (phase >= warm)
+             samples[index][phase - warm] = std::chrono::duration<double, std::micro>(now - previous).count();
+         previous = now;
+--- a/benchmarks/desktop/nuski.cpp
++++ b/benchmarks/desktop/nuski.cpp
+@@ -69,6 +69,7 @@
+         sample.start = now - (frame.renderUs + frame.presentUs) * 1e-6;
+         sample.wait = double(frame.result.drawableWaitNs) * 1e-9;
+ #endif
++        time.capture(frame.renderUs, frame.presentUs);
+         time.tick();
+         if (!time.done()) return session.requestFrame();
+ #ifdef _WIN32
+@@ -76,8 +77,9 @@
+         time.device = desktop::adapterName(time.adapterId);
+ #endif
+         time.report(core::versionString(), backend, int(width), int(height));
++        time.dump();
+         success = true;
+-        app.loop().addTimer(1250, false, [this] { app.loop().quit(); });
++        app.loop().addTimer(50, false, [this] { app.loop().quit(); });
+     }
+
+     int run() {
+@@ -97,6 +99,7 @@
+             return 1;
+         }
+         session->onFrame = [this, session](const auto& report) { advance(*session, report); };
++        desktop::showing = desktop::Clock::now();
+         session->show();
+         session->context().window->activate();
+         app.loop().addTimer(30000, false, [this, handle] {
+@@ -126,5 +129,12 @@
+     return runner.run();
+ }
+ #else
+-int main() { return Runner{}.run(); }
++int main(int argc, char** argv) {
++    desktop::started = desktop::Clock::now();
++    if (argc != 3) return 2;
++    desktop::rotation = std::stoi(argv[1]);
++    if (desktop::rotation < 0 || desktop::rotation > 2) return 2;
++    if (argv[2][0] == '1') Sleep(350);
++    return Runner{}.run();
++}
+ #endif

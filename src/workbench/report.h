@@ -4,6 +4,7 @@
 
 #include <array>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -14,9 +15,12 @@ inline constexpr std::array names{"Nuski", "Qt", "Slint", "Dear ImGui", "Tauri"}
 
 inline constexpr std::array metalIds{"reference", "render", "combined", "imgui", "two"};
 inline constexpr std::array metalNames{"Nuski SDF", "Nuski render", "Nuski combined", "Dear ImGui", "ImGui two"};
+inline constexpr std::array d3dIds{"default", "blend", "general"};
+inline constexpr std::array d3dNames{"Automatic", "Plain fills", "General shader"};
 struct Measurements {
     std::vector<double> samples;
     std::array<double, 3> time{};
+    std::vector<std::array<double, 3>> launches;
 };
 
 struct ProcessSample {
@@ -37,16 +41,34 @@ struct Row {
     }
 };
 
+struct ContinuousLaunch {
+    std::size_t id{}, rotation{}, delayMs{};
+};
+
+struct SampleLocation {
+    std::size_t run{}, start{}, length{}, callback{};
+};
+
 struct Report {
-    std::string system, cpu, compiler, utc;
+    std::string system, cpu, compiler, utc, device;
+    const std::string& hardware() const { return device.empty() ? cpu : device; }
     std::size_t rounds{};
-    bool desktop{}, metal{};
-    auto& labels() const { return metal ? metalNames : names; }
-    auto& keys() const { return metal ? metalIds : ids; }
+    bool desktop{}, metal{}, d3d{};
+    std::span<const char* const> labels() const {
+        if (d3d) return d3dNames;
+        return metal ? metalNames : names;
+    }
+    std::span<const char* const> keys() const {
+        if (d3d) return d3dIds;
+        return metal ? metalIds : ids;
+    }
     bool milliseconds(std::size_t view) const { return desktop || (metal && view >= 2); }
     std::string size;
     double refreshHz{};
     std::vector<Row> rows;
+    std::vector<ContinuousLaunch> continuous;
+    bool hasProcessSamples() const { return desktop && continuous.empty(); }
+    SampleLocation locate(std::size_t scene, std::size_t index) const;
 };
 
 Report loadReport(const std::filesystem::path& path);

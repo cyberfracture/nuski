@@ -10,6 +10,10 @@
 #include <nuski/core/version.h>
 #include <nuski/window/window.h>
 #include <nuski/ui/ui_context.h>
+#ifdef _WIN32
+#include "../../src/gpu/win32_pacing.h"
+#include "dxgi.h"
+#endif
 
 namespace {
 using namespace nuski;
@@ -67,6 +71,10 @@ struct Runner {
 #endif
         time.tick();
         if (!time.done()) return session.requestFrame();
+#ifdef _WIN32
+        time.adapterId = gpu::detail::windowAdapterId(*session.context().presenter);
+        time.device = desktop::adapterName(time.adapterId);
+#endif
         time.report(core::versionString(), backend, int(width), int(height));
         success = true;
         app.loop().addTimer(1250, false, [this] { app.loop().quit(); });

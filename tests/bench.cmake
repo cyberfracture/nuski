@@ -53,3 +53,7 @@ if(APPLE AND NUSKI_METAL_PROBE)
   target_compile_options(desktop-nuski-metal PRIVATE -fobjc-arc)
   target_link_libraries(desktop-nuski-metal PRIVATE Nuski::app nuski_warnings)
 endif()
+
+if(WIN32 AND NUSKI_D3D12_PROBE)
+  target_compile_definitions(nuski_gpu PRIVATE NUSKI_D3D12_PROBE)
+endif()

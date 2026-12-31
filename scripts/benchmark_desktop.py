@@ -18,6 +18,7 @@ SCHEMA = "nuski.desktop.v1"
 KEYS = ("tiles", "bars", "dense")
 WARM = 24
 COUNT = 120
+GPU_PREFERENCES = ("minimum-power", "high-performance")
 ENDPOINTS = {"nuski": "onFrame after GPU submission", "qt": "Qt Quick frameSwapped on GUI thread",
              "imgui": "GLFW swap return", "slint": "AfterRendering", "tauri": "requestAnimationFrame after canvas draw"}
 APIS = {"nuski": {"Metal", "D3D12", "Vulkan"}, "qt": {"Metal", "D3D11", "D3D12", "OpenGL", "Vulkan"},
@@ -158,16 +159,36 @@ def requested_pacing(name, api):
     return "toolkit default"
 
 
-def append(rows, name, data, counters):
-    if name == "tauri":
-        data = dict(data["scenes"], version=data["version"], webview=data["webview"])
-    validate(data)
+def direct3d_device(data):
+    luid = data.get("adapterId")
+    device = data.get("device")
+    if not isinstance(luid, str) or not luid.isdecimal() or not 0 < int(luid) < 2**64:
+        raise ValueError("Missing Direct3D adapter ID. Rebuild the desktop probes.")
+    if not isinstance(device, str) or not device.strip():
+        raise ValueError("Missing Direct3D hardware adapter name")
+    return dict(adapterId=luid, device=device)
+
+
+def probe_identity(rows, name, data):
     api = data["backend"]
     if api not in APIS[name] or not data["version"]:
         raise ValueError(f"Unexpected {name} backend or version. Got {api}")
     identity = dict(version=data["version"], backend=f"{LABELS[name]} / {api}", api=api,
                     endpoint=ENDPOINTS[name], requestedPacing=requested_pacing(name, api),
                     webview=data.get("webview", ""), size=data["size"])
+    if api in ("D3D11", "D3D12"):
+        hardware = direct3d_device(data)
+        identity.update(hardware)
+        if name == "qt" and direct3d_device(rows["nuski"]) != hardware:
+            raise ValueError("Nuski and Qt used different adapters. Select the same GPU with --gpu.")
+    return identity
+
+
+def append(rows, name, data, counters):
+    if name == "tauri":
+        data = dict(data["scenes"], version=data["version"], webview=data["webview"])
+    validate(data)
+    identity = probe_identity(rows, name, data)
     row = rows.setdefault(name, dict(**identity, process=[], samples={k: [] for k in KEYS}))
     if any(row[k] != v for k, v in identity.items()):
         raise ValueError(f"{name} backend, runtime or surface changed")

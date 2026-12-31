@@ -7,7 +7,7 @@
       "strippedBytes": 1159304
     },
     "nuski_managed_minimal": {
-      "bytes": 2426528,
+      "bytes": 2426544,
       "strippedBytes": 2011728
     },
     "source_consumer": {
@@ -15,15 +15,15 @@
       "strippedBytes": 2761096
     },
     "nuski_bench": {
-      "bytes": 3617568,
-      "strippedBytes": 2966424
+      "bytes": 3688216,
+      "strippedBytes": 3031960
     },
     "compare-nuski": {
       "bytes": 133152,
       "strippedBytes": 105280
     },
     "desktop-nuski": {
-      "bytes": 2373208,
+      "bytes": 2374152,
       "strippedBytes": 1966736
     },
     "nuski_gallery": {
@@ -31,7 +31,7 @@
       "strippedBytes": 3437496
     },
     "nuski_gallery_apex": {
-      "bytes": 3987672,
+      "bytes": 3987752,
       "strippedBytes": 3302512
     },
     "nuski_settings": {

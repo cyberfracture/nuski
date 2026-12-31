@@ -42,20 +42,30 @@ using Proc = gpu::ExternalVulkanConfig::Proc;
 struct Trace {
     H next{};
     U live{}, draws{}, pipelines{}, copies{}, barriers{};
-    U lastWidth{}, format{}, instances{};
+    U lastWidth{}, lastLayer{}, format{}, instances{};
     bool rendering{};
+    std::map<H, U> imageLayers;
     std::map<H, std::vector<std::uint8_t>> bytes;
 } trace;
 
 template<class Info>
-I create(D, const Info*, Ptr, H* out) {
+I create(D, const Info* info, Ptr, H* out) {
     *out = ++trace.next;
+    if constexpr (std::is_same_v<Info, ImageInfo>) {
+        CHECK(info->extent.width == info->extent.height && info->layers > 0);
+        trace.imageLayers[*out] = info->layers;
+    }
+    if constexpr (std::is_same_v<Info, ViewInfo>) {
+        CHECK(info->viewType == 5 && info->range.baseLayer == 0);
+        CHECK(info->range.layers == trace.imageLayers.at(info->image));
+    }
     ++trace.live;
     return 0;
 }
 void destroy(D, H handle, Ptr) {
     CHECK(handle && trace.live);
     trace.bytes.erase(handle);
+    trace.imageLayers.erase(handle);
     --trace.live;
 }
 void requirements(D, H, Requirements* out) { *out = {1, 1, 1}; }
@@ -81,14 +91,20 @@ I pipeline(D device, H, U, const PipelineInfo* info, Ptr, H* out) {
     ++trace.pipelines;
     return create(device, info, nullptr, out);
 }
-void barrier(D, U, U, U, U, const MemoryBarrier*, U, Ptr, U, const ImageBarrier*) {
+void barrier(D, U, U, U, U, const MemoryBarrier*, U, Ptr, U count, const ImageBarrier* images) {
     CHECK(!trace.rendering);
+    for (U i = 0; i < count; ++i)
+        CHECK(images[i].range.layers == trace.imageLayers.at(images[i].image));
     ++trace.barriers;
 }
-void copy(D, H, H, U layout, U count, const BufferImageCopy* copies) {
-    CHECK(!trace.rendering && layout == transferDst && count == 1);
-    trace.lastWidth = copies->extent.width;
-    ++trace.copies;
+void copy(D, H, H image, U layout, U count, const BufferImageCopy* copies) {
+    CHECK(!trace.rendering && layout == transferDst && count > 0);
+    for (U i = 0; i < count; ++i) {
+        CHECK(copies[i].layers == 1 && copies[i].baseLayer < trace.imageLayers.at(image));
+        trace.lastLayer = copies[i].baseLayer;
+        trace.lastWidth = copies[i].extent.width;
+        ++trace.copies;
+    }
 }
 void draw(D, U vertices, U instances, U first, U base) {
     CHECK(trace.rendering && vertices == 6);
@@ -161,6 +177,26 @@ void unsupportedFrame(gpu::ExternalVulkanRenderer& renderer, gfx::SkylineAtlas& 
     record(renderer, 1, rgba8);
 }
 
+void layeredAtlas(gpu::ExternalVulkanRenderer& renderer) {
+    gfx::SkylineAtlas masks(gfx::AtlasFormat::R8), sprites(gfx::AtlasFormat::RGBA8);
+    CHECK(masks.allocate(1100, 1100).has_value());
+    auto second = masks.allocate(1100, 1100).value();
+    CHECK(second.page == 1);
+    gfx::DrawList list;
+    gfx::DrawPrim glyph{0, 0, 10, 10};
+    glyph.kind = static_cast<std::uint8_t>(gfx::PrimKind::GlyphMask);
+    glyph.atlas_page = second.page;
+    list.append(glyph);
+    const auto copies = trace.copies;
+    CHECK(renderer.prepareFrame(&trace, 1, list, masks, sprites));
+    CHECK(trace.copies == copies + 2 && trace.lastLayer == 1);
+    record(renderer, 1, rgba8);
+    CHECK(masks.write(second, std::vector<std::uint8_t>(1100 * 1100, 42)));
+    CHECK(renderer.prepareFrame(&trace, 0, list, masks, sprites));
+    CHECK(trace.copies == copies + 3 && trace.lastLayer == 1);
+    record(renderer, 0, rgba8);
+}
+
 void borrowedDevice() {
     gpu::ExternalVulkanRenderer renderer;
     gpu::ExternalVulkanConfig config;
@@ -201,6 +237,7 @@ void borrowedDevice() {
     record(renderer, 0, bgra8);
     CHECK(trace.pipelines == 2 && trace.draws == 3 && trace.format == bgra8);
     unsupportedFrame(renderer, masks, sprites);
+    layeredAtlas(renderer);
 }
 #endif
 } // namespace
@@ -209,6 +246,6 @@ int main() {
     invalidInputs();
 #if !defined(_WIN32) && !defined(__APPLE__)
     borrowedDevice();
-    CHECK(trace.live == 0);
+    CHECK(trace.live == 0 && trace.imageLayers.empty());
 #endif
 }

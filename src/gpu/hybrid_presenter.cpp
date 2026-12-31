@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include "nuski/gpu/gpu_presenter.h"
 #include "submission.h"
+#ifdef _WIN32
+#include "win32_pacing.h"
+#endif
 #include "nuski/gfx/software_backend.h"
 #include "nuski/window/window.h"
 
@@ -218,6 +221,14 @@ public:
         return digest.value_or(0);
     }
 
+#ifdef _WIN32
+    bool deferFrame(Window& window) {
+        return gpu && detail::deferGpuFrame(*gpu, window);
+    }
+    std::uint64_t adapterId() const {
+        return gpu ? detail::gpuAdapterId(*gpu) : 0;
+    }
+#endif
     bool isGpu() const noexcept override { return bool(gpu); }
     std::string_view backendName() const noexcept override {
         return gpu ? gpu->backendName() : "Software";
@@ -290,6 +301,18 @@ public:
     }
 };
 } // namespace
+
+#ifdef _WIN32
+bool detail::deferWindowFrame(HybridPresenter& presenter, Window& window) {
+    auto* hybrid = dynamic_cast<Hybrid*>(&presenter);
+    return hybrid && hybrid->deferFrame(window);
+}
+
+std::uint64_t detail::windowAdapterId(const window::Presenter& presenter) {
+    const auto* hybrid = dynamic_cast<const Hybrid*>(&presenter);
+    return hybrid ? hybrid->adapterId() : 0;
+}
+#endif
 
 std::unique_ptr<Presenter> createGpuPresenter(const NativeSurfaceHandle& handle, bool offscreen) {
     return detail::makeGpuBackend(handle, offscreen);

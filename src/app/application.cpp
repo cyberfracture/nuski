@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/app/application.h>
 #include "redraw_pacer.h"
+#ifdef _WIN32
+#include "../gpu/win32_pacing.h"
+#endif
 #include <nuski/a11y/platform_a11y.h>
 #include <nuski/core/thread_pool.h>
 #include <nuski/gpu/gpu_presenter.h>
@@ -236,6 +239,9 @@ FrameReport WindowSession::render() {
 
 void WindowSession::paint() {
     if (painting_ || !canPaint()) return;
+#ifdef _WIN32
+    if (!headless_ && gpu::detail::deferWindowFrame(*presenter_, *context_.window)) return;
+#endif
     struct Reset {
         bool& flag;
         ~Reset() { flag = false; }

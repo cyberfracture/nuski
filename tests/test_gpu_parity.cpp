@@ -14,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -793,6 +794,154 @@ void testMixedSolidRuns(window::Presenter& presenter, Scene& scene) {
     parityAt(presenter, list, scene.masks, scene.sprites, width, height);
 }
 
+Rgba8 rectOptimizationColor(unsigned index) {
+    return {std::uint8_t((19u + index * 67u) % 253u),
+            std::uint8_t((91u + index * 43u) % 241u),
+            std::uint8_t((163u + index * 79u) % 227u), 255};
+}
+
+void appendPlainRect(DrawList& list, float x0, float y0, float x1, float y1,
+                     Rgba8 color, float scale, bool reference) {
+    DrawPrim prim{};
+    prim.x0 = x0 * scale;
+    prim.y0 = y0 * scale;
+    prim.x1 = x1 * scale;
+    prim.y1 = y1 * scale;
+    prim.fill_rgba = color.premultiply().pack();
+    prim.kind = static_cast<std::uint8_t>(PrimKind::RoundedRect);
+    if (reference) prim.flags = Bilinear;
+    list.append(prim);
+}
+
+void appendPlainRectRun(DrawList& list, float x, float y, float scale,
+                        bool reference, unsigned salt) {
+    for (unsigned i = 0; i < 24; ++i) {
+        const float col = float(i % 6), row = float(i / 6);
+        const float left = x + col * 16.0f;
+        const float top = y + row * 8.0f;
+        appendPlainRect(list, left, top, left + 20.0f, top + 12.0f,
+                        rectOptimizationColor(salt + i), scale, reference);
+    }
+}
+
+DrawList buildRectOptimizationScene(float scale, bool reference, Rgba8 cover) {
+    DrawList list;
+    list.reserve(64, 2);
+    appendPlainRect(list, 0, 0, float(width), float(height), cover, 1.0f, reference);
+    appendPlainRectRun(list, 4, 4, scale, reference, 0);
+    Painter painter(list);
+    painter.fillVerticalGradient({16 * scale, 28 * scale, 92 * scale, 40 * scale},
+                                 CornerRadii::uniform(8 * scale),
+                                 {250, 90, 30, 172}, {20, 180, 220, 128});
+    list.pushClip({12 * scale, 40 * scale, 94 * scale, 24 * scale});
+    appendPlainRect(list, 0.25f, 38.75f, 112, 62, {186, 38, 171, 255}, scale, reference);
+    list.popClip();
+    appendPlainRectRun(list, 8, 48, scale, reference, 32);
+    appendPlainRect(list, 112.25f, 8.75f, 112.75f, 89, {42, 218, 76, 255}, scale, reference);
+    return list;
+}
+
+void resetRectOptimizationFrame(window::Presenter& presenter, float scale) {
+    require(presenter.resize(0, 0, scale), "rect optimization pause failed");
+    require(presenter.resize(width, height, scale), "rect optimization resize failed");
+}
+
+// Rectangle shaders ignore the atlas-only Bilinear bit. Plain-only planners
+// reject flagged rectangles, so the reference scene uses identical geometry
+// through the general SDF path without backend hooks.
+void testRectFillAndClearOptimization(window::Presenter& presenter) {
+    constexpr Rgba8 backgrounds[]{{9, 18, 31, 255}, {226, 219, 202, 255}};
+    constexpr Rgba8 covers[]{{24, 94, 136, 255}, {198, 62, 92, 255}};
+    AtlasScene atlas;
+    for (float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
+        for (unsigned bg = 0; bg < 2; ++bg) {
+            const auto optimizedList = buildRectOptimizationScene(scale, false, covers[bg]);
+            resetRectOptimizationFrame(presenter, scale);
+            const auto optimized = renderGpu(presenter, optimizedList, atlas, backgrounds[bg]);
+            const auto referenceList = buildRectOptimizationScene(scale, true, covers[bg]);
+            resetRectOptimizationFrame(presenter, scale);
+            const auto reference = renderGpu(presenter, referenceList, atlas, backgrounds[bg]);
+            require(optimized == reference, "optimized rectangle readback differs byte-for-byte");
+        }
+    }
+}
+
+// An atlas filtering flag is inert for plain rectangles but forces the
+// general pipeline. Compare the two paths on the same device, including AA.
+DrawList disjointLayer(unsigned step, bool reference) {
+    DrawList list;
+    for (unsigned i = 0; i < 48; ++i) {
+        const unsigned row = (i / 8 + step) % 6;
+        const auto fraction = [](unsigned n) { return float(n % 256u) / 256.f; };
+        DrawPrim p{};
+        p.x0 = float((i % 8) * 32) + fraction(11 * i + 17 * step);
+        p.y0 = float(row * 32) + fraction(27 * row + 19 * step);
+        p.x1 = p.x0 + 29.f + fraction(37 * i);
+        p.y1 = p.y0 + 28.f + fraction(41 * step);
+        p.fill_rgba = Rgba8{std::uint8_t(11 * step + i), std::uint8_t(i * 23),
+                            std::uint8_t(i * 7 + step * 37), 255}.pack();
+        if (reference) p.flags = Bilinear;
+        list.append(p);
+    }
+    return list;
+}
+
+void testDisjointLayer(window::Presenter& presenter) {
+    AtlasScene atlas;
+    for (unsigned step = 0; step < 17; ++step) {
+        Rgba8 bg{std::uint8_t(step * 15), std::uint8_t(255 - step), std::uint8_t(37 * step), 255};
+        auto expected = renderGpu(presenter, disjointLayer(step, true), atlas, bg);
+        auto actual = renderGpu(presenter, disjointLayer(step, false), atlas, bg);
+        require(actual == expected, "disjoint layer changed an edge, corner or background");
+    }
+}
+
+DrawList columnLayer(unsigned step, bool reference) {
+    DrawList list;
+    for (unsigned i = 0; i < 64; ++i) {
+        const auto f = [](unsigned x) { return float(x % 256) / 256.f; };
+        DrawPrim p{};
+        p.x0 = float(i * 4) + f(i * 27 + 9 * step);
+        p.x1 = float(i * 4 + 3) + f(step * 31 + i * 33);
+        p.y0 = float(i % 4) + f(i * 19 + step);
+        p.y1 = float(128 + i) + f(step * 17 + i);
+        p.fill_rgba = Rgba8{std::uint8_t(17 * step + i), std::uint8_t(i * 37),
+                            std::uint8_t(9 * i + step * 29), 255}.pack();
+        if (reference) p.flags = Bilinear;
+        list.append(p);
+    }
+    return list;
+}
+
+void testColumns(window::Presenter& presenter) {
+    AtlasScene atlas;
+    for (unsigned step = 0; step < 19; ++step) {
+        Rgba8 bg{std::uint8_t(13 * step), std::uint8_t(255 - step), std::uint8_t(37 * step), 255};
+        auto expected = renderGpu(presenter, columnLayer(step, true), atlas, bg);
+        auto actual = renderGpu(presenter, columnLayer(step, false), atlas, bg);
+        require(actual == expected, "column shader changed a corner, edge or gap");
+    }
+}
+
+void testAtlasCopyReuse(window::Presenter& presenter) {
+    AtlasScene scene;
+    const auto glyph = scene.masks.allocate(21, 23).value();
+    const auto icon = scene.sprites.allocate(45, 47).value();
+    const auto large = scene.sprites.allocate(151, 133).value();
+    Painter painter(scene.list);
+    painter.drawGlyph({2, 2, 21, 23}, glyph, {255, 255, 255, 255}, 0);
+    painter.drawSprite({40, 4, 45, 47}, icon, {255, 255, 255, 255}, 0);
+    painter.drawSprite({90, 4, 151, 133}, large, {255, 255, 255, 255}, 0);
+    // Mix two small copies at different aligned offsets with a copy larger
+    // than the entire staging buffer. Revisit both command slots repeatedly.
+    for (unsigned i = 0; i < 9; ++i) {
+        writeMask(scene.masks, glyph, i);
+        writeCheckerSprite(scene.sprites, icon, i);
+        if (i % 3 == 0) writeCheckerSprite(scene.sprites, large, i);
+        parityAt(presenter, scene.list, scene.masks, scene.sprites, width, height);
+    }
+}
+
 void testQuantizedShading(window::Presenter& presenter) {
     AtlasScene scene;
     auto glyph = scene.masks.allocate(256, 1).value();
@@ -922,6 +1071,28 @@ void testPipelineCache() {
 void testThreePageAtlas(window::Presenter& presenter) {
     auto paged = buildThreePageScene();
     parityAt(presenter, paged.list, paged.masks, paged.sprites, width, height);
+}
+
+// Nine full-size pages exceed the height limit of a 16,384-pixel texture.
+// Sample every layer, modify only the last one, then return to smaller atlases.
+void testLargeGlyphAtlas(window::Presenter& presenter) {
+    SkylineAtlas masks{AtlasFormat::R8, 16}, sprites{AtlasFormat::RGBA8};
+    DrawList list;
+    Painter painter(list);
+    std::array<AtlasRegion, 9> glyphs{};
+    std::vector<std::uint8_t> pixels(1100 * 1100);
+    for (unsigned i = 0; i < glyphs.size(); ++i) {
+        glyphs[i] = masks.allocate(1100, 1100).value();
+        require(glyphs[i].page == i, "large glyph should occupy a separate page");
+        std::ranges::fill(pixels, std::uint8_t(24 * (i + 1)));
+        require(masks.write(glyphs[i], pixels), "large mask write failed");
+        painter.drawGlyph({float(i * 26), 8, 22, 22}, glyphs[i], {255, 255, 255, 255}, Bilinear);
+    }
+    const auto before = parityAt(presenter, list, masks, sprites, width, height);
+    std::ranges::fill(pixels, std::uint8_t(32));
+    require(masks.write(glyphs.back(), pixels), "last layer stayed pinned");
+    const auto after = parityAt(presenter, list, masks, sprites, width, height);
+    require(before != after, "last layer update was lost");
 }
 
 void testThreePageExactNearest(window::Presenter& presenter) {
@@ -1405,6 +1576,10 @@ int hardware(Scene& scene) {
     parityAt(*presenter, scene.list, scene.masks, scene.sprites, width, height);
 
     testMixedSolidRuns(*presenter, scene);
+    testRectFillAndClearOptimization(*presenter);
+    testDisjointLayer(*presenter);
+    testColumns(*presenter);
+    testAtlasCopyReuse(*presenter);
     testQuantizedShading(*presenter);
     testIncrementalReadback(*presenter);
     testDistantDamage(*presenter);
@@ -1412,6 +1587,7 @@ int hardware(Scene& scene) {
     auto mixed = buildMixedFilterScene();
     parityAt(*presenter, mixed.list, mixed.masks, mixed.sprites, width, height);
     testThreePageAtlas(*presenter);
+    testLargeGlyphAtlas(*presenter);
     testThreePageExactNearest(*presenter);
     testSharedAtlasCoherence();
     testPostPresentAtlasGrowthAndOverwrite();

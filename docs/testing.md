@@ -147,7 +147,7 @@ build/sanitize/test_foundations soak
 
 ## Release artifact checks
 
-Nuski `v1.2.0` is shipped across all 22 exported modules. Run these checks for `v1.2.0` and every subsequent `1.x` release artifact. Use the [compiler matrix](compatibility.md#compiler--distribution-compatibility-matrix) and retain the results with the [candidate checklist](compatibility.md#candidate-checklist).
+Nuski `v1.4.0` ships all 22 exported modules. Run these checks for every `1.x` release artifact from `v1.2.0` onward. Use the [compiler matrix](compatibility.md#compiler--distribution-compatibility-matrix) and retain the results with the [candidate checklist](compatibility.md#candidate-checklist).
 
 1. [Package](compatibility.md#distribution-builds) the SDK, reference applications and source from the same revision. On the offline signing machine, maintainers use `scripts/sign_sdk.py` with `--write-sums SHA256SUMS` and `--verify-with release/allowed_signers` to sign all three archives and the manifest in one invocation.
 2. Follow [Release Artifact Verification](../SECURITY.md#release-artifact-verification) for each archive on a clean host. For the SDK, add `--json` to the standalone `verify_sdk.py` command. Keep the report and check `consumers.starterPrefixA`, `consumers.relocatedToPrefixB`, `consumers.settingsPrefixB` and `consumers.sdk19ModPrefixB` (which verifies the 22-module standalone consumer in `tests/sdk_19mod`). A false consumer flag means that check did not pass or the example was absent. Require all four for GA and `1.x` release artifacts.

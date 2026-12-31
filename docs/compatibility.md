@@ -126,6 +126,15 @@ Rebuild static dependents with the `v1.3.0` SDK. Existing `1.0` through `1.2` ap
 - **Additive holo cartographic drafting APIs:** `<nuski/holo/drafting_3d.h>` adds `holo::orthoGlobeDisc`, `holo::slerpGeoPoint`, `holo::drawGeoRangeCirclePen`, `holo::drawGeoRadarSweepPen`, and `holo::drawGreatCircleCorridorPen`.
 - **Corrected holo presentation behavior:** globe limb clipping now rejoins visible horizon crossings in circular CCW order, split coastlines stitch into closed continental land rings, and `holo::HoloViewport` wheel zoom follows the documented `window::ScrollEvent` sign convention (`deltaY < 0` zooms in; `deltaY > 0` zooms out). Review visual expectations only if an application depended on the prior inverted zoom or limb-fill artifacts.
 
+## Moving a 1.3 application to 1.4
+
+Rebuild the application and its static dependencies together. Use `find_package(Nuski 1.4 CONFIG REQUIRED COMPONENTS app)` or guard the new fields with `NUSKI_VERSION_AT_LEAST(1, 4, 0)`.
+
+- The default `window::WindowConfig::renderer` now selects `RendererPolicy::GpuFirst`. Set `RendererPolicy::HybridAuto` explicitly to preserve lazy setup. The managed application default already selected the GPU first.
+- On macOS, `window::WindowConfig::lowLatencyMetal` controls two-drawable presentation and adaptive pacing. Set it to false for the previous behavior. `window::PresentResult::drawableWaitNs` measures time waiting for a Metal drawable and is zero when unavailable. Update structured bindings that unpack these aggregates by field count.
+- On Windows, managed windows can process input and timers during frame-slot waits. See [Windows adapter selection](application.md#choosing-a-windows-gpu) before overriding the minimum-power preference.
+- The [benchmark workbench](benchmarks.md) builds from the source checkout. The SDK still exports 22 modules.
+
 ## Candidate checklist
 
 1. Verify the version, migration guide, tagged source, exact API spec, license notices and release notes. Run `python3 scripts/quality.py all` and collect the CI reports on Linux, Windows and macOS.

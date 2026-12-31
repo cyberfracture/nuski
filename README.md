@@ -2,11 +2,13 @@
 
 **Build native desktop applications in C++20 for Linux, macOS and Windows.** Nuski combines a retained widget tree, GPU rendering, an in-tree software renderer and headless UI automation. Its 22 static CMake modules use the standard library and platform APIs. Applications need no bundled third-party C/C++ framework libraries, meta-object compiler, QML engine or JavaScript runtime.
 
-[Release 1.3.0](CHANGELOG.md) · [Build an app](#build-an-application) · [Compare frameworks](#nuski-vs-qt-slint-dear-imgui-and-tauri) · [Benchmark results](#measured-results) · [API guide](docs/agent-quickstart.md) · [License](#licensing-and-support)
+[Release 1.4.0](CHANGELOG.md) · [Build an app](#build-an-application) · [Compare frameworks](#nuski-vs-qt-slint-dear-imgui-and-tauri) · [Benchmark results](#measured-results) · [API guide](docs/agent-quickstart.md) · [License](#licensing-and-support)
 
 ![Nuski Benchmark Workbench displaying a five-framework comparison with desktop intervals and interactive sample history](docs/assets/benchmark-workbench.png)
 
-The [Benchmark Workbench](src/workbench/main.cpp) is a Nuski application. Its bars use Nuski's painter and its sample traces use `Nuski::canvas`. **Use this checkout to reproduce the measurements.** It adds the workbench, comparison suite and faster Metal and software paths for opaque, pixel-aligned rectangles to the [v1.3.0 release](https://github.com/kuzkicom/nuski/tree/v1.3.0).
+The [Benchmark Workbench](src/workbench/main.cpp) is a Nuski application. Its bars use Nuski's painter and its sample traces use `Nuski::canvas`. [Build the workbench from source](docs/benchmarks.md) to run comparisons on your own hardware. The reference reports retain the 1.3.0 version string from the [development build measured before the 1.4.0 version bump](https://github.com/kuzkicom/nuski/tree/8cbe23a9ecf46d2c2f80590bd0ac1e0efadeed63).
+
+Moving an application from Qt? See the [Qt Widgets migration guide](docs/qt-migration.md).
 
 ## What you can build
 
@@ -320,7 +322,7 @@ int main() {
 }
 ```
 
-Use this `CMakeLists.txt` for the released libraries. With an installed SDK, replace the block from `include(FetchContent)` through `FetchContent_MakeAvailable` with `find_package(Nuski 1.3 CONFIG REQUIRED COMPONENTS app)`.
+Use this `CMakeLists.txt` for the released libraries. With an installed SDK, replace the block from `include(FetchContent)` through `FetchContent_MakeAvailable` with `find_package(Nuski 1.4 CONFIG REQUIRED COMPONENTS app)`.
 
 ```cmake
 cmake_minimum_required(VERSION 3.24)
@@ -328,7 +330,7 @@ project(Counter LANGUAGES C CXX)
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
-  GIT_TAG v1.3.0)
+  GIT_TAG v1.4.0)
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(Nuski)

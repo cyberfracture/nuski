@@ -4,7 +4,7 @@ This guide covers **consuming Nuski** to build, test, and ship standalone C++20 
 
 ---
 
-**Nuski v1.3.0** is shipped across all 22 exported modules (including `Nuski::editing`, `Nuski::audio`, and `Nuski::holo`) with active `1.x` source compatibility. The `FetchContent` and `find_package` examples below target `v1.3.0`; see the [migration guide](compatibility.md#migration-from-07-to-10) when upgrading from `0.x`.
+**Nuski v1.4.0** is shipped across all 22 exported modules (including `Nuski::editing`, `Nuski::audio`, and `Nuski::holo`) with active `1.x` source compatibility. The `FetchContent` and `find_package` examples below target `v1.4.0`; see the [migration guide](compatibility.md#migration-from-07-to-10) when upgrading from `0.x`.
 
 Moving an existing desktop client? Follow the [Qt Widgets migration guide](qt-migration.md) for a source inventory, widget mappings and release checks.
 
@@ -31,7 +31,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
 FetchContent_Declare(Nuski
   GIT_REPOSITORY https://github.com/kuzkicom/nuski.git
-  GIT_TAG        v1.3.0
+  GIT_TAG        v1.4.0
 )
 set(NUSKI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(NUSKI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)

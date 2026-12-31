@@ -7,12 +7,12 @@
 #include <string_view>
 
 #define NUSKI_VERSION_MAJOR 1
-#define NUSKI_VERSION_MINOR 3
+#define NUSKI_VERSION_MINOR 4
 #define NUSKI_VERSION_PATCH 0
 #define NUSKI_VERSION_ENCODE(major, minor, patch) (((major) * 10000) + ((minor) * 100) + (patch))
 #define NUSKI_VERSION NUSKI_VERSION_ENCODE(NUSKI_VERSION_MAJOR, NUSKI_VERSION_MINOR, NUSKI_VERSION_PATCH)
 #define NUSKI_VERSION_AT_LEAST(major, minor, patch) (NUSKI_VERSION >= NUSKI_VERSION_ENCODE(major, minor, patch))
-#define NUSKI_VERSION_STRING "1.3.0"
+#define NUSKI_VERSION_STRING "1.4.0"
 
 #if defined(NUSKI_NO_DEPRECATED_WARNINGS)
 #define NUSKI_DEPRECATED(msg)

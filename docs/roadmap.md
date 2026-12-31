@@ -48,3 +48,7 @@ Ships `Nuski::audio` (WAV decoder, 32-voice 4-bus mixer, multi-OS audio backends
 ## v1.3.0 · Holo cartography & globe corrections (shipped)
 
 Adds sphere-clipped `Nuski::holo` range-ring, radar-sweep, and great-circle corridor drafting helpers, improves continental land fill, polar hemisphere edges, lunar shading, and CAD mesh framing, fixes globe limb rejoin and split-coastline stitching, unifies `HoloViewport` wheel zoom direction, and registers the permanent `v1.2.0` compatibility baseline.
+
+## v1.4.0 · Benchmark workbench and GPU presentation
+
+The [workbench](benchmarks.md) compares visible desktop callbacks and offscreen results, shows Metal and D3D12 timings and retains rare stalls in sustained runs. Windows adds event-driven frame waits. Metal adds adaptive pacing. All three GPU backends store atlas pages in texture arrays. The [Qt Widgets migration guide](qt-migration.md) shows how to inventory forms and test a port.

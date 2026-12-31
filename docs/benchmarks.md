@@ -2,6 +2,8 @@
 
 The [comparison runner](../scripts/benchmark.py) builds independent applications and measures callback intervals in visible windows by default. The [Windows GPU trace](#windows-gpu-trace) separates D3D12 drawing, frame readiness and submission. The [Metal suite](#metal-on-macos) measures GPU execution and presentation on macOS. The offscreen suite measures the cost of rendering into a CPU-readable buffer. The [native viewer](../src/workbench/main.cpp) uses Nuski for windows, file dialogs, controls, painting and charts. You can inspect any [published report](../benchmarks/results) without installing another toolkit.
 
+The Windows and M4 reference runs use [commit 8cbe23a](https://github.com/kuzkicom/nuski/tree/8cbe23a9ecf46d2c2f80590bd0ac1e0efadeed63), measured during development of 1.4.0. Use that revision to match the recorded source fingerprint. The reports preserve the 1.3.0 version string that the programs returned at measurement time. New runs on the release tag will report 1.4.0 and a different source fingerprint.
+
 ## Prerequisites
 
 Run from a source checkout that includes `benchmarks/` and `scripts/`. The workbench is a developer tool built with the tests. It uses the checkout, Python interpreter and build directory selected at configure time. A standalone SDK installation does not include the probes.

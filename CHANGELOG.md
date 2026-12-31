@@ -1,6 +1,9 @@
 # Nuski changelog
 
-## Unreleased
+## [1.4.0] — 2026-12-31
+
+- Added a [Qt Widgets migration guide](docs/qt-migration.md) covering form inventory, widget mapping, stable selection and release checks.
+- Registered the v1.3.0 API snapshot and a standalone cartography consumer for installed SDK tests.
 
 - Added a [sustained Windows test](docs/benchmarks.md#sustained-windows-runs) to capture rare stalls across eight cycles in one window. NuskiBench can locate the launch, cycle and callback of the peak and export the entire run in chronological order.
 - Fixed a Metal crash when the combined height of glyph or sprite pages exceeded the device texture limit. Metal, D3D12 and both Vulkan paths now use texture arrays. Added pixel tests for page selection and updates.
@@ -14,7 +17,7 @@
 - Added a [Metal comparison](docs/benchmarks.md#metal-on-macos) with the official Dear ImGui Metal backend. The workbench charts GPU time, host time, drawable wait and frame age and exports individual measurements.
 - Added a [native benchmark workbench](docs/benchmarks.md) with interactive charts, report import, local measurements and CSV export. Five separate programs compare visible desktop cadence across Nuski, Qt Quick, Slint, Dear ImGui and Tauri. An optional offscreen suite verifies CPU-readable pixels.
 - Changed the raw `WindowConfig` renderer default from `HybridAuto` to `GpuFirst`, matching managed windows. Explicit lazy initialization and software rendering remain available.
-- Fixed initial redraw after Cocoa window exposure and a D3D12 presentation stall on Windows. Windowed D3D12 now allows the compositor to take the latest frame with tearing disabled.
+- Fixed initial redraw after Cocoa window exposure. Windowed D3D12 lets the compositor take the latest frame with tearing disabled. [Sustained testing](docs/benchmarks.md#sustained-windows-runs) still found occasional long waits on a hybrid Windows laptop using the discrete GPU.
 - Accelerated software rendering of opaque, pixel-aligned rectangles, including clipped one- and two-pixel bars.
 - Serialized Xvfb display allocation for the two parallel Linux window tests.
 

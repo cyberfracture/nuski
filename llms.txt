@@ -11,7 +11,7 @@
 
 ## Release and SDK selection
 
-- **Nuski v1.3.0** is the current `1.x` release across all 22 exported `Nuski::*` modules (including `Nuski::editing`, `Nuski::audio`, and `Nuski::holo`) with active `1.x` source compatibility. Check the [migration guide and compiler matrix](docs/compatibility.md) before updating dependencies.
+- **Nuski v1.4.0** is the current `1.x` release across all 22 exported `Nuski::*` modules (including `Nuski::editing`, `Nuski::audio`, and `Nuski::holo`) with active `1.x` source compatibility. Check the [migration guide and compiler matrix](docs/compatibility.md) before updating dependencies.
 - [Verify signed artifacts offline](SECURITY.md#release-artifact-verification) with a trusted `verify_sdk.py` and pinned signer list. Maintainers use `scripts/sign_sdk.py` for signing and `scripts/run_clean_machine_verify.py` for [clean-machine verification](docs/testing.md#release-artifact-checks).
 - Build the standalone [`examples/settings` consumer](docs/agent-quickstart.md#build-the-standalone-settings-example) against the extracted SDK. Compare header and linked library versions using `<nuski/core/version.h>`. Use the API specification from that same SDK.
 

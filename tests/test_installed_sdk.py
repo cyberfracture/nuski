@@ -84,6 +84,7 @@ def consumer(work, package, compiler, generator):
     app = work / "app"
     build = work / "consumer"
     sdk = work / "install/share/nuski"
+    run(sys.executable, sdk / "scripts/qt_migration.py", "--help")
     run(sys.executable, sdk / "scripts/nuski_scaffold.py", "new-app", "nuski_consumer", "--out", app)
     run("cmake", "-G", generator, "-S", ROOT / "tests/sdk", "-B", build,
         f"-DNUSKI_EXAMPLES={(sdk / 'examples').as_posix()}",

@@ -13,6 +13,9 @@ if(Python3_FOUND)
   add_test(NAME test_api_spec_tools
     COMMAND "${Python3_EXECUTABLE}" -m unittest "${CMAKE_SOURCE_DIR}/tests/test_api_spec_tools.py")
   set_tests_properties(test_api_spec_tools PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+  add_test(NAME test_qt_migration
+    COMMAND "${Python3_EXECUTABLE}" -m unittest tests/test_qt_migration.py)
+  set_tests_properties(test_qt_migration PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME test_scaffold
     COMMAND "${Python3_EXECUTABLE}" -m unittest "${CMAKE_SOURCE_DIR}/tests/test_scaffold.py")
   set_tests_properties(test_scaffold PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

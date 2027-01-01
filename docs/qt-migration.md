@@ -4,36 +4,43 @@ Start with a user action that changes real state. For a download manager, select
 
 ## Inventory a release
 
-Pin the source revision, build flags, optional plugins and translations. Run the following script against each clean source checkout. Save it as `inventory.py` outside the checkout. It uses only Python's standard library.
+Pin the source revision, build flags, optional plugins and translations. The [migration tool](../scripts/qt_migration.py) reads Designer XML with Python 3.10+ and its standard library. Run it from a Nuski checkout or from `share/nuski` in an extracted SDK. Use clean trees so generated forms and local experiments stay out of the comparison.
+
+```sh
+python3 scripts/qt_migration.py inventory old/src > old.json
+python3 scripts/qt_migration.py inventory new/src > new.json
+python3 scripts/qt_migration.py compare old.json new.json > changes.json
+```
+
+`compare` also accepts two source directories. Both forms of the command return JSON on standard output. A successful comparison can contain changes. Have the consuming application decide which changes block a release.
+
+Each form has a source-relative path, a SHA-256 digest, a class and an inventory of named widgets and actions. A key such as `dialogs/editor.ui/save` identifies the same command after its caption changes or it moves within a menu. A renamed object or file appears as a removal and an addition. The digest also detects edits outside the modeled properties.
+
+| Report | What to review |
+| --- | --- |
+| `actions`, `widget_ids` | Added, removed and changed IDs. Changed actions include labels and tooltips. |
+| `menubars`, `menus`, `toolbars` | Ordered action and submenu IDs. Empty strings mark separators. |
+| `shortcuts`, `item_text` | Designer key bindings and ordered item labels, including preference page names. |
+| `signals`, `slots`, `connections` | Declarations and explicit connections. Each connection change lists the file, sender, signal, receiver and slot in order. |
+
+For a release script, add the Nuski `scripts` directory to the Python import path. Keep application names, translations, command dispatch and version policies in the application repository. This example reads one menu and stops if the new form references an unknown command.
 
 ```python
 from pathlib import Path
-import json
-import sys
-import xml.etree.ElementTree as ET
+from qt_migration import inventory, menu_tree
 
-root = Path(sys.argv[1]).resolve(strict=True)
-forms = {}
-for path in sorted(root.rglob("*.ui")):
-    form = ET.parse(path).getroot()
-    if form.tag != "ui" or not form.findtext("class"):
-        raise ValueError(f"Invalid Designer form {path}")
-    forms[path.relative_to(root).as_posix()] = {
-        "class": form.findtext("class"),
-        "widgets": sorted((w.attrib["name"], w.attrib["class"]) for w in form.iter("widget")),
-        "actions": sorted(a.attrib["name"] for a in form.iter("action")),
-        "connections": sorted([c.findtext(k, "") for k in ("sender", "signal", "receiver", "slot")]
-                              for c in form.iter("connection")),
-    }
-if not forms:
-    raise SystemExit("No Designer forms found. Check the root or inspect code-built widgets.")
-print(json.dumps(forms, indent=2, sort_keys=True))
+report = inventory(Path("new/src"))
+form = report["forms"]["dialogs/editor.ui"]
+menus = menu_tree(form, "mainMenu")
+known = {"save", "open", "quit"}
+missing = set(form["actions"]) - known
+if missing:
+    raise SystemExit(f"Review new commands {sorted(missing)}")
 ```
 
+`menu_tree` resolves nested menus by ID, rejects cycles and keeps the original labels. Strip mnemonics when projecting those labels into controls that display ampersands literally. Preserve doubled ampersands as a single visible character.
+
 ```sh
-python3 inventory.py old/src > old.json
-python3 inventory.py new/src > new.json
-diff -u old.json new.json
 git grep -nE 'addAction\(|QShortcut|connect\(|Q_INVOKABLE|Q_PROPERTY|QSystemTrayIcon' -- src
 ```
 
@@ -47,7 +54,26 @@ A host can also pump a borrowed `nuski::EventLoop` on its owning thread with `pu
 
 Give each test a new settings and data directory. Copy a small fixture when testing import. Never run two writers against one profile. Before switching interfaces, ensure lock, confirmation, focus and tray behavior remain coherent across both windows.
 
+## Verify a complete native migration
+
+For a Qt-free deliverable, move the event loop, file dialogs, tray, settings and model ownership into the native application. Replace each Qt-dependent service with a portable library or Nuski implementation. Remove temporary helpers, fallback windows, launch switches and package dependencies. Keep the reference build outside the installed tree.
+
+Use a private staging directory that contains only your application. On Linux the following commands check the installation, then sample a running copy. Use `ldd` only on artifacts you built or trust.
+
+```sh
+python3 scripts/qt_migration.py verify "$prefix"
+python3 scripts/qt_migration.py verify "$prefix" --pid "$pid"
+```
+
+The first check examines installed filenames, symlinks and every ELF file, including bundled libraries and plugins. It fails on recognized Qt runtime or Python binding names, Designer or QML assets, links outside the prefix, missing libraries and inconclusive `ldd` output. A private prefix with no ELF files also fails.
+
+The second check confirms that `/proc/<pid>/exe` belongs to the installation, reads loaded mappings and follows children of every thread. For an application that should run as one process, add `--no-children`. Repeat after opening each dialog, restoring from the tray and exercising plugins. A snapshot can miss short-lived children, and static linkage requires a separate review of build inputs and link maps. On other platforms, inspect library dependencies and loaded modules with platform tools.
+
+Relocate the install and launch it without the checkout. Test a second launch against a disposable profile to verify forwarding. For each migrated command, inspect its effect on live application state and check persistence after restarting. A clean dependency report establishes only what those checks observed.
+
 ## Translate the widget tree
+
+Use [shared desktop controls](shared-desktop.md) for appearance, preferences, file selection, toolbar icons and activation. Link only the modules that the application uses. The host still owns commands, profile paths and the decision to persist changes.
 
 | Qt concept | Nuski starting point | Behavior to verify |
 | --- | --- | --- |
@@ -61,6 +87,11 @@ Give each test a new settings and data directory. Copy a small fixture when test
 | QLabel, QPushButton | `Label`, `Button` | Caption is `accessibleName`. Request a frame after direct changes |
 | QLineEdit, QTextEdit | `LineEdit`, `TextEdit` | IME preedit, committed text, clipboard, undo and privacy |
 | QCheckBox, QRadioButton, QComboBox | `CheckBox`, `RadioButton`, `ComboBox` | Checked and disabled states, groups, popup focus |
+| QPalette, QStyle, QSettings for appearance | `appearance::Library`, `appearance::gallery` | Saved presets, preview, Cancel and restart |
+| QToolButton | `ui::ToolbarButton` | Icon scaling, disabled tint, shortcut and checked state |
+| Category list and stacked settings pages | `dialogs::PreferencesDialog` | Search, validation, masked secrets, Apply and Cancel |
+| QFileDialog | `dialogs::FilePickerDialog` or a platform picker | File filters, selections, save policy and cancellation |
+| QLockFile and QLocalServer for activation | `core::SingleInstance` | Concurrent launch, ownership, acknowledgment and shutdown |
 | QDialog::exec | `ModalDialog` inside `OverlayStack` | Completion signal, cancel, focus return, no nested loop |
 | QTimer, queued invoke | `EventLoop::addTimer`, `EventLoop::poster` | Coalesce refreshes and disconnect on close |
 | QPainter, paintEvent | `Widget::paint`, `UiContext`, `gfx::Painter` | Logical coordinates for UI helpers, physical pixels for renderer calls |

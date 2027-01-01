@@ -29,12 +29,12 @@ All targets are acyclic static libraries (`Nuski::window` falls back to `INTERFA
 
 | Target | Header Prefix | Public Link Deps | Scope |
 | --- | --- | --- | --- |
-| `Nuski::core` | `nuski/core/` | Platform OS libs (`pthread`, `dl`, `m` / Win32 / Foundation) | `Signal`, `ScopedConnection`, `WeakAnchor`, `WeakRef`, `Observable`, `Computed`, `ReactiveBatch`, `EventLoop`, `HeadlessEventLoop`, `ThreadPool`, `JsonValue`, `Url`, `Regex`, `AtomicFile`, `FileLock`, `FileWatcher`, `LocalServer`/`LocalSocket` (`ReceiveStatus`/`ReceiveResult`, same-UID peer check), `Process`, `CliParser`, `ThemeTokens` |
+| `Nuski::core` | `nuski/core/` | Platform OS libs (`pthread`, `dl`, `m` / Win32 / Foundation) | `Signal`, `ScopedConnection`, `WeakAnchor`, `WeakRef`, `Observable`, `Computed`, `ReactiveBatch`, `EventLoop`, `HeadlessEventLoop`, `ThreadPool`, `JsonValue`, `Url`, `Regex`, `AtomicFile`, `FileLock`, `SingleInstance`, `FileWatcher`, `LocalServer`/`LocalSocket` (`ReceiveStatus`/`ReceiveResult`, same-UID peer check), `Process`, `CliParser`, `ThemeTokens` |
 | `Nuski::gfx` | `nuski/gfx/` | `Nuski::core` | `DrawList`, `DrawPrim`, `Painter`, `SkylineAtlas`, `DamageTracker`, `SoftwareBackend`, `FontFace`, `FontCollection`, `TextLayout`, BiDi/LineBreak/OpenType shaping, PNG/TinySVG, `VectorSink` |
 | `Nuski::window` | `nuski/window/` | `Nuski::core`, `Nuski::gfx` | `Window`, `WindowManager`, `Presenter`, `SoftwarePresenter`, `InputEvent`, `PlatformEvent`, Wayland/XCB/Win32/Cocoa/Headless surfaces |
 | `Nuski::desktop` | `nuski/desktop/` | `Nuski::core`, `Nuski::gfx` | `SystemTrayIcon`, `DesktopNotification`, `DbusSession`, `openExternal` |
 | `Nuski::gpu` | `nuski/gpu/` | `Nuski::gfx`, `Nuski::window` | `HybridPresenter`, `createPresenter`, `createGpuPresenter`, `queryGpuInfo`, Vulkan/Metal/D3D12 SDF+atlas presenters |
-| `Nuski::ui` | `nuski/ui/` | `Nuski::gfx`, `Nuski::window` | `Widget`, `UiContext`, `FlexBox`, `GridBox`, `ContainerQueryBox`, `StackBox`, `OverlayStack`, `ScrollArea`, `Animator`, `SpringSolver`, `FlipAnimator`, `nuski::ui::dsl`, controls, `VirtualList`, `TableView`, `TreeView`, `SemanticSnapshot` |
+| `Nuski::ui` | `nuski/ui/` | `Nuski::gfx`, `Nuski::window` | `Widget`, `UiContext`, `FlexBox`, `GridBox`, `ContainerQueryBox`, `StackBox`, `OverlayStack`, `ScrollArea`, `Animator`, `SpringSolver`, `FlipAnimator`, `nuski::ui::dsl`, `ToolbarButton`, controls, `VirtualList`, `TableView`, `TreeView`, `SemanticSnapshot` |
 | `Nuski::agent` | `nuski/agent/` | `Nuski::ui`, `Nuski::gfx` | `AgentBridge` (NDJSON-RPC 2.0 v2: `tree.snapshot`/`tree.diff`/`node.inspect`/`agent.act`/`frame.capture`/`frame.diff`/`audit.sweep`), `LiveAgentSession`, `AgentHarness`, `TraceRunner`, `visual_diff` (SoM `<= 24`, pixel masking, LRU checkpoints), `runAudits`, `auditPassive`, `runAuditSweep`, `AuditOptions`, `AuditReport`, `AuditViolation`, `FrameStats` |
 | `Nuski::i18n` | `nuski/i18n/` | `Nuski::core` | `MessageCatalog`, `DecimalOperand`, `FormatArg`, `pluralCardinal`, `pluralOrdinal`, `localeIsRtl`, `formatTemplate` |
 | `Nuski::a11y` | `nuski/a11y/` | `Nuski::ui`, `Nuski::core` | `PlatformA11y`, `AtspiBridge` (pure C++20 D-Bus wire codec), `UiaBridge`, `NsBridge` |
@@ -47,7 +47,7 @@ All targets are acyclic static libraries (`Nuski::window` falls back to `INTERFA
 | `Nuski::editing` | `nuski/editing/` | `Nuski::core` | `Selection`, `plan`, `Lines`, `transformLines`, `PieceBuffer`, `TextPage`, `Checkpoint` |
 | `Nuski::richtext` | `nuski/richtext/` | `Nuski::ui`, `Nuski::gfx`, `Nuski::pdf` | Document layout, editing and pagination |
 | `Nuski::html` | `nuski/html/` | `Nuski::richtext`, `Nuski::core` | HTML parsing and document views |
-| `Nuski::dialogs` | `nuski/dialogs/` | `Nuski::ui` | Color and font pickers |
+| `Nuski::dialogs` | `nuski/dialogs/` | `Nuski::ui` | `PreferencesDialog`, `FilePickerDialog`, color and font pickers, `appearance::Library`, `appearance::gallery` |
 | `Nuski::net` | `nuski/net/` | `Nuski::core` | `Client`, `Transport`, `Request`, `Response`, `Limits`, non-blocking HTTP/1.1 & WebSocket |
 | `Nuski::audio` | `nuski/audio/` | `Nuski::core` | `AudioClip`, `decodeWav`, `loadWavFile`, `AudioMixer` (32-voice 4-bus lock-free SPSC mixer), `AudioEngine` (Pulse/ALSA/Win32/CoreAudio/Null) |
 | `Nuski::holo` | `nuski/holo/` | `Nuski::ui`, `Nuski::gfx` | `HoloFb` (SIMD AVX2/NEON/SWAR RGBA8 + half-res Z-buf, SDF/AA lines/rings/arcs/micro-font), `BackdropCache`, `HoloPostFx` (afterglow, scanlines, 2.5× loupe), `HoloMesh3D`, `Stage25D`, `renderHeightfield3D`, `HoloGeo` (6 projections), `HoloViewport` |

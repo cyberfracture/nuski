@@ -15,6 +15,11 @@
 - [Verify signed artifacts offline](SECURITY.md#release-artifact-verification) with a trusted `verify_sdk.py` and pinned signer list. Maintainers use `scripts/sign_sdk.py` for signing and `scripts/run_clean_machine_verify.py` for [clean-machine verification](docs/testing.md#release-artifact-checks).
 - Build the standalone [`examples/settings` consumer](docs/agent-quickstart.md#build-the-standalone-settings-example) against the extracted SDK. Compare header and linked library versions using `<nuski/core/version.h>`. Use the API specification from that same SDK.
 
+## Shared desktop controls and migration
+
+- [Shared desktop controls](docs/shared-desktop.md) covers themes, appearance presets, preferences, file picking, toolbar buttons and single-instance activation.
+- [Qt Widgets migration](docs/qt-migration.md) shows how to run `scripts/qt_migration.py` to inventory Designer forms, compare releases and check a Linux installation.
+
 ## Zero-Hallucination Workflow
 
 1. **Verify exact symbols before writing C++20** (never invent Qt-like names such as `Label::setText`):

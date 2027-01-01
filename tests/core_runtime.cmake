@@ -2,6 +2,12 @@ add_executable(test_core_runtime tests/test_core_runtime.cpp)
 target_link_libraries(test_core_runtime PRIVATE nuski_core nuski_warnings)
 add_test(NAME test_core_runtime COMMAND test_core_runtime)
 
+add_executable(test_single_instance tests/test_single_instance.cpp)
+target_link_libraries(test_single_instance PRIVATE Nuski::core nuski_warnings)
+target_compile_definitions(test_single_instance PRIVATE
+  NUSKI_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/test_sans.ttf")
+add_test(NAME test_single_instance COMMAND test_single_instance)
+
 add_executable(test_version tests/test_version.cpp)
 target_link_libraries(test_version PRIVATE nuski_core nuski_warnings)
 add_test(NAME test_version COMMAND test_version)

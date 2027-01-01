@@ -9,5 +9,6 @@ list(APPEND NUSKI_CORE_SOURCES
   "${CMAKE_CURRENT_LIST_DIR}/file_lock.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/file_watcher.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/ipc.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/single_instance.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/process.cpp"
 )

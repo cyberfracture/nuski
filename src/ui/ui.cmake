@@ -13,6 +13,7 @@ list(APPEND NUSKI_UI_SOURCES
   src/ui/layout.cpp
   src/ui/controls.cpp
   src/ui/menu_buttons.cpp
+  src/ui/toolbar_button.cpp
   src/ui/desktop_controls.cpp
   src/ui/selection_model.cpp
   src/ui/item_model.cpp

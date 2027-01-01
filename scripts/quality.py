@@ -15,11 +15,13 @@ OUTPUT = ROOT / "build/quality"
 SMOKE = {"test_core_runtime", "gfx_core", "window", "test_ui", "test_semantics", "test_visual_diff"}
 DESKTOP = {"xcb_desktop", "kwin_scale", "kwin_ime"}
 REQUIRED = SMOKE | {
+    "test_single_instance",
     "test_core_data", "test_core_crypto_unicode", "test_version", "test_version_no_deprecated", "test_store_net", "test_audio", "test_os_edge_cases_core",
     "test_gfx_simd_damage", "test_gfx_font", "test_terminal_text", "test_unicode_bidi", "test_ot_shaper",
     "test_gpu_hybrid", "test_gpu_parity", "test_render_paths", "test_external_vulkan_renderer", "test_os_edge_cases_gfx", "test_canvas_charts_codecs",
     "test_gfx_codecs", "test_pdf", "test_streaming_atlas", "test_holo_fb", "test_holo_drafting", "test_holo_3d_geo", "test_holo_viewport", "test_window_close_clipboard", "test_terminal_window", "test_os_edge_cases_window", "test_window_manager", "test_application",
     "test_desktop", "test_buttons", "test_theme_buttons", "test_dialogs", "test_composition", "test_text_input",
+    "test_toolbar_button", "test_appearance", "test_appearance_gallery", "test_preferences_dialog", "test_file_picker_dialog",
     "test_window_dnd_clip", "test_dataviews_rich", "test_dnd", "test_richtext",
     "test_editing", "test_block_viewport", "test_richtext_editor", "test_html", "editor_reflow", "test_desktop_controls", "test_data_chrome", "test_spec_probe",
     "test_ui_desktop_additions", "test_compact_desktop", "test_layout_spring_dsl", "test_dock", "test_i18n_rtl",
@@ -31,7 +33,8 @@ REQUIRED = SMOKE | {
     "desktop_trace", "property_frames", "property_trace", "property_overlays", "property_windows",
     "property_docking", "property_drag", "property_reducer",
     "api_spec_check", "api_compatibility", "license_check", "source_contracts", "test_quality", "test_api_spec_tools",
-    "test_scaffold", "test_sdk_signing", "test_nuski_mcp", "apex_sweep", "gallery_audit_matrix", "gallery_headless_audit",
+    "test_qt_migration", "test_scaffold", "test_sdk_signing", "test_nuski_mcp",
+    "apex_sweep", "gallery_audit_matrix", "gallery_headless_audit",
     "gallery_apex_headless_audit", "settings_audit", "test_settings_state",
 }
 
@@ -50,7 +53,7 @@ def quick():
     for name in ("check_licenses", "check_api_spec", "check_api_compat", "check_contracts"):
         run(sys.executable, f"scripts/{name}.py")
     run(sys.executable, "scripts/benchmark_tables.py", "--check")
-    run(sys.executable, "-m", "unittest", "tests/test_api_spec_tools.py", "tests/test_quality.py",
+    run(sys.executable, "-m", "unittest", "tests/test_api_spec_tools.py", "tests/test_qt_migration.py", "tests/test_quality.py",
         "tests/test_pre_push.py", "tests/test_sdk_signing.py", "tests.test_nuski_mcp.TestProcessTransport")
     run(lint_python(), "scripts/lint_complexity.py", "--json", OUTPUT / "complexity.json")
 

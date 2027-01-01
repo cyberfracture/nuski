@@ -8,7 +8,7 @@
 
 The [Benchmark Workbench](src/workbench/main.cpp) is a Nuski application. Its bars use Nuski's painter and its sample traces use `Nuski::canvas`. [Build the workbench from source](docs/benchmarks.md) to run comparisons on your own hardware. The reference reports retain the 1.3.0 version string from the [development build measured before the 1.4.0 version bump](https://github.com/kuzkicom/nuski/tree/8cbe23a9ecf46d2c2f80590bd0ac1e0efadeed63).
 
-Moving an application from Qt? See the [Qt Widgets migration guide](docs/qt-migration.md).
+For native preferences, themes, file selection, toolbars and second-launch handling, see [shared desktop controls](docs/shared-desktop.md). The [Qt Widgets migration guide](docs/qt-migration.md) covers Designer inventory, release comparisons and runtime verification.
 
 ## What you can build
 
@@ -371,7 +371,7 @@ Link the highest-level targets your application uses. CMake supplies their publi
 | `Nuski::richtext` | Document layout, editing, variable-height viewports and pagination |
 | `Nuski::html` | HTML parsing and document views |
 | `Nuski::pdf` | Vector PDF writing, metadata and compression |
-| `Nuski::dialogs` | Color and font pickers |
+| `Nuski::dialogs` | Appearance gallery, searchable preferences, and file, color and font pickers |
 | `Nuski::store` | Transactions, snapshots, reactive prefix queries and a write-ahead log |
 | `Nuski::net` | Nonblocking HTTP/1.1 and WebSocket clients with pluggable TLS transport |
 | `Nuski::audio` | WAV decoding, mixing, native output and a headless backend |

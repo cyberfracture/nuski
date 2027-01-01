@@ -37,6 +37,7 @@ SHARE_CORE_FILES = (
     "scripts/nuski_api.py",
     "scripts/nuski_mcp.py",
     "scripts/nuski_scaffold.py",
+    "scripts/qt_migration.py",
 )
 ARCH_MAP = {
     "x86_64": "x86_64",

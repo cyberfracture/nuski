@@ -8,6 +8,7 @@ Use these components in a native application with an `OverlayStack` at its root.
 | Preview a complete appearance | `dialogs/appearance_gallery.h` | `appearance::gallery` |
 | Build a searchable preferences dialog | `dialogs/preferences_dialog.h` | `dialogs::PreferencesDialog` |
 | Browse files and folders within the app | `dialogs/file_picker_dialog.h` | `dialogs::FilePickerDialog` |
+| Choose artwork for the current scale | `ui/app_icon.h` | `ui::AppIcon`, `ui::loadIconImage` |
 | Tint a toolbar image | `ui/toolbar_button.h` | `ui::ToolbarButton` |
 | Forward a second launch | `core/single_instance.h` | `core::SingleInstance` |
 | Inventory a Qt Widgets project | `scripts/qt_migration.py` in the checkout or SDK data directory | [Migration guide](qt-migration.md) |
@@ -54,7 +55,9 @@ The picker enumerates folders synchronously. For a platform picker or a remote f
 
 ## Build a toolbar
 
-Create a `ui::ToolbarButton` with an accessible command name. Supply a decoded image and a stable cache key with `setIconImage`. The button scales the image's alpha mask and gets its color from the current theme. Give different artwork different keys. Connect `clicked` to the same command as the menu item. Set `states.selected` for a latched command and update `framed` and `tinted` from the current look.
+For full-color application artwork, call `ui::AppIcon::load(assets, "editor")` and `apply(context)` after creating the window. The loader checks flat PNGs such as `assets/icons/32.png` and `assets/editor-32.png`, plus standard hicolor paths such as `share/icons/hicolor/32x32/apps/editor.png` beside `share/editor`. Use `image(128)` for a tray image. The `draw` method selects a raster for the current physical size. Keep the icon alive while drawing it.
+
+Create a `ui::ToolbarButton` with an accessible command name. Supply a decoded image from `ui::loadIconImage(path)` and a stable cache key with `setIconImage`. The button scales the image's alpha mask and gets its color from the current theme. Give different artwork different keys. Connect `clicked` to the same command as the menu item. Set `states.selected` for a latched command and update `framed` and `tinted` from the current look.
 
 ## Own a profile
 

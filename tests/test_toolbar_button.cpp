@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Nuski-Commercial
 // SPDX-FileCopyrightText: 2026 Cyber System Technologies LLC
 #include <nuski/ui/toolbar_button.h>
+#include <nuski/ui/app_icon.h>
+#include <nuski/core/fs.h>
+#include <fstream>
 
 #include <algorithm>
 #include <iostream>
@@ -21,6 +24,44 @@ gfx::Image stripe() {
     for (unsigned i = 0; i < 9; ++i)
         image.pixels.insert(image.pixels.end(), {200, 40, 90, std::uint8_t(i % 3 == 1 ? 255 : 0)});
     return image;
+}
+
+struct Icons {
+    std::filesystem::path dir = std::filesystem::temp_directory_path() / ("toolbar-" + core::uuidV4());
+    ~Icons() {
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
+    }
+    void write(const std::filesystem::path& file, unsigned side) {
+        std::filesystem::create_directories(file.parent_path());
+        const auto png = gfx::encodePng({side, side, std::vector<std::uint8_t>(side * side * 4, 255)});
+        std::ofstream out(file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(png.data()), static_cast<std::streamsize>(png.size()));
+        check(out.good());
+    }
+};
+
+void applicationIcons() {
+    Icons files;
+    const auto assets = files.dir / "share/editor";
+    files.write(assets / "icons/16.png", 16);
+    files.write(assets / "icons/20.png", 8);
+    files.write(assets / "editor-32.png", 32);
+    files.write(files.dir / "share/icons/hicolor/128x128/apps/editor.png", 128);
+    AppIcon icon;
+    icon.load(assets, "editor");
+    check(icon.image(10).width == 16);
+    check(icon.image(17).width == 32);
+    check(icon.image(32).width == 32);
+    check(icon.image(300).width == 128);
+    icon.load(assets, "../editor");
+    check(!icon.image(16).width);
+    files.write(assets / "flat/note.png", 40);
+    icon.load(assets / "flat", "note");
+    check(icon.image(16).width == 40);
+    std::ofstream(assets / "flat/note.png") << "not an image";
+    icon.load(assets / "flat", "note");
+    check(!icon.image(16).width);
 }
 
 void scaling() {
@@ -130,6 +171,7 @@ void commands(const gfx::FontFace& face) {
 
 int main() {
     try {
+        applicationIcons();
         scaling();
         invalidImages();
         const auto font = nuski::gfx::FontFace::loadFile(NUSKI_TEST_FONT);
